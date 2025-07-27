@@ -1,0 +1,34 @@
+default:
+    @just --list
+
+helianthus-gcp-e2micro-000:
+    nixos-rebuild switch \
+      --flake .#helianthus-gcp-e2micro-000 \
+      --target-host helianthus-gcp-e2micro-000 \
+      --build-host helianthus-gcp-e2micro-000 \
+      --use-remote-sudo \
+      --fast
+
+helianthus-oci-a1flex4-24-000:
+    nixos-rebuild switch \
+      --flake .#helianthus-oci-a1flex4-24-000 \
+      --target-host helianthus-oci-a1flex4-24-000 \
+      --build-host helianthus-oci-a1flex4-24-000 \
+      --use-remote-sudo \
+      --fast
+
+helianthus-oci-e2-1micro-000:
+    nixos-rebuild switch \
+      --flake .#helianthus-oci-e2-1micro-000 \
+      --target-host helianthus-oci-e2-1micro-000 \
+      --build-host helianthus-oci-e2-1micro-000 \
+      --use-remote-sudo \
+      --fast
+
+helianthus-oci-e2-1micro-001:
+    nixos-rebuild switch \
+      --flake .#helianthus-oci-e2-1micro-001 \
+      --target-host helianthus-oci-e2-1micro-001 \
+      --build-host helianthus-oci-e2-1micro-001 \
+      --use-remote-sudo \
+      --fast
