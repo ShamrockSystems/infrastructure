@@ -34,7 +34,7 @@
     nushell = {
       enable = true;
       extraConfig = ''
-        $env.PROMPT_COMMAND_RIGHT = $"($env.USER)@((sys host).HOSTNAME)"
+        $env.PROMPT_COMMAND_RIGHT = $"($env.USER)@((sys host).hostname)"
         $env.config = {
           show_banner: false
           buffer_editor: "vim"

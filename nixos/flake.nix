@@ -1,13 +1,13 @@
 {
   inputs = {
     determinate.url = "https://flakehub.com/f/DeterminateSystems/determinate/*";
-    nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2505";
+    nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
     disko = {
       url = "https://flakehub.com/f/nix-community/disko/1.12";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     home-manager = {
-      url = "https://flakehub.com/f/nix-community/home-manager/0.2505";
+      url = "https://flakehub.com/f/nix-community/home-manager/0.2605";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
