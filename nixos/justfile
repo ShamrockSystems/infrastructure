@@ -1,34 +1,34 @@
+hosts := "helianthus-gcp-e2micro-000 helianthus-oci-e2-1micro-000 helianthus-oci-e2-1micro-001 helianthus-oci-a1flex4-24-000"
+
 default:
     @just --list
 
-helianthus-gcp-e2micro-000:
-    nixos-rebuild switch \
-      --flake .#helianthus-gcp-e2micro-000 \
-      --target-host helianthus-gcp-e2micro-000 \
-      --build-host helianthus-gcp-e2micro-000 \
+check:
+    nix flake check
+
+# Build on the target without activating anything.
+build host:
+    nixos-rebuild build \
+      --flake .#{{host}} \
+      --build-host {{host}} \
+      --no-reexec
+
+# Activate without touching the bootloader -- a reboot reverts.
+test host:
+    nixos-rebuild test \
+      --flake .#{{host}} \
+      --target-host {{host}} \
+      --build-host {{host}} \
       --sudo \
       --no-reexec
 
-helianthus-oci-a1flex4-24-000:
+switch host:
     nixos-rebuild switch \
-      --flake .#helianthus-oci-a1flex4-24-000 \
-      --target-host helianthus-oci-a1flex4-24-000 \
-      --build-host helianthus-oci-a1flex4-24-000 \
+      --flake .#{{host}} \
+      --target-host {{host}} \
+      --build-host {{host}} \
       --sudo \
       --no-reexec
 
-helianthus-oci-e2-1micro-000:
-    nixos-rebuild switch \
-      --flake .#helianthus-oci-e2-1micro-000 \
-      --target-host helianthus-oci-e2-1micro-000 \
-      --build-host helianthus-oci-e2-1micro-000 \
-      --sudo \
-      --no-reexec
-
-helianthus-oci-e2-1micro-001:
-    nixos-rebuild switch \
-      --flake .#helianthus-oci-e2-1micro-001 \
-      --target-host helianthus-oci-e2-1micro-001 \
-      --build-host helianthus-oci-e2-1micro-001 \
-      --sudo \
-      --no-reexec
+switch-all:
+    for h in {{hosts}}; do just switch "$h"; done
