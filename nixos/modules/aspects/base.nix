@@ -1,5 +1,8 @@
-# Everything the four VPSes share. Previously copy-pasted across four
-# hosts/*/configuration.nix files; written once here.
+# What genuinely every host in the fleet gets, cloud VM or bare metal.
+#
+# Anything platform-shaped -- bootloader, swap, virtualisation profile -- lives
+# in ./cloud-vm.nix or ./bare-metal.nix instead, because those differ between a
+# qemu guest booting via GRUB and an appliance booting via systemd-boot.
 {
   den.schema.host.includes = [
     (
@@ -15,22 +18,7 @@
           {
             imports = [
               (modulesPath + "/installer/scan/not-detected.nix")
-              (modulesPath + "/profiles/qemu-guest.nix")
             ];
-
-            swapDevices = [
-              {
-                device = "/swapfile";
-                size = host.swapSizeGB * 1024;
-              }
-            ];
-
-            boot.loader.grub = {
-              # no need to set devices, disko will add all devices that have a EF02 partition to the list already
-              # devices = [ ];
-              efiSupport = true;
-              efiInstallAsRemovable = true;
-            };
 
             services.openssh.enable = true;
 
@@ -56,7 +44,9 @@
               channel.enable = false;
             };
 
-            system.stateVersion = "25.05";
+            # Per-host: pinned to the release each machine was first installed
+            # from, and never bumped. See modules/hosts.nix.
+            system.stateVersion = host.stateVersion;
           };
       }
     )

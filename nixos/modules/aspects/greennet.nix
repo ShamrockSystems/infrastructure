@@ -1,0 +1,90 @@
+# greennet -- the bare-metal home network appliance.
+#
+# Dual purpose: it runs the home network the smart-home devices sit on, and it
+# will manage the Fios IPv6 prefix with separate subnets/VNets for shamrock use.
+# None of that routing config exists yet; this aspect currently only brings the
+# box to parity with the cloud fleet. Routing, VLANs and prefix delegation land
+# here later.
+{ den, ... }:
+{
+  den.aspects.greennet = {
+    includes = [ den.aspects.bare-metal ];
+
+    nixos = {
+      imports = [ ../../hosts/greennet/hardware-configuration.nix ];
+
+      # Keep. enp6s0 gets its address from NetworkManager and is the only link
+      # to this machine -- dropping it is an instant lockout. Revisit when the
+      # routing config replaces it deliberately.
+      networking.networkmanager.enable = true;
+
+      time.timeZone = "America/New_York";
+
+      i18n.defaultLocale = "en_US.UTF-8";
+      i18n.extraLocaleSettings = {
+        LC_ADDRESS = "en_US.UTF-8";
+        LC_IDENTIFICATION = "en_US.UTF-8";
+        LC_MEASUREMENT = "en_US.UTF-8";
+        LC_MONETARY = "en_US.UTF-8";
+        LC_NAME = "en_US.UTF-8";
+        LC_NUMERIC = "en_US.UTF-8";
+        LC_PAPER = "en_US.UTF-8";
+        LC_TELEPHONE = "en_US.UTF-8";
+        LC_TIME = "en_US.UTF-8";
+      };
+
+      nixpkgs.config.allowUnfree = true;
+
+      # The disk layout, and the instruction that creates it -- disko owns the
+      # fileSystems and swapDevices for this host, so hardware-configuration.nix
+      # carries none. Partitions land as /dev/disk/by-partlabel/disk-disk1-*.
+      #
+      # device is the REPLACEMENT SSD (serial ...ADL...081). The original
+      # ...ADI...748 developed uncorrectable media errors and was replaced; note
+      # the serials differ by a single letter, so always address these by-id --
+      # the kernel's sd* letters swap between boots.
+      disko.devices.disk.disk1 = {
+        device = "/dev/disk/by-id/ata-Inland_SATA_SSD_IB25ADL0256S00081";
+        type = "disk";
+        content = {
+          type = "gpt";
+          partitions = {
+            EFI = {
+              name = "EFI";
+              size = "1G";
+              type = "EF00";
+              content = {
+                type = "filesystem";
+                format = "vfat";
+                mountpoint = "/boot";
+                mountOptions = [
+                  "fmask=0077"
+                  "dmask=0077"
+                ];
+              };
+            };
+            root = {
+              name = "root";
+              # disko sizes are integer + K/M/G/T/P, or "100%" -- no decimals.
+              # 1G ESP + 228G root leaves ~9.4G for swap on this 238.5G disk,
+              # close to the 8.8G the original layout had.
+              size = "228G";
+              content = {
+                type = "filesystem";
+                format = "ext4";
+                mountpoint = "/";
+              };
+            };
+            swap = {
+              name = "swap";
+              size = "100%";
+              content = {
+                type = "swap";
+              };
+            };
+          };
+        };
+      };
+    };
+  };
+}
