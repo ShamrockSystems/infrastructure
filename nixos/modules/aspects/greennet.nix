@@ -8,15 +8,16 @@
 { den, ... }:
 {
   den.aspects.greennet = {
-    includes = [ den.aspects.bare-metal ];
+    includes = [
+      den.aspects.bare-metal
+      den.aspects.router-networkd
+      den.aspects.router-dhcp
+      den.aspects.router-firewall
+      den.aspects.router-bgp
+    ];
 
     nixos = {
       imports = [ ../../hosts/greennet/hardware-configuration.nix ];
-
-      # Keep. enp6s0 gets its address from NetworkManager and is the only link
-      # to this machine -- dropping it is an instant lockout. Revisit when the
-      # routing config replaces it deliberately.
-      networking.networkmanager.enable = true;
 
       time.timeZone = "America/New_York";
 

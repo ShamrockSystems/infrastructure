@@ -1,0 +1,182 @@
+# greennet's packet filter and NAT, written with notnft's typed DSL.
+#
+# The important policy lives here, not in the routing: greennet *learns* routes
+# to shamrock-cluster/storage/mgmt over BGP, so they are reachable. What stops
+# them reaching the internet is that they are neither forwarded to WAN nor
+# masqueraded. "No internet" is a firewall property.
+#
+# notnft emits nftables JSON and NixOS's networking.nftables only consumes
+# text, so we own the apply path: a systemd unit running `nft -j -f`, with an
+# `nft -c -j -f` dry run first to replace the validation that the stock
+# networking.nftables.checkRuleset module would have provided.
+{ inputs, ... }:
+{
+  den.aspects.router-firewall.nixos =
+    { pkgs, lib, ... }:
+    let
+      ipam = import ../../../ipam;
+      notnft = inputs.notnft.lib.x86_64-linux;
+
+      wan = ipam.wan.interface;
+      home = ipam.networks.home;
+      transit = ipam.transit;
+
+      # Source prefixes allowed to egress. Everything else that arrives on the
+      # transit link is deliberately not in this set.
+      internetV4 = map (n: notnft.dsl.cidr n.ipv4) ipam.internetNetworks;
+
+      fwRuleset =
+        with notnft.dsl;
+        with payload;
+        notnft.dsl.ruleset {
+          filter = add table { family = f: f.inet; } {
+            # ---- input: what greennet itself accepts -------------------
+            input =
+              add chain
+                {
+                  type = f: f.filter;
+                  hook = f: f.input;
+                  prio = f: f.filter;
+                  policy = f: f.drop;
+                }
+                [ (vmap ct.state { established = accept; related = accept; invalid = drop; }) ]
+                [ (is.eq meta.iifname "lo") accept ]
+
+                # ICMPv6 must be permissive or IPv6 simply does not work --
+                # neighbour discovery, RA and MLD all ride on it.
+                [ (is.eq ip6.nexthdr (f: f.ipv6-icmp)) accept ]
+                [ (is.eq ip.protocol (f: f.icmp)) accept ]
+
+                # DHCPv6 client: this is how the Fios /56 arrives.
+                [ (is.eq meta.iifname wan) (is.eq udp.dport 546) accept ]
+
+                # The home LAN is trusted, as on any home router. This is also
+                # what guarantees SSH keeps working during a bad ruleset.
+                [ (is.eq meta.iifname home.interface) accept ]
+
+                # Transit: only the switch's control plane and management.
+                [ (is.eq meta.iifname transit.interface) (is.eq tcp.dport (set [ 22 179 ])) accept ]
+
+                # WAN gets nothing else.
+                ;
+
+            # ---- forward: the segmentation policy ----------------------
+            forward =
+              add chain
+                {
+                  type = f: f.filter;
+                  hook = f: f.forward;
+                  prio = f: f.filter;
+                  policy = f: f.drop;
+                }
+                [ (vmap ct.state { established = accept; related = accept; invalid = drop; }) ]
+
+                # Explicit deny first, so a later broad accept cannot undo it.
+                #
+                # IPv4: only internet=true sources may reach the WAN.
+                [
+                  (is.eq meta.oifname wan)
+                  (is.ne ip.saddr (set internetV4))
+                  drop
+                ]
+                # IPv6: ULA is not globally routable and is how every isolated
+                # network is addressed, so it must never egress. Only networks
+                # we hand a GUA to (internet=true) have a source that survives
+                # this, which is what makes the isolated ones isolated -- there
+                # is no v6 equivalent of the v4 source list because the
+                # delegated prefix is dynamic.
+                [
+                  (is.eq meta.oifname wan)
+                  (is.eq ip6.saddr (cidr ipam.ulaPrefix))
+                  drop
+                ]
+
+                # Egress for the networks that are allowed it.
+                [ (is.eq meta.oifname wan) accept ]
+
+                # Home may reach the shamrock side (you administer from home);
+                # the shamrock side may not initiate back into home.
+                [
+                  (is.eq meta.iifname home.interface)
+                  (is.eq meta.oifname transit.interface)
+                  accept
+                ]
+
+                # East-west between shamrock networks that hairpins through us.
+                # Normally the Arista handles this locally and it never appears.
+                [
+                  (is.eq meta.iifname transit.interface)
+                  (is.eq meta.oifname transit.interface)
+                  accept
+                ];
+
+            # Needs at least one rule: `add chain` without rules stays a
+            # partially applied function rather than becoming a chain.
+            output =
+              add chain
+                {
+                  type = f: f.filter;
+                  hook = f: f.output;
+                  prio = f: f.filter;
+                  policy = f: f.accept;
+                }
+                [ accept ];
+          };
+
+          # ---- NAT44. IPv6 is globally addressed and never translated. ----
+          nat = add table { family = f: f.ip; } {
+            postrouting =
+              add chain
+                {
+                  type = f: f.nat;
+                  hook = f: f.postrouting;
+                  prio = f: f.srcnat;
+                  policy = f: f.accept;
+                }
+                [
+                  (is.eq meta.oifname wan)
+                  (is.eq ip.saddr (set internetV4))
+                  masquerade
+                ];
+          };
+        };
+
+      # notnft has a `compileRuleset` that emits nftables *text*, which would
+      # have let us feed networking.nftables directly -- but it is unfinished
+      # (compile.nix still throws "todo" for most objects and fails on even a
+      # trivial ruleset). So we take the JSON path the README describes.
+      #
+      # A leading `flush ruleset` makes this one atomic replacement rather than
+      # a layer on top of whatever was loaded before.
+      rulesetFile = pkgs.writeText "greennet-nftables.json" (
+        builtins.toJSON {
+          nftables = [ { flush.ruleset = null; } ] ++ fwRuleset.nftables;
+        }
+      );
+    in
+    {
+      # We own the whole ruleset; the stock helpers would fight it.
+      networking.firewall.enable = false;
+      networking.nftables.enable = false;
+
+      environment.systemPackages = [ pkgs.nftables ];
+
+      systemd.services.greennet-firewall = {
+        description = "greennet nftables ruleset";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network-pre.target" ];
+        before = [ "systemd-networkd.service" ];
+        wants = [ "network-pre.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          # Losing networking.nftables.checkRuleset means validating ourselves.
+          # `-c` is a dry run against the real kernel, so a malformed ruleset
+          # fails the unit instead of half-loading.
+          ExecStartPre = "${pkgs.nftables}/bin/nft -c -j -f ${rulesetFile}";
+          ExecStart = "${pkgs.nftables}/bin/nft -j -f ${rulesetFile}";
+          ExecStop = "${pkgs.nftables}/bin/nft flush ruleset";
+        };
+      };
+    };
+}

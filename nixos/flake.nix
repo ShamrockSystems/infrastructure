@@ -12,6 +12,12 @@
       url = "github:BirdeeHub/nix-wrapper-modules";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Typed nftables-as-Nix for greennet's ruleset. Pinned: upstream's last
+    # activity was 2025-03-23, and it emits JSON that we apply ourselves.
+    notnft = {
+      url = "github:chayleaf/notnft/f827912c850cb66cf489a69078ff55658f59b96f";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   # Everything lives in ./modules as den aspects; import-tree loads it all.
