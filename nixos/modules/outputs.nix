@@ -8,6 +8,22 @@
   # else that needs to agree with greennet on what lives where.
   flake.ipam = import ../ipam;
 
+  # The Arista's startup-config, buildable and readable without touching a
+  # switch:  nix build .#arista-startup-config && cat result
+  # This is the same file ZTP serves, so it doubles as the console-paste
+  # fallback if ZTP does not engage.
+  flake.packages.x86_64-linux.arista-startup-config =
+    inputs.nixpkgs.legacyPackages.x86_64-linux.writeText "arista-startup-config"
+      (import ../arista/startup-config.nix { });
+
+  # Day-2 config management for the switch: converge it to the generated file
+  # above, with a commit timer so a config that cuts our own path self-reverts.
+  #   just arista-diff  /  just arista-apply
+  flake.packages.x86_64-linux.arista-deploy = import ../arista/deploy.nix {
+    pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
+    startupConfig = inputs.self.packages.x86_64-linux.arista-startup-config;
+  };
+
   flake.packages.x86_64-linux.nushell =
     import ../wrappers/nushell.nix inputs
       inputs.nixpkgs.legacyPackages.x86_64-linux;

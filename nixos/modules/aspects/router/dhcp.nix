@@ -5,24 +5,55 @@
 # generates directly), and it handles reservations and multiple subnets without
 # growing a second config language.
 #
-# Only `home` gets DHCP. The shamrock networks sit behind the Arista and are
-# statically addressed or served by the switch.
+# Two scopes: `home`, and the out-of-band management network -- the latter
+# carries DHCP option 67 so the Arista can Zero-Touch Provision from it. The
+# remaining shamrock networks sit behind the switch and are not served here.
 {
   den.aspects.router-dhcp.nixos =
-    { lib, ... }:
+    { lib, pkgs, ... }:
     let
       ipam = import ../../../ipam;
       home = ipam.networks.home;
+      mgmt = ipam.networks.shamrock-mgmt;
+      oob = ipam.networks.shamrock-oob;
+      arista = ipam.switches.arista;
+
+      mkSubnet = n: extraOptions: {
+        id = n.vlan;
+        subnet = n.ipv4;
+        interface = n.interface;
+        pools = [ { pool = "${n.dhcp.pool.start} - ${n.dhcp.pool.end}"; } ];
+        option-data = [
+          {
+            name = "routers";
+            data = n.gateway;
+          }
+        ]
+        ++ extraOptions;
+        reservations = map (r: {
+          hw-address = r.hwAddress;
+          ip-address = r.ipAddress;
+          inherit (r) hostname;
+        }) n.dhcp.reservations;
+      };
     in
     {
       services.kea.dhcp4 = {
         enable = true;
         settings = {
           interfaces-config = {
-            interfaces = [ home.interface ];
-            # Do not start before the interface has its address.
+            interfaces = [
+              home.interface
+              mgmt.interface
+              oob.interface
+            ];
+            # Kea cannot open a raw socket on a carrier-less interface, and it
+            # will not begin serving *any* scope until this retry loop ends.
+            # Keep it short: a long retry window is a DHCP outage on every
+            # other interface, which is far worse than a late-arriving link.
+            # The udev rule below is what actually handles links coming up.
             service-sockets-max-retries = 5;
-            service-sockets-retry-wait-time = 5000;
+            service-sockets-retry-wait-time = 2000;
           };
 
           lease-database = {
@@ -45,29 +76,29 @@
           ];
 
           subnet4 = [
-            {
-              id = home.vlan;
-              subnet = home.ipv4;
-              interface = home.interface;
-              pools = [ { pool = "${home.dhcp.pool.start} - ${home.dhcp.pool.end}"; } ];
-              option-data = [
-                {
-                  name = "routers";
-                  data = home.gateway;
-                }
-                {
-                  name = "domain-name-servers";
-                  # Public resolvers for now. A local recursive resolver with
-                  # split-horizon for internal names is a deliberate follow-up.
-                  data = "1.1.1.1, 9.9.9.9";
-                }
-              ];
-              reservations = map (r: {
-                hw-address = r.hwAddress;
-                ip-address = r.ipAddress;
-                inherit (r) hostname;
-              }) home.dhcp.reservations;
-            }
+            (mkSubnet home [
+              {
+                name = "domain-name-servers";
+                # Public resolvers for now. A local recursive resolver with
+                # split-horizon for internal names is a deliberate follow-up.
+                data = "1.1.1.1, 9.9.9.9";
+              }
+            ])
+
+            # Management network: BMCs and the 10/100 kit. No DNS handed out --
+            # nothing here should resolve or reach the internet.
+            (mkSubnet mgmt [ ])
+
+            # The out-of-band link, and the ZTP scope. Option 67
+            # (boot-file-name) is what puts the Arista's startup-config in its
+            # hands: it boots with empty flash, DHCPs on every port including
+            # Management1, and fetches that URL over this link.
+            (mkSubnet oob [
+              {
+                name = "boot-file-name";
+                data = arista.ztpUrl;
+              }
+            ])
           ];
         };
       };
@@ -78,5 +109,19 @@
         after = [ "systemd-networkd-wait-online.service" ];
         wants = [ "systemd-networkd.service" ];
       };
+
+      # Kea opens its DHCP sockets once, at startup, and gives up on any
+      # interface that is not running. Both switch-facing links come up late --
+      # the OOB link when the Arista powers on, the management VLAN only once
+      # its parent trunk has carrier -- so nudge Kea whenever either changes
+      # state.
+      #
+      # --no-block because udev RUN must not wait on systemd. Restarting Kea
+      # does not itself change carrier, so this cannot loop.
+      services.udev.extraRules = ''
+        SUBSYSTEM=="net", ACTION=="change", KERNEL=="${oob.interface}", RUN+="${pkgs.systemd}/bin/systemctl restart --no-block kea-dhcp4-server.service"
+        SUBSYSTEM=="net", ACTION=="change", KERNEL=="${ipam.transit.interface}", RUN+="${pkgs.systemd}/bin/systemctl restart --no-block kea-dhcp4-server.service"
+        SUBSYSTEM=="net", ACTION=="change", KERNEL=="${mgmt.interface}", RUN+="${pkgs.systemd}/bin/systemctl restart --no-block kea-dhcp4-server.service"
+      '';
     };
 }

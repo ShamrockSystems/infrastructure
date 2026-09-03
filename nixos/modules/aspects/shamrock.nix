@@ -18,9 +18,8 @@
         # point at the unwrapped package.
         shell = import ../../wrappers/nushell.nix inputs pkgs;
 
-        openssh.authorizedKeys.keys = [
-          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC3lKHLCCuKIML3lMMY3tK+uUrc9XUViU3P8O8r0bFmZ"
-        ];
+        # Shared with the Arista config so the two cannot drift.
+        openssh.authorizedKeys.keys = [ (import ../../keys).shamrock ];
 
         packages = with pkgs; [
           fastfetch

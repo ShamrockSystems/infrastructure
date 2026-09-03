@@ -12,7 +12,12 @@
     let
       ipam = import ../../../ipam;
       home = ipam.networks.home;
-      homePrefixLen = lib.toInt (lib.last (lib.splitString "/" home.ipv4));
+      mgmt = ipam.networks.shamrock-mgmt;
+      oob = ipam.networks.shamrock-oob;
+      prefixLenOf = cidr: lib.toInt (lib.last (lib.splitString "/" cidr));
+      homePrefixLen = prefixLenOf home.ipv4;
+      mgmtPrefixLen = prefixLenOf mgmt.ipv4;
+      oobPrefixLen = prefixLenOf oob.ipv4;
     in
     {
       networking.useNetworkd = true;
@@ -111,12 +116,71 @@
         linkConfig.RequiredForOnline = "no";
       };
 
-      # --- Transit to the Arista (no carrier until it is cabled) -----------
+      # --- Trunk to the Arista ---------------------------------------------
+      # Two VLANs share this 10G run because greennet is in a different room
+      # and only two cables reach it: transit untagged, management tagged.
+      systemd.network.netdevs."30-mgmt-vlan" = {
+        netdevConfig = {
+          Name = mgmt.interface;
+          Kind = "vlan";
+        };
+        vlanConfig.Id = mgmt.vlan;
+      };
+
       systemd.network.networks."30-shamrock-transit" = {
         matchConfig.Name = ipam.transit.interface;
+        # Untagged on this link -- the trunk's native VLAN.
         address = [
           "${ipam.transit.greennet}/31"
           "${ipam.transit.ulaGreennet}/64"
+          ipam.transit.linkLocalGreennet
+        ];
+        vlan = [ mgmt.interface ];
+        networkConfig = {
+          IPv6AcceptRA = false;
+          LinkLocalAddressing = "ipv6";
+          # FRR needs a link-local on the peering interface to build the IPv6
+          # BGP next-hop; without one the session establishes and then resets
+          # with "nexthop_set failed" and no prefixes are exchanged. networkd
+          # did not reliably produce one here across the link flaps, so pin the
+          # generation mode rather than leaving it to the default.
+          IPv6LinkLocalAddressGenerationMode = "eui64";
+          IPv4Forwarding = true;
+          IPv6Forwarding = true;
+          ConfigureWithoutCarrier = true;
+        };
+        linkConfig.RequiredForOnline = "no";
+      };
+
+      # --- Management VLAN, tagged on the trunk ----------------------------
+      # BMCs, PDUs and the 10/100 kit behind the unmanaged switch. greennet
+      # holds the gateway, so the Arista only has to bridge this at L2 -- the
+      # management network keeps working when the switch's routing does not.
+      systemd.network.networks."40-shamrock-mgmt" = {
+        matchConfig.Name = mgmt.interface;
+        address = [
+          "${mgmt.gateway}/${toString mgmtPrefixLen}"
+          "${mgmt.ulaGateway}/64"
+        ];
+        networkConfig = {
+          IPv6AcceptRA = false;
+          LinkLocalAddressing = "ipv6";
+          IPv4Forwarding = true;
+          IPv6Forwarding = true;
+          ConfigureWithoutCarrier = true;
+        };
+        linkConfig.RequiredForOnline = "no";
+      };
+
+      # --- Out-of-band: dedicated point-to-point link to Management1 -------
+      # The one path to the switch that does not traverse the switch. Also
+      # where ZTP bootstraps from, which is why it needs a DHCP-capable /29
+      # rather than a /31.
+      systemd.network.networks."50-shamrock-oob" = {
+        matchConfig.Name = oob.interface;
+        address = [
+          "${oob.gateway}/${toString oobPrefixLen}"
+          "${oob.ulaGateway}/64"
         ];
         networkConfig = {
           IPv6AcceptRA = false;
@@ -131,7 +195,7 @@
       # Spare ports: bring them up but leave them unconfigured, so plugging
       # something in does not silently do anything.
       systemd.network.networks."90-unmanaged" = {
-        matchConfig.Name = "enp4s0f0 enp4s0f1";
+        matchConfig.Name = "enp4s0f1";
         linkConfig.RequiredForOnline = "no";
         networkConfig.LinkLocalAddressing = "no";
       };

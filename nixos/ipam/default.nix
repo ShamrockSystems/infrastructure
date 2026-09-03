@@ -73,6 +73,12 @@ rec {
     arista = "10.20.0.1";
     ula = "${ulaPrefix48}:20::/64";
     ulaGreennet = "${ulaPrefix48}:20::1";
+    # FRR needs a link-local on the peering interface to build the IPv6 BGP
+    # next-hop. networkd would not reliably generate one on this interface --
+    # it is the VLAN parent for the trunk -- and without it the v6 session
+    # establishes then resets with "nexthop_set failed", exchanging nothing.
+    # Declared explicitly so it does not depend on autogeneration or the MAC.
+    linkLocalGreennet = "fe80::1/64";
     ulaArista = "${ulaPrefix48}:20::2";
     interface = "enp1s0f0"; # 10G ixgbe
   };
@@ -126,12 +132,119 @@ rec {
       gateway = "10.50.0.1";
     };
 
+    # Terminated on greennet, NOT behind the Arista. The switch's own
+    # Management1 lives here, so putting the gateway on the switch would make
+    # out-of-band management depend on the device being managed. Server BMCs
+    # belong here too.
+    # Management for BMCs, PDUs and the 10/100 kit behind the unmanaged switch.
+    #
+    # Rides the 10G trunk as a tagged VLAN, with greennet holding the gateway.
+    # That is deliberate: the Arista only has to switch this VLAN at L2, so the
+    # management network keeps working even when the switch's routing, BGP or
+    # SVI config is broken -- which is when you most need to reach a BMC.
     shamrock-mgmt = mkNetwork "shamrock-mgmt" {
       vlan = 60;
-      description = "Out-of-band and management interfaces. No direct internet.";
+      description = "Management: BMCs, PDUs, 10/100 kit. Tagged on the 10G trunk. No internet.";
       ipv4 = "10.60.0.0/24";
       gateway = "10.60.0.1";
+      gatewayOn = "greennet";
+      interface = "mgmt60"; # VLAN 60 on enp1s0f0
+      parentInterface = "enp1s0f0";
+      dhcp = {
+        enable = true;
+        pool = {
+          start = "10.60.0.100";
+          end = "10.60.0.199";
+        };
+        reservations = [ ];
+      };
     };
+
+    # Dedicated point-to-point link between greennet and the Arista's
+    # Management1. This is the only genuinely out-of-band path: Management1 is
+    # CPU-attached on the switch, so it bypasses the switching ASIC entirely,
+    # and this cable reaches greennet without crossing anything else.
+    #
+    # Its own subnet rather than part of shamrock-mgmt, because it is a separate
+    # L2 segment -- bridging the two on greennet would hand the OOB link the
+    # same failure domain it exists to avoid.
+    #
+    # A /29 rather than a /31: ZTP needs a DHCP pool to bootstrap from.
+    shamrock-oob = mkNetwork "shamrock-oob" {
+      vlan = 61;
+      description = "Out-of-band: greennet <-> Arista Management1, point to point.";
+      ipv4 = "10.61.0.0/29";
+      gateway = "10.61.0.1";
+      gatewayOn = "greennet";
+      interface = "enp4s0f0"; # 1G igb, dedicated to the switch
+      dhcp = {
+        enable = true;
+        # Only used during ZTP; the config the switch downloads pins it to
+        # its static address.
+        pool = {
+          start = "10.61.0.3";
+          end = "10.61.0.6";
+        };
+        reservations = [ ];
+      };
+    };
+  };
+
+  # The Arista is described here rather than in its own config so the switch,
+  # greennet's BGP prefix-lists and the firewall all read the same numbers.
+  switches.arista = {
+    hostname = "arista-7050tx";
+    model = "DCS-7050TX-64-R"; # 48x 10GBASE-T (Et1-48) + 4x QSFP+ (Et49-52)
+    eosVersion = "4.28.11M";
+    asn = 65001;
+
+    # Physical roles, as cabled.
+    #
+    # Ethernet48 is a trunk rather than a routed port so the management VLAN
+    # can ride the same 10G run as the transit link -- greennet is in another
+    # room and there are only two cables between them.
+    uplinkPort = "Ethernet48"; # trunk to greennet enp1s0f0 (10G)
+    mgmtAccessPort = "Ethernet47"; # VLAN 60 access, to the unmanaged 10/100 switch
+
+    # Transit lives on the trunk's native VLAN, so it needs an SVI rather than
+    # a routed interface. This is the BGP peering address.
+    transitVlan = 20;
+    transitIpv4 = "10.20.0.1";
+    transitUla = "${ulaPrefix48}:20::2";
+
+    # Management1: the real out-of-band path. CPU-attached, so it keeps working
+    # when the switching ASIC does not, and it has its own cable to greennet.
+    # This is also where ZTP bootstraps from.
+    oobIpv4 = "10.61.0.2";
+    oobUla = "${ulaPrefix48}:61::2";
+    oobPrefixLength = 29;
+
+    # Stock fans were replaced with lower-RPM ones. They appear not to respond
+    # to PWM at all -- EOS commanding 72% and 100% both measured 37-38% actual,
+    # i.e. they simply run flat out -- so 38% is their full output expressed
+    # against the stock fans max RPM.
+    #
+    # EOS marks a fan Failed when commanded and measured speed diverge too far.
+    # Commanding 100 therefore put all four chassis fans into Failed, giving
+    # "Insufficient fans", and the switch shut itself down (overheat action is
+    # shutdown). Auto is no better long term: it ramps under load and hits the
+    # same divergence.
+    #
+    # Pinning the command to what the fans actually deliver keeps EOS health
+    # checks satisfied while changing nothing physical -- the fans were already
+    # at maximum either way.
+    #
+    # Range is 30-100. `environment fan-speed auto` returns to the stock curve.
+    fanSpeedPercent = 38;
+
+    # How long a `commit timer` apply waits for confirmation before reverting
+    # itself. This is the only thing between a bad config and a walk to the
+    # console, so it lives in data rather than buried in the deploy script.
+    commitTimer = "00:05:00";
+
+    # ZTP: DHCP option 67 points the switch here. Served by nginx on the OOB
+    # link, because that is the interface that has a DHCP pool during ZTP.
+    ztpUrl = "http://10.61.0.1/ztp/startup-config";
   };
 
   # --- Derived views, so consumers do not re-implement these filters ---

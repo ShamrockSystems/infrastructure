@@ -32,3 +32,23 @@ switch host:
 
 switch-all:
     for h in {{hosts}}; do just switch "$h"; done
+
+# --- Arista 7050TX -----------------------------------------------------------
+# The generated config is the source of truth; these converge the switch to it.
+# ZTP only ever runs once, so this is how day-2 changes land.
+
+# Show what would change on the switch. Applies nothing.
+arista-diff:
+    nix run .#arista-deploy -- diff
+
+# Apply with an auto-revert timer, verify, then confirm only if checks pass.
+arista-apply:
+    nix run .#arista-deploy -- apply
+
+# Confirm a pending timed commit by hand (apply does this automatically).
+arista-confirm:
+    nix run .#arista-deploy -- confirm
+
+# Discard a pending session / revert a timed commit immediately.
+arista-abort:
+    nix run .#arista-deploy -- abort

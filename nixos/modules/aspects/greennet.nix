@@ -14,6 +14,8 @@
       den.aspects.router-dhcp
       den.aspects.router-firewall
       den.aspects.router-bgp
+      den.aspects.router-ztp
+      den.aspects.router-ntp
     ];
 
     nixos = {

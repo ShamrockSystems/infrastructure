@@ -1,9 +1,10 @@
 # greennet's packet filter and NAT, written with notnft's typed DSL.
 #
 # The important policy lives here, not in the routing: greennet *learns* routes
-# to shamrock-cluster/storage/mgmt over BGP, so they are reachable. What stops
-# them reaching the internet is that they are neither forwarded to WAN nor
-# masqueraded. "No internet" is a firewall property.
+# to shamrock-cluster and shamrock-storage over BGP, and terminates
+# shamrock-mgmt directly, so all three are reachable. What stops them reaching
+# the internet is that they are neither forwarded to WAN nor masqueraded.
+# "No internet" is a firewall property, not a routing one.
 #
 # notnft emits nftables JSON and NixOS's networking.nftables only consumes
 # text, so we own the apply path: a systemd unit running `nft -j -f`, with an
@@ -20,6 +21,8 @@
       wan = ipam.wan.interface;
       home = ipam.networks.home;
       transit = ipam.transit;
+      mgmt = ipam.networks.shamrock-mgmt;
+      oob = ipam.networks.shamrock-oob;
 
       # Source prefixes allowed to egress. Everything else that arrives on the
       # transit link is deliberately not in this set.
@@ -39,13 +42,25 @@
                   prio = f: f.filter;
                   policy = f: f.drop;
                 }
-                [ (vmap ct.state { established = accept; related = accept; invalid = drop; }) ]
+                [
+                  (vmap ct.state {
+                    established = accept;
+                    related = accept;
+                    invalid = drop;
+                  })
+                ]
                 [ (is.eq meta.iifname "lo") accept ]
 
                 # ICMPv6 must be permissive or IPv6 simply does not work --
                 # neighbour discovery, RA and MLD all ride on it.
-                [ (is.eq ip6.nexthdr (f: f.ipv6-icmp)) accept ]
-                [ (is.eq ip.protocol (f: f.icmp)) accept ]
+                [
+                  (is.eq ip6.nexthdr (f: f.ipv6-icmp))
+                  accept
+                ]
+                [
+                  (is.eq ip.protocol (f: f.icmp))
+                  accept
+                ]
 
                 # DHCPv6 client: this is how the Fios /56 arrives.
                 [ (is.eq meta.iifname wan) (is.eq udp.dport 546) accept ]
@@ -55,10 +70,47 @@
                 [ (is.eq meta.iifname home.interface) accept ]
 
                 # Transit: only the switch's control plane and management.
-                [ (is.eq meta.iifname transit.interface) (is.eq tcp.dport (set [ 22 179 ])) accept ]
+                [
+                  (is.eq meta.iifname transit.interface)
+                  (is.eq tcp.dport (set [
+                    22
+                    179
+                  ]))
+                  accept
+                ]
 
-                # WAN gets nothing else.
-                ;
+                # Management VLAN: DHCP and ssh only. Deliberately narrow -- BMCs
+                # and switch management planes are not trustworthy kit.
+                [ (is.eq meta.iifname mgmt.interface) (is.eq udp.dport 67) accept ]
+                [ (is.eq meta.iifname mgmt.interface) (is.eq tcp.dport 22) accept ]
+
+                # NTP for everything downstream. The switch is EOL and kept off
+                # the internet, and the isolated networks have no egress at
+                # all, so greennet is their only time source.
+                [
+                  (is.eq meta.iifname (set [
+                    home.interface
+                    mgmt.interface
+                    oob.interface
+                    transit.interface
+                  ]))
+                  (is.eq udp.dport 123)
+                  accept
+                ]
+
+                # Out-of-band link: additionally serves ZTP over HTTP.
+                [ (is.eq meta.iifname oob.interface) (is.eq udp.dport 67) accept ]
+                [
+                  (is.eq meta.iifname oob.interface)
+                  (is.eq tcp.dport (set [
+                    22
+                    80
+                  ]))
+                  accept
+                ]
+
+            # WAN gets nothing else.
+            ;
 
             # ---- forward: the segmentation policy ----------------------
             forward =
@@ -69,7 +121,13 @@
                   prio = f: f.filter;
                   policy = f: f.drop;
                 }
-                [ (vmap ct.state { established = accept; related = accept; invalid = drop; }) ]
+                [
+                  (vmap ct.state {
+                    established = accept;
+                    related = accept;
+                    invalid = drop;
+                  })
+                ]
 
                 # Explicit deny first, so a later broad accept cannot undo it.
                 #
@@ -102,6 +160,18 @@
                   accept
                 ]
 
+                # Home may also reach management and the switch's out-of-band
+                # address. Not the reverse: management kit initiating into the
+                # home network is never something we want.
+                [
+                  (is.eq meta.iifname home.interface)
+                  (is.eq meta.oifname (set [
+                    mgmt.interface
+                    oob.interface
+                  ]))
+                  accept
+                ]
+
                 # East-west between shamrock networks that hairpins through us.
                 # Normally the Arista handles this locally and it never appears.
                 [
@@ -112,15 +182,12 @@
 
             # Needs at least one rule: `add chain` without rules stays a
             # partially applied function rather than becoming a chain.
-            output =
-              add chain
-                {
-                  type = f: f.filter;
-                  hook = f: f.output;
-                  prio = f: f.filter;
-                  policy = f: f.accept;
-                }
-                [ accept ];
+            output = add chain {
+              type = f: f.filter;
+              hook = f: f.output;
+              prio = f: f.filter;
+              policy = f: f.accept;
+            } [ accept ];
           };
 
           # ---- NAT44. IPv6 is globally addressed and never translated. ----
