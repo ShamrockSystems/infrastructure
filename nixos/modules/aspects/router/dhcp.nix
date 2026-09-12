@@ -111,9 +111,10 @@
       };
 
       # Kea opens its DHCP sockets once, at startup, and gives up on any
-      # interface that is not running. Both switch-facing links come up late --
-      # the OOB link when the Arista powers on, the management VLAN only once
-      # its parent trunk has carrier -- so nudge Kea whenever either changes
+      # interface that is not running. Three of the four come up late -- the
+      # OOB link when the Arista powers on, the management VLAN only once its
+      # parent trunk has carrier, and br-home only once its port does, since a
+      # bridge has no carrier of its own -- so nudge Kea whenever one changes
       # state.
       #
       # --no-block because udev RUN must not wait on systemd. Restarting Kea
@@ -122,6 +123,7 @@
         SUBSYSTEM=="net", ACTION=="change", KERNEL=="${oob.interface}", RUN+="${pkgs.systemd}/bin/systemctl restart --no-block kea-dhcp4-server.service"
         SUBSYSTEM=="net", ACTION=="change", KERNEL=="${ipam.transit.interface}", RUN+="${pkgs.systemd}/bin/systemctl restart --no-block kea-dhcp4-server.service"
         SUBSYSTEM=="net", ACTION=="change", KERNEL=="${mgmt.interface}", RUN+="${pkgs.systemd}/bin/systemctl restart --no-block kea-dhcp4-server.service"
+        SUBSYSTEM=="net", ACTION=="change", KERNEL=="${home.interface}", RUN+="${pkgs.systemd}/bin/systemctl restart --no-block kea-dhcp4-server.service"
       '';
     };
 }

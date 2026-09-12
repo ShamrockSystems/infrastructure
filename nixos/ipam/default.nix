@@ -92,12 +92,34 @@ rec {
       ipv4 = "10.10.0.0/16";
       gateway = "10.10.0.1";
       gatewayOn = "greennet";
-      interface = "enp6s0"; # 1G r8169
+      # A bridge, not the physical port: the Home Assistant VM on greennet's
+      # incus has to share this L2 segment with the devices it discovers, and
+      # mDNS/SSDP/HomeKit do not survive being routed. Everything downstream
+      # (networkd, Kea, the firewall) reads this key, so the whole estate
+      # follows from the rename.
+      interface = "br-home";
+      uplinkInterface = "enp6s0"; # 1G r8169 -- the bridge's only port
       internet = true;
+      # Where the /16 is spent. The third octet of a static says what kind of
+      # thing it is, which is the whole point of having a /16 here.
+      bands = {
+        infrastructure = "10.10.0.0/24"; # APs, switches
+        statics = "10.10.1.0/24"; # servers and services
+        # Reserved leases for end devices, grouped by where the thing lives
+        # rather than by what it does:
+        #   .1-.9    hubs -- Home Assistant at .1
+        #   .10-.49  smart home -- vacuums, TVs, streaming boxes, sensors
+        #   .50-.99  office and lab -- printers, 3D printers, scanners
+        # Conventions for reading a lease table, not subnets. The whole /24 is
+        # one segment behind one gateway, so nothing enforces them; the split
+        # exists because "is this the vacuum or the 3D printer" is the question
+        # you actually ask of a lease list.
+        devices = "10.10.2.0/24";
+      };
       dhcp = {
         enable = true;
-        # .0.x infrastructure (APs, switches), .1-.9 statics/reservations,
-        # .100-.199 dynamic pool.
+        # Everything outside the pool is reserved or static; see `bands` above
+        # for how that space is divided.
         # Starts at .100.1 rather than .100.0: legal in a /16, but plenty of
         # software naively treats a trailing .0 as a network address.
         pool = {
@@ -105,7 +127,80 @@ rec {
           end = "10.10.199.254";
         };
         reservations = [
-          # { hostname = "ap-living-room"; hwAddress = "..."; ipAddress = "10.10.0.10"; }
+          # The Home Assistant OS VM on greennet's incus. Its MAC is pinned on
+          # the incus NIC device (modules/aspects/incus.nix) from this very
+          # entry, which is what lets the lease be reserved before the VM has
+          # ever booted. Last three octets of the MAC are the address in hex.
+          {
+            hostname = "home-assistant";
+            hwAddress = "00:16:3e:0a:02:01";
+            ipAddress = "10.10.2.1";
+          }
+
+          # The smart-home devices themselves, from .10 up. Each MAC was
+          # identified on the wire rather than read off a label, so the note
+          # says how -- a bare OUI is not proof, and two of these have OUIs
+          # registered to an ODM rather than to the brand on the box.
+
+          # OUI 70:c9:32 is Dreame Technology, and it announces itself as
+          # dreamevacuumr2492b.
+          {
+            hostname = "dreame-vacuum";
+            hwAddress = "70:c9:32:8c:e8:c0";
+            ipAddress = "10.10.2.10";
+          }
+
+          # Roku ECP on 8060 reports <friendlyName>55" TCL Roku TV</friendlyName>.
+          {
+            hostname = "roku-tv";
+            hwAddress = "34:51:80:fa:9c:37";
+            ipAddress = "10.10.2.11";
+          }
+
+          # Google Cast on 8009 and Android TV Remote on 6466/6467; its mDNS
+          # TXT record carries md="onn. 4K Streaming Box". The OUI resolves to
+          # Earda Technologies, which is the module vendor, not Walmart.
+          {
+            hostname = "onn-google-tv";
+            hwAddress = "f0:96:02:0f:31:06";
+            ipAddress = "10.10.2.12";
+          }
+
+          # Espressif OUI, announcing itself as transit-tracker-96e838.
+          {
+            hostname = "transit-tracker";
+            hwAddress = "a4:cb:8f:96:e8:38";
+            ipAddress = "10.10.2.13";
+          }
+
+          # Office and lab, from .50 up. Same rule as above: identified on the
+          # wire, and the note says how.
+
+          # Serves UPnP as "EPSON_Linux ... Epson UPnP SDK", plus IPP on 631
+          # and JetDirect on 9100. Paper, not filament.
+          {
+            hostname = "epson-printer";
+            hwAddress = "38:1a:52:4b:b1:e1";
+            ipAddress = "10.10.2.50";
+          }
+
+          # OUI 10:9c:70 is Prusa Research, and it announces itself as
+          # prusa-mini.
+          {
+            hostname = "prusa-mini";
+            hwAddress = "10:9c:70:08:1f:60";
+            ipAddress = "10.10.2.51";
+          }
+
+          # The Centauri Carbon, running COSMOS OS -- which is Klipper
+          # underneath, so it serves Mainsail over Moonraker and announces
+          # itself as "cosmos.". Its OUI is FN-Link, the module vendor, with
+          # nothing on it to suggest Elegoo.
+          {
+            hostname = "elegoo-centauri-carbon";
+            hwAddress = "78:be:81:08:9f:a7";
+            ipAddress = "10.10.2.52";
+          }
         ];
       };
     };
@@ -261,6 +356,21 @@ rec {
   # Networks that must never reach the internet. This list is what the firewall
   # enforces; "no internet" is a property of the ruleset, not of the routing.
   isolatedNetworks = builtins.filter (n: !n.internet) (builtins.attrValues networks);
+
+  # A reservation looked up by hostname, so consumers that must agree with a
+  # lease -- greennet's incus profile pins the same MAC the VM's reservation
+  # names -- read it from here instead of re-filtering the list. Throws rather
+  # than returning null: a silent miss would hand the instance a random MAC and
+  # a dynamic address, which is exactly the failure this indirection prevents.
+  reservationByName =
+    network: hostname:
+    let
+      matches = builtins.filter (r: r.hostname == hostname) network.dhcp.reservations;
+    in
+    if matches == [ ] then
+      throw "ipam: no reservation named '${hostname}' in network '${network.name}'"
+    else
+      builtins.head matches;
 
   allIpv4 = map (n: n.ipv4) (builtins.attrValues networks);
   allUla = map (n: n.ula) (builtins.attrValues networks);

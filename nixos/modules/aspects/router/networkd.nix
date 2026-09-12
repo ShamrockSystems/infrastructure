@@ -38,6 +38,19 @@
         # paths once BGP is in play.
         "net.ipv4.conf.all.rp_filter" = 2;
         "net.ipv4.conf.default.rp_filter" = 2;
+
+        # Home is a bridge (see below) and the incus aspect loads br_netfilter,
+        # which by default pushes *bridged* frames through the ip/ip6 netfilter
+        # hooks -- i.e. through our inet forward chain, whose policy is drop.
+        # That would blackhole every device-to-device conversation on the home
+        # segment, the VM included, while the router itself kept working.
+        # Bridging is L2; it has no business in the L3 filter.
+        #
+        # systemd-sysctl runs after systemd-modules-load, so these keys exist
+        # by the time they are written.
+        "net.bridge.bridge-nf-call-iptables" = 0;
+        "net.bridge.bridge-nf-call-ip6tables" = 0;
+        "net.bridge.bridge-nf-call-arptables" = 0;
       };
 
       systemd.network.enable = true;
@@ -74,7 +87,34 @@
         linkConfig.RequiredForOnline = "routable";
       };
 
-      # --- Home LAN: untagged on its own port ------------------------------
+      # --- Home LAN: a bridge over its own untagged port --------------------
+      # The addresses live on the bridge rather than on enp6s0 so that virtual
+      # machines on greennet's incus can join this segment directly. Home
+      # Assistant has to: mDNS, SSDP, HomeKit and Matter are all link-local
+      # multicast, and none of it survives being routed.
+      systemd.network.netdevs."15-home-bridge" = {
+        netdevConfig = {
+          Name = home.interface;
+          Kind = "bridge";
+        };
+        # One port, and no path to a second switch, so there is no loop to
+        # break -- STP would only buy a forwarding delay on every link event.
+        bridgeConfig.STP = false;
+      };
+
+      # The physical port: enslaved, and deliberately address-less. Anything
+      # configured here instead of on the bridge would be invisible to the VMs.
+      systemd.network.networks."16-home-uplink" = {
+        matchConfig.Name = home.uplinkInterface;
+        networkConfig = {
+          Bridge = home.interface;
+          LinkLocalAddressing = "no";
+          IPv6AcceptRA = false;
+        };
+        linkConfig.RequiredForOnline = "no";
+      };
+
+      # --- Home LAN addressing, on the bridge -------------------------------
       systemd.network.networks."20-home" = {
         matchConfig.Name = home.interface;
         address = [

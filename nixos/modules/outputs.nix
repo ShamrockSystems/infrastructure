@@ -24,6 +24,12 @@
     startupConfig = inputs.self.packages.x86_64-linux.arista-startup-config;
   };
 
+  # Imports the official Home Assistant OS image and creates the VM on
+  # greennet's incus. Runs on greennet, not here:  just ha-provision
+  flake.packages.x86_64-linux.home-assistant-vm = import ../incus/home-assistant.nix {
+    pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
+  };
+
   flake.packages.x86_64-linux.nushell =
     import ../wrappers/nushell.nix inputs
       inputs.nixpkgs.legacyPackages.x86_64-linux;
