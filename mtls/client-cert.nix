@@ -1,0 +1,174 @@
+# Client certificates for mTLS in front of Home Assistant.
+#
+# Two commands around one Cloudflare-side step:
+#
+#   just mtls-key pixel-10     private key + CSR, here on this workstation
+#   just cf-apply              Cloudflare signs the CSR (tf/cloudflare/mtls.nix)
+#   just mtls-p12 pixel-10     bundle the signed certificate with the key
+#
+# The upstream guide is written for macOS and moves the CSR and the certificate
+# through the clipboard with pbcopy/pbpaste, because issuance happens by hand in
+# the dashboard. Issuance is declarative here, so there is no clipboard step at
+# all: the CSR is committed (it is a public request, not a secret), and the
+# signed certificate comes back through OpenTofu state.
+#
+# The private key never leaves this machine and never enters the repository.
+# Keys live under $MTLS_DIR -- outside the repo entirely, so no .gitignore rule
+# stands between a private key and a commit.
+{ pkgs }:
+pkgs.writeShellApplication {
+  name = "mtls-client-cert";
+  runtimeInputs = with pkgs; [
+    openssl
+    jq
+    coreutils
+    git
+  ];
+  text = ''
+    # Every file this writes is secret until proven otherwise.
+    umask 077
+
+    repo="$(git rev-parse --show-toplevel)"
+    : "''${MTLS_DIR:=$HOME/.shamrock/mtls}"
+    csrdir="$repo/mtls/csr"
+    state="$repo/tf/cloudflare/terraform.tfstate"
+
+    # Matches the resource key convention in tf/cloudflare/mtls.nix.
+    key_of() { printf '%s' "$1" | tr -c 'a-zA-Z0-9' '_'; }
+
+    usage() {
+      cat >&2 <<'USAGE'
+    usage: mtls-client-cert key  <device>   generate a private key and CSR
+           mtls-client-cert p12  <device>   bundle the issued certificate
+           mtls-client-cert list            show what exists and its state
+
+    The device name becomes the certificate Common Name, so use something you
+    will recognise in the Cloudflare dashboard: pixel-10, hawthorn.
+
+    env:
+      MTLS_DIR      where private material lives (default ~/.shamrock/mtls)
+      MTLS_LEGACY   set to 1 if a device refuses the .p12 -- see below
+    USAGE
+      exit 64
+    }
+
+    cmd="''${1:-}"; device="''${2:-}"
+    [ -n "$cmd" ] || usage
+
+    case "$cmd" in
+      key)
+        [ -n "$device" ] || usage
+        mkdir -p "$MTLS_DIR" "$csrdir"
+        chmod 700 "$MTLS_DIR"
+
+        keyfile="$MTLS_DIR/$device-key.pem"
+        csrfile="$csrdir/$device.csr"
+
+        if [ -e "$keyfile" ]; then
+          echo "refusing to overwrite $keyfile" >&2
+          echo "a new key would invalidate the certificate already issued for it." >&2
+          exit 1
+        fi
+
+        # No -subj country/org: they are cosmetic for a client certificate and
+        # the CN is what identifies the device in the dashboard.
+        openssl req -new -newkey rsa:2048 -nodes \
+          -keyout "$keyfile" \
+          -out    "$csrfile" \
+          -subj   "/CN=$device" 2>/dev/null
+
+        chmod 600 "$keyfile"
+        chmod 644 "$csrfile"
+
+        echo "key  $keyfile   (secret, never leaves this machine)"
+        echo "csr  $csrfile   (public -- commit it)"
+        echo
+        echo "next: git add mtls/csr/$device.csr && just cf-apply"
+        ;;
+
+      p12)
+        [ -n "$device" ] || usage
+        keyfile="$MTLS_DIR/$device-key.pem"
+        certfile="$MTLS_DIR/$device-cert.pem"
+        p12file="$MTLS_DIR/$device.p12"
+        rkey="client_cert_$(key_of "$device")"
+
+        [ -f "$keyfile" ] || { echo "no private key at $keyfile -- run 'key' first" >&2; exit 1; }
+        [ -f "$state" ] || { echo "no OpenTofu state at $state -- run 'just cf-apply' first" >&2; exit 1; }
+
+        # The issued certificate is public material, so reading it out of state
+        # rather than the API keeps this offline and needs no token.
+        jq -r --arg k "$rkey" '
+          .resources[]
+          | select(.type == "cloudflare_client_certificate" and .name == $k)
+          | .instances[0].attributes.certificate // empty
+        ' "$state" > "$certfile"
+
+        if ! grep -q "BEGIN CERTIFICATE" "$certfile"; then
+          rm -f "$certfile"
+          echo "no issued certificate for '$device' in state." >&2
+          echo "is mtls/csr/$device.csr committed, and has 'just cf-apply' run since?" >&2
+          exit 1
+        fi
+
+        # Guard against pairing a certificate with the wrong key -- the failure
+        # mode otherwise is a .p12 that imports fine and then fails the
+        # handshake on the device, which is a miserable thing to debug.
+        certmod="$(openssl x509 -in "$certfile" -noout -modulus | openssl sha256)"
+        keymod="$(openssl rsa  -in "$keyfile"  -noout -modulus | openssl sha256)"
+        if [ "$certmod" != "$keymod" ]; then
+          echo "certificate in state does not match $keyfile" >&2
+          exit 1
+        fi
+
+        # Read the password rather than taking it as an argument: an argument
+        # ends up in shell history and in the process list.
+        printf 'export password for %s.p12: ' "$device" >&2
+        read -rs p12pass; echo >&2
+        [ -n "$p12pass" ] || { echo "empty password refused" >&2; exit 1; }
+
+        legacy=()
+        if [ "''${MTLS_LEGACY:-0}" = "1" ]; then
+          # OpenSSL 3 defaults to AES-256-CBC, which some older Android and iOS
+          # keystores cannot read. -legacy writes the older RC2/3DES format.
+          legacy=(-legacy)
+        fi
+
+        openssl pkcs12 -export "''${legacy[@]}" \
+          -out     "$p12file" \
+          -in      "$certfile" \
+          -inkey   "$keyfile" \
+          -name    "HA $device client certificate" \
+          -passout "pass:$p12pass"
+
+        chmod 600 "$p12file"
+        unset p12pass
+
+        echo "p12  $p12file"
+        openssl x509 -in "$certfile" -noout -subject -dates | sed 's/^/     /'
+        echo
+        echo "transfer it to the device over something private, then delete the copy."
+        echo "if the device refuses the import, retry with MTLS_LEGACY=1."
+        ;;
+
+      list)
+        printf '%-16s %-10s %-10s %s\n' DEVICE CSR ISSUED KEY
+        for c in "$csrdir"/*.csr; do
+          [ -e "$c" ] || continue
+          d="$(basename "$c" .csr)"
+          rkey="client_cert_$(key_of "$d")"
+          issued=no
+          if [ -f "$state" ] && jq -e --arg k "$rkey" '
+                .resources[] | select(.type == "cloudflare_client_certificate" and .name == $k)
+              ' "$state" >/dev/null 2>&1; then
+            issued=yes
+          fi
+          haskey=no; [ -f "$MTLS_DIR/$d-key.pem" ] && haskey=yes
+          printf '%-16s %-10s %-10s %s\n' "$d" yes "$issued" "$haskey"
+        done
+        ;;
+
+      *) usage ;;
+    esac
+  '';
+}

@@ -26,6 +26,7 @@ in
   ++ lib.optional (builtins.pathExists ../../tf/cloudflare/access.nix) ../../tf/cloudflare/access.nix
   ++ lib.optional (builtins.pathExists ../../tf/cloudflare/idps.nix) ../../tf/cloudflare/idps.nix
   ++ lib.optional (builtins.pathExists ../../tf/cloudflare/waf.nix) ../../tf/cloudflare/waf.nix
+  ++ lib.optional (builtins.pathExists ../../tf/cloudflare/mtls.nix) ../../tf/cloudflare/mtls.nix
   # One-shot adoption of pre-existing records. Present only until the first
   # apply has pulled them into state, then deleted.
   ++ lib.optional (builtins.pathExists ../../tf/cloudflare/imports.nix)

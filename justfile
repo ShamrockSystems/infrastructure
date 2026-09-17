@@ -140,3 +140,27 @@ cf-plan:
 
 cf-apply:
     nix run .#cloudflare.apply
+
+# --- Client certificates (mTLS) ----------------------------------------------
+# Issuing a certificate for a device is three steps, because only the middle
+# one belongs to Cloudflare:
+#
+#   just mtls-key pixel-10     key + CSR, on this machine
+#   git add mtls/csr/pixel-10.csr && just cf-apply
+#   just mtls-p12 pixel-10     bundle for the device
+#
+# The private key never leaves this workstation and is never committed; it
+# lives under ~/.shamrock/mtls (override with MTLS_DIR).
+
+# Generate a private key and CSR for a device.
+mtls-key device:
+    nix run .#mtls-client-cert -- key {{device}}
+
+# Bundle the issued certificate with its key into a .p12 for import.
+# Set MTLS_LEGACY=1 if an older device refuses the file.
+mtls-p12 device:
+    nix run .#mtls-client-cert -- p12 {{device}}
+
+# What exists, and how far along each device is.
+mtls-list:
+    nix run .#mtls-client-cert -- list

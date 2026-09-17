@@ -51,4 +51,11 @@
         ssh-to-age
       ];
     };
+
+  # Client certificates for the mTLS in front of Home Assistant. The private
+  # key stays on the workstation; only the CSR and the signed certificate are
+  # ever shared.  just mtls-key / just mtls-p12
+  flake.packages.x86_64-linux.mtls-client-cert = import ../mtls/client-cert.nix {
+    pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
+  };
 }
