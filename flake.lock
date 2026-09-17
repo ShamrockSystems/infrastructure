@@ -309,7 +309,27 @@
         "import-tree": "import-tree",
         "nix-wrapper-modules": "nix-wrapper-modules",
         "nixpkgs": "nixpkgs_3",
-        "notnft": "notnft"
+        "notnft": "notnft",
+        "sops-nix": "sops-nix"
+      }
+    },
+    "sops-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1788914643,
+        "narHash": "sha256-4GuMPW90JSxXWDPUB9M+1m7fYbe3H0apOd86/zBQ2Kw=",
+        "rev": "13616fff713a9f94055c66f15687ebdc17a335df",
+        "revCount": 1240,
+        "type": "tarball",
+        "url": "https://api.flakehub.com/f/pinned/Mic92/sops-nix/0.1.1240%2Brev-13616fff713a9f94055c66f15687ebdc17a335df/01a083be-2bbf-7371-9938-d54b0a298f5c/source.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://flakehub.com/f/Mic92/sops-nix/0.1"
       }
     }
   },

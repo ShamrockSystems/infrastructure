@@ -1,0 +1,10 @@
+# nix-build / nixos-rebuild output symlinks
+result
+result-*
+
+# Decrypted secrets must never be committed. sops keeps its editor buffer on a
+# tmpfs, but `sops decrypt > file` does not.
+*.dec
+*.dec.*
+*.plain
+*.plain.*

@@ -12,6 +12,11 @@
       url = "github:BirdeeHub/nix-wrapper-modules";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Secret provisioning. See ./modules/aspects/sops.nix and /.sops.yaml.
+    sops-nix = {
+      url = "https://flakehub.com/f/Mic92/sops-nix/0.1";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     # Typed nftables-as-Nix for greennet's ruleset. Pinned: upstream's last
     # activity was 2025-03-23, and it emits JSON that we apply ourselves.
     notnft = {

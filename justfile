@@ -85,3 +85,44 @@ ha-console:
 
 ha-status:
     ssh greennet sudo incus list home-assistant
+
+# --- Secrets -----------------------------------------------------------------
+# Encrypted at rest in ./secrets and committed; decrypted on the host at
+# activation with an age identity derived from its sshd host key. Editing needs
+# the operator age key in ~/.config/sops/age/keys.txt. Who can read what is
+# decided in .sops.yaml; how it reaches a host is in modules/aspects/sops.nix.
+
+# Edit, or create, an encrypted file. .sops.yaml decides the recipients from the
+# path, so `just secrets-edit hosts/greennet.yaml` scopes to that host alone.
+secrets-edit file:
+    nix develop -c sops secrets/{{file}}
+
+# What a host will actually receive. Prints plaintext -- mind the scrollback.
+secrets-show file:
+    nix develop -c sops decrypt secrets/{{file}}
+
+# The .sops.yaml `keys:` block, read off the live machines. Run this after
+# adding a host, or after reinstalling one: a rebuilt host has a new sshd key
+# and cannot decrypt anything until this and secrets-rekey have been run.
+secrets-host-keys:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    nix develop -c bash -c '
+      for h in {{hosts}}; do
+        pub="$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$h" \
+               cat /etc/ssh/ssh_host_ed25519_key.pub)" || {
+          printf "  # %s UNREACHABLE\n" "$h" >&2; continue; }
+        printf "  - &%s %s\n" "$h" "$(printf "%s" "$pub" | ssh-to-age)"
+      done'
+
+# Re-encrypt every secret to the recipients currently in .sops.yaml. Required
+# after adding or removing a host, or rotating the operator key.
+secrets-rekey:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    nix develop -c bash -c '
+      shopt -s nullglob
+      for f in secrets/*.yaml secrets/hosts/*.yaml; do
+        echo "rekey $f"
+        sops updatekeys --yes "$f"
+      done'

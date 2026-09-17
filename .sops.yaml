@@ -1,0 +1,73 @@
+# Who can decrypt what.
+#
+# This file is the access-control matrix for everything under ./secrets. It
+# lives here rather than in ./keys because the sops CLI reads it directly and
+# cannot read Nix -- one source of truth beats two that drift.
+#
+# Every value below is a public age recipient. Nothing here is secret.
+#
+# Host recipients are the age form of each machine's sshd host key:
+#   ssh <host> cat /etc/ssh/ssh_host_ed25519_key.pub | ssh-to-age
+# so there is no private key to distribute -- the hosts already had these.
+# Regenerate the whole block with `just secrets-host-keys`, which is also the
+# recovery path after a reinstall: a rebuilt host has a new sshd key and can no
+# longer decrypt anything until it is re-keyed.
+#
+# After editing this file, re-encrypt what it covers:
+#   just secrets-rekey
+
+keys:
+  # The operator, from ~/.config/sops/age/keys.txt. Backed up out of band:
+  # losing it locks everyone out of every secret here, because a host key can
+  # only decrypt, never re-encrypt to a new recipient.
+  - &admin age103j7h2awx5zdxd62epptt5x2f0rxqjadty75d6tyn0tphgxemqtqmdeu6s
+
+  - &greennet age1ykepr76terw4e4r8wcvuey0k6ganpxa5a32q4rnkzlrhzf0a5a5q99l62a
+  - &helianthus-gcp-e2micro-000 age1eqnqwwlpfn3jlchqsk3fh2ydklf37jall4rz7wak3uqx5p22rcjqf2anmh
+  - &helianthus-oci-e2-1micro-000 age1paz7ye8fh6m2d6zedkpuqucfe20mlm70d8d95kp9sl0x05gz5u3sqg0gra
+  - &helianthus-oci-e2-1micro-001 age1t0quzs0sekv4m44e9fdkzaaux3s2dr6qgscutnvxh7ut3dtjaufqjvcnq4
+  - &helianthus-oci-a1flex4-24-000 age1x952d7lhvf0cq3tqwuztmw8djc9jzffz6m73tk8y5w49tdxec4fsqv0jhz
+
+# sops takes the first rule that matches, so the narrow ones come first.
+creation_rules:
+  # Per-host secrets: that machine and the operator, nobody else. This is the
+  # default place to put a new secret. greennet is the border router and the
+  # helianthus boxes are public cloud VMs; a compromise of one must not hand
+  # over the others' credentials.
+  - path_regex: ^secrets/hosts/greennet\.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *greennet
+  - path_regex: ^secrets/hosts/helianthus-gcp-e2micro-000\.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *helianthus-gcp-e2micro-000
+  - path_regex: ^secrets/hosts/helianthus-oci-e2-1micro-000\.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *helianthus-oci-e2-1micro-000
+  - path_regex: ^secrets/hosts/helianthus-oci-e2-1micro-001\.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *helianthus-oci-e2-1micro-001
+  - path_regex: ^secrets/hosts/helianthus-oci-a1flex4-24-000\.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *helianthus-oci-a1flex4-24-000
+
+  # Fleet-wide. Readable by every machine, so put something here only if every
+  # machine genuinely needs it.
+  - path_regex: ^secrets/common\.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *greennet
+          - *helianthus-gcp-e2micro-000
+          - *helianthus-oci-e2-1micro-000
+          - *helianthus-oci-e2-1micro-001
+          - *helianthus-oci-a1flex4-24-000
