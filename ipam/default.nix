@@ -173,6 +173,13 @@ rec {
             ipAddress = "10.10.2.13";
           }
 
+          # Withings Body Smart
+          {
+            hostname = "body-smart-ee";
+            hwAddress = "a4:7e:fa:36:5a:ee";
+            ipAddress = "10.10.2.14";
+          }
+
           # Office and lab, from .50 up. Same rule as above: identified on the
           # wire, and the note says how.
 
