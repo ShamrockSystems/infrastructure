@@ -52,8 +52,12 @@ let
       name,
       workdir,
       modules,
-      # sops path the Cloudflare token is extracted from at run time.
-      tokenFile ? "secrets/cloudflare.yaml",
+      # sops file the values below are pulled from at run time.
+      secretsFile ? "secrets/cloudflare.yaml",
+      # env var -> key within that file. Decrypted into the environment just
+      # before tofu runs, so no secret is ever written to the store or to disk.
+      # TF_VAR_* entries feed `variable` blocks in the terranix config.
+      secretEnv ? { },
     }:
     let
       config = inputs.terranix.lib.terranixConfiguration { inherit system modules; };
@@ -77,8 +81,12 @@ let
             # stale hand-edit in the workdir cannot shadow it.
             ln -sfn ${config} ${workdir}/config.tf.json
 
-            CLOUDFLARE_API_TOKEN="$(sops decrypt --extract '["cloudflare"]["api_token"]' ${tokenFile})"
-            export CLOUDFLARE_API_TOKEN
+            ${lib.concatStringsSep "\n" (
+              lib.mapAttrsToList (envVar: key: ''
+                ${envVar}="$(sops decrypt --extract '["cloudflare"]["${key}"]' ${secretsFile})"
+                export ${envVar}
+              '') secretEnv
+            )}
 
             cd ${workdir}
             tofu init -input=false >/dev/null
@@ -108,6 +116,15 @@ in
           name = "cloudflare";
           workdir = "tf/cloudflare";
           inherit modules;
+          secretEnv = {
+            # The provider reads its credential straight from the environment,
+            # so no `variable` block is needed for it.
+            CLOUDFLARE_API_TOKEN = "api_token";
+            # OAuth client secrets for the Zero Trust identity providers. These
+            # feed `variable` blocks -- see tf/cloudflare/idps.nix.
+            TF_VAR_entra_client_secret = "entra_client_secret";
+            TF_VAR_github_client_secret = "github_client_secret";
+          };
         };
       intoAttr = [
         "packages"
