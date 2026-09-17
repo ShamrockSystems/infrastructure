@@ -30,22 +30,6 @@ in
       ttl = 1;
       proxied = false;
     };
-    highoakrobotics_com_printer_sidewinder_cname = {
-      zone_id = zones."highoakrobotics.com";
-      name = "printer-sidewinder.highoakrobotics.com";
-      type = "CNAME";
-      content = "d23ba1d1-5dfe-48dc-8d78-4e0e07abd8df.cfargotunnel.com";
-      ttl = 1;
-      proxied = true;
-    };
-    highoakrobotics_com_test_cname = {
-      zone_id = zones."highoakrobotics.com";
-      name = "test.highoakrobotics.com";
-      type = "CNAME";
-      content = "k8s-proxy.shamrock.systems";
-      ttl = 1;
-      proxied = true;
-    };
     highoakrobotics_com_www_cname = {
       zone_id = zones."highoakrobotics.com";
       name = "www.highoakrobotics.com";

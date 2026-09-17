@@ -6,14 +6,4 @@ let
   zones = import ../zones.nix;
 in
 {
-  resource.cloudflare_dns_record = {
-    srock_cc___cname = {
-      zone_id = zones."srock.cc";
-      name = "*.srock.cc";
-      type = "CNAME";
-      content = "k8s-proxy.shamrock.systems";
-      ttl = 1;
-      proxied = true;
-    };
-  };
 }
