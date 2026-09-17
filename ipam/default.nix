@@ -41,6 +41,64 @@ let
   # leaves. A VLAN like 250 would be read as 0x250 and overflow.
   subnetIdOf = vlan: vlan;
 
+  # --- EUI-64 -----------------------------------------------------------
+  # The stable address a host forms under a /64 when it generates its
+  # interface id from its MAC (RFC 4291 appendix A): flip the universal/local
+  # bit, wedge ff:fe into the middle, done.
+  #
+  # This is here rather than hand-copied into a zone file because the MAC is
+  # already pinned below -- so the address is a consequence of the lease, not
+  # a second fact that can drift from it.
+  #
+  # It only holds for hosts told to use EUI-64. Modern stacks default to RFC
+  # 7217 stable-privacy, which hashes a per-host secret and a per-prefix salt
+  # and is therefore underivable by design. Home Assistant is set to eui64
+  # explicitly (`ha network update enp5s0 --ipv6-addr-gen-mode eui64`).
+  #
+  # No lib here: this file takes no arguments so that both NixOS modules and
+  # terranix modules can import it, which rules out lib.toHexString.
+  hexDigits = "0123456789abcdef";
+  hexValue = {
+    "0" = 0; "1" = 1; "2" = 2; "3" = 3; "4" = 4; "5" = 5; "6" = 6; "7" = 7;
+    "8" = 8; "9" = 9;
+    "a" = 10; "b" = 11; "c" = 12; "d" = 13; "e" = 14; "f" = 15;
+    "A" = 10; "B" = 11; "C" = 12; "D" = 13; "E" = 14; "F" = 15;
+  };
+
+  byteOf =
+    s:
+    hexValue.${builtins.substring 0 1 s} * 16 + hexValue.${builtins.substring 1 1 s};
+
+  hexOf =
+    n:
+    builtins.substring (n / 16) 1 hexDigits + builtins.substring (n - (n / 16) * 16) 1 hexDigits;
+
+  # Hextets are written without leading zeros, so "0216" is "216".
+  stripZeros =
+    s:
+    if builtins.stringLength s > 1 && builtins.substring 0 1 s == "0" then
+      stripZeros (builtins.substring 1 (builtins.stringLength s - 1) s)
+    else
+      s;
+
+  eui64 =
+    prefix: mac:
+    let
+      octets = builtins.filter builtins.isString (builtins.split ":" mac);
+      b = map byteOf octets;
+      at = builtins.elemAt b;
+      hextets = [
+        (hexOf (builtins.bitXor (at 0) 2) + hexOf (at 1))
+        (hexOf (at 2) + "ff")
+        ("fe" + hexOf (at 3))
+        (hexOf (at 4) + hexOf (at 5))
+      ];
+    in
+    if builtins.length octets != 6 then
+      throw "ipam: '${mac}' is not a six-octet MAC, cannot derive an EUI-64 address"
+    else
+      "${prefix}:${builtins.concatStringsSep ":" (map stripZeros hextets)}";
+
   mkNetwork =
     name: attrs:
     {
@@ -56,7 +114,7 @@ let
     // attrs;
 in
 rec {
-  inherit ulaPrefix48 delegatedPrefixLength subnetIdOf;
+  inherit ulaPrefix48 delegatedPrefixLength subnetIdOf eui64;
   ulaPrefix = "${ulaPrefix48}::/48";
 
   asn = {
@@ -378,6 +436,13 @@ rec {
       throw "ipam: no reservation named '${hostname}' in network '${network.name}'"
     else
       builtins.head matches;
+
+  # The ULA a reserved host forms on its network, derived from the very MAC
+  # its lease is keyed on. This is what internal AAAA records point at: unlike
+  # the GUA, it survives Fios renumbering the delegated prefix.
+  #
+  #   ipam.ulaOf ipam.networks.home (ipam.reservationByName ipam.networks.home "home-assistant")
+  ulaOf = network: reservation: eui64 "${ulaPrefix48}:${toString network.vlan}" reservation.hwAddress;
 
   allIpv4 = map (n: n.ipv4) (builtins.attrValues networks);
   allUla = map (n: n.ula) (builtins.attrValues networks);

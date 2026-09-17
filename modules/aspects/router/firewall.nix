@@ -98,6 +98,32 @@
                   accept
                 ]
 
+                # DNS, same reach as NTP: greennet is authoritative for the
+                # lan.* zones and the only resolver the isolated networks can
+                # use. Keyed on iifname, so the WAN can never reach it and this
+                # cannot become an open resolver. TCP as well as UDP -- answers
+                # larger than the UDP limit fall back to it.
+                [
+                  (is.eq meta.iifname (set [
+                    home.interface
+                    mgmt.interface
+                    oob.interface
+                    transit.interface
+                  ]))
+                  (is.eq udp.dport 53)
+                  accept
+                ]
+                [
+                  (is.eq meta.iifname (set [
+                    home.interface
+                    mgmt.interface
+                    oob.interface
+                    transit.interface
+                  ]))
+                  (is.eq tcp.dport 53)
+                  accept
+                ]
+
                 # Out-of-band link: additionally serves ZTP over HTTP.
                 [ (is.eq meta.iifname oob.interface) (is.eq udp.dport 67) accept ]
                 [

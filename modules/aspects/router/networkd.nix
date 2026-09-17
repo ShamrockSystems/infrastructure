@@ -140,9 +140,18 @@
           Announce = true;
         };
         ipv6SendRAConfig = {
-          # Hand out ourselves as the DNS server slot later; for now clients
-          # get DNS from DHCPv4. RA still carries the default route.
           RouterLifetimeSec = 1800;
+          # RDNSS: IPv6-only clients, and anything that prefers RA over
+          # DHCPv4 for resolver discovery, learn greennet here. The ULA rather
+          # than the GUA, so it survives a Fios renumber.
+          DNS = [ home.ulaGateway ];
+          EmitDNS = true;
+          # DNSSL, the v6 counterpart of the DHCPv4 domain-search option.
+          Domains = [
+            "lan.greencappuccino.net"
+            "lan.shamrock.systems"
+          ];
+          EmitDomains = true;
         };
         # Advertise the ULA too, so internal addressing keeps working across a
         # Fios prefix change and while the WAN is down.

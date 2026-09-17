@@ -79,9 +79,15 @@
             (mkSubnet home [
               {
                 name = "domain-name-servers";
-                # Public resolvers for now. A local recursive resolver with
-                # split-horizon for internal names is a deliberate follow-up.
-                data = "1.1.1.1, 9.9.9.9";
+                # greennet itself, since modules/aspects/router/dns.nix. It is
+                # authoritative for the lan.* zones and recurses to Cloudflare
+                # for everything else.
+                data = home.gateway;
+              }
+              {
+                # So `ping ha` finds ha.lan.greencappuccino.net unqualified.
+                name = "domain-search";
+                data = "lan.greencappuccino.net, lan.shamrock.systems";
               }
             ])
 

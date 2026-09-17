@@ -16,7 +16,9 @@
       den.aspects.router-bgp
       den.aspects.router-ztp
       den.aspects.router-ntp
+      den.aspects.router-dns
       den.aspects.incus
+      den.aspects.home-assistant-dns
     ];
 
     nixos = {
