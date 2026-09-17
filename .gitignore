@@ -8,3 +8,12 @@ result-*
 *.dec.*
 *.plain
 *.plain.*
+
+# OpenTofu: local backend state, provider cache, and the config symlinked in
+# from the nix store. The Nix under tf/ is the source of truth; none of
+# this is.
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+config.tf.json

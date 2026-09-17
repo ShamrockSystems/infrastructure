@@ -2,7 +2,14 @@
 # every host in this fleet needs.
 { inputs, den, ... }:
 {
-  imports = [ inputs.den.flakeModule ];
+  imports = [
+    inputs.den.flakeModule
+
+    # flake.packages has two producers -- modules/outputs.nix and the terranix
+    # instantiate policy -- so it needs an option with merge semantics rather
+    # than the default unique-value one.
+    inputs.den.flakeOutputs.packages
+  ];
 
   # networking.hostName from host.hostName, for every host.
   den.default.includes = [ den.batteries.hostname ];

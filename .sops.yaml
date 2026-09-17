@@ -30,6 +30,13 @@ keys:
 
 # sops takes the first rule that matches, so the narrow ones come first.
 creation_rules:
+  # Operator-only. OpenTofu runs from this workstation, never on a host, so no
+  # host key is a recipient -- a compromised machine cannot reach Cloudflare.
+  - path_regex: ^secrets/cloudflare\.yaml$
+    key_groups:
+      - age:
+          - *admin
+
   # Per-host secrets: that machine and the operator, nobody else. This is the
   # default place to put a new secret. greennet is the border router and the
   # helianthus boxes are public cloud VMs; a compromise of one must not hand

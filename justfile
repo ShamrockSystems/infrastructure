@@ -126,3 +126,17 @@ secrets-rekey:
         echo "rekey $f"
         sops updatekeys --yes "$f"
       done'
+
+# --- Cloudflare / OpenTofu ---------------------------------------------------
+# DNS as Nix, under tf/cloudflare. The token comes out of sops at run
+# time and never reaches the store; state is local and gitignored.
+#
+# No destroy recipe on purpose -- it would delete every record in the account.
+# If you genuinely mean it: nix run .#cloudflare.destroy
+
+# What would change at Cloudflare. Applies nothing.
+cf-plan:
+    nix run .#cloudflare.plan
+
+cf-apply:
+    nix run .#cloudflare.apply

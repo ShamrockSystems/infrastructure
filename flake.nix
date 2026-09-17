@@ -17,6 +17,11 @@
       url = "https://flakehub.com/f/Mic92/sops-nix/0.1";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Terraform/OpenTofu configuration as Nix modules. Not on FlakeHub.
+    terranix = {
+      url = "github:terranix/terranix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     # Typed nftables-as-Nix for greennet's ruleset. Pinned: upstream's last
     # activity was 2025-03-23, and it emits JSON that we apply ourselves.
     notnft = {
