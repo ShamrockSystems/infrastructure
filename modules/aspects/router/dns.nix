@@ -164,11 +164,19 @@
         # Cloudflare only. The public zones are authoritative on Cloudflare, so
         # resolving through Cloudflare's own resolver means a record we just
         # applied and a record we observe are the same operator's view of it,
-        # rather than racing a second cache. The v6 pair is omitted on purpose:
-        # ULA-sourced traffic cannot leave via the WAN.
+        # rather than racing a second cache.
+        #
+        # Both families. greennet sources WAN-bound v6 from a GUA out of the
+        # Fios delegation -- verified reachable -- so the ULA egress drop in
+        # the firewall does not apply here: that rule is in the forward chain
+        # and governs traffic routed *through* greennet, which is what keeps
+        # the isolated networks isolated. Locally originated queries take the
+        # output chain, which accepts.
         forwarders = [
           "1.1.1.1"
           "1.0.0.1"
+          "2606:4700:4700::1111"
+          "2606:4700:4700::1001"
         ];
         forward = "first";
 
@@ -180,14 +188,10 @@
           response-policy { zone "rpz.local"; } qname-wait-recurse no;
         '';
 
-        # These land at top level, outside options{} -- `server` and `zone`
-        # are not options statements.
+        # The policy zone itself, at top level -- `zone` is not an options
+        # statement. Never answered directly, only consulted by the
+        # response-policy above.
         extraConfig = ''
-          # Fios advertises a v6 default route, but the firewall drops
-          # ULA-sourced traffic to the WAN. Without this bind would keep
-          # retrying v6 upstreams and time out rather than fail fast.
-          server ::/0 { bogus yes; };
-
           zone "rpz.local" {
             type master;
             file "${rpzFile}";
