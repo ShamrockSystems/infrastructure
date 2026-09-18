@@ -415,11 +415,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1789709057,
-        "narHash": "sha256-pDWKqetcG9jdBv4bVWP2V3fUv5Asu25fmEzzDQKsA8M=",
+        "lastModified": 1789758234,
+        "narHash": "sha256-rMgoNUp555QQCnoP9HEzd92IEaWBauwu3AhDph1ktzk=",
         "owner": "GreenCappuccino",
         "repo": "transit-tracker-api-fork",
-        "rev": "4ee7f5a3c50e0ca0c99d52b30d385ba5accf2e33",
+        "rev": "60844d21731273766fa11be213e9ff6c77e8005f",
         "type": "github"
       },
       "original": {

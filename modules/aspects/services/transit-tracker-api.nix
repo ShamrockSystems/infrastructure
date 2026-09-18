@@ -52,6 +52,13 @@
 # something that should happen as a surprise:
 #
 #   systemctl start transit-tracker-api-sync
+#
+# After a migration that adds a column, existing rows keep the old shape until
+# they are reimported, and a plain sync will skip a feed whose archive has not
+# changed. Use the resync unit for that:
+#
+#   systemctl start transit-tracker-api-resync
+#
 { den, inputs, ... }:
 let
   zones = import ../../../tf/cloudflare/zones.nix;
@@ -97,6 +104,16 @@ let
       name = "NJ TRANSIT Bus";
       description = "New Jersey, USA";
       gtfs = {
+        # NJ TRANSIT publishes realtime for a bus only once it has left its
+        # origin terminal, so a departure that has not started yet carries no
+        # prediction even when the vehicle that will operate it is already
+        # being tracked inbound on the same block. Route 27 towards Irvington
+        # is the extreme case: zero of its trips are ever published live.
+        #
+        # Inference rather than measurement, so it is capped by the scheduled
+        # layover and reported as predictionSource = "block".
+        quirks.propagateBlockDelays = true;
+
         static = {
           url = "https://pcsdata.njtransit.com/api/GTFSG2/getGTFS";
           auth = njtAuth "bus";
@@ -316,6 +333,32 @@ in
           serviceConfig = commonServiceConfig // {
             Type = "oneshot";
             ExecStart = "${package}/bin/transit-tracker-api-cli sync";
+            TimeoutStartSec = "30min";
+          };
+        };
+
+        # A plain sync skips a feed whose published archive has not changed, which
+        # is what you want daily and exactly wrong after a schema change: adding
+        # a column leaves it NULL on every existing row until they are
+        # reimported. This re-imports regardless of the content hash.
+        #
+        #   systemctl start transit-tracker-api-resync
+        #
+        # Separate unit rather than a flag on the one above so that reaching for
+        # it is deliberate -- it spends NJ TRANSIT API budget and several
+        # minutes of CPU that a no-op sync would not.
+        systemd.services.transit-tracker-api-resync = {
+          description = "Reimport GTFS feeds for the Transit Tracker API, ignoring content hashes";
+          after = [
+            "network-online.target"
+            "transit-tracker-api-db-grants.service"
+          ];
+          wants = [ "network-online.target" ];
+          requires = [ "transit-tracker-api-db-grants.service" ];
+          environment = serviceEnvironment;
+          serviceConfig = commonServiceConfig // {
+            Type = "oneshot";
+            ExecStart = "${package}/bin/transit-tracker-api-cli sync --force";
             TimeoutStartSec = "30min";
           };
         };
