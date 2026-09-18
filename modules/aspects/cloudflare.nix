@@ -4,16 +4,21 @@
 # den.default.includes would reach every host scope and emit each record once
 # per machine.
 #
-# Record files under tf/cloudflare/zones/ were transcribed from the live
-# account once, when the zones predated this repo. From here on they are the
-# source of truth, and the dashboard is not.
+# Records live under tf/cloudflare/services/, grouped by what they are for --
+# email routing, GitHub Pages, SendGrid -- rather than by which zone they
+# happen to sit in. Most of these services span several zones, so grouping by
+# zone split every one of them across four files.
+#
+# A record whose home is a single service owned elsewhere lives with that
+# service instead: Home Assistant's tunnel CNAME is in
+# modules/aspects/services/home-assistant.nix, beside the tunnel it points at.
 { den, lib, ... }:
 let
-  zonesDir = ../../tf/cloudflare/zones;
+  servicesDir = ../../tf/cloudflare/services;
 
-  zoneFiles = lib.optionals (builtins.pathExists zonesDir) (
-    map (f: zonesDir + "/${f}") (
-      lib.filter (lib.hasSuffix ".nix") (builtins.attrNames (builtins.readDir zonesDir))
+  serviceFiles = lib.optionals (builtins.pathExists servicesDir) (
+    map (f: servicesDir + "/${f}") (
+      lib.filter (lib.hasSuffix ".nix") (builtins.attrNames (builtins.readDir servicesDir))
     )
   );
 in
@@ -21,9 +26,7 @@ in
   den.aspects.cloudflare.terranix.imports = [
     ../../tf/cloudflare/provider.nix
   ]
-  ++ zoneFiles
-  ++ lib.optional (builtins.pathExists ../../tf/cloudflare/tunnels.nix) ../../tf/cloudflare/tunnels.nix
-  ++ lib.optional (builtins.pathExists ../../tf/cloudflare/access.nix) ../../tf/cloudflare/access.nix
+  ++ serviceFiles
   ++ lib.optional (builtins.pathExists ../../tf/cloudflare/idps.nix) ../../tf/cloudflare/idps.nix
   ++ lib.optional (builtins.pathExists ../../tf/cloudflare/waf.nix) ../../tf/cloudflare/waf.nix
   ++ lib.optional (builtins.pathExists ../../tf/cloudflare/mtls.nix) ../../tf/cloudflare/mtls.nix
