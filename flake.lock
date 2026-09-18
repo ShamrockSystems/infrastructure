@@ -347,7 +347,8 @@
         "nixpkgs": "nixpkgs_3",
         "notnft": "notnft",
         "sops-nix": "sops-nix",
-        "terranix": "terranix"
+        "terranix": "terranix",
+        "transit-tracker-api": "transit-tracker-api"
       }
     },
     "sops-nix": {
@@ -404,6 +405,27 @@
       "original": {
         "owner": "terranix",
         "repo": "terranix",
+        "type": "github"
+      }
+    },
+    "transit-tracker-api": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1789709057,
+        "narHash": "sha256-pDWKqetcG9jdBv4bVWP2V3fUv5Asu25fmEzzDQKsA8M=",
+        "owner": "GreenCappuccino",
+        "repo": "transit-tracker-api-fork",
+        "rev": "4ee7f5a3c50e0ca0c99d52b30d385ba5accf2e33",
+        "type": "github"
+      },
+      "original": {
+        "owner": "GreenCappuccino",
+        "ref": "njt-deploy",
+        "repo": "transit-tracker-api-fork",
         "type": "github"
       }
     }

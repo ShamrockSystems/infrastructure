@@ -56,7 +56,10 @@
     nixos.imports = [ ../hosts/helianthus-oci-e2-1micro-001/hardware-configuration.nix ];
   };
   den.aspects.helianthus-oci-a1flex4-24-000 = {
-    includes = [ den.aspects.cloud-vm ];
+    includes = [
+      den.aspects.cloud-vm
+      den.aspects.transit-tracker-api
+    ];
     nixos.imports = [ ../hosts/helianthus-oci-a1flex4-24-000/hardware-configuration.nix ];
   };
 

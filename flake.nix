@@ -22,6 +22,13 @@
       url = "github:terranix/terranix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # The Transit Tracker API, from a fork carrying two changes not yet
+    # upstream: a Nix flake, and NJ TRANSIT's token-authenticated feed API.
+    # Pinned to a branch rather than a tag because both are in review.
+    transit-tracker-api = {
+      url = "github:GreenCappuccino/transit-tracker-api-fork/njt-deploy";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     # Typed nftables-as-Nix for greennet's ruleset. Pinned: upstream's last
     # activity was 2025-03-23, and it emits JSON that we apply ourselves.
     notnft = {
