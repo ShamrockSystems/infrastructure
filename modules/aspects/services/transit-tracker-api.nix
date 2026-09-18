@@ -224,8 +224,12 @@ in
         systemd.services.transit-tracker-api-migrate = {
           description = "Transit Tracker API database migrations";
           wantedBy = [ "multi-user.target" ];
-          after = [ "postgresql.service" ];
-          requires = [ "postgresql.service" ];
+          # postgresql.target rather than postgresql.service: the role and
+          # database are created by postgresql-setup.service, and the target is
+          # ordered after both. Waiting only on the server races the setup and
+          # fails with "role does not exist".
+          after = [ "postgresql.target" ];
+          requires = [ "postgresql.target" ];
           environment = serviceEnvironment;
           serviceConfig = commonServiceConfig // {
             Type = "oneshot";
@@ -239,13 +243,13 @@ in
           wantedBy = [ "multi-user.target" ];
           after = [
             "network-online.target"
-            "postgresql.service"
+            "postgresql.target"
             "redis-transit-tracker.service"
             "transit-tracker-api-migrate.service"
           ];
           wants = [ "network-online.target" ];
           requires = [
-            "postgresql.service"
+            "postgresql.target"
             "transit-tracker-api-migrate.service"
           ];
           environment = serviceEnvironment;
