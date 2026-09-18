@@ -258,6 +258,11 @@ in
         # the roles the migration creates. Upstream connects as a superuser,
         # for which this is implicit; we do not, so it has to be granted.
         #
+        # WITH SET TRUE is load-bearing on PostgreSQL 16: membership alone no
+        # longer permits SET ROLE, and the grant the migration's creator gets
+        # implicitly carries SET FALSE. Without it the import fails with
+        # "permission denied to set role" despite the membership existing.
+        #
         # Separate from the migration because the roles do not exist until that
         # has run, and idempotent so it can re-run on every activation.
         systemd.services.transit-tracker-api-db-grants = {
@@ -270,7 +275,7 @@ in
             RemainAfterExit = true;
             User = "postgres";
             ExecStart = ''
-              ${config.services.postgresql.package}/bin/psql -d transit-tracker -c 'GRANT gtfs, gtfs_import TO "transit-tracker"'
+              ${config.services.postgresql.package}/bin/psql -d transit-tracker -c 'GRANT gtfs, gtfs_import TO "transit-tracker" WITH INHERIT TRUE, SET TRUE'
             '';
           };
         };
