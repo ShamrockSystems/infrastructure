@@ -12,10 +12,11 @@
 #   outside  transit-tracker.greencappuccino.net -> Cloudflare edge -> tunnel
 #                                                -> http://127.0.0.1:3000
 #
-# There is no internal shortcut like Home Assistant's, and no LAN listener: the
-# displays are not all on the home network, and the API has no authentication
-# of its own, so the Cloudflare edge is the only front door. Nothing but the
-# tunnel connector can reach port 3000, which is bound to loopback.
+# There is no internal shortcut like Home Assistant's: the displays are not all
+# on the home network, and the API has no authentication of its own, so the
+# Cloudflare edge is the only front door. Note the API binds every interface --
+# it takes no listen address -- so what actually keeps port 3000 private is the
+# firewall, which this aspect deliberately does not open.
 #
 # Why this host: the feed import is the demanding part. NJ TRANSIT's bus GTFS is
 # a 53MB archive that expands to ~200MB and lands two million stop_times rows,
@@ -252,6 +253,28 @@ in
           };
         };
 
+        # The importer runs `SET LOCAL ROLE gtfs_import` to bypass row-level
+        # security during COPY, so the connecting role has to be a member of
+        # the roles the migration creates. Upstream connects as a superuser,
+        # for which this is implicit; we do not, so it has to be granted.
+        #
+        # Separate from the migration because the roles do not exist until that
+        # has run, and idempotent so it can re-run on every activation.
+        systemd.services.transit-tracker-api-db-grants = {
+          description = "Transit Tracker API database role grants";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "transit-tracker-api-migrate.service" ];
+          requires = [ "transit-tracker-api-migrate.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            User = "postgres";
+            ExecStart = ''
+              ${config.services.postgresql.package}/bin/psql -d transit-tracker -c 'GRANT gtfs, gtfs_import TO "transit-tracker"'
+            '';
+          };
+        };
+
         systemd.services.transit-tracker-api = {
           description = "Transit Tracker API";
           wantedBy = [ "multi-user.target" ];
@@ -259,12 +282,12 @@ in
             "network-online.target"
             "postgresql.target"
             "redis-transit-tracker.service"
-            "transit-tracker-api-migrate.service"
+            "transit-tracker-api-db-grants.service"
           ];
           wants = [ "network-online.target" ];
           requires = [
             "postgresql.target"
-            "transit-tracker-api-migrate.service"
+            "transit-tracker-api-db-grants.service"
           ];
           environment = serviceEnvironment;
           serviceConfig = commonServiceConfig // {
@@ -280,10 +303,10 @@ in
           description = "Import GTFS feeds for the Transit Tracker API";
           after = [
             "network-online.target"
-            "transit-tracker-api-migrate.service"
+            "transit-tracker-api-db-grants.service"
           ];
           wants = [ "network-online.target" ];
-          requires = [ "transit-tracker-api-migrate.service" ];
+          requires = [ "transit-tracker-api-db-grants.service" ];
           environment = serviceEnvironment;
           serviceConfig = commonServiceConfig // {
             Type = "oneshot";
