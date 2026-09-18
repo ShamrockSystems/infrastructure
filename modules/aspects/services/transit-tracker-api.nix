@@ -201,6 +201,12 @@ in
             {
               name = "transit-tracker";
               ensureDBOwnership = true;
+              # The initial migration creates two NOLOGIN roles that a later
+              # one's row-level security policies reference, so the migrating
+              # role needs CREATEROLE. Upstream expects a single privileged
+              # DATABASE_URL for both migrating and serving; this is the
+              # narrowest grant that satisfies that without a superuser.
+              ensureClauses.createrole = true;
             }
           ];
         };
