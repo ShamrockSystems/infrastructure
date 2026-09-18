@@ -201,12 +201,20 @@ in
             {
               name = "transit-tracker";
               ensureDBOwnership = true;
-              # The initial migration creates two NOLOGIN roles that a later
-              # one's row-level security policies reference, so the migrating
-              # role needs CREATEROLE. Upstream expects a single privileged
-              # DATABASE_URL for both migrating and serving; this is the
-              # narrowest grant that satisfies that without a superuser.
-              ensureClauses.createrole = true;
+              # The initial migration creates two NOLOGIN roles that its
+              # row-level security policies reference. CREATEROLE covers
+              # creating them; BYPASSRLS is needed because one of them carries
+              # that attribute, and since PostgreSQL 16 a CREATEROLE role
+              # cannot confer an attribute it does not hold itself.
+              #
+              # Upstream expects one privileged DATABASE_URL for both migrating
+              # and serving, so this is the narrowest pair that works short of
+              # a superuser. RLS is switched off by a later migration anyway,
+              # and this database serves nothing but this service.
+              ensureClauses = {
+                createrole = true;
+                bypassrls = true;
+              };
             }
           ];
         };
