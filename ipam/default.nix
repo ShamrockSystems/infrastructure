@@ -238,6 +238,29 @@ rec {
             ipAddress = "10.10.2.14";
           }
 
+          # Cameras, from .30 up
+
+          # ESP32-S3-CAM, Foyer
+          {
+            hostname = "camera-foyer";
+            hwAddress = "b8:1f:3f:ab:c9:20";
+            ipAddress = "10.10.2.30";
+          }
+          
+          # ESP32-S3-CAM, Living Room
+          {
+            hostname = "camera-living-room";
+            hwAddress = "b8:1f:3f:ab:14:80";
+            ipAddress = "10.10.2.31";
+          }
+
+          # ESP32-S3-CAM, Bedroom
+          {
+            hostname = "camera-bedroom";
+            hwAddress = "b8:1f:3f:ab:cc:64";
+            ipAddress = "10.10.2.32";
+          }
+
           # Office and lab, from .50 up. Same rule as above: identified on the
           # wire, and the note says how.
 
