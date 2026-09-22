@@ -238,6 +238,13 @@ rec {
             ipAddress = "10.10.2.14";
           }
 
+          # IKEA FÖRNUFTIG (ESPHome, ESP32-D0WDQ6 / ESP32 DEVKIT1)
+          {
+            hostname = "air-purifier-litterbox";
+            hwAddress = "7c:9e:bd:48:a5:54";
+            ipAddress = "10.10.2.15";
+          }
+
           # Cameras, from .30 up
 
           # ESP32-S3-CAM, Foyer
