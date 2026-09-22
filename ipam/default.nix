@@ -195,6 +195,16 @@ rec {
             ipAddress = "10.10.2.1";
           }
 
+          # SLZB-MR3U: Zigbee coordinator (CC2674P10) and Thread RCP
+          # (EFR32MG24) on one ESP32-S3, running our own ESPHome firmware in
+          # place of SLZB-OS. A hub, so it sits in the .1-.9 band beside the
+          # thing it serves rather than out with the devices it coordinates.
+          {
+            hostname = "slzb-mr3u";
+            hwAddress = "70:af:09:a5:0b:b7";
+            ipAddress = "10.10.2.2";
+          }
+
           # The smart-home devices themselves, from .10 up. Each MAC was
           # identified on the wire rather than read off a label, so the note
           # says how -- a bare OUI is not proof, and two of these have OUIs

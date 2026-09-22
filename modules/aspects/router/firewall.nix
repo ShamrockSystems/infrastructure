@@ -24,6 +24,9 @@
       mgmt = ipam.networks.shamrock-mgmt;
       oob = ipam.networks.shamrock-oob;
 
+      # The only host allowed to reach the coordinator through its tunnel.
+      ha = ipam.reservationByName home "home-assistant";
+
       # Source prefixes allowed to egress. Everything else that arrives on the
       # transit link is deliberately not in this set.
       internetV4 = map (n: notnft.dsl.cidr n.ipv4) ipam.internetNetworks;
@@ -198,6 +201,27 @@
                   accept
                 ]
 
+                # The SLZB-MR3U coordinator, reached through its WireGuard
+                # tunnel. See modules/aspects/services/slzb-mr3u.nix for
+                # why a device on br-home is reached through a tunnel at all.
+                #
+                # Short version: with bind_wg the radio sockets are bound only
+                # to the tunnel address, so reaching them means routing through
+                # us -- which is the point, because br-home itself is
+                # unfilterable. Home Assistant is the only thing allowed
+                # through, and only to the two radio ports.
+                #
+                [
+                  (is.eq meta.iifname home.interface)
+                  (is.eq meta.oifname "wg0")
+                  (is.eq ip.saddr (cidr "${ha.ipAddress}/32"))
+                  (is.eq tcp.dport (set [
+                    6638
+                    7638
+                  ]))
+                  accept
+                ]
+
                 # East-west between shamrock networks that hairpins through us.
                 # Normally the Arista handles this locally and it never appears.
                 [
@@ -230,7 +254,22 @@
                   (is.eq meta.oifname wan)
                   (is.eq ip.saddr (set internetV4))
                   masquerade
-                ];
+                ]
+
+                # Source-NAT into the SLZB-MR3U's tunnel.
+                #
+                # Required, not tidiness. Without it Home Assistant's packets
+                # arrive at the ESP32 still sourced from 10.10.2.1, which is
+                # on-link on the device's own ethernet interface -- so the reply
+                # leaves over ethernet instead of the tunnel, from the wrong
+                # address, and the session never completes. Masqueraded to
+                # greennet's wg0 address the reply has nowhere to go but back
+                # through the tunnel.
+                #
+                # It also collapses the device's peer_allowed_ips to a single
+                # /32, since everything now arrives from one address.
+                #
+                [ (is.eq meta.oifname "wg0") masquerade ];
           };
         };
 

@@ -19,6 +19,7 @@
       den.aspects.router-dns
       den.aspects.incus
       den.aspects.home-assistant-dns
+      den.aspects.slzb-mr3u
     ];
 
     nixos = {
