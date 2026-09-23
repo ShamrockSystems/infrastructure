@@ -255,6 +255,20 @@ rec {
             ipAddress = "10.10.2.15";
           }
 
+          # SLWF-01 Pro v2.2 (Midea MAW12S1JWT-B Air Conditioner)
+          {
+            hostname = "air-conditioner-office";
+            hwAddress = "d4:8c:49:34:f4:d8";
+            ipAddress = "10.10.2.16";
+          }
+
+          # SLWF-01 Pro v2.2 (Midea Cube 20 MAD20S1QWT Dehumidifier)
+          {
+            hostname = "dehumidifier-office";
+            hwAddress = "d4:8c:49:34:99:7d";
+            ipAddress = "10.10.2.17";
+          }
+
           # Cameras, from .30 up
 
           # ESP32-S3-CAM, Foyer
