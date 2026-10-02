@@ -1,5 +1,10 @@
 hosts := "helianthus-gcp-e2micro-000 helianthus-oci-e2-1micro-000 helianthus-oci-e2-1micro-001 helianthus-oci-a1flex4-24-000 greennet"
 
+# NUT nodes. Kept out of `hosts`: those build on themselves, and a 512 MB Pi
+# cannot. These build on the fleet's aarch64 machine instead.
+pis := "nut-office"
+aarch64-builder := "helianthus-oci-a1flex4-24-000"
+
 default:
     @just --list
 
@@ -86,6 +91,36 @@ ha-console:
 ha-status:
     ssh greennet sudo incus list home-assistant
 
+# --- NUT nodes (Pi Zero 2 W) -------------------------------------------------
+# Built on the aarch64 machine, never on the Pi. See modules/aspects/nut-node.nix.
+
+# Build a node's first-flash SD image and fetch it to ./<host>.img.zst.
+# Same derivation-copy dance as ha-provision, then plain scp for the image
+# itself: it is a file to flash, not something this store needs to hold.
+#
+# The file name comes from the config rather than from listing the output on
+# the builder: the remote login shell is nushell, whose `ls` prints a table,
+# not a path. Keep remote commands to things that print one plain line.
+pi-image host:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    drv="$(nix eval --raw .#packages.aarch64-linux.{{host}}-sd-image.drvPath)"
+    name="$(nix eval --raw .#nixosConfigurations.{{host}}.config.image.fileName)"
+    nix copy --derivation --to ssh://{{aarch64-builder}} "$drv"
+    out="$(ssh {{aarch64-builder}} "nix-store --realise $drv" | tail -n 1)"
+    scp "{{aarch64-builder}}:$out/sd-image/$name" "./{{host}}.img.zst"
+    echo "flash with: zstdcat {{host}}.img.zst | dd of=/dev/sdX bs=4M conv=fsync status=progress"
+
+# Build on the aarch64 machine, activate on the node. Reached by name through
+# the home domain-search, over the tunnel once it is up.
+pi-switch host:
+    nixos-rebuild switch \
+      --flake .#{{host}} \
+      --build-host {{aarch64-builder}} \
+      --target-host {{host}} \
+      --sudo \
+      --no-reexec
+
 # --- Secrets -----------------------------------------------------------------
 # Encrypted at rest in ./secrets and committed; decrypted on the host at
 # activation with an age identity derived from its sshd host key. Editing needs
@@ -108,7 +143,7 @@ secrets-host-keys:
     #!/usr/bin/env bash
     set -euo pipefail
     nix develop -c bash -c '
-      for h in {{hosts}}; do
+      for h in {{hosts}} {{pis}}; do
         pub="$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$h" \
                cat /etc/ssh/ssh_host_ed25519_key.pub)" || {
           printf "  # %s UNREACHABLE\n" "$h" >&2; continue; }

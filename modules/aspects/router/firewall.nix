@@ -23,6 +23,7 @@
       transit = ipam.transit;
       mgmt = ipam.networks.shamrock-mgmt;
       oob = ipam.networks.shamrock-oob;
+      power = ipam.networks.shamrock-power;
 
       # The only host allowed to reach the coordinator through its tunnel.
       ha = ipam.reservationByName home "home-assistant";
@@ -181,6 +182,30 @@
                 # Egress for the networks that are allowed it.
                 [ (is.eq meta.oifname wan) accept ]
 
+                # Home Assistant: NUT on the power network, and nothing else
+                # on the shamrock side. Both rules sit ahead of the broad home
+                # accepts below, which would otherwise let HA reach mgmt, oob
+                # and everything behind the Arista like any other home device.
+                # See ipam/default.nix for why NUT lives behind a tunnel.
+                [
+                  (is.eq meta.iifname home.interface)
+                  (is.eq meta.oifname power.interface)
+                  (is.eq ip.saddr (cidr "${ha.ipAddress}/32"))
+                  (is.eq tcp.dport 3493)
+                  accept
+                ]
+                [
+                  (is.eq meta.iifname home.interface)
+                  (is.eq ip.saddr (cidr "${ha.ipAddress}/32"))
+                  (is.eq meta.oifname (set [
+                    transit.interface
+                    mgmt.interface
+                    oob.interface
+                    power.interface
+                  ]))
+                  drop
+                ]
+
                 # Home may reach the shamrock side (you administer from home);
                 # the shamrock side may not initiate back into home.
                 [
@@ -189,14 +214,15 @@
                   accept
                 ]
 
-                # Home may also reach management and the switch's out-of-band
-                # address. Not the reverse: management kit initiating into the
-                # home network is never something we want.
+                # Home may also reach management, the switch's out-of-band
+                # address and the NUT nodes. Not the reverse: management kit
+                # initiating into the home network is never something we want.
                 [
                   (is.eq meta.iifname home.interface)
                   (is.eq meta.oifname (set [
                     mgmt.interface
                     oob.interface
+                    power.interface
                   ]))
                   accept
                 ]
@@ -269,7 +295,12 @@
                 # It also collapses the device's peer_allowed_ips to a single
                 # /32, since everything now arrives from one address.
                 #
-                [ (is.eq meta.oifname "wg0") masquerade ];
+                [ (is.eq meta.oifname "wg0") masquerade ]
+
+                # And into the power overlay, for the same reason: every home
+                # address is on-link for a NUT node's underlay interface, so
+                # without this its replies leave over ethernet, not the tunnel.
+                [ (is.eq meta.oifname power.interface) masquerade ];
           };
         };
 

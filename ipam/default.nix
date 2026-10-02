@@ -320,6 +320,16 @@ rec {
             hwAddress = "78:be:81:08:9f:a7";
             ipAddress = "10.10.2.52";
           }
+
+          # nut-office's underlay: the RTL8152B in its OTG dongle, read from
+          # /sys/class/net on the node itself (OUI 00:e0:4c is Realtek). Only
+          # the WireGuard underlay -- NUT itself lives on shamrock-power -- but
+          # a fixed address is what you SSH to when the tunnel is down.
+          {
+            hostname = "nut-office";
+            hwAddress = "00:e0:4c:68:12:90";
+            ipAddress = "10.10.2.53";
+          }
         ];
       };
     };
@@ -372,6 +382,57 @@ rec {
         };
         reservations = [ ];
       };
+    };
+
+    # UPS monitoring: the NUT servers, and nothing else.
+    #
+    # A WireGuard overlay terminated on greennet rather than a tagged VLAN.
+    # The Pis that talk to the UPSes sit wherever the UPSes are -- the first
+    # one on a home switch that cannot tag -- so this network cannot be
+    # delivered at L2. Each node takes an ordinary home lease as its underlay
+    # and dials in; upsd binds only to its address here.
+    #
+    # That is the same trick as the SLZB-MR3U tunnel, for the same reason:
+    # br-home is unfilterable (bridge-nf-call-iptables=0), so anything
+    # listening on a home address is reachable by every home device. Bound
+    # only in here, NUT is reachable solely by routing through greennet, where
+    # router/firewall.nix lets Home Assistant in to tcp/3493 and no further.
+    #
+    # Unlike that tunnel this one is in IPAM, because it is a real multi-host
+    # network with a gateway, not a point-to-point link. VLAN 62 is reserved
+    # for it so the usual 10.<vlan> / :<vlan>:: derivation holds -- and so that
+    # if a VLAN-aware switch ever reaches the UPSes, the same subnet becomes a
+    # tagged VLAN without renumbering a single node.
+    #
+    # IPv4 only. Nothing needs v6 to reach a UPS, and the firewall rules are
+    # written against HA's v4 address.
+    shamrock-power = mkNetwork "shamrock-power" {
+      vlan = 62;
+      description = "UPS monitoring (NUT). WireGuard overlay terminated on greennet. No internet.";
+      ipv4 = "10.62.0.0/24";
+      gateway = "10.62.0.1";
+      gatewayOn = "greennet";
+      interface = "wg-power";
+      transport = "wireguard";
+      listenPort = 51821;
+
+      # greennet's half of the tunnel. Its private key is in
+      # secrets/hosts/greennet.yaml; nodes carry this public half inline.
+      # null until generated -- nodes refuse to evaluate without it.
+      greennetPublicKey = "9LKc3EDztJMpXr1S2JwMwRus9stx7cUpXb25FfY0yjg=";
+
+      # One entry per NUT node, from .10 up. `publicKey` is the node's
+      # WireGuard public key; its private half is in
+      # secrets/hosts/<hostname>.yaml. A peer with a null key is skipped on
+      # greennet, so an entry can land before its node has been imaged.
+      peers = [
+        # Pi Zero 2 W on the office network shelf, USB to a CyberPower SL750U.
+        {
+          hostname = "nut-office";
+          ipAddress = "10.62.0.10";
+          publicKey = "A347CEaXzysf62ytaii3XXDLAaFWdNnRCXvJCQn58E4=";
+        }
+      ];
     };
 
     # Dedicated point-to-point link between greennet and the Arista's
@@ -488,6 +549,18 @@ rec {
     in
     if matches == [ ] then
       throw "ipam: no reservation named '${hostname}' in network '${network.name}'"
+    else
+      builtins.head matches;
+
+  # The same lookup for a node on a WireGuard overlay, whose membership is its
+  # peer entry rather than a lease.
+  peerByName =
+    network: hostname:
+    let
+      matches = builtins.filter (p: p.hostname == hostname) network.peers;
+    in
+    if matches == [ ] then
+      throw "ipam: no peer named '${hostname}' in network '${network.name}'"
     else
       builtins.head matches;
 

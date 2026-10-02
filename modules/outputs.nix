@@ -30,6 +30,12 @@
     pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
   };
 
+  # First-flash SD images for the NUT nodes. aarch64, and far too much to build
+  # under emulation: built on the fleet's aarch64 machine by `just pi-image`.
+  # After the first boot a node is updated in place with `just pi-switch`.
+  flake.packages.aarch64-linux.nut-office-sd-image =
+    inputs.self.nixosConfigurations.nut-office.config.system.build.sdImage;
+
   flake.packages.x86_64-linux.nushell =
     import ../wrappers/nushell.nix inputs
       inputs.nixpkgs.legacyPackages.x86_64-linux;

@@ -17,3 +17,11 @@ result-*
 .terraform/
 .terraform.lock.hcl
 config.tf.json
+
+# SD images fetched by `just pi-image`. Build outputs, and over a gigabyte each.
+*.img.zst
+
+# Host keys pre-generated for a node before its first boot (see nut-node.nix).
+# The private half goes onto the SD card and nowhere else.
+*_host_key
+ssh_host_*_key

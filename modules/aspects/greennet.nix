@@ -20,6 +20,7 @@
       den.aspects.incus
       den.aspects.home-assistant-dns
       den.aspects.slzb-mr3u
+      den.aspects.shamrock-power
     ];
 
     nixos = {

@@ -72,39 +72,62 @@ in
     # LAN address either way, so OTA is always available to back out.
     #
     nixos =
-      { config, ... }:
+      { config, pkgs, ... }:
       {
-        # greennet runs systemd-networkd, so networking.wireguard emits a netdev
-        # rather than a wireguard-wg0.service -- there is no such unit to
-        # restart. networkd takes both keys as systemd credentials pointed at
-        # these paths, so it is the thing that must be restarted when they
-        # change, and the key never lands in the world-readable netdev file.
+        # Declared as plain networkd units rather than networking.wireguard.
+        # Under networkd that module hands the keys to systemd-networkd itself
+        # as LoadCredential=, so a secret that fails to decrypt -- a host key
+        # not yet rekeyed, say -- stops networkd from starting at all, and the
+        # router loses every interface it has, WAN included. PrivateKeyFile=
+        # and PresharedKeyFile= are read when the netdev is created, so the
+        # same failure takes down wg0 and nothing else.
+        #
+        # networkd reads them as systemd-network, hence the owner. It is still
+        # networkd that must restart when they change, and the keys still never
+        # land in the world-readable netdev file -- only their paths do.
         sops.secrets."wireguard/slzb-mr3u/private-key" = {
           sopsFile = ../../../secrets/hosts/greennet.yaml;
+          owner = "systemd-network";
           mode = "0400";
           restartUnits = [ "systemd-networkd.service" ];
         };
         sops.secrets."wireguard/slzb-mr3u/preshared-key" = {
           sopsFile = ../../../secrets/hosts/greennet.yaml;
+          owner = "systemd-network";
           mode = "0400";
           restartUnits = [ "systemd-networkd.service" ];
         };
 
-        networking.wireguard.interfaces.wg0 = {
-          ips = [ "172.27.66.1/24" ];
-          listenPort = 51820;
-          # The path, never the value: anything interpolated into a derivation
-          # is world-readable in the store. See modules/aspects/sops.nix.
-          privateKeyFile = config.sops.secrets."wireguard/slzb-mr3u/private-key".path;
-          peers = [
+        # networking.wireguard used to bring `wg` along; this does not.
+        environment.systemPackages = [ pkgs.wireguard-tools ];
+
+        systemd.network.netdevs."40-wg0" = {
+          netdevConfig = {
+            Name = "wg0";
+            Kind = "wireguard";
+          };
+          wireguardConfig = {
+            ListenPort = 51820;
+            # The path, never the value: anything interpolated into a
+            # derivation is world-readable in the store. See
+            # modules/aspects/sops.nix.
+            PrivateKeyFile = config.sops.secrets."wireguard/slzb-mr3u/private-key".path;
+            # Install AllowedIPs as routes, as networking.wireguard did.
+            RouteTable = "main";
+          };
+          wireguardPeers = [
             {
               # The device's public key -- not a secret, and it has to match
               # what the ESPHome config generated.
-              publicKey = "yzFaiI7gDlaCnNL5ieaDs+8ouKDy0MTI+X1r8Sdva1I=";
-              presharedKeyFile = config.sops.secrets."wireguard/slzb-mr3u/preshared-key".path;
-              allowedIPs = [ "172.27.66.2/32" ];
+              PublicKey = "yzFaiI7gDlaCnNL5ieaDs+8ouKDy0MTI+X1r8Sdva1I=";
+              PresharedKeyFile = config.sops.secrets."wireguard/slzb-mr3u/preshared-key".path;
+              AllowedIPs = [ "172.27.66.2/32" ];
             }
           ];
+        };
+        systemd.network.networks."40-wg0" = {
+          matchConfig.Name = "wg0";
+          address = [ "172.27.66.1/24" ];
         };
       };
   };

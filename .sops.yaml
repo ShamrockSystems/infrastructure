@@ -27,6 +27,7 @@ keys:
   - &helianthus-oci-e2-1micro-000 age1paz7ye8fh6m2d6zedkpuqucfe20mlm70d8d95kp9sl0x05gz5u3sqg0gra
   - &helianthus-oci-e2-1micro-001 age1t0quzs0sekv4m44e9fdkzaaux3s2dr6qgscutnvxh7ut3dtjaufqjvcnq4
   - &helianthus-oci-a1flex4-24-000 age1x952d7lhvf0cq3tqwuztmw8djc9jzffz6m73tk8y5w49tdxec4fsqv0jhz
+  - &nut-office age1lauw4enkcdt3wkadtx6p97y0qe0a74cdcrg0wkh3watkpnzgp9tsua2a5x
 
 # sops takes the first rule that matches, so the narrow ones come first.
 creation_rules:
@@ -66,7 +67,11 @@ creation_rules:
       - age:
           - *admin
           - *helianthus-oci-a1flex4-24-000
-
+  - path_regex: ^secrets/hosts/nut-office.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *nut-office
   # Fleet-wide. Readable by every machine, so put something here only if every
   # machine genuinely needs it.
   - path_regex: ^secrets/common\.yaml$
@@ -78,3 +83,4 @@ creation_rules:
           - *helianthus-oci-e2-1micro-000
           - *helianthus-oci-e2-1micro-001
           - *helianthus-oci-a1flex4-24-000
+          - *nut-office
