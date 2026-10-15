@@ -14,6 +14,7 @@
       home = ipam.networks.home;
       mgmt = ipam.networks.shamrock-mgmt;
       oob = ipam.networks.shamrock-oob;
+      swmgmt = ipam.networks.shamrock-swmgmt;
       prefixLenOf = cidr: lib.toInt (lib.last (lib.splitString "/" cidr));
       homePrefixLen = prefixLenOf home.ipv4;
       mgmtPrefixLen = prefixLenOf mgmt.ipv4;
@@ -166,14 +167,22 @@
       };
 
       # --- Trunk to the Arista ---------------------------------------------
-      # Two VLANs share this 10G run because greennet is in a different room
-      # and only two cables reach it: transit untagged, management tagged.
+      # Several VLANs share this 10G run because greennet is in a different
+      # room and only two cables reach it: transit untagged; management, power
+      # and the edge switch's management tagged.
       systemd.network.netdevs."30-mgmt-vlan" = {
         netdevConfig = {
           Name = mgmt.interface;
           Kind = "vlan";
         };
         vlanConfig.Id = mgmt.vlan;
+      };
+      systemd.network.netdevs."30-swmgmt-vlan" = {
+        netdevConfig = {
+          Name = swmgmt.interface;
+          Kind = "vlan";
+        };
+        vlanConfig.Id = swmgmt.vlan;
       };
 
       systemd.network.networks."30-shamrock-transit" = {
@@ -184,7 +193,13 @@
           "${ipam.transit.ulaGreennet}/64"
           ipam.transit.linkLocalGreennet
         ];
-        vlan = [ mgmt.interface ];
+        # power62 is declared with the rest of shamrock-power, in
+        # services/shamrock-power.nix.
+        vlan = [
+          mgmt.interface
+          ipam.networks.shamrock-power.vlanInterface
+          swmgmt.interface
+        ];
         networkConfig = {
           IPv6AcceptRA = false;
           LinkLocalAddressing = "ipv6";
@@ -202,7 +217,7 @@
       };
 
       # --- Management VLAN, tagged on the trunk ----------------------------
-      # BMCs, PDUs and the 10/100 kit behind the unmanaged switch. greennet
+      # BMCs, PDUs and the 10/100 kit on the TL-SG1024DE. greennet
       # holds the gateway, so the Arista only has to bridge this at L2 -- the
       # management network keeps working when the switch's routing does not.
       systemd.network.networks."40-shamrock-mgmt" = {
@@ -216,6 +231,22 @@
           LinkLocalAddressing = "ipv6";
           IPv4Forwarding = true;
           IPv6Forwarding = true;
+          ConfigureWithoutCarrier = true;
+        };
+        linkConfig.RequiredForOnline = "no";
+      };
+
+      # --- The TL-SG1024DE's management, tagged on the trunk ---------------
+      # greennet and the switch, nothing else (see ipam/default.nix). Nothing
+      # is routed in or out -- the firewall names this interface nowhere --
+      # and forwarding is off on it as well, so that stays true even under a
+      # ruleset that fails to load.
+      systemd.network.networks."40-shamrock-swmgmt" = {
+        matchConfig.Name = swmgmt.interface;
+        address = [ "${swmgmt.gateway}/${toString (prefixLenOf swmgmt.ipv4)}" ];
+        networkConfig = {
+          LinkLocalAddressing = "no";
+          IPv4Forwarding = false;
           ConfigureWithoutCarrier = true;
         };
         linkConfig.RequiredForOnline = "no";

@@ -40,14 +40,36 @@
 
   # NUT nodes: Pi Zero 2 Ws beside the UPSes (see ./aspects/nut-node.nix).
   # `ups` is freeform, like swapSizeGB: the name upsd serves it under, which
-  # is also what Home Assistant shows. Each also needs a peer entry in
-  # ipam.networks.shamrock-power, and a `pis` entry in the justfile.
+  # is also what Home Assistant shows. Each also needs a `members` or `peers`
+  # entry in ipam.networks.shamrock-power, an SD image in ./outputs.nix, and a
+  # `pis` entry in the justfile.
   den.hosts.aarch64-linux.nut-office = {
     stateVersion = "26.05";
     users.shamrock = { };
     ups = {
       name = "office-shelf";
       description = "CyberPower SL750U, office network shelf";
+    };
+  };
+
+  # The rack's two, cabled to the Arista on VLAN 62. `secondaries` adds the
+  # NUT user that upsmon on the servers each UPS feeds logs in as.
+  den.hosts.aarch64-linux.nut-rack-2200 = {
+    stateVersion = "26.05";
+    users.shamrock = { };
+    ups = {
+      name = "rack-2200";
+      description = "Tripp Lite SMART2200RM2U, server rack";
+      secondaries = true;
+    };
+  };
+  den.hosts.aarch64-linux.nut-rack-1500 = {
+    stateVersion = "26.05";
+    users.shamrock = { };
+    ups = {
+      name = "rack-1500";
+      description = "Tripp Lite SMART1500RM2U, server rack";
+      secondaries = true;
     };
   };
 
@@ -77,6 +99,8 @@
   };
 
   den.aspects.nut-office.includes = [ den.aspects.nut-node ];
+  den.aspects.nut-rack-2200.includes = [ den.aspects.nut-node ];
+  den.aspects.nut-rack-1500.includes = [ den.aspects.nut-node ];
 
   # greennet's aspect (platform include + hardware import) lives in
   # ./aspects/greennet.nix, since it carries real host config beyond wiring.

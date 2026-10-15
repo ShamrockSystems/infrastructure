@@ -24,6 +24,13 @@
     startupConfig = inputs.self.packages.x86_64-linux.arista-startup-config;
   };
 
+  # The same for the rack's TL-SG1024DE: its VLAN table and PVIDs, generated
+  # from IPAM, reached through greennet.
+  #   just easysmart-diff  /  just easysmart-apply
+  flake.packages.x86_64-linux.easysmart-deploy = import ../easysmart/deploy.nix {
+    pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
+  };
+
   # Imports the official Home Assistant OS image and creates the VM on
   # greennet's incus. Runs on greennet, not here:  just ha-provision
   flake.packages.x86_64-linux.home-assistant-vm = import ../incus/home-assistant.nix {
@@ -35,6 +42,10 @@
   # After the first boot a node is updated in place with `just pi-switch`.
   flake.packages.aarch64-linux.nut-office-sd-image =
     inputs.self.nixosConfigurations.nut-office.config.system.build.sdImage;
+  flake.packages.aarch64-linux.nut-rack-2200-sd-image =
+    inputs.self.nixosConfigurations.nut-rack-2200.config.system.build.sdImage;
+  flake.packages.aarch64-linux.nut-rack-1500-sd-image =
+    inputs.self.nixosConfigurations.nut-rack-1500.config.system.build.sdImage;
 
   flake.packages.x86_64-linux.nushell =
     import ../wrappers/nushell.nix inputs

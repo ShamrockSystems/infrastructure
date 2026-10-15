@@ -2,7 +2,7 @@ hosts := "helianthus-gcp-e2micro-000 helianthus-oci-e2-1micro-000 helianthus-oci
 
 # NUT nodes. Kept out of `hosts`: those build on themselves, and a 512 MB Pi
 # cannot. These build on the fleet's aarch64 machine instead.
-pis := "nut-office"
+pis := "nut-office nut-rack-2200 nut-rack-1500"
 aarch64-builder := "helianthus-oci-a1flex4-24-000"
 
 default:
@@ -57,6 +57,20 @@ arista-confirm:
 # Discard a pending session / revert a timed commit immediately.
 arista-abort:
     nix run .#arista-deploy -- abort
+
+# --- TL-SG1024DE (rack edge switch) -------------------------------------------
+# VLANs and PVIDs generated from IPAM, converged over an ssh forward through
+# greennet -- the only thing that can reach the switch's management. Prefix
+# with EASYSMART_HOST=<ip> to reach it somewhere other than its IPAM address.
+
+# Show what would change on the switch. Applies nothing.
+easysmart-diff:
+    nix run .#easysmart-deploy -- diff
+
+# Converge, then re-read and fail on anything that did not take.
+# Pass --cut-uplink for the step that moves the uplink's native VLAN.
+easysmart-apply *args:
+    nix run .#easysmart-deploy -- apply {{args}}
 
 # --- Home Assistant ----------------------------------------------------------
 # The VM lives on greennet's incus. Its shape is declarative (the

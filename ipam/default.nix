@@ -360,7 +360,7 @@ rec {
     # Management1 lives here, so putting the gateway on the switch would make
     # out-of-band management depend on the device being managed. Server BMCs
     # belong here too.
-    # Management for BMCs, PDUs and the 10/100 kit behind the unmanaged switch.
+    # Management for BMCs, PDUs and the 10/100 kit on the rack's TL-SG1024DE.
     #
     # Rides the 10G trunk as a tagged VLAN, with greennet holding the gateway.
     # That is deliberate: the Arista only has to switch this VLAN at L2, so the
@@ -386,34 +386,45 @@ rec {
 
     # UPS monitoring: the NUT servers, and nothing else.
     #
-    # A WireGuard overlay terminated on greennet rather than a tagged VLAN.
-    # The Pis that talk to the UPSes sit wherever the UPSes are -- the first
-    # one on a home switch that cannot tag -- so this network cannot be
-    # delivered at L2. Each node takes an ordinary home lease as its underlay
-    # and dials in; upsd binds only to its address here.
+    # One subnet, reached two ways, both terminated on greennet. The Pis that
+    # talk to the UPSes sit wherever the UPSes are, and upsd binds only to
+    # their address here.
     #
-    # That is the same trick as the SLZB-MR3U tunnel, for the same reason:
-    # br-home is unfilterable (bridge-nf-call-iptables=0), so anything
+    # VLAN 62, for nodes in the rack (`members`). They plug into the rack's
+    # TL-SG1024DE -- the Arista's 10GBASE-T ports will not link at 100M, which
+    # is all a Pi's OTG dongle does -- and the VLAN rides that switch's trunk to
+    # the Arista and the Arista's to greennet, with no SVI on either: greennet
+    # holds the gateway, so the segment carries only NUT nodes and anything
+    # they send beyond it crosses greennet's forward chain. That chain accepts
+    # nothing initiated from this network, which is what keeps a node off the
+    # BMCs on shamrock-mgmt and off the servers -- sharing mgmt's VLAN would not.
+    #
+    # A WireGuard overlay, for nodes on a switch that cannot tag (`peers`) --
+    # the office shelf. Each takes an ordinary home lease as its underlay and
+    # dials in. That is the same trick as the SLZB-MR3U tunnel, for the same
+    # reason: br-home is unfilterable (bridge-nf-call-iptables=0), so anything
     # listening on a home address is reachable by every home device. Bound
-    # only in here, NUT is reachable solely by routing through greennet, where
-    # router/firewall.nix lets Home Assistant in to tcp/3493 and no further.
+    # only in here, NUT is reachable solely by routing through greennet.
     #
-    # Unlike that tunnel this one is in IPAM, because it is a real multi-host
-    # network with a gateway, not a point-to-point link. VLAN 62 is reserved
-    # for it so the usual 10.<vlan> / :<vlan>:: derivation holds -- and so that
-    # if a VLAN-aware switch ever reaches the UPSes, the same subnet becomes a
-    # tagged VLAN without renumbering a single node.
+    # On greennet the VLAN owns the /24; wg-power carries only a /32 plus the
+    # per-peer /32 routes WireGuard installs, which win on length. The one
+    # cost is that a VLAN node cannot reach an overlay node (it would ARP for
+    # it on-link). Nothing needs to: NUT nodes only ever talk to their clients.
+    #
+    # Who may reach upsd (tcp/3493) is router/firewall.nix: Home Assistant,
+    # and the Arista's server networks for their upsmon secondaries.
     #
     # IPv4 only. Nothing needs v6 to reach a UPS, and the firewall rules are
-    # written against HA's v4 address.
+    # written against v4 addresses.
     shamrock-power = mkNetwork "shamrock-power" {
       vlan = 62;
-      description = "UPS monitoring (NUT). WireGuard overlay terminated on greennet. No internet.";
+      description = "UPS monitoring (NUT). VLAN plus WireGuard overlay, both terminated on greennet. No internet.";
       ipv4 = "10.62.0.0/24";
       gateway = "10.62.0.1";
       gatewayOn = "greennet";
       interface = "wg-power";
-      transport = "wireguard";
+      vlanInterface = "power62"; # VLAN 62 on enp1s0f0
+      parentInterface = "enp1s0f0";
       listenPort = 51821;
 
       # greennet's half of the tunnel. Its private key is in
@@ -433,6 +444,55 @@ rec {
           publicKey = "A347CEaXzysf62ytaii3XXDLAaFWdNnRCXvJCQn58E4=";
         }
       ];
+
+      # NUT nodes on VLAN 62, numbered on from the peers. Static addresses,
+      # so no DHCP scope and no MACs to collect. `switchPort` is the
+      # TL-SG1024DE port (switches.easysmart) that easysmart/config.nix puts
+      # in this VLAN.
+      members = [
+        # Pi Zero 2 W in the server rack, USB to a Tripp Lite SMART2200RM2U.
+        {
+          hostname = "nut-rack-2200";
+          ipAddress = "10.62.0.11";
+          switchPort = 3;
+        }
+        # Pi Zero 2 W in the server rack, USB to a Tripp Lite SMART1500RM2U.
+        {
+          hostname = "nut-rack-1500";
+          ipAddress = "10.62.0.12";
+          switchPort = 2;
+        }
+      ];
+    };
+
+    # The TL-SG1024DE's own management plane, and nothing else.
+    #
+    # It is an Easy Smart switch: a plain-HTTP web UI and a UDP config
+    # protocol, run by the switch chip's little MCU. Neither is something to
+    # leave on a network other devices share, so it gets this /29 with
+    # greennet as the only other host. greennet's firewall names this
+    # interface in no rule at all, so the policy drops cover it both ways, and
+    # greennet itself -- an ssh forward, for easysmart-deploy or a browser --
+    # is the one thing that can reach the switch.
+    #
+    # Untagged between the Arista (Et47, native VLAN) and the switch's port 1,
+    # because the switch's CPU answers only untagged frames. Tagged on the 10G
+    # trunk to greennet like the rest. No SVI on the Arista.
+    #
+    # The limit, which nothing on stock firmware fixes: there is no management
+    # VLAN setting, and the CPU reportedly answers untagged frames arriving on
+    # *any* port. A device plugged into this switch that deliberately puts
+    # itself in this /29 can still reach the UI. What this network buys is
+    # that nothing routed can, and that the password never crosses VLAN 60 or
+    # 62.
+    shamrock-swmgmt = mkNetwork "shamrock-swmgmt" {
+      vlan = 63;
+      description = "TL-SG1024DE management only. Reached from greennet itself. No internet.";
+      ipv4 = "10.63.0.0/29";
+      gateway = "10.63.0.1";
+      gatewayOn = "greennet";
+      interface = "swmgmt63"; # VLAN 63 on enp1s0f0
+      parentInterface = "enp1s0f0";
     };
 
     # Dedicated point-to-point link between greennet and the Arista's
@@ -479,7 +539,7 @@ rec {
     # can ride the same 10G run as the transit link -- greennet is in another
     # room and there are only two cables between them.
     uplinkPort = "Ethernet48"; # trunk to greennet enp1s0f0 (10G)
-    mgmtAccessPort = "Ethernet47"; # VLAN 60 access, to the unmanaged 10/100 switch
+    # Ethernet47, the trunk to the TL-SG1024DE, is switches.easysmart.aristaPort.
 
     # Transit lives on the trunk's native VLAN, so it needs an SVI rather than
     # a routed interface. This is the BGP peering address.
@@ -522,6 +582,44 @@ rec {
     ztpUrl = "http://10.61.0.1/ztp/startup-config";
   };
 
+  # The rack's gigabit edge switch: everything that cannot link at 1G/10G on
+  # the Arista -- the 10/100 management kit, and the NUT Pis -- hangs off it.
+  # A TP-Link Easy Smart switch, configured by easysmart/deploy.nix from
+  # what is here; see shamrock-swmgmt above for why its management is fenced
+  # off.
+  switches.easysmart = {
+    hostname = "tl-sg1024de";
+    model = "TL-SG1024DE";
+    hardwareVersion = "6.0";
+    firmware = "1.0.0 Build 20230220 Rel.32372";
+    portCount = 24;
+
+    uplinkPort = 1; # trunk to the Arista
+    aristaPort = "Ethernet47";
+
+    # Untagged in shamrock-swmgmt and normally empty: plug a laptop in here
+    # (10.63.0.3/29) to reach the UI when the path through greennet is broken.
+    recoveryPort = 24;
+
+    # Static, set by hand in the UI: easysmart-deploy never writes it, since
+    # changing it cuts the deploy's own path. It only checks it.
+    mgmtIpv4 = "10.63.0.2";
+    mgmtNetmask = "255.255.255.248";
+
+    # The VLAN carried untagged between aristaPort and uplinkPort, read by both
+    # the Arista and the Easy Smart config generators so the two ends cannot
+    # disagree. 60 while the switch is being moved onto shamrock-swmgmt -- its
+    # management is still on its mgmt lease then -- and 63 once it is.
+    uplinkNativeVlan = 63;
+
+    # VLAN names are cut off at 10 bytes by the web UI.
+    vlanNames = {
+      "60" = "mgmt";
+      "62" = "power";
+      "63" = "swmgmt";
+    };
+  };
+
   # --- Derived views, so consumers do not re-implement these filters ---
 
   # Networks greennet itself terminates (has an interface and an address in).
@@ -552,15 +650,19 @@ rec {
     else
       builtins.head matches;
 
-  # The same lookup for a node on a WireGuard overlay, whose membership is its
-  # peer entry rather than a lease.
-  peerByName =
+  # The same lookup for a node on shamrock-power, whose membership is a
+  # `members` (VLAN) or `peers` (WireGuard) entry rather than a lease. The
+  # result says which, as `attachment`.
+  nodeByName =
     network: hostname:
     let
-      matches = builtins.filter (p: p.hostname == hostname) network.peers;
+      tag = attachment: map (n: n // { inherit attachment; });
+      matches = builtins.filter (n: n.hostname == hostname) (
+        tag "vlan" network.members ++ tag "wireguard" network.peers
+      );
     in
     if matches == [ ] then
-      throw "ipam: no peer named '${hostname}' in network '${network.name}'"
+      throw "ipam: no node named '${hostname}' in network '${network.name}'"
     else
       builtins.head matches;
 

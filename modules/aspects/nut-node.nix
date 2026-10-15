@@ -1,5 +1,5 @@
 # A NUT node: a Raspberry Pi Zero 2 W beside a UPS, reading it over USB and
-# serving it to the shamrock-power overlay.
+# serving it on the shamrock-power network.
 #
 # The hardware is a Pi Zero 2 W (512 MB, BCM2710A1 -- a Pi 3 at heart) with an
 # OTG dongle carrying a 10/100 NIC and USB-A ports; the UPS hangs off one of
@@ -11,9 +11,10 @@
 # let alone build it. Closures are built on helianthus-oci-a1flex4-24-000, the
 # fleet's native aarch64 machine, and pushed (`just pi-switch`, `just pi-image`).
 #
-# Per host, two things: an IPAM peer entry in shamrock-power, keyed by
-# hostname, and a freeform `ups` attribute on the host (modules/hosts.nix)
-# naming the UPS it watches.
+# Per host, two things: an IPAM entry in shamrock-power, keyed by hostname --
+# under `members` for a node cabled to the Arista on VLAN 62, under `peers`
+# for one that dials in over WireGuard from the home network -- and a freeform
+# `ups` attribute on the host (modules/hosts.nix) naming the UPS it watches.
 {
   den.aspects.nut-node.includes = [
     (
@@ -31,7 +32,12 @@
             ipam = import ../../ipam;
             home = ipam.networks.home;
             power = ipam.networks.shamrock-power;
-            self = ipam.peerByName power host.hostName;
+            self = ipam.nodeByName power host.hostName;
+            viaVlan = self.attachment == "vlan";
+
+            # Freeform on the host's `ups`: whether servers on this UPS run
+            # upsmon against it, and so need a NUT user of their own.
+            hasSecondaries = host.ups.secondaries or false;
 
             prefixLen = builtins.elemAt (builtins.split "/" power.ipv4) 2;
 
@@ -94,12 +100,17 @@
 
             # ── Networking ───────────────────────────────────────────────
             #
-            # The underlay is an ordinary home lease on whatever the dongle
-            # enumerates as. That lease is also where DNS and NTP come from --
-            # NTP in particular must not depend on the tunnel: with no RTC the
-            # clock boots in the past, and WireGuard refuses a handshake that
-            # is older than the last one it accepted, so the tunnel cannot come
-            # up until time is right.
+            # Two shapes, chosen by the node's IPAM entry (see ipam/default.nix):
+            #
+            # On VLAN 62 the dongle *is* on shamrock-power: a static address,
+            # greennet as gateway and time source, no tunnel.
+            #
+            # Over WireGuard the underlay is an ordinary home lease, and that
+            # lease is also where DNS and NTP come from -- NTP in particular
+            # must not depend on the tunnel: with no RTC the clock boots in the
+            # past, and WireGuard refuses a handshake that is older than the
+            # last one it accepted, so the tunnel cannot come up until time is
+            # right.
             networking.useNetworkd = true;
             networking.useDHCP = false;
             # Matched by type, not name: what a USB NIC behind the Pi's dwc2
@@ -109,10 +120,19 @@
             # dongle is the only thing this can catch.
             systemd.network.networks."10-uplink" = {
               matchConfig.Type = "ether";
-              networkConfig.DHCP = "ipv4";
               linkConfig.RequiredForOnline = "routable";
-            };
-            services.timesyncd.servers = [ home.gateway ];
+            }
+            // (
+              if viaVlan then
+                {
+                  address = [ "${self.ipAddress}/${prefixLen}" ];
+                  gateway = [ power.gateway ];
+                  networkConfig.LinkLocalAddressing = "no";
+                }
+              else
+                { networkConfig.DHCP = "ipv4"; }
+            );
+            services.timesyncd.servers = [ (if viaVlan then power.gateway else home.gateway) ];
 
             # The tunnel as a plain networkd netdev, not networking.wireguard.
             #
@@ -123,14 +143,17 @@
             # That is exactly backwards: the underlay is how a node with a
             # broken tunnel gets fixed. PrivateKeyFile= is read when the netdev
             # is created, so a missing key fails wg-power and nothing else.
-            sops.secrets."wireguard/shamrock-power/private-key" = secret // {
-              owner = "systemd-network";
-              restartUnits = [ "systemd-networkd.service" ];
-            };
+            sops.secrets."wireguard/shamrock-power/private-key" = lib.mkIf (!viaVlan) (
+              secret
+              // {
+                owner = "systemd-network";
+                restartUnits = [ "systemd-networkd.service" ];
+              }
+            );
 
-            environment.systemPackages = [ pkgs.wireguard-tools ];
+            environment.systemPackages = lib.optionals (!viaVlan) [ pkgs.wireguard-tools ];
 
-            systemd.network.netdevs."40-${power.interface}" = {
+            systemd.network.netdevs."40-${power.interface}" = lib.mkIf (!viaVlan) {
               netdevConfig = {
                 Name = power.interface;
                 Kind = "wireguard";
@@ -154,20 +177,29 @@
                 }
               ];
             };
-            systemd.network.networks."40-${power.interface}" = {
+            systemd.network.networks."40-${power.interface}" = lib.mkIf (!viaVlan) {
               matchConfig.Name = power.interface;
               address = [ "${self.ipAddress}/${prefixLen}" ];
               # Optional for boot: wait-online must not hang on the tunnel.
               linkConfig.RequiredForOnline = "no";
             };
 
-            # Defence in depth behind the listen address. SSH stays reachable
-            # on the underlay too, deliberately: it is how a node with a broken
-            # tunnel gets fixed. Key-only, so exposure to br-home is tolerable.
+            # Defence in depth behind the listen address.
+            #
+            # Over WireGuard, upsd is open on the tunnel only. SSH stays
+            # reachable on the underlay too, deliberately: it is how a node
+            # with a broken tunnel gets fixed. Key-only, so exposure to br-home
+            # is tolerable.
+            #
+            # On VLAN 62 the dongle is the only interface and it is already on
+            # shamrock-power, so both are simply open; greennet's forward chain
+            # decides who gets this far.
             networking.firewall = {
               enable = true;
-              allowedTCPPorts = [ 22 ];
-              interfaces.${power.interface}.allowedTCPPorts = [ 3493 ];
+              allowedTCPPorts = [ 22 ] ++ lib.optional viaVlan 3493;
+              interfaces = lib.mkIf (!viaVlan) {
+                ${power.interface}.allowedTCPPorts = [ 3493 ];
+              };
             };
             services.openssh.settings = {
               PasswordAuthentication = false;
@@ -177,21 +209,26 @@
             # ── NUT ──────────────────────────────────────────────────────
             sops.secrets."nut/upsmon" = secret;
             sops.secrets."nut/homeassistant" = secret;
+            sops.secrets."nut/secondary" = lib.mkIf hasSecondaries secret;
 
             power.ups = {
               enable = true;
               mode = "netserver";
 
               ups.${host.ups.name} = {
-                driver = "usbhid-ups";
+                # usbhid-ups covers the CyberPowers and current Tripp Lite
+                # SMART units. An older Tripp Lite that enumerates as
+                # 09ae:0001 needs "tripplite_usb" instead -- set `driver` on
+                # the host's `ups` after checking lsusb.
+                driver = host.ups.driver or "usbhid-ups";
                 port = "auto";
                 inherit (host.ups) description;
               };
 
-              # The tunnel address and loopback, never the underlay: that is
-              # the whole point of the overlay (see ipam/default.nix). upsd can
-              # start before networkd has put the address on wg-power, so it is
-              # allowed to bind an address that does not exist yet.
+              # The shamrock-power address and loopback, never a home address:
+              # that is the whole point of the network (see ipam/default.nix).
+              # upsd can start before networkd has put the address up, so it
+              # is allowed to bind an address that does not exist yet.
               upsd.listen = [
                 { address = self.ipAddress; }
                 { address = "127.0.0.1"; }
@@ -209,6 +246,16 @@
                 # Home Assistant's NUT integration. Read-only: no actions, no
                 # instant commands. The same password is entered in HA's UI.
                 homeassistant.passwordFile = config.sops.secrets."nut/homeassistant".path;
+              }
+              # upsmon on the servers this UPS feeds, as secondaries: they
+              # shut down when this node calls FSD, and it waits for them to
+              # log off before shutting itself down. Each server carries the
+              # same password in its own host secrets.
+              // lib.optionalAttrs hasSecondaries {
+                secondary = {
+                  passwordFile = config.sops.secrets."nut/secondary".path;
+                  upsmon = "secondary";
+                };
               };
 
               upsmon.monitor.${host.ups.name} = {
@@ -227,6 +274,8 @@
             # first boot. Once a driver is attached and polling, the resets
             # stop, so retrying until one attempt lands is the whole fix. No
             # start limit: the UPS may be powered or replugged at any time.
+            # Kept for every node, whatever the UPS: a replug or a UPS that is
+            # slow to enumerate after power-up is the same failure.
             systemd.services.upsdrv = {
               serviceConfig = {
                 Restart = "on-failure";

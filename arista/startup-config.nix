@@ -20,6 +20,9 @@ let
   t = ipam.transit;
   mgmt = ipam.networks.shamrock-mgmt;
   oob = ipam.networks.shamrock-oob;
+  power = ipam.networks.shamrock-power;
+  swmgmt = ipam.networks.shamrock-swmgmt;
+  edge = ipam.switches.easysmart;
 
   # "10.40.0.0/24" -> "24"
   prefixLen = cidr: builtins.elemAt (builtins.split "/" cidr) 2;
@@ -117,18 +120,30 @@ in
   vlan ${toString mgmt.vlan}
      name ${mgmt.name}
   !
+  vlan ${toString power.vlan}
+     name ${power.name}
+  !
+  vlan ${toString swmgmt.vlan}
+     name ${swmgmt.name}
+  !
   interface ${sw.uplinkPort}
      description trunk :: greennet ${t.interface}
      switchport
      switchport mode trunk
      switchport trunk native vlan ${toString sw.transitVlan}
-     switchport trunk allowed vlan ${toString sw.transitVlan},${toString mgmt.vlan}
+     switchport trunk allowed vlan ${toString sw.transitVlan},${toString mgmt.vlan},${toString power.vlan},${toString swmgmt.vlan}
   !
-  interface ${sw.mgmtAccessPort}
-     description mgmt access :: unmanaged switch (10/100 devices)
+  ! The rack's ${edge.model}, for everything that cannot link at 1G/10G here:
+  ! the 10/100 management kit and the NUT Pis. Its management CPU answers only
+  ! untagged frames, so the VLAN it is managed on rides this trunk untagged --
+  ! and the native VLAN is read from the same IPAM field as that switch's port
+  ! ${toString edge.uplinkPort} config, so the two ends cannot disagree.
+  interface ${edge.aristaPort}
+     description trunk :: ${edge.hostname} port ${toString edge.uplinkPort}
      switchport
-     switchport mode access
-     switchport access vlan ${toString mgmt.vlan}
+     switchport mode trunk
+     switchport trunk native vlan ${toString edge.uplinkNativeVlan}
+     switchport trunk allowed vlan ${toString mgmt.vlan},${toString power.vlan},${toString swmgmt.vlan}
   !
   ! BGP peering interface with greennet. /31 per RFC 3021 -- point to point.
   interface Vlan${toString sw.transitVlan}
@@ -141,6 +156,14 @@ in
   ! VLAN ${toString mgmt.vlan} deliberately has no SVI. greennet holds that
   ! gateway (${mgmt.gateway}), so this switch only bridges it at L2 -- which is
   ! why the management network keeps working when this switch's routing does not.
+  !
+  ! VLAN ${toString power.vlan} has no SVI either, for a different reason: with
+  ! greennet as the only gateway, nothing leaves the NUT nodes' segment without
+  ! crossing greennet's firewall. An SVI here would route them straight onto
+  ! every shamrock VLAN.
+  !
+  ! Nor does VLAN ${toString swmgmt.vlan}: it exists so that the only thing that can
+  ! reach the ${edge.model}'s management is greennet itself.
   !
   ! ---------------------------------------------------------------------------
   ! Shamrock VLANs. `no autostate` keeps each SVI up even with no member ports,

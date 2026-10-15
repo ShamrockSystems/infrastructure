@@ -28,12 +28,22 @@ keys:
   - &helianthus-oci-e2-1micro-001 age1t0quzs0sekv4m44e9fdkzaaux3s2dr6qgscutnvxh7ut3dtjaufqjvcnq4
   - &helianthus-oci-a1flex4-24-000 age1x952d7lhvf0cq3tqwuztmw8djc9jzffz6m73tk8y5w49tdxec4fsqv0jhz
   - &nut-office age1lauw4enkcdt3wkadtx6p97y0qe0a74cdcrg0wkh3watkpnzgp9tsua2a5x
+  - &nut-rack-1500 age130uadqqhztxy7ntend7aft7zau6dc05asgup3elg2459xmuf2svqwevrp7
+  - &nut-rack-2200 age1m8sfgpkafee0zpr5e6pre5zl0dyjmp99hmyspqm82v6yk8atl9qs8v7f0y
 
 # sops takes the first rule that matches, so the narrow ones come first.
 creation_rules:
   # Operator-only. OpenTofu runs from this workstation, never on a host, so no
   # host key is a recipient -- a compromised machine cannot reach Cloudflare.
   - path_regex: ^secrets/cloudflare\.yaml$
+    key_groups:
+      - age:
+          - *admin
+
+  # Operator-only, for the same reason: the TL-SG1024DE's admin password.
+  # easysmart-deploy decrypts it on this workstation and reaches the switch
+  # through an ssh forward via greennet; greennet itself never holds it.
+  - path_regex: ^secrets/easysmart\.yaml$
     key_groups:
       - age:
           - *admin
@@ -72,6 +82,16 @@ creation_rules:
       - age:
           - *admin
           - *nut-office
+  - path_regex: ^secrets/hosts/nut-rack-1500.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *nut-rack-1500
+  - path_regex: ^secrets/hosts/nut-rack-2200.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *nut-rack-2200
   # Fleet-wide. Readable by every machine, so put something here only if every
   # machine genuinely needs it.
   - path_regex: ^secrets/common\.yaml$
@@ -84,3 +104,5 @@ creation_rules:
           - *helianthus-oci-e2-1micro-001
           - *helianthus-oci-a1flex4-24-000
           - *nut-office
+          - *nut-rack-1500
+          - *nut-rack-2200

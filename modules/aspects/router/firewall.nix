@@ -24,6 +24,18 @@
       mgmt = ipam.networks.shamrock-mgmt;
       oob = ipam.networks.shamrock-oob;
       power = ipam.networks.shamrock-power;
+      swmgmt = ipam.networks.shamrock-swmgmt;
+
+      # shamrock-power arrives two ways (see ipam/default.nix): VLAN 62 from
+      # the Arista, and the WireGuard overlay. Policy treats them as one.
+      powerIfs = [
+        power.interface
+        power.vlanInterface
+      ];
+
+      # The networks the Arista routes for -- where servers running upsmon as
+      # NUT secondaries live.
+      serverV4 = map (n: notnft.dsl.cidr n.ipv4) ipam.routedNetworks;
 
       # The only host allowed to reach the coordinator through its tunnel.
       ha = ipam.reservationByName home "home-assistant";
@@ -54,6 +66,12 @@
                   })
                 ]
                 [ (is.eq meta.iifname "lo") accept ]
+
+                # The TL-SG1024DE's management VLAN: nothing it starts is
+                # accepted, ping included. greennet talking *to* the switch is
+                # output, and the replies pass as established above. See
+                # shamrock-swmgmt in ipam/default.nix.
+                [ (is.eq meta.iifname swmgmt.interface) drop ]
 
                 # ICMPv6 must be permissive or IPv6 simply does not work --
                 # neighbour discovery, RA and MLD all ride on it.
@@ -98,6 +116,15 @@
                     oob.interface
                     transit.interface
                   ]))
+                  (is.eq udp.dport 123)
+                  accept
+                ]
+
+                # The rack NUT nodes have no RTC and no other time source, and
+                # get nothing else from greennet: no DNS (timesyncd is pointed
+                # at an address), no ssh, no DHCP (addresses are static).
+                [
+                  (is.eq meta.iifname power.vlanInterface)
                   (is.eq udp.dport 123)
                   accept
                 ]
@@ -161,6 +188,11 @@
 
                 # Explicit deny first, so a later broad accept cannot undo it.
                 #
+                # Nothing is routed to or from the edge switch's management:
+                # the one path to it is greennet itself, over an ssh forward.
+                [ (is.eq meta.iifname swmgmt.interface) drop ]
+                [ (is.eq meta.oifname swmgmt.interface) drop ]
+
                 # IPv4: only internet=true sources may reach the WAN.
                 [
                   (is.eq meta.oifname wan)
@@ -186,10 +218,10 @@
                 # on the shamrock side. Both rules sit ahead of the broad home
                 # accepts below, which would otherwise let HA reach mgmt, oob
                 # and everything behind the Arista like any other home device.
-                # See ipam/default.nix for why NUT lives behind a tunnel.
+                # See ipam/default.nix for why NUT lives on its own network.
                 [
                   (is.eq meta.iifname home.interface)
-                  (is.eq meta.oifname power.interface)
+                  (is.eq meta.oifname (set powerIfs))
                   (is.eq ip.saddr (cidr "${ha.ipAddress}/32"))
                   (is.eq tcp.dport 3493)
                   accept
@@ -197,12 +229,11 @@
                 [
                   (is.eq meta.iifname home.interface)
                   (is.eq ip.saddr (cidr "${ha.ipAddress}/32"))
-                  (is.eq meta.oifname (set [
+                  (is.eq meta.oifname (set ([
                     transit.interface
                     mgmt.interface
                     oob.interface
-                    power.interface
-                  ]))
+                  ] ++ powerIfs)))
                   drop
                 ]
 
@@ -219,11 +250,10 @@
                 # initiating into the home network is never something we want.
                 [
                   (is.eq meta.iifname home.interface)
-                  (is.eq meta.oifname (set [
+                  (is.eq meta.oifname (set ([
                     mgmt.interface
                     oob.interface
-                    power.interface
-                  ]))
+                  ] ++ powerIfs)))
                   accept
                 ]
 
@@ -245,6 +275,22 @@
                     6638
                     7638
                   ]))
+                  accept
+                ]
+
+                # Servers behind the Arista to NUT, for upsmon running as a
+                # secondary of the UPS that feeds them. The only way from the
+                # shamrock side into the power network, and only to upsd.
+                #
+                # Nothing here accepts traffic *from* the power network: no rule
+                # matches iifname power62 or wg-power, so the policy drop is
+                # what keeps a NUT node off the BMCs, the servers and the WAN.
+                # Its replies to the flows above pass as established.
+                [
+                  (is.eq meta.iifname transit.interface)
+                  (is.eq meta.oifname (set powerIfs))
+                  (is.eq ip.saddr (set serverV4))
+                  (is.eq tcp.dport 3493)
                   accept
                 ]
 
@@ -300,6 +346,8 @@
                 # And into the power overlay, for the same reason: every home
                 # address is on-link for a NUT node's underlay interface, so
                 # without this its replies leave over ethernet, not the tunnel.
+                # Only the overlay: on VLAN 62 a node's default route is us, so
+                # replies come back the way they went.
                 [ (is.eq meta.oifname power.interface) masquerade ];
           };
         };
