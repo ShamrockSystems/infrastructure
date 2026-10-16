@@ -30,6 +30,7 @@ keys:
   - &nut-office age1lauw4enkcdt3wkadtx6p97y0qe0a74cdcrg0wkh3watkpnzgp9tsua2a5x
   - &nut-rack-1500 age130uadqqhztxy7ntend7aft7zau6dc05asgup3elg2459xmuf2svqwevrp7
   - &nut-rack-2200 age1m8sfgpkafee0zpr5e6pre5zl0dyjmp99hmyspqm82v6yk8atl9qs8v7f0y
+  - &dandelion0 age1f3h9030lspc574745s8pf6wsen3jahn76cajh8vnuhaxa046keyq5ddtm2
 
 # sops takes the first rule that matches, so the narrow ones come first.
 creation_rules:
@@ -92,6 +93,11 @@ creation_rules:
       - age:
           - *admin
           - *nut-rack-2200
+  - path_regex: ^secrets/hosts/dandelion0.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *dandelion0
   # Fleet-wide. Readable by every machine, so put something here only if every
   # machine genuinely needs it.
   - path_regex: ^secrets/common\.yaml$
@@ -106,3 +112,4 @@ creation_rules:
           - *nut-office
           - *nut-rack-1500
           - *nut-rack-2200
+          - *dandelion0

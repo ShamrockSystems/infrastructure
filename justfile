@@ -1,4 +1,4 @@
-hosts := "helianthus-gcp-e2micro-000 helianthus-oci-e2-1micro-000 helianthus-oci-e2-1micro-001 helianthus-oci-a1flex4-24-000 greennet"
+hosts := "helianthus-gcp-e2micro-000 helianthus-oci-e2-1micro-000 helianthus-oci-e2-1micro-001 helianthus-oci-a1flex4-24-000 greennet dandelion0"
 
 # NUT nodes. Kept out of `hosts`: those build on themselves, and a 512 MB Pi
 # cannot. These build on the fleet's aarch64 machine instead.
@@ -104,6 +104,27 @@ ha-console:
 
 ha-status:
     ssh greennet sudo incus list home-assistant
+
+# --- Offline deploys ---------------------------------------------------------
+# Built here, pushed unsigned, activated there -- for a host that cannot build
+# on itself because it has no internet: dandelion0 while it was on
+# shamrock-mgmt, or any host whose own egress is the thing that is broken.
+# The target must trust @wheel to import the closure.
+
+# Activate without touching the bootloader -- a reboot reverts.
+offline-test host:
+    nixos-rebuild test \
+      --flake .#{{host}} \
+      --target-host {{host}} \
+      --sudo \
+      --no-reexec
+
+offline-switch host:
+    nixos-rebuild switch \
+      --flake .#{{host}} \
+      --target-host {{host}} \
+      --sudo \
+      --no-reexec
 
 # --- NUT nodes (Pi Zero 2 W) -------------------------------------------------
 # Built on the aarch64 machine, never on the Pi. See modules/aspects/nut-node.nix.

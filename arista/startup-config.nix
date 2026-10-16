@@ -48,7 +48,20 @@ let
          ipv6 address ${n.ulaGateway}/64'') svis
   );
 
-  v4Advertise = concatStringsSep "\n" (map (n: "      network ${n.ipv4}") svis);
+  # Hosts cabled straight to the switch. portfast because these are end
+  # hosts: without it STP holds the port in listening/learning for ~30s after
+  # every link-up, which is long enough to lose a DHCP exchange at boot.
+  accessPortDefs = concatStringsSep "\n!\n" (
+    map (p: ''
+      interface ${p.port}
+         description ${p.host}
+         switchport
+         switchport mode access
+         switchport access vlan ${toString p.vlan}
+         spanning-tree portfast'') sw.accessPorts
+  );
+
+  v4Advertise =concatStringsSep "\n" (map (n: "      network ${n.ipv4}") svis);
   v6Advertise = concatStringsSep "\n" (map (n: "      network ${n.ula}") svis);
 
   indexed =
@@ -145,6 +158,10 @@ in
      switchport trunk native vlan ${toString edge.uplinkNativeVlan}
      switchport trunk allowed vlan ${toString mgmt.vlan},${toString power.vlan},${toString swmgmt.vlan}
   !
+  ! Servers, each untagged in the one VLAN ipam.switches.arista.accessPorts
+  ! gives it.
+  ${accessPortDefs}
+  !
   ! BGP peering interface with greennet. /31 per RFC 3021 -- point to point.
   interface Vlan${toString sw.transitVlan}
      description transit :: greennet ${t.interface}
@@ -178,10 +195,15 @@ in
   ipv6 unicast-routing
   !
   ! Floating static default over the out-of-band link, so the switch can still
-  ! answer management traffic when BGP is down. Distance 200 keeps it well out
-  ! of the way of the BGP-learned default, which must stay preferred: it is the
-  ! 10G path, and this one is 1G.
-  ip route 0.0.0.0/0 ${oob.gateway} 200
+  ! answer management traffic when BGP is down. The BGP-learned default must
+  ! stay preferred: it is the 10G path, and Management1 is CPU-attached, so
+  ! routed traffic cannot leave through it at all -- with this route active,
+  ! everything behind the SVIs is cut off from anything not directly connected.
+  !
+  ! 250, not 200: EOS gives eBGP routes a distance of 200 by default (not
+  ! Cisco's 20), and on a tie the static wins. At 200 this route silently
+  ! shadowed the BGP default.
+  ip route 0.0.0.0/0 ${oob.gateway} 250
   !
   ! ---------------------------------------------------------------------------
   ! Route policy. We accept only a default from greennet and announce only our

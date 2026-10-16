@@ -340,6 +340,19 @@ rec {
       ipv4 = "10.30.0.0/24";
       gateway = "10.30.0.1";
       internet = true;
+
+      # Hosts with a fixed address here, from .10 up. There is no DHCP on
+      # this network -- the Arista is the gateway and Kea does not reach
+      # across transit -- so each host configures its own address from this
+      # entry. DNS and NTP are greennet's transit address, which bind and
+      # chrony both listen on and which the firewall accepts from transit.
+      statics = [
+        # The rack's GPU node, on Arista Et33 (switches.arista.accessPorts).
+        {
+          hostname = "dandelion0";
+          ipAddress = "10.30.0.10";
+        }
+      ];
     };
 
     shamrock-cluster = mkNetwork "shamrock-cluster" {
@@ -541,6 +554,17 @@ rec {
     uplinkPort = "Ethernet48"; # trunk to greennet enp1s0f0 (10G)
     # Ethernet47, the trunk to the TL-SG1024DE, is switches.easysmart.aristaPort.
 
+    # Servers cabled straight to a 10GBASE-T port, untagged in one VLAN.
+    accessPorts = [
+      # dandelion0's motherboard NIC, on shamrock-internet. Its address is
+      # the `statics` entry there.
+      {
+        port = "Ethernet33";
+        host = "dandelion0";
+        vlan = 30;
+      }
+    ];
+
     # Transit lives on the trunk's native VLAN, so it needs an SVI rather than
     # a routed interface. This is the BGP peering address.
     transitVlan = 20;
@@ -663,6 +687,19 @@ rec {
     in
     if matches == [ ] then
       throw "ipam: no node named '${hostname}' in network '${network.name}'"
+    else
+      builtins.head matches;
+
+  # The same lookup for a host with a fixed address on a network without
+  # DHCP (`statics`). Throws for the same reason: a miss would leave the host
+  # configuring no address at all.
+  staticByName =
+    network: hostname:
+    let
+      matches = builtins.filter (s: s.hostname == hostname) (network.statics or [ ]);
+    in
+    if matches == [ ] then
+      throw "ipam: no static named '${hostname}' in network '${network.name}'"
     else
       builtins.head matches;
 

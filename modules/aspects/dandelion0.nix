@@ -1,0 +1,114 @@
+# dandelion0 -- the rack's GPU node. Threadripper 2920X, 128 GB, and four
+# Pascal cards: a Quadro P4000, a Tesla P100 and two Tesla P40s.
+#
+# Captured from a manual install (NixOS 25.11, channels), hence the 25.11
+# stateVersion. Its config is carried over as it was, except for what the
+# fleet does differently: networkd rather than NetworkManager, and the repo's
+# nixpkgs rather than a nixos-unstable channel.
+#
+# On shamrock-internet (ipam switches.arista.accessPorts), so it builds on
+# itself like the rest of `hosts`. It still trusts @wheel to import pushed
+# closures: `just offline-switch` is the way back in if its own internet is
+# what is broken.
+{ den, ... }:
+{
+  den.aspects.dandelion0 = {
+    includes = [ den.aspects.bare-metal ];
+
+    nixos =
+      { config, pkgs, ... }:
+      let
+        ipam = import ../../ipam;
+        net = ipam.networks.shamrock-internet;
+        self = ipam.staticByName net "dandelion0";
+        # "10.30.0.0/24" -> "24"
+        prefixLen = cidr: builtins.elemAt (builtins.split "/" cidr) 2;
+      in
+      {
+        imports = [ ../../hosts/dandelion0/hardware-configuration.nix ];
+
+        time.timeZone = "America/New_York";
+
+        i18n.defaultLocale = "en_US.UTF-8";
+        i18n.extraLocaleSettings = {
+          LC_ADDRESS = "en_US.UTF-8";
+          LC_IDENTIFICATION = "en_US.UTF-8";
+          LC_MEASUREMENT = "en_US.UTF-8";
+          LC_MONETARY = "en_US.UTF-8";
+          LC_NAME = "en_US.UTF-8";
+          LC_NUMERIC = "en_US.UTF-8";
+          LC_PAPER = "en_US.UTF-8";
+          LC_TELEPHONE = "en_US.UTF-8";
+          LC_TIME = "en_US.UTF-8";
+        };
+
+        # ── GPUs ──────────────────────────────────────────────────────────
+        #
+        # Pascal is past the end of NVIDIA's support: the 580 branch is the
+        # last driver that knows it, and nixpkgs' stable/production have moved
+        # on to 595. Following stable would leave all four cards without a
+        # driver, so the package is pinned to the legacy branch. The open
+        # kernel modules need Turing or newer, so these use the proprietary
+        # ones.
+        nixpkgs.config.allowUnfree = true;
+        hardware.graphics.enable = true;
+        # Headless, but this is still the switch that loads the driver.
+        services.xserver.videoDrivers = [ "nvidia" ];
+        hardware.nvidia = {
+          open = false;
+          package = config.boot.kernelPackages.nvidiaPackages.legacy_580;
+        };
+
+        # CUDA everywhere, compiled for exactly these cards: 6.0 is the P100,
+        # 6.1 the P40s and the P4000. CUDA 13 dropped Pascal as a target; this
+        # works because nixpkgs' default cudaPackages is still 12.x.
+        nixpkgs.config.cudaSupport = true;
+        nixpkgs.config.cudaCapabilities = [
+          "6.0"
+          "6.1"
+        ];
+
+        environment.systemPackages = with pkgs; [
+          vim
+          wget
+          git
+          htop
+          nvtopPackages.nvidia
+          # Picks up cudaSupport from the nixpkgs config above. The old
+          # channel build did not -- it was CPU-only.
+          llama-cpp
+        ];
+
+        # ── Nix ───────────────────────────────────────────────────────────
+        #
+        # Closures arrive built and unsigned from the workstation; the
+        # deploying user has to be allowed to import them. Same as the NUT
+        # nodes, for the same reason.
+        nix.settings.trusted-users = [ "@wheel" ];
+
+        # ── Networking ────────────────────────────────────────────────────
+        #
+        # The onboard NIC only, matched by its burned-in MAC: an interface
+        # name is up to udev and the kernel, and a match that misses leaves
+        # the link silent. The NanoKVM's USB gadget NICs are left unmanaged --
+        # the KVM hands out its own DHCP there, and a second default route
+        # through it is not wanted. So is the 5GbE USB NIC (f4:4d:ad:07:98:6b),
+        # until there is a storage network for it.
+        #
+        # Static, from IPAM: shamrock-internet has no DHCP. DNS and NTP are
+        # greennet's transit address, the one it serves the Arista's networks
+        # on.
+        networking.useNetworkd = true;
+        networking.useDHCP = false;
+        networking.networkmanager.enable = false;
+        networking.timeServers = [ ipam.transit.greennet ];
+        systemd.network.networks."10-uplink" = {
+          matchConfig.PermanentMACAddress = "30:9c:23:64:e9:83";
+          address = [ "${self.ipAddress}/${prefixLen net.ipv4}" ];
+          gateway = [ net.gateway ];
+          dns = [ ipam.transit.greennet ];
+          linkConfig.RequiredForOnline = "routable";
+        };
+      };
+  };
+}

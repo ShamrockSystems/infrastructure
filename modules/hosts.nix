@@ -30,6 +30,14 @@
       stateVersion = "26.05";
       users.shamrock = { };
     };
+
+    # The rack's GPU node, captured from a manual 25.11 install. No
+    # swapSizeGB: it swaps to a partition in its hardware-configuration.nix.
+    # Its aspect is ./aspects/dandelion0.nix.
+    dandelion0 = {
+      stateVersion = "25.11";
+      users.shamrock = { };
+    };
   };
 
   den.hosts.aarch64-linux.helianthus-oci-a1flex4-24-000 = {
