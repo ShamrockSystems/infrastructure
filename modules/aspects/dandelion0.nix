@@ -10,7 +10,33 @@
 # itself like the rest of `hosts`. It still trusts @wheel to import pushed
 # closures: `just offline-switch` is the way back in if its own internet is
 # what is broken.
+#
+# Reached from outside over SSH through a Cloudflare tunnel whose connector
+# runs here:
+#
+#   outside  dandelion0.shamrock.systems -> Cloudflare edge -> Access
+#                                        -> tunnel -> ssh://127.0.0.1:22
+#
+# Access is the front door: only the operator's identity gets a session, so
+# sshd is not offered to the internet at large. Clients connect with
+#
+#   Host dandelion0.shamrock.systems
+#     ProxyCommand cloudflared access ssh --hostname %h
+#
+# The tunnel is remotely configured, like Home Assistant's and Transit
+# Tracker's: the ingress below is the source of truth and the connector needs
+# only its token. That token is created out of band and pasted into sops --
+# reading it back through the provider would write a live credential into
+# OpenTofu state.
 { den, ... }:
+let
+  zones = import ../../tf/cloudflare/zones.nix;
+  account = import ../../tf/cloudflare/account.nix;
+
+  sshName = "dandelion0.shamrock.systems";
+
+  tunnel = "cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh";
+in
 {
   den.aspects.dandelion0 = {
     includes = [ den.aspects.bare-metal ];
@@ -109,6 +135,126 @@
           dns = [ ipam.transit.greennet ];
           linkConfig.RequiredForOnline = "routable";
         };
+
+        # ── SSH tunnel ────────────────────────────────────────────────────
+        #
+        # Keys only. Access already gates who reaches sshd from outside, but
+        # a password prompt behind it would still be one more thing to guess,
+        # and the operator's key is declared fleet-wide (shamrock.nix).
+        services.openssh.settings = {
+          PasswordAuthentication = false;
+          KbdInteractiveAuthentication = false;
+        };
+
+        sops.secrets."cloudflared/token" = {
+          sopsFile = ../../secrets/hosts/dandelion0.yaml;
+          restartUnits = [ "cloudflared-ssh.service" ];
+        };
+
+        # cloudflared takes its token from the environment; passing it as an
+        # argument would put it in /proc/*/cmdline for every user to read.
+        sops.templates."cloudflared-ssh.env" = {
+          content = ''
+            TUNNEL_TOKEN=${config.sops.placeholder."cloudflared/token"}
+          '';
+          restartUnits = [ "cloudflared-ssh.service" ];
+        };
+
+        systemd.services.cloudflared-ssh = {
+          description = "Cloudflare tunnel for SSH to dandelion0";
+          wantedBy = [ "multi-user.target" ];
+          after = [
+            "network-online.target"
+            "sshd.service"
+          ];
+          wants = [ "network-online.target" ];
+          serviceConfig = {
+            DynamicUser = true;
+            EnvironmentFile = config.sops.templates."cloudflared-ssh.env".path;
+            ExecStart = "${pkgs.cloudflared}/bin/cloudflared --no-autoupdate --metrics 127.0.0.1:0 tunnel run";
+            Restart = "always";
+            RestartSec = "5s";
+
+            NoNewPrivileges = true;
+            PrivateTmp = true;
+            PrivateDevices = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            RestrictAddressFamilies = [
+              "AF_INET"
+              "AF_INET6"
+              "AF_UNIX"
+            ];
+            RestrictNamespaces = true;
+            LockPersonality = true;
+            SystemCallArchitectures = "native";
+          };
+        };
+
+        # Nothing is opened in the firewall: the tunnel dials out.
       };
+
+    terranix = {
+      resource.cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh = {
+        account_id = account;
+        name = "dandelion0-ssh";
+        # Remotely configured, so the ingress below is the source of truth and
+        # the connector needs no local config file -- only its token.
+        config_src = "cloudflare";
+        # tunnel_secret is deliberately unset: a remotely configured tunnel
+        # authenticates its connector with a token, and setting a secret here
+        # would put one in state for nothing.
+      };
+
+      resource.cloudflare_zero_trust_tunnel_cloudflared_config.dandelion0_ssh = {
+        account_id = account;
+        tunnel_id = "\${${tunnel}.id}";
+        config.ingress = [
+          {
+            hostname = sshName;
+            service = "ssh://127.0.0.1:22";
+          }
+          # cloudflared requires a terminating rule; without it the config is
+          # rejected. Anything not matched above is not ours to serve.
+          { service = "http_status:404"; }
+        ];
+      };
+
+      # A tunnel CNAME has to be proxied -- an unproxied .cfargotunnel.com name
+      # resolves to nothing a client can reach.
+      resource.cloudflare_dns_record.shamrock_systems_dandelion0_cname = {
+        zone_id = zones."shamrock.systems";
+        name = sshName;
+        type = "CNAME";
+        content = "\${${tunnel}.id}.cfargotunnel.com";
+        proxied = true;
+        ttl = 1;
+      };
+
+      # The account's first Access policy, so named for who it admits rather
+      # than for this app: anything else that is operator-only can reuse it.
+      # Any of the identity providers in tf/cloudflare/idps.nix will do, as
+      # long as the identity they vouch for is this address.
+      resource.cloudflare_zero_trust_access_policy.operator = {
+        account_id = account;
+        name = "Operator";
+        decision = "allow";
+        include = [ { email.email = "me@greencappuccino.net"; } ];
+      };
+
+      resource.cloudflare_zero_trust_access_application.dandelion0_ssh = {
+        account_id = account;
+        name = "dandelion0 SSH";
+        type = "self_hosted";
+        domain = sshName;
+        session_duration = "24h";
+        policies = [
+          {
+            id = "\${cloudflare_zero_trust_access_policy.operator.id}";
+            precedence = 1;
+          }
+        ];
+      };
+    };
   };
 }
