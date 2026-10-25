@@ -1,10 +1,15 @@
-# Client certificates for mTLS in front of Home Assistant.
+# Client certificates for mTLS in front of the Home Assistants.
 #
 # Two commands around one Cloudflare-side step:
 #
-#   just mtls-key pixel-10     private key + CSR, here on this workstation
+#   just mtls-key pixel-10 greencappuccino.net   private key + CSR, here
 #   just cf-apply              Cloudflare signs the CSR (tf/cloudflare/mtls.nix)
 #   just mtls-p12 pixel-10     bundle the signed certificate with the key
+#
+# The zone matters because Cloudflare's managed CA is per zone: the CSR lands
+# in mtls/csr/<zone>/ and is signed there, and the certificate is only good on
+# that zone's hostnames. Device names stay unique across zones -- the keys sit
+# side by side in one directory -- so after `key`, the device alone finds it.
 #
 # The upstream guide is written for macOS and moves the CSR and the certificate
 # through the clipboard with pbcopy/pbpaste, because issuance happens by hand in
@@ -38,12 +43,15 @@ pkgs.writeShellApplication {
 
     usage() {
       cat >&2 <<'USAGE'
-    usage: mtls-client-cert key  <device>   generate a private key and CSR
+    usage: mtls-client-cert key  <device> <zone> [common name]
+                                            generate a private key and CSR
            mtls-client-cert p12  <device>   bundle the issued certificate
            mtls-client-cert list            show what exists and its state
 
-    The device name becomes the certificate Common Name, so use something you
-    will recognise in the Cloudflare dashboard: pixel-10, hawthorn.
+    The device name is a file name: keep it plain (pixel-10, hawthorn). The
+    Common Name is what the Cloudflare dashboard and the device show, and
+    defaults to the device name; give one when that should read differently.
+    The zone must be one tf/cloudflare/mtls.nix protects, by its CSR directory.
 
     env:
       MTLS_DIR      where private material lives (default ~/.shamrock/mtls)
@@ -55,14 +63,39 @@ pkgs.writeShellApplication {
     cmd="''${1:-}"; device="''${2:-}"
     [ -n "$cmd" ] || usage
 
+    # The CSR for a device, whichever zone it is under. Empty if none.
+    csr_of() {
+      local c
+      for c in "$csrdir"/*/"$1.csr"; do
+        [ -e "$c" ] && { printf '%s' "$c"; return; }
+      done
+      return 0
+    }
+
     case "$cmd" in
       key)
-        [ -n "$device" ] || usage
-        mkdir -p "$MTLS_DIR" "$csrdir"
+        zone="''${3:-}"
+        [ -n "$device" ] && [ -n "$zone" ] || usage
+        cn="''${4:-$device}"
+
+        # The directories sit beside protectedHosts in mtls.nix, so a missing
+        # one is a typo or a zone that is not protected yet.
+        if [ ! -d "$csrdir/$zone" ]; then
+          echo "no $csrdir/$zone -- is $zone in protectedHosts in tf/cloudflare/mtls.nix?" >&2
+          exit 1
+        fi
+
+        existing="$(csr_of "$device")"
+        if [ -n "$existing" ]; then
+          echo "refusing: $device already has a CSR at $existing" >&2
+          exit 1
+        fi
+
+        mkdir -p "$MTLS_DIR"
         chmod 700 "$MTLS_DIR"
 
         keyfile="$MTLS_DIR/$device-key.pem"
-        csrfile="$csrdir/$device.csr"
+        csrfile="$csrdir/$zone/$device.csr"
 
         if [ -e "$keyfile" ]; then
           echo "refusing to overwrite $keyfile" >&2
@@ -75,7 +108,7 @@ pkgs.writeShellApplication {
         openssl req -new -newkey rsa:2048 -nodes \
           -keyout "$keyfile" \
           -out    "$csrfile" \
-          -subj   "/CN=$device" 2>/dev/null
+          -subj   "/CN=$cn" 2>/dev/null
 
         chmod 600 "$keyfile"
         chmod 644 "$csrfile"
@@ -83,7 +116,7 @@ pkgs.writeShellApplication {
         echo "key  $keyfile   (secret, never leaves this machine)"
         echo "csr  $csrfile   (public -- commit it)"
         echo
-        echo "next: git add mtls/csr/$device.csr && just cf-apply"
+        echo "next: git add mtls/csr/$zone/$device.csr && just cf-apply"
         ;;
 
       p12)
@@ -107,7 +140,7 @@ pkgs.writeShellApplication {
         if ! grep -q "BEGIN CERTIFICATE" "$certfile"; then
           rm -f "$certfile"
           echo "no issued certificate for '$device' in state." >&2
-          echo "is mtls/csr/$device.csr committed, and has 'just cf-apply' run since?" >&2
+          echo "is its CSR under mtls/csr/<zone>/ committed, and has 'just cf-apply' run since?" >&2
           exit 1
         fi
 
@@ -134,11 +167,14 @@ pkgs.writeShellApplication {
           legacy=(-legacy)
         fi
 
+        cn="$(openssl x509 -in "$certfile" -noout -subject -nameopt multiline \
+              | sed -n 's/^ *commonName *= *//p')"
+
         openssl pkcs12 -export "''${legacy[@]}" \
           -out     "$p12file" \
           -in      "$certfile" \
           -inkey   "$keyfile" \
-          -name    "HA $device client certificate" \
+          -name    "HA $cn client certificate" \
           -passout "pass:$p12pass"
 
         chmod 600 "$p12file"
@@ -152,10 +188,11 @@ pkgs.writeShellApplication {
         ;;
 
       list)
-        printf '%-16s %-10s %-10s %s\n' DEVICE CSR ISSUED KEY
-        for c in "$csrdir"/*.csr; do
+        printf '%-24s %-20s %-8s %s\n' DEVICE ZONE ISSUED KEY
+        for c in "$csrdir"/*/*.csr; do
           [ -e "$c" ] || continue
           d="$(basename "$c" .csr)"
+          z="$(basename "$(dirname "$c")")"
           rkey="client_cert_$(key_of "$d")"
           issued=no
           if [ -f "$state" ] && jq -e --arg k "$rkey" '
@@ -164,7 +201,7 @@ pkgs.writeShellApplication {
             issued=yes
           fi
           haskey=no; [ -f "$MTLS_DIR/$d-key.pem" ] && haskey=yes
-          printf '%-16s %-10s %-10s %s\n' "$d" yes "$issued" "$haskey"
+          printf '%-24s %-20s %-8s %s\n' "$d" "$z" "$issued" "$haskey"
         done
         ;;
 
