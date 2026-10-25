@@ -5,7 +5,7 @@
 # this is Cloudflare alone: the tunnel, its ingress, and the public record.
 # mTLS in front of it is in tf/cloudflare/mtls.nix with the other zones'.
 #
-#   ha.kerria.dev -> Cloudflare edge -> tunnel -> http://homeassistant:8123
+#   ha.kerria.dev -> Cloudflare edge -> tunnel -> http://homeassistant:80
 #
 # The connector is the cloudflared add-on inside HAOS, and `homeassistant` is
 # the core container's name on the add-on network. Plain HTTP on purpose: that
@@ -46,7 +46,8 @@ in
     config.ingress = [
       {
         hostname = publicName;
-        service = "http://homeassistant:8123";
+        # Port 80, not HA's default 8123: this instance sets server_port.
+        service = "http://homeassistant:80";
       }
       # cloudflared requires a terminating rule; without it the config is
       # rejected. Anything not matched above is not ours to serve.
