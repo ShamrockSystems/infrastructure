@@ -103,7 +103,60 @@ in
           # Picks up cudaSupport from the nixpkgs config above. The old
           # channel build did not -- it was CPU-only.
           llama-cpp
+          smartmontools
         ];
+
+        # ── Bulk storage ──────────────────────────────────────────────────
+        #
+        # A secondhand 2 TB Seagate BarraCuda (ST2000DM008) as a holding area
+        # for models and datasets -- things that can be downloaded again, so
+        # it is not backed up. It came in with ~16k power-on hours and clean
+        # SMART (no reallocated, pending or uncorrectable sectors). It is SMR:
+        # fine for large files written once and read many times, slow under
+        # sustained random rewrites.
+        #
+        # disko declares only this disk; the root SSD stays in
+        # hardware-configuration.nix, so disko's destroy/format scripts for
+        # this host can touch nothing else. Addressed by-id, as on greennet:
+        # the sd* letters are not stable across boots.
+        disko.devices.disk.bulk = {
+          device = "/dev/disk/by-id/ata-ST2000DM008-2FR102_ZFL46XJP";
+          type = "disk";
+          content = {
+            type = "gpt";
+            partitions.bulk = {
+              size = "100%";
+              content = {
+                type = "filesystem";
+                format = "ext4";
+                # No root-reserved blocks: it isn't a root fs, and the default
+                # 5% would hold back ~100 GB.
+                extraArgs = [
+                  "-L"
+                  "bulk"
+                  "-m"
+                  "0"
+                ];
+                mountpoint = "/data";
+                mountOptions = [
+                  "noatime"
+                  # A missing or dead data disk shouldn't drop a headless box
+                  # into emergency mode.
+                  "nofail"
+                  "x-systemd.device-timeout=10s"
+                ];
+              };
+            };
+          };
+        };
+
+        # Writable by the operator without sudo. The ownership lives on the
+        # filesystem itself, so a tmpfiles run that races ahead of the nofail
+        # mount at boot only touches the empty mountpoint underneath.
+        systemd.tmpfiles.rules = [ "d /data 0775 shamrock users -" ];
+
+        # The disk is used; catch it degrading early.
+        services.smartd.enable = true;
 
         # ── Nix ───────────────────────────────────────────────────────────
         #
