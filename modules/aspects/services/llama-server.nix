@@ -1,14 +1,26 @@
-# llama-server on dandelion0: Qwen3.8-Flash-Next with a 160K-token context and
-# multi-token-prediction speculative decoding, served as an OpenAI-compatible
-# API on loopback.
+# llama-server on dandelion0: OpenAI-compatible APIs on loopback, one systemd
+# unit per model and card layout. None starts on its own -- not at boot, not on
+# switch. Start and stop them by hand:
+#
+#   sudo systemctl start llama-27b-p40       # stop / status / journalctl -u ...
+#
+#   unit               port  cards               model
+#   llama-flash-next   8080  all four            Qwen3.8-Flash-Next, 160K + MTP
+#   llama-27b-p40      8081  CUDA3 (P40)         Qwen3.8-27B, 262K
+#   llama-27b-p100     8082  CUDA2 (P100)        Qwen3.8-27B, 262K
+#
+# The two 27B units use different cards and can run together. Flash-Next needs
+# every card, so starting it stops them, and starting either of them stops it.
 #
 # Reached over SSH rather than the network. llama-server has no authentication
 # of its own, and dandelion0 opens nothing in its firewall, so the way in is a
 # forward through the existing SSH path:
 #
-#   ssh -N -L 8080:127.0.0.1:8080 dandelion0     # then http://localhost:8080
+#   ssh -N -L 8081:127.0.0.1:8081 dandelion0     # then http://localhost:8081
 #
-# ── The model ────────────────────────────────────────────────────────────────
+# Each server answers 503 until its model has loaded off the HDD.
+#
+# ── Qwen3.8-Flash-Next ───────────────────────────────────────────────────────
 #
 # Unsloth's UD-IQ4_XS GGUF (94 GB). It is the 4-bit quant whose weights fit the
 # four cards' 72 GB of VRAM: the 28.8 GB n-gram/PLE table stays in host RAM,
@@ -19,18 +31,12 @@
 # Alongside it is Unsloth's MTP head, a speculative draft. The main GGUF does
 # not carry the MTP layer, so it is a separate 4 GB file.
 #
-# The files are not in the Nix store -- ~98 GB of re-downloadable weights
-# belong on the bulk disk. Fetched once by hand:
-#
 #   cd /data/models/qwen3.8-flash-next
 #   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
 #     hf download unsloth/Qwen3.8-Flash-Next-GGUF \
 #       --include "UD-IQ4_XS/*" "mtp-Qwen3.8-Flash-Next-Q8_0.gguf" --local-dir .
 #
-# ── Context size: a VRAM trade against MTP ───────────────────────────────────
-#
-# The KV cache, the MTP head and the expert weights all compete for the same
-# 72 GB. Measured, with a q8_0 KV cache:
+# Context size is a VRAM trade against MTP. Measured, with a q8_0 KV cache:
 #
 #   context        MTP   where weights live                decode tok/s
 #   131,072 (128K) yes   all on the GPUs                   13-17
@@ -41,9 +47,13 @@
 # 160K is the largest of these that keeps MTP's speed: its small spill did not
 # measurably slow decoding. At the full native 262K, MTP no longer pays off:
 # its draft has to ingest every prompt too, which made prompt processing ~40%
-# slower. So the choice is MTP up to ~160K, or 262K without it.
+# slower.
 #
-# ── Flags that are load-bearing ──────────────────────────────────────────────
+# Loading takes 10-15 minutes (98 GB off the HDD). Decoding is bound by the
+# ~6,500 small kernels per token, not bandwidth. Prompt processing runs at
+# about 130 tok/s near empty context and 66 at 32K.
+#
+# Flags that are load-bearing:
 #
 #   -lzm off -lm none   llama.cpp's default reads tensors over 4 GiB lazily from
 #                       disk. Here that is the PLE table, and /data is an SMR
@@ -58,24 +68,53 @@
 #                       experts that would otherwise fit.
 #   -devd CUDA3         The MTP head goes on the second P40, the card with room
 #                       for it.
-#   -ctk/-ctv q8_0      Halves the KV cache, leaving room for more context.
 #
-# ── Expect ───────────────────────────────────────────────────────────────────
+# ── Qwen3.8-27B ──────────────────────────────────────────────────────────────
 #
-# Loading takes 10-15 minutes (98 GB off the HDD); the API answers 503 until
-# then. Decoding is bound by the ~6,500 small kernels per token, not bandwidth.
-# Without MTP that is ~12 tok/s near empty context; MTP lifts it to 12-17
-# depending on how predictable the text is. Both slow as the context fills.
+# Dense, 64 layers: 16 x (3 Gated DeltaNet + 1 full attention). Only the 16
+# attention layers keep a KV cache, but at the full native 262,144 tokens it is
+# still 16 GiB at f16, 8.5 at q8_0 and 4.5 at q4_0 -- as large as the weights,
+# so the cache type decides which quant fits. Measured at 262K, every layer on
+# the one card (f16 KV fits nowhere):
 #
-# Prompt processing runs at about 130 tok/s near empty context and 66 at 32K,
-# so actually filling the whole context takes an hour or more, not minutes.
+#   card        KV (K/V)     largest UD quant that fits   VRAM used
+#   P40 24 GB   q8_0/q8_0    Q4_K_S                       24.2 of 24 GiB
+#   P40 24 GB   q8_0/q4_0    Q4_K_XL                <-    24.1
+#   P40 24 GB   q4_0/q4_0    Q5_K_M                       24.1
+#   P100 16 GB  q4_0/q4_0    IQ3_XXS                      15.7 of 16 (OOMs serving)
+#   P100 16 GB  q4_0/q4_0    Q2_K_XL                <-    14.7 of 16
+#
+# On the P40, keys stay q8_0 -- they are the more sensitive half of the cache
+# -- and Q4_K_XL is Unsloth's most accurate 4-bit. Q5_K_M would need q4_0 keys.
+# The P100 gets 2-bit weights and a q4_0 cache. IQ3_XXS loads, but its first
+# request ran out of memory: the CUDA pool grows past the buffers reserved at
+# startup, so a quant needs ~1 GiB spare, not just room to load. A smaller
+# ubatch barely shrinks the 1.4 GiB compute buffer either.
+#
+# Speed is not settled. Measured so far, every card was being held back by
+# its cooling or power: the P100 throttles at ~80 C (12 -> 5 tok/s), and both
+# P40s report an active hardware power brake even when idle (~4 tok/s).
+#
+# The quants used here:
+#
+#   cd /data/models/qwen3.8-27b
+#   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
+#     hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf \
+#       Qwen3.8-27B-UD-Q2_K_XL.gguf --local-dir .
 { den, ... }:
 {
   den.aspects.llama-server = {
     nixos =
-      { config, pkgs, lib, ... }:
+      {
+        config,
+        pkgs,
+        lib,
+        utils,
+        ...
+      }:
       let
-        models = "/data/models/qwen3.8-flash-next";
+        flashNext = "/data/models/qwen3.8-flash-next";
+        q27b = "/data/models/qwen3.8-27b";
 
         # qwen4exp needs llama.cpp b10660 or newer; nixpkgs has b9190. Pinned
         # to v0.8.0 (b11960), the release benchmarked here.
@@ -106,63 +145,205 @@
             preBuild = "pushd tools/ui";
             hash = npmDepsHash;
           };
-          cmakeFlags = old.cmakeFlags ++ [ (lib.cmakeBool "GGML_CUDA_NO_PEER_COPY" true) ];
+          cmakeFlags = old.cmakeFlags ++ [
+            (lib.cmakeBool "GGML_CUDA_NO_PEER_COPY" true)
+            # Flash attention for every K/V type pair, so the KV cache can mix
+            # types (q8_0 keys, q4_0 values). Without it only matched pairs
+            # are compiled.
+            (lib.cmakeBool "GGML_CUDA_FA_ALL_QUANTS" true)
+          ];
         });
+
+        # One llama-server unit. The body is nixpkgs' services.llama-cpp,
+        # which runs a single instance and always starts it at boot; these
+        # are wanted by nothing.
+        mkServer =
+          {
+            port,
+            # CUDA device indices in PCI bus order, as nvidia-smi numbers them.
+            # Inside the unit they are renumbered from CUDA0.
+            devices,
+            models,
+            model,
+            alias,
+            flags,
+            conflicts ? [ ],
+          }:
+          {
+            description = "llama.cpp server: ${alias}";
+            after = [ "network.target" ];
+            inherit conflicts;
+
+            environment = {
+              CUDA_DEVICE_ORDER = "PCI_BUS_ID";
+              CUDA_VISIBLE_DEVICES = lib.concatMapStringsSep "," toString devices;
+              LLAMA_CACHE = "/var/cache/llama-cpp";
+            };
+
+            # /data is nofail; without the disk there is nothing to serve.
+            unitConfig.RequiresMountsFor = [ models ];
+
+            serviceConfig = {
+              Type = "idle";
+              KillSignal = "SIGINT";
+              ExecStart = "${llama-cpp}/bin/llama-server ${
+                utils.escapeSystemdExecArgs (
+                  [
+                    "--host"
+                    "127.0.0.1"
+                    "--port"
+                    (toString port)
+                    "--model"
+                    model
+                    # The name clients see in /v1/models and pass as `model`;
+                    # otherwise it is the file's full path.
+                    "--alias"
+                    alias
+                    "--flash-attn"
+                    "on"
+                    # One slot gets the whole context; parallel slots would
+                    # split it.
+                    "--parallel"
+                    "1"
+                  ]
+                  ++ flags
+                )
+              }";
+
+              # A failed start costs a long load, so retry, but well spaced.
+              Restart = "on-failure";
+              RestartSec = 30;
+
+              # Only three of the four memory channels work, and they are
+              # uneven across the two NUMA nodes (one channel on node 0, two on
+              # node 1). Spread host-side buffers over both.
+              NUMAPolicy = "interleave";
+              NUMAMask = "all";
+
+              StateDirectory = "llama-cpp";
+              CacheDirectory = "llama-cpp";
+              WorkingDirectory = "/var/lib/llama-cpp";
+
+              # for GPU acceleration
+              PrivateDevices = false;
+
+              # hardening, as nixpkgs' module
+              DynamicUser = true;
+              CapabilityBoundingSet = "";
+              RestrictAddressFamilies = [
+                "AF_INET"
+                "AF_INET6"
+                "AF_UNIX"
+              ];
+              NoNewPrivileges = true;
+              PrivateMounts = true;
+              PrivateTmp = true;
+              PrivateUsers = true;
+              ProtectClock = true;
+              ProtectControlGroups = true;
+              ProtectHome = true;
+              ProtectKernelLogs = true;
+              ProtectKernelModules = true;
+              ProtectKernelTunables = true;
+              ProtectSystem = "strict";
+              MemoryDenyWriteExecute = true;
+              LockPersonality = true;
+              RemoveIPC = true;
+              RestrictNamespaces = true;
+              RestrictRealtime = true;
+              RestrictSUIDSGID = true;
+              SystemCallArchitectures = "native";
+              SystemCallFilter = [
+                "@system-service"
+                "~@privileged"
+              ];
+              SystemCallErrorNumber = "EPERM";
+              ProtectProc = "invisible";
+              ProtectHostname = true;
+              ProcSubset = "pid";
+            };
+          };
+
+        # Every layer on the card, at the full native context. --fit off: if
+        # it does not fit, fail rather than quietly spill to the CPU.
+        q27bFlags = cacheK: cacheV: [
+          "--gpu-layers"
+          "all"
+          "--fit"
+          "off"
+          "--ctx-size"
+          "262144"
+          "--cache-type-k"
+          cacheK
+          "--cache-type-v"
+          cacheV
+        ];
       in
       {
         # The CLI tools too (llama-bench, llama-fit-params, ...), from the same
-        # build the service runs.
+        # build the services run.
         environment.systemPackages = [ llama-cpp ];
 
-        services.llama-cpp = {
-          enable = true;
-          package = llama-cpp;
-          host = "127.0.0.1";
+        systemd.services.llama-flash-next = mkServer {
           port = 8080;
-          model = "${models}/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf";
-          extraFlags = [
-            # The name clients see in /v1/models and pass as `model`;
-            # otherwise it is the first shard's full path.
-            "--alias" "Qwen3.8-Flash-Next-UD-IQ4_XS"
-            "--load-mode" "none"
-            "--lazy-mode" "off"
-            "--flash-attn" "on"
-            "--fit" "on"
-            "--fit-target" "256"
-            "--ctx-size" "163840"
-            "--cache-type-k" "q8_0"
-            "--cache-type-v" "q8_0"
-            # One slot gets the whole context; parallel slots would split it.
-            "--parallel" "1"
+          devices = [
+            0
+            1
+            2
+            3
+          ];
+          models = flashNext;
+          model = "${flashNext}/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf";
+          alias = "Qwen3.8-Flash-Next-UD-IQ4_XS";
+          conflicts = [
+            "llama-27b-p40.service"
+            "llama-27b-p100.service"
+          ];
+          flags = [
+            "--load-mode"
+            "none"
+            "--lazy-mode"
+            "off"
+            "--fit"
+            "on"
+            "--fit-target"
+            "256"
+            "--ctx-size"
+            "163840"
+            "--cache-type-k"
+            "q8_0"
+            "--cache-type-v"
+            "q8_0"
             # One NUMA node's worth of cores; more did not help.
-            "--threads" "6"
-            "--model-draft" "${models}/mtp-Qwen3.8-Flash-Next-Q8_0.gguf"
-            "--spec-type" "draft-mtp"
-            "--spec-draft-n-max" "3"
-            "--device-draft" "CUDA3"
+            "--threads"
+            "6"
+            "--model-draft"
+            "${flashNext}/mtp-Qwen3.8-Flash-Next-Q8_0.gguf"
+            "--spec-type"
+            "draft-mtp"
+            "--spec-draft-n-max"
+            "3"
+            "--device-draft"
+            "CUDA3"
           ];
         };
 
-        systemd.services.llama-cpp = {
-          # PCI bus order, so that device numbering matches nvidia-smi rather
-          # than CUDA's fastest-first guess.
-          environment.CUDA_DEVICE_ORDER = "PCI_BUS_ID";
+        systemd.services.llama-27b-p40 = mkServer {
+          port = 8081;
+          devices = [ 3 ];
+          models = q27b;
+          model = "${q27b}/Qwen3.8-27B-UD-Q4_K_XL.gguf";
+          alias = "Qwen3.8-27B-UD-Q4_K_XL";
+          flags = q27bFlags "q8_0" "q4_0";
+        };
 
-          # /data is nofail; without the disk there is nothing to serve.
-          unitConfig.RequiresMountsFor = [ models ];
-
-          serviceConfig = {
-            # Only three of the four memory channels work, and they are uneven
-            # across the two NUMA nodes (one channel on node 0, two on node 1).
-            # The ~30 GB the server keeps in host RAM does not fit node 1's
-            # share alongside everything else, so spread it over both.
-            NUMAPolicy = "interleave";
-            NUMAMask = "all";
-
-            # A failed start costs a 10-minute load, so retry promptly rather
-            # than after the module's 5 minutes.
-            RestartSec = lib.mkForce 30;
-          };
+        systemd.services.llama-27b-p100 = mkServer {
+          port = 8082;
+          devices = [ 2 ];
+          models = q27b;
+          model = "${q27b}/Qwen3.8-27B-UD-Q2_K_XL.gguf";
+          alias = "Qwen3.8-27B-UD-Q2_K_XL";
+          flags = q27bFlags "q4_0" "q4_0";
         };
       };
   };
