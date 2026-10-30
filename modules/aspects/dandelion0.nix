@@ -39,7 +39,10 @@ let
 in
 {
   den.aspects.dandelion0 = {
-    includes = [ den.aspects.bare-metal ];
+    includes = [
+      den.aspects.bare-metal
+      den.aspects.llama-server
+    ];
 
     nixos =
       { config, pkgs, ... }:
@@ -100,9 +103,8 @@ in
           git
           htop
           nvtopPackages.nvidia
-          # Picks up cudaSupport from the nixpkgs config above. The old
-          # channel build did not -- it was CPU-only.
-          llama-cpp
+          # llama.cpp comes from the llama-server aspect, pinned newer than
+          # nixpkgs' and built for this board.
           smartmontools
         ];
 
