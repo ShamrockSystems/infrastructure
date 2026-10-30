@@ -1,5 +1,6 @@
-# llama-server on dandelion0: Qwen3.8-Flash-Next at its full native 262,144
-# token context, served as an OpenAI-compatible API on loopback.
+# llama-server on dandelion0: Qwen3.8-Flash-Next with a 160K-token context and
+# multi-token-prediction speculative decoding, served as an OpenAI-compatible
+# API on loopback.
 #
 # Reached over SSH rather than the network. llama-server has no authentication
 # of its own, and dandelion0 opens nothing in its firewall, so the way in is a
@@ -15,13 +16,32 @@
 # UD-Q4_K_XL is closer to BF16, but its experts are 77 GB, so 15 GB of them
 # spill to DDR4 and decoding drops from ~12 to ~9 tok/s.
 #
-# The files are not in the Nix store -- 94 GB of re-downloadable weights belong
-# on the bulk disk. Fetched once by hand:
+# Alongside it is Unsloth's MTP head, a speculative draft. The main GGUF does
+# not carry the MTP layer, so it is a separate 4 GB file.
+#
+# The files are not in the Nix store -- ~98 GB of re-downloadable weights
+# belong on the bulk disk. Fetched once by hand:
 #
 #   cd /data/models/qwen3.8-flash-next
 #   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
 #     hf download unsloth/Qwen3.8-Flash-Next-GGUF \
-#       --include "UD-IQ4_XS/*" --local-dir .
+#       --include "UD-IQ4_XS/*" "mtp-Qwen3.8-Flash-Next-Q8_0.gguf" --local-dir .
+#
+# ── Context size: a VRAM trade against MTP ───────────────────────────────────
+#
+# The KV cache, the MTP head and the expert weights all compete for the same
+# 72 GB. Measured, with a q8_0 KV cache:
+#
+#   context        MTP   where weights live                decode tok/s
+#   131,072 (128K) yes   all on the GPUs                   13-17
+#   163,840 (160K) yes   ~0.85 GB of experts in host RAM   12-17   <- this
+#   262,144 (262K) yes   several GB in host RAM            8-11
+#   262,144 (262K) no    a few layers in host RAM          9
+#
+# 160K is the largest of these that keeps MTP's speed: its small spill did not
+# measurably slow decoding. At the full native 262K, MTP no longer pays off:
+# its draft has to ingest every prompt too, which made prompt processing ~40%
+# slower. So the choice is MTP up to ~160K, or 262K without it.
 #
 # ── Flags that are load-bearing ──────────────────────────────────────────────
 #
@@ -29,30 +49,26 @@
 #                       disk. Here that is the PLE table, and /data is an SMR
 #                       HDD, so every token became random reads: 2.6 tok/s
 #                       instead of 12. These load it into RAM instead.
-#   --fit on            Places layers across the four mismatched cards and moves
-#                       whatever does not fit -- a few layers of experts at this
-#                       context -- to the CPU. Re-run at every start, so it
-#                       follows whatever else is using VRAM.
-#   -ctk/-ctv q8_0      Halves the KV cache, so less spills to the CPU at 262K.
-#
-# Deliberately not used: Unsloth's MTP head as a speculative draft
-# (-md mtp-Qwen3.8-Flash-Next-Q8_0.gguf --spec-type draft-mtp). At 16K context
-# it lifted decoding from 11 to 12-17 tok/s. At 262K its 4 GB pushes more
-# experts to the CPU, so decoding comes out about even (8-11 vs 9 tok/s), and
-# prompt processing gets ~40% slower because the draft has to ingest the
-# prompt too. A long context is all prompt, so it is a net loss here. It is
-# worth revisiting for a shorter --ctx-size.
+#   --fit on            Places layers across the four mismatched cards (and the
+#                       MTP head with them), moving whatever does not fit to the
+#                       CPU. Re-run at every start, so it follows whatever else
+#                       is using VRAM.
+#   --fit-target 256    The per-card headroom --fit leaves free. The default
+#                       1024 MiB reserves 3 GB across the four cards and spills
+#                       experts that would otherwise fit.
+#   -devd CUDA3         The MTP head goes on the second P40, the card with room
+#                       for it.
+#   -ctk/-ctv q8_0      Halves the KV cache, leaving room for more context.
 #
 # ── Expect ───────────────────────────────────────────────────────────────────
 #
-# Loading takes 8-15 minutes (94 GB off the HDD); the API answers 503 until
+# Loading takes 10-15 minutes (98 GB off the HDD); the API answers 503 until
 # then. Decoding is bound by the ~6,500 small kernels per token, not bandwidth.
-# With this context's spill that is ~9 tok/s near empty context, and slower as
-# it fills.
+# Without MTP that is ~12 tok/s near empty context; MTP lifts it to 12-17
+# depending on how predictable the text is. Both slow as the context fills.
 #
 # Prompt processing runs at about 130 tok/s near empty context and 66 at 32K,
-# so actually filling the whole quarter-million context takes hours, not
-# minutes.
+# so actually filling the whole context takes an hour or more, not minutes.
 { den, ... }:
 {
   den.aspects.llama-server = {
@@ -105,17 +121,25 @@
           port = 8080;
           model = "${models}/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf";
           extraFlags = [
+            # The name clients see in /v1/models and pass as `model`;
+            # otherwise it is the first shard's full path.
+            "--alias" "Qwen3.8-Flash-Next-UD-IQ4_XS"
             "--load-mode" "none"
             "--lazy-mode" "off"
             "--flash-attn" "on"
             "--fit" "on"
-            "--ctx-size" "262144"
+            "--fit-target" "256"
+            "--ctx-size" "163840"
             "--cache-type-k" "q8_0"
             "--cache-type-v" "q8_0"
             # One slot gets the whole context; parallel slots would split it.
             "--parallel" "1"
             # One NUMA node's worth of cores; more did not help.
             "--threads" "6"
+            "--model-draft" "${models}/mtp-Qwen3.8-Flash-Next-Q8_0.gguf"
+            "--spec-type" "draft-mtp"
+            "--spec-draft-n-max" "3"
+            "--device-draft" "CUDA3"
           ];
         };
 
