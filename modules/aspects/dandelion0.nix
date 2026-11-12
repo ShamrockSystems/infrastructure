@@ -88,6 +88,11 @@ in
           package = config.boot.kernelPackages.nvidiaPackages.legacy_580;
         };
 
+        # IOMMU in passthrough: with full translation, peer-to-peer DMA between
+        # the cards faults in AMD-Vi and the copies corrupt or hang. Host
+        # devices get identity mappings instead; VFIO can still isolate.
+        boot.kernelParams = [ "iommu=pt" ];
+
         # CUDA everywhere, compiled for exactly these cards: 6.0 is the P100,
         # 6.1 the P40s and the P4000. CUDA 13 dropped Pascal as a target; this
         # works because nixpkgs' default cudaPackages is still 12.x.
