@@ -26,7 +26,7 @@
 # four cards' 72 GB of VRAM: the 28.8 GB n-gram/PLE table stays in host RAM,
 # where it is only gathered from, and everything else goes to the GPUs.
 # UD-Q4_K_XL is closer to BF16, but its experts are 77 GB, so 15 GB of them
-# spill to DDR4 and decoding drops from ~12 to ~9 tok/s.
+# spill to DDR4 and decoding was ~25% slower.
 #
 # Alongside it is Unsloth's MTP head, a speculative draft. The main GGUF does
 # not carry the MTP layer, so it is a separate 4 GB file.
@@ -36,22 +36,52 @@
 #     hf download unsloth/Qwen3.8-Flash-Next-GGUF \
 #       --include "UD-IQ4_XS/*" "mtp-Qwen3.8-Flash-Next-Q8_0.gguf" --local-dir .
 #
-# Context size is a VRAM trade against MTP. Measured, with a q8_0 KV cache:
+# Context size is a VRAM trade against MTP. Decode tok/s below is the total
+# over six chat answers (code, prose, a list), with a q8_0 KV cache:
 #
 #   context        MTP   where weights live                decode tok/s
-#   131,072 (128K) yes   all on the GPUs                   13-17
-#   163,840 (160K) yes   ~0.85 GB of experts in host RAM   12-17   <- this
-#   262,144 (262K) yes   several GB in host RAM            8-11
-#   262,144 (262K) no    a few layers in host RAM          9
+#   131,072 (128K) yes   all on the GPUs                   34
+#   163,840 (160K) yes   ~0.85 GB of experts in host RAM   32-33   <- this
+#   131,072 (128K) no    all on the GPUs                   22
 #
-# 160K is the largest of these that keeps MTP's speed: its small spill did not
-# measurably slow decoding. At the full native 262K, MTP no longer pays off:
-# its draft has to ingest every prompt too, which made prompt processing ~40%
-# slower.
+# 160K costs ~4% against 128K. At the full native 262K, several GB spill and
+# MTP stops paying off: its draft has to ingest every prompt too, which made
+# prompt processing ~40% slower. (262K was last measured before the P40 fix
+# below, at ~30% slower than 160K.)
 #
-# Loading takes 10-15 minutes (98 GB off the HDD). Decoding is bound by the
-# ~6,500 small kernels per token, not bandwidth. Prompt processing runs at
-# about 130 tok/s near empty context and 66 at 32K.
+# MTP draft length, at 128K:
+#
+#   --spec-draft-n-max   1     2     3     4     6
+#   decode tok/s         30.7  34.3  33.7  30.6  28.3   (accepted 90-61%)
+#
+# Loading takes ~9 minutes (98 GB off the HDD). Prompt processing runs at
+# ~330 tok/s near empty context and ~270 at 8K.
+#
+# Where a token's time goes, profiled without MTP (22 tok/s, ~45 ms/token):
+#
+#   ~19 ms  matmuls over the always-active weights -- attention, DeltaNet,
+#           hyper-connections, shared expert. Unsloth keeps these at Q8_0, and
+#           every token reads all ~3.9 GB of them. "6B active" is ~5 GB read.
+#   ~10 ms  the ten routed experts, mostly IQ3_S, which Pascal decodes
+#           compute-bound at 55-110 GB/s
+#    ~2 ms  the output head
+#    ~8 ms  ~2,300 small kernels (norms, routing, element-wise)
+#    ~5 ms  idle between cards
+#
+# Layer split runs the cards one after another, so only one card's bandwidth
+# is in use at any moment. Tried, and no faster:
+#
+#   CUDA graphs         Patched in for Pascal: 22.7 vs 22.8 tok/s.
+#   -sm tensor          Also splits the PLE table onto the GPUs (~90 GB for
+#                       72) and ignores -ot. Does not load.
+#   -sm row             Not supported for this model's buffers.
+#   dropping the P4000  Three cards at 32K: 22 tok/s against 34, because
+#                       experts spill to the CPU without its 8 GB.
+#
+# Until 2026-11-12 everything here ran at ~1/4 speed: the board asserted the
+# PCIe power-brake pin (B30) on both P40s. Taped over; if a P40 is reseated
+# and throughput drops to a quarter, check that first. nvidia-smi still
+# reports full clocks while braked.
 #
 # Flags that are load-bearing:
 #
@@ -91,9 +121,9 @@
 # startup, so a quant needs ~1 GiB spare, not just room to load. A smaller
 # ubatch barely shrinks the 1.4 GiB compute buffer either.
 #
-# Speed is not settled. Measured so far, every card was being held back by
-# its cooling or power: the P100 throttles at ~80 C (12 -> 5 tok/s), and both
-# P40s report an active hardware power brake even when idle (~4 tok/s).
+# Speed: a P40 decodes ~15 tok/s (UD-Q4_K_S, q8_0 KV; 282 tok/s prompt
+# processing). The P100 manages ~12 tok/s when cool, but thermally throttles
+# at ~80 C, down to ~5.
 #
 # The quants used here:
 #
@@ -322,7 +352,7 @@
             "--spec-type"
             "draft-mtp"
             "--spec-draft-n-max"
-            "3"
+            "2"
             "--device-draft"
             "CUDA3"
           ];
