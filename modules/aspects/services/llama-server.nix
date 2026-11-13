@@ -6,11 +6,13 @@
 #
 #   unit               port  cards               model
 #   llama-flash-next   8080  all four            Qwen3.8-Flash-Next, 160K + MTP
-#   llama-27b-p40      8081  CUDA3 (P40)         Qwen3.8-27B, 262K
-#   llama-27b-p100     8082  CUDA2 (P100)        Qwen3.8-27B, 262K
+#   llama-27b-p40      8081  CUDA3 (P40)         Qwen3.8-27B 4-bit, 262K
+#   llama-27b-p100     8082  CUDA2 (P100)        Qwen3.8-27B 2-bit, 262K
+#   llama-27b-2p40     8083  CUDA1+3 (P40s)      Qwen3.8-27B 8-bit, 262K + MTP
 #
-# The two 27B units use different cards and can run together. Flash-Next needs
-# every card, so starting it stops them, and starting either of them stops it.
+# Units on different cards can run together. Flash-Next needs every card, and
+# llama-27b-2p40 shares CUDA3 with llama-27b-p40, so those pairs conflict:
+# starting one stops the other.
 #
 # Reached over SSH rather than the network. llama-server has no authentication
 # of its own, and dandelion0 opens nothing in its firewall, so the way in is a
@@ -125,12 +127,44 @@
 # processing). The P100 manages ~12 tok/s when cool, but thermally throttles
 # at ~80 C, down to ~5.
 #
+# Both P40s together (llama-27b-2p40) run tensor parallel: -sm tensor splits
+# every matmul across the two cards, so their bandwidth adds, with a P2P
+# all-reduce after each layer. 48 GB holds Unsloth's best quant, UD-Q8_K_XL,
+# at 262K, plus the MTP head. Measured, 262K context:
+#
+#   quant        KV     MTP     decode tok/s   prompt tok/s   VRAM per card
+#   UD-Q4_K_XL   f16    no      22.0           387            (benchmark)
+#   UD-Q8_K_XL   f16    no      15.3           355            23.1 of 24 GiB
+#   UD-Q8_K_XL   q8_0   no      15.1           352            20.2
+#   UD-Q8_K_XL   q8_0   n=2     30.1           321            21.9
+#   UD-Q8_K_XL   q8_0   n=3     32.2           331            22.0   <- this
+#   UD-Q8_K_XL   q8_0   n=4     32.7           334            22.1
+#
+# Decode is the total over six chat answers; prompt is one 4.4K-token prompt.
+# MTP does not fit beside an f16 cache, and doubling decode is worth q8_0's
+# near-lossless cache. n=4 matched n=3 but was slower on long prompts.
+#
+# What the second card buys, and what didn't work (UD-Q4_K_S, no MTP):
+#
+#   1 P40                                 14.7 tok/s
+#   2 P40s, layer split                   14.7   cards take turns
+#   2 P40s, tensor, copies via host       19.3
+#   2 P40s, tensor, P2P                   ~22    (+16%; prompts +19%)
+#   2 P40s + P100, tensor                 17.1   every extra card adds an
+#   all four, tensor                      13.7   all-reduce hop over the host
+#
+# P2P works only between the two P40s, and only since iommu=pt (see
+# dandelion0.nix); the driver reports it unsupported for any pair with the
+# P100 or P4000. llama.cpp's internal all-reduce and NCCL measured the same, so
+# no NCCL.
+#
 # The quants used here:
 #
 #   cd /data/models/qwen3.8-27b
 #   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
 #     hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf \
-#       Qwen3.8-27B-UD-Q2_K_XL.gguf --local-dir .
+#       Qwen3.8-27B-UD-Q2_K_XL.gguf Qwen3.8-27B-UD-Q8_K_XL.gguf \
+#       MTP/mtp-Qwen3.8-27B-Q4_0.gguf --local-dir .
 { den, ... }:
 {
   den.aspects.llama-server = {
@@ -149,10 +183,9 @@
         # qwen4exp needs llama.cpp b10660 or newer; nixpkgs has b9190. Pinned
         # to v0.8.0 (b11960), the release benchmarked here.
         #
-        # NO_PEER_COPY: GPU-to-GPU copies are broken on this board. With the
-        # AMD IOMMU in translated mode they corrupt data or hang
-        # (nvbandwidth, with AMD-Vi IO_PAGE_FAULTs in dmesg), so llama.cpp must
-        # not enable peer access. Copies bounce through host memory instead.
+        # Peer access stays off unless a unit sets GGML_CUDA_P2P. It is only
+        # trustworthy between the two P40s, and only with iommu=pt: in
+        # translated mode, peer copies corrupted data or hung.
         llama-cpp = pkgs.llama-cpp.overrideAttrs (old: rec {
           version = "11960";
           src = pkgs.fetchFromGitHub {
@@ -176,7 +209,6 @@
             hash = npmDepsHash;
           };
           cmakeFlags = old.cmakeFlags ++ [
-            (lib.cmakeBool "GGML_CUDA_NO_PEER_COPY" true)
             # Flash attention for every K/V type pair, so the KV cache can mix
             # types (q8_0 keys, q4_0 values). Without it only matched pairs
             # are compiled.
@@ -198,6 +230,7 @@
             alias,
             flags,
             conflicts ? [ ],
+            environment ? { },
           }:
           {
             description = "llama.cpp server: ${alias}";
@@ -208,7 +241,8 @@
               CUDA_DEVICE_ORDER = "PCI_BUS_ID";
               CUDA_VISIBLE_DEVICES = lib.concatMapStringsSep "," toString devices;
               LLAMA_CACHE = "/var/cache/llama-cpp";
-            };
+            }
+            // environment;
 
             # /data is nofail; without the disk there is nothing to serve.
             unitConfig.RequiresMountsFor = [ models ];
@@ -328,6 +362,7 @@
           conflicts = [
             "llama-27b-p40.service"
             "llama-27b-p100.service"
+            "llama-27b-2p40.service"
           ];
           flags = [
             "--load-mode"
@@ -374,6 +409,35 @@
           model = "${q27b}/Qwen3.8-27B-UD-Q2_K_XL.gguf";
           alias = "Qwen3.8-27B-UD-Q2_K_XL";
           flags = q27bFlags "q4_0" "q4_0";
+        };
+
+        systemd.services.llama-27b-2p40 = mkServer {
+          port = 8083;
+          devices = [
+            1
+            3
+          ];
+          models = q27b;
+          model = "${q27b}/Qwen3.8-27B-UD-Q8_K_XL.gguf";
+          alias = "Qwen3.8-27B-UD-Q8_K_XL";
+          # Shares CUDA3 with the single-P40 unit.
+          conflicts = [ "llama-27b-p40.service" ];
+          environment = {
+            # Peer access between the two P40s, for the per-layer all-reduce.
+            GGML_CUDA_P2P = "1";
+            # llama.cpp's own all-reduce; it is not built with NCCL.
+            GGML_CUDA_ALLREDUCE = "internal";
+          };
+          flags = q27bFlags "q8_0" "q8_0" ++ [
+            "--split-mode"
+            "tensor"
+            "--model-draft"
+            "${q27b}/MTP/mtp-Qwen3.8-27B-Q4_0.gguf"
+            "--spec-type"
+            "draft-mtp"
+            "--spec-draft-n-max"
+            "3"
+          ];
         };
       };
   };
