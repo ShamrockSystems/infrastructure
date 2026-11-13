@@ -40,6 +40,9 @@
       # The only host allowed to reach the coordinator through its tunnel.
       ha = ipam.reservationByName home "home-assistant";
 
+      # The GPU node serving the llama.cpp API (services/llama-server.nix).
+      dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
+
       # Source prefixes allowed to egress. Everything else that arrives on the
       # transit link is deliberately not in this set.
       internetV4 = map (n: notnft.dsl.cidr n.ipv4) ipam.internetNetworks;
@@ -214,16 +217,25 @@
                 # Egress for the networks that are allowed it.
                 [ (is.eq meta.oifname wan) accept ]
 
-                # Home Assistant: NUT on the power network, and nothing else
-                # on the shamrock side. Both rules sit ahead of the broad home
-                # accepts below, which would otherwise let HA reach mgmt, oob
-                # and everything behind the Arista like any other home device.
-                # See ipam/default.nix for why NUT lives on its own network.
+                # Home Assistant: NUT on the power network and the llama.cpp
+                # API on dandelion0, and nothing else on the shamrock side.
+                # These rules sit ahead of the broad home accepts below, which
+                # would otherwise let HA reach mgmt, oob and everything behind
+                # the Arista like any other home device. See ipam/default.nix
+                # for why NUT lives on its own network.
                 [
                   (is.eq meta.iifname home.interface)
                   (is.eq meta.oifname (set powerIfs))
                   (is.eq ip.saddr (cidr "${ha.ipAddress}/32"))
                   (is.eq tcp.dport 3493)
+                  accept
+                ]
+                [
+                  (is.eq meta.iifname home.interface)
+                  (is.eq meta.oifname transit.interface)
+                  (is.eq ip.saddr (cidr "${ha.ipAddress}/32"))
+                  (is.eq ip.daddr (cidr "${dandelion0.ipAddress}/32"))
+                  (is.eq tcp.dport 8080)
                   accept
                 ]
                 [

@@ -1,24 +1,35 @@
-# llama-server on dandelion0: OpenAI-compatible APIs on loopback, one systemd
-# unit per model and card layout. None starts on its own -- not at boot, not on
-# switch. Start and stop them by hand:
+# llama-server on dandelion0: an OpenAI-compatible API on the LAN, with one
+# systemd unit per model and card layout. None starts on its own -- not at
+# boot, not on switch. Start and stop them by hand:
 #
-#   sudo systemctl start llama-27b-p40       # stop / status / journalctl -u ...
+#   sudo systemctl start llama-27b-2p40      # stop / status / journalctl -u ...
 #
-#   unit               port  cards               model
-#   llama-flash-next   8080  all four            Qwen3.8-Flash-Next, 160K + MTP
-#   llama-27b-p40      8081  CUDA3 (P40)         Qwen3.8-27B 4-bit, 262K
-#   llama-27b-p100     8082  CUDA2 (P100)        Qwen3.8-27B 2-bit, 262K
-#   llama-27b-2p40     8083  CUDA1+3 (P40s)      Qwen3.8-27B 8-bit, 262K + MTP
-#   llama-27b-1m       8084  CUDA1+3 (P40s)      Qwen3.8-27B 5-bit, 1M (YaRN)
+#   unit               cards               model
+#   llama-flash-next   all four            Qwen3.8-Flash-Next, 160K + MTP
+#   llama-27b-p40      CUDA3 (P40)         Qwen3.8-27B 4-bit, 262K
+#   llama-27b-p100     CUDA2 (P100)        Qwen3.8-27B 2-bit, 262K
+#   llama-27b-2p40     CUDA1+3 (P40s)      Qwen3.8-27B 8-bit, 262K + MTP
+#   llama-27b-1m       CUDA1+3 (P40s)      Qwen3.8-27B 5-bit, 1M (YaRN)
 #
-# Units on different cards can run together; units sharing a card conflict,
-# so starting one stops the other. Flash-Next needs every card.
+# All of them serve on the same port, so exactly one runs at a time: each
+# conflicts with every other, and starting one stops whichever was running.
+# Clients get whichever model is up; /v1/models names it.
 #
-# Reached over SSH rather than the network. llama-server has no authentication
-# of its own, and dandelion0 opens nothing in its firewall, so the way in is a
-# forward through the existing SSH path:
+#   base URL   http://llm.lan.shamrock.systems:8080/v1
+#   auth       Authorization: Bearer <key>
 #
-#   ssh -N -L 8081:127.0.0.1:8081 dandelion0     # then http://localhost:8081
+# The key is a sops secret, llama-server/api-key in
+# secrets/hosts/dandelion0.yaml; read it with
+#
+#   sops -d --extract '["llama-server"]["api-key"]' secrets/hosts/dandelion0.yaml
+#
+# Everything but /health needs it. Rotating it takes a `just secrets-edit`, a
+# deploy, and a restart of whichever unit is running.
+#
+# Who reaches the port is greennet's decision (router/firewall.nix): the home
+# network can reach the shamrock side, and Home Assistant -- otherwise fenced
+# off from it -- has one rule for this port on dandelion0. The name is served
+# by greennet too, from llama-server-dns below.
 #
 # Each server answers 503 until its model has loaded off the HDD.
 #
@@ -183,6 +194,9 @@
 #       Qwen3.8-27B-UD-Q2_K_XL.gguf Qwen3.8-27B-UD-Q8_K_XL.gguf Qwen3.8-27B-UD-Q5_K_M.gguf \
 #       MTP/mtp-Qwen3.8-27B-Q4_0.gguf --local-dir .
 { den, ... }:
+let
+  ipam = import ../../../ipam;
+in
 {
   den.aspects.llama-server = {
     nixos =
@@ -233,12 +247,22 @@
           ];
         });
 
+        # Every unit serves on the same port, so only one can run at a time.
+        port = 8080;
+
+        # The key every client presents as `Authorization: Bearer <key>`.
+        # Read by systemd, not by the DynamicUser service, and handed over as a
+        # credential -- so the secret itself can stay root-only.
+        apiKey = config.sops.secrets."llama-server/api-key".path;
+
         # One llama-server unit. The body is nixpkgs' services.llama-cpp,
         # which runs a single instance and always starts it at boot; these
         # are wanted by nothing.
         mkServer =
+          # The other units, all of which this one conflicts with: they share
+          # the port, so starting one stops whichever was running.
+          others:
           {
-            port,
             # CUDA device indices in PCI bus order, as nvidia-smi numbers them.
             # Inside the unit they are renumbered from CUDA0.
             devices,
@@ -246,13 +270,12 @@
             model,
             alias,
             flags,
-            conflicts ? [ ],
             environment ? { },
           }:
           {
             description = "llama.cpp server: ${alias}";
             after = [ "network.target" ];
-            inherit conflicts;
+            conflicts = map (n: "llama-${n}.service") others;
 
             environment = {
               CUDA_DEVICE_ORDER = "PCI_BUS_ID";
@@ -267,11 +290,16 @@
             serviceConfig = {
               Type = "idle";
               KillSignal = "SIGINT";
+              # %d is the unit's credentials directory. It stays outside
+              # escapeSystemdExecArgs, which would double the % and pass it
+              # through literally.
               ExecStart = "${llama-cpp}/bin/llama-server ${
                 utils.escapeSystemdExecArgs (
                   [
+                    # Every interface: the LAN reaches it, and the API key is
+                    # what gates it. See the header for the network path.
                     "--host"
-                    "127.0.0.1"
+                    "0.0.0.0"
                     "--port"
                     (toString port)
                     "--model"
@@ -289,7 +317,8 @@
                   ]
                   ++ flags
                 )
-              }";
+              } --api-key-file %d/api-key";
+              LoadCredential = [ "api-key:${apiKey}" ];
 
               # A failed start costs a long load, so retry, but well spaced.
               Restart = "on-failure";
@@ -359,149 +388,149 @@
           "--cache-type-v"
           cacheV
         ];
-      in
-      {
-        # The CLI tools too (llama-bench, llama-fit-params, ...), from the same
-        # build the services run.
-        environment.systemPackages = [ llama-cpp ];
 
-        systemd.services.llama-flash-next = mkServer {
-          port = 8080;
-          devices = [
-            0
-            1
-            2
-            3
-          ];
-          models = flashNext;
-          model = "${flashNext}/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf";
-          alias = "Qwen3.8-Flash-Next-UD-IQ4_XS";
-          conflicts = [
-            "llama-27b-p40.service"
-            "llama-27b-p100.service"
-            "llama-27b-2p40.service"
-            "llama-27b-1m.service"
-          ];
-          flags = [
-            "--load-mode"
-            "none"
-            "--lazy-mode"
-            "off"
-            "--fit"
-            "on"
-            "--fit-target"
-            "256"
-            "--ctx-size"
-            "163840"
-            "--cache-type-k"
-            "q8_0"
-            "--cache-type-v"
-            "q8_0"
-            # One NUMA node's worth of cores; more did not help.
-            "--threads"
-            "6"
-            "--model-draft"
-            "${flashNext}/mtp-Qwen3.8-Flash-Next-Q8_0.gguf"
-            "--spec-type"
-            "draft-mtp"
-            "--spec-draft-n-max"
-            "2"
-            "--device-draft"
-            "CUDA3"
-          ];
-        };
-
-        systemd.services.llama-27b-p40 = mkServer {
-          port = 8081;
-          devices = [ 3 ];
-          models = q27b;
-          model = "${q27b}/Qwen3.8-27B-UD-Q4_K_XL.gguf";
-          alias = "Qwen3.8-27B-UD-Q4_K_XL";
-          flags = q27bFlags "q8_0" "q4_0";
-        };
-
-        systemd.services.llama-27b-p100 = mkServer {
-          port = 8082;
-          devices = [ 2 ];
-          models = q27b;
-          model = "${q27b}/Qwen3.8-27B-UD-Q2_K_XL.gguf";
-          alias = "Qwen3.8-27B-UD-Q2_K_XL";
-          flags = q27bFlags "q4_0" "q4_0";
-        };
-
-        systemd.services.llama-27b-2p40 = mkServer {
-          port = 8083;
+        # Tensor parallel across the two P40s, with peer copies between them.
+        twoP40 = {
           devices = [
             1
             3
           ];
-          models = q27b;
-          model = "${q27b}/Qwen3.8-27B-UD-Q8_K_XL.gguf";
-          alias = "Qwen3.8-27B-UD-Q8_K_XL";
-          # Shares CUDA3 with the single-P40 unit.
-          conflicts = [ "llama-27b-p40.service" ];
           environment = {
             # Peer access between the two P40s, for the per-layer all-reduce.
             GGML_CUDA_P2P = "1";
             # llama.cpp's own all-reduce; it is not built with NCCL.
             GGML_CUDA_ALLREDUCE = "internal";
           };
-          flags = q27bFlags "q8_0" "q8_0" ++ [
-            "--split-mode"
-            "tensor"
-            "--model-draft"
-            "${q27b}/MTP/mtp-Qwen3.8-27B-Q4_0.gguf"
-            "--spec-type"
-            "draft-mtp"
-            "--spec-draft-n-max"
-            "3"
-          ];
         };
 
-        systemd.services.llama-27b-1m = mkServer {
-          port = 8084;
-          devices = [
-            1
-            3
-          ];
-          models = q27b;
-          model = "${q27b}/Qwen3.8-27B-UD-Q5_K_M.gguf";
-          alias = "Qwen3.8-27B-UD-Q5_K_M-1M";
-          # Same two P40s as llama-27b-2p40, one of them llama-27b-p40's.
-          conflicts = [
-            "llama-27b-p40.service"
-            "llama-27b-2p40.service"
-          ];
-          environment = {
-            GGML_CUDA_P2P = "1";
-            GGML_CUDA_ALLREDUCE = "internal";
+        # Each becomes systemd unit llama-<name>.
+        servers = {
+          flash-next = {
+            devices = [
+              0
+              1
+              2
+              3
+            ];
+            models = flashNext;
+            model = "${flashNext}/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf";
+            alias = "Qwen3.8-Flash-Next-UD-IQ4_XS";
+            flags = [
+              "--load-mode"
+              "none"
+              "--lazy-mode"
+              "off"
+              "--fit"
+              "on"
+              "--fit-target"
+              "256"
+              "--ctx-size"
+              "163840"
+              "--cache-type-k"
+              "q8_0"
+              "--cache-type-v"
+              "q8_0"
+              # One NUMA node's worth of cores; more did not help.
+              "--threads"
+              "6"
+              "--model-draft"
+              "${flashNext}/mtp-Qwen3.8-Flash-Next-Q8_0.gguf"
+              "--spec-type"
+              "draft-mtp"
+              "--spec-draft-n-max"
+              "2"
+              "--device-draft"
+              "CUDA3"
+            ];
           };
-          flags = [
-            "--gpu-layers"
-            "all"
-            "--fit"
-            "off"
-            "--split-mode"
-            "tensor"
-            # YaRN stretches the 262K positions it was trained on 4x.
-            "--ctx-size"
-            "1048576"
-            "--rope-scaling"
-            "yarn"
-            "--rope-scale"
-            "4"
-            "--yarn-orig-ctx"
-            "262144"
-            "--cache-type-k"
-            "q4_0"
-            "--cache-type-v"
-            "q4_0"
-            # Attention over a 1M cache needs a larger compute buffer; a
-            # smaller ubatch shrinks it enough to fit.
-            "--ubatch-size"
-            "256"
-          ];
+
+          "27b-p40" = {
+            devices = [ 3 ];
+            models = q27b;
+            model = "${q27b}/Qwen3.8-27B-UD-Q4_K_XL.gguf";
+            alias = "Qwen3.8-27B-UD-Q4_K_XL";
+            flags = q27bFlags "q8_0" "q4_0";
+          };
+
+          "27b-p100" = {
+            devices = [ 2 ];
+            models = q27b;
+            model = "${q27b}/Qwen3.8-27B-UD-Q2_K_XL.gguf";
+            alias = "Qwen3.8-27B-UD-Q2_K_XL";
+            flags = q27bFlags "q4_0" "q4_0";
+          };
+
+          "27b-2p40" = twoP40 // {
+            models = q27b;
+            model = "${q27b}/Qwen3.8-27B-UD-Q8_K_XL.gguf";
+            alias = "Qwen3.8-27B-UD-Q8_K_XL";
+            flags = q27bFlags "q8_0" "q8_0" ++ [
+              "--split-mode"
+              "tensor"
+              "--model-draft"
+              "${q27b}/MTP/mtp-Qwen3.8-27B-Q4_0.gguf"
+              "--spec-type"
+              "draft-mtp"
+              "--spec-draft-n-max"
+              "3"
+            ];
+          };
+
+          "27b-1m" = twoP40 // {
+            models = q27b;
+            model = "${q27b}/Qwen3.8-27B-UD-Q5_K_M.gguf";
+            alias = "Qwen3.8-27B-UD-Q5_K_M-1M";
+            flags = [
+              "--gpu-layers"
+              "all"
+              "--fit"
+              "off"
+              "--split-mode"
+              "tensor"
+              # YaRN stretches the 262K positions it was trained on 4x.
+              "--ctx-size"
+              "1048576"
+              "--rope-scaling"
+              "yarn"
+              "--rope-scale"
+              "4"
+              "--yarn-orig-ctx"
+              "262144"
+              "--cache-type-k"
+              "q4_0"
+              "--cache-type-v"
+              "q4_0"
+              # Attention over a 1M cache needs a larger compute buffer; a
+              # smaller ubatch shrinks it enough to fit.
+              "--ubatch-size"
+              "256"
+            ];
+          };
         };
+      in
+      {
+        # The CLI tools too (llama-bench, llama-fit-params, ...), from the same
+        # build the services run.
+        environment.systemPackages = [ llama-cpp ];
+
+        systemd.services = lib.mapAttrs' (
+          name: server:
+          lib.nameValuePair "llama-${name}" (
+            mkServer (lib.remove name (builtins.attrNames servers)) server
+          )
+        ) servers;
+
+        sops.secrets."llama-server/api-key".sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+
+        # The API on the LAN. greennet decides who reaches it: the home
+        # network, and Home Assistant through its own rule
+        # (router/firewall.nix).
+        networking.firewall.allowedTCPPorts = [ port ];
       };
   };
+
+  # A name for the API, served by greennet.
+  den.aspects.llama-server-dns.dns.records."llm.lan.shamrock.systems".a = [
+    (ipam.staticByName ipam.networks.shamrock-internet "dandelion0").ipAddress
+  ];
 }
