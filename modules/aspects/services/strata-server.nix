@@ -1,0 +1,298 @@
+# Strata on dandelion0: a second inference server for Qwen3.8-Flash-Next, as
+# an alternative to llama.cpp (services/llama-server.nix), on the same port
+# and with the same API key. Wanted by nothing; start it by hand:
+#
+#   sudo systemctl start strata-flash-next
+#
+#   unit                cards            model
+#   strata-flash-next   CUDA1+3 (P40s)   Qwen3.8-Flash-Next UD-IQ4_XS, 128K + MTP
+#
+# It conflicts with every llama-* unit (systemd's Conflicts= works both
+# ways), so starting it stops whichever llama server was up, and starting a
+# llama server stops it. Clients use the same base URL and key as llama.cpp's
+# (see that file's header); /v1/models names the Strata model.
+#
+# Strata (github.com/Niko1221/Strata) is built around a MoE engine whose
+# experts live in RAM, with the hottest of them cached on the GPUs and the
+# rest computed on the CPU. Pascal is an experimental path: CUDA 12, built
+# with STRATA_EXPERIMENTAL_SM60. A layer split across the two P40s, so each
+# card runs half the layers and caches their experts:
+#
+#   load       4-9 min (55 GiB of experts and the 29 GB PLE table off the
+#              HDD into RAM; ~85 GB of RAM held while it runs)
+#   resident   14,486 of 24,576 expert pairs on the GPUs, the rest on the CPU
+#
+# Measured 2026-11-13 by one client against both servers: six streamed chats
+# (400-token replies, decode = tokens after the first over the time after
+# it), and fresh random-word prompts timed to the first token.
+#
+#                                   decode tok/s   prompt tok/s 3.7K / 15K
+#   strata-flash-next (2x P40)         45-46          360-410 / 530
+#   llama-flash-next (all four)        33-34          265-270 / 247
+#
+# Also tried, and left out:
+#
+#   P100 + both P40s, --layer-split 12,30 with STRATA_STAGE_TRIM=1: 94% of
+#   the experts resident, decode 46-48, prompts 330 / 540 -- no real gain for
+#   a third card. `auto` placement on three cards put 42 of 48 layers on the
+#   16 GB P100, which left the P40s half empty.
+#
+#   A build from a checkout (Strata's flake with CUDA 12.9, gcc 14,
+#   -march=native) decoded at only 22-25 tok/s, and on three cards stalled
+#   on long prompts until the watchdog killed the engine, also with
+#   --pipeline-windows 2. The build below (nixpkgs' gcc, STRATA_PORTABLE) runs
+#   the same commit, cards and pack at the speeds above, under this unit and
+#   from the checkout's server alike; NUMA policy made no difference.
+#
+# State the engine reads, made once by Strata's own setup from the llama.cpp
+# unit's GGUF files, at the same Strata commit as `src` below:
+#
+#   /data/strata/packs/unsloth-ud-iq4_xs   the pack: index, dense weights,
+#                                          tokenizer (1.4 GB)
+#   /data/strata/mtp/rt                    the MTP draft layer (6.5 GB)
+#
+# Rebuild them after changing the commit (from a checkout of it, in a shell
+# with CUDA 12, cmake, ninja, python3 and uv, and a python3 -m venv .venv):
+#
+#   STRATA_EXPERIMENTAL_SM60=1 ./setup.sh --family unsloth --model UD-IQ4_XS \
+#     --gguf-dir /data/models/qwen3.8-flash-next/UD-IQ4_XS --gpus 1,3 --cuda 12 \
+#     --build --no-start --yes --data-dir /data/strata --vision no --no-browser
+{ ... }:
+{
+  den.aspects.strata-server = {
+    nixos =
+      {
+        config,
+        pkgs,
+        lib,
+        ...
+      }:
+      let
+        port = 8080;
+        data = "/data/strata";
+        models = "/data/models/qwen3.8-flash-next";
+
+        # Strata 0.2.13 (engine 0.1.59.1), the commit benchmarked here.
+        src = pkgs.fetchFromGitHub {
+          owner = "Niko1221";
+          repo = "Strata";
+          rev = "13eedf552417a6a791a7d13c6597e24300ee3a09";
+          hash = "sha256-50Z0ks2k6f+UsSJwOq528l4eIUnh+12/PH/KU+5sR0Y=";
+        };
+
+        # nixpkgs' default cudaPackages is 12.x on this host and targets 6.0
+        # and 6.1 (dandelion0.nix). CUDA 13 cannot compile for Pascal.
+        inherit (pkgs) cudaPackages;
+
+        engine = cudaPackages.backendStdenv.mkDerivation {
+          pname = "strata-engine";
+          version = "0.1.59.1";
+          inherit src;
+
+          nativeBuildInputs = [
+            pkgs.cmake
+            pkgs.ninja
+            cudaPackages.cuda_nvcc
+            pkgs.autoAddDriverRunpath
+          ];
+          buildInputs = with cudaPackages; [
+            cuda_cudart
+            cuda_cccl
+            libcublas
+          ];
+
+          cmakeFlags = [
+            (lib.cmakeBool "STRATA_ENABLE_CUDA" true)
+            (lib.cmakeBool "STRATA_BUILD_TESTS" false)
+            # Admits compute capability 6.x and compiles the Pascal paths.
+            (lib.cmakeBool "STRATA_EXPERIMENTAL_SM60" true)
+            # An AVX2 baseline for ggml's CPU backend, rather than whatever
+            # CPU happens to build it. Strata picks its own AVX kernels at
+            # run time either way.
+            (lib.cmakeBool "STRATA_PORTABLE" true)
+            (lib.cmakeFeature "CMAKE_CUDA_ARCHITECTURES" "60;61")
+          ];
+          ninjaFlags = [ "strata" ];
+
+          # No install rules upstream. The server reads BUILD.json beside the
+          # engine for its version and the architectures it holds code for.
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 -t $out/bin strata libstrata_kq.so
+            echo '${
+              builtins.toJSON {
+                source = "local";
+                version = "0.1.59.1";
+                archs = [
+                  60
+                  61
+                ];
+                vision = "none";
+                toolkit = 12;
+              }
+            }' > $out/bin/BUILD.json
+            runHook postInstall
+          '';
+        };
+
+        # The server is plain Python: the stdlib plus these (requirements.txt).
+        python = pkgs.python3.withPackages (
+          ps: with ps; [
+            numpy
+            jinja2
+            regex
+            pyyaml
+            tqdm
+            requests
+            pillow
+            psutil
+          ]
+        );
+
+        stateDir = "/var/lib/strata";
+
+        # The run config Strata's setup wrote for this layout, with the store
+        # paths in place of the checkout's.
+        runConfig = pkgs.writeText "strata-flash-next.json" (
+          builtins.toJSON {
+            exe = "${engine}/bin/strata";
+            args = [
+              "--pack"
+              "${data}/packs/unsloth-ud-iq4_xs"
+              "--native"
+              "${models}/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf"
+              # Which experts are hottest, so the GPU caches hold those.
+              "--expert-profile"
+              "${src}/data/expert-profile.bin"
+              "--expert-cache"
+              "auto"
+              "--prefill"
+              "auto"
+              # MTP drafts up to 4 tokens ahead.
+              "--spec"
+              "4"
+              "--spec-min-p"
+              "0.5"
+              "--mtp"
+              "${data}/mtp/rt"
+              "--max-context"
+              "131072"
+              "--kv"
+              "int8"
+              # /data is a spinning disk: random reads of the 29 GB PLE table
+              # from it stall prompts for minutes, so it is held in RAM.
+              "--ple-io"
+              "ram"
+              # 32K tokens of KV on the cards, the rest of the context in RAM.
+              "--kv-resident"
+              "32768"
+            ];
+            cwd = stateDir;
+            tokenizer = "${data}/packs/unsloth-ud-iq4_xs/tokenizer";
+            model_name = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+            log = "${stateDir}/engine.log";
+            cuda = 12;
+            env = {
+              # setup's choice when every expert is in RAM.
+              STRATA_ROUTE_TAIL_SKIP = "0";
+            };
+            # The two P40s, as nvidia-smi numbers them. The server sets the
+            # engine's CUDA_DEVICE_ORDER and CUDA_VISIBLE_DEVICES itself.
+            gpu = [
+              1
+              3
+            ];
+            layer_split = "auto";
+            open_browser = false;
+          }
+        );
+
+        # The server takes its key from the environment, not a file.
+        start = pkgs.writeShellScript "strata-flash-next" ''
+          STRATA_API_KEY="$(< "$CREDENTIALS_DIRECTORY/api-key")"
+          export STRATA_API_KEY
+          exec ${python}/bin/python ${src}/serve/server.py \
+            --engine strata --config ${runConfig} \
+            --host 0.0.0.0 --port ${toString port} --offline
+        '';
+      in
+      {
+        systemd.services.strata-flash-next = {
+          description = "Strata server: Qwen3.8-Flash-Next-UD-IQ4_XS";
+          after = [ "network.target" ];
+          # Same port as the llama.cpp units.
+          conflicts = map (n: "${n}.service") (
+            lib.filter (lib.hasPrefix "llama-") (builtins.attrNames config.systemd.services)
+          );
+
+          environment = {
+            STRATA_EXPERIMENTAL_SM60 = "1";
+            PYTHONDONTWRITEBYTECODE = "1";
+          };
+
+          unitConfig.RequiresMountsFor = [
+            data
+            models
+          ];
+
+          serviceConfig = {
+            Type = "idle";
+            ExecStart = start;
+            # The key llama-server.nix declares, shared by every unit.
+            LoadCredential = [ "api-key:${config.sops.secrets."llama-server/api-key".path}" ];
+
+            Restart = "on-failure";
+            RestartSec = 30;
+            # Stopping waits on a 55 GiB arena being unpinned.
+            TimeoutStopSec = 120;
+
+            # The PLE table is mlocked, and the expert arena pinned.
+            LimitMEMLOCK = "infinity";
+
+            NUMAPolicy = "interleave";
+            NUMAMask = "all";
+
+            StateDirectory = "strata";
+            WorkingDirectory = stateDir;
+
+            PrivateDevices = false;
+
+            # As the llama.cpp units, less ProcSubset=pid and
+            # ProtectProc=invisible: Strata sizes its RAM budget and CPU pool
+            # from /proc/meminfo and /proc/cpuinfo.
+            DynamicUser = true;
+            CapabilityBoundingSet = "";
+            RestrictAddressFamilies = [
+              "AF_INET"
+              "AF_INET6"
+              "AF_UNIX"
+            ];
+            NoNewPrivileges = true;
+            PrivateMounts = true;
+            PrivateTmp = true;
+            PrivateUsers = true;
+            ProtectClock = true;
+            ProtectControlGroups = true;
+            ProtectHome = true;
+            ProtectKernelLogs = true;
+            ProtectKernelModules = true;
+            ProtectKernelTunables = true;
+            ProtectSystem = "strict";
+            MemoryDenyWriteExecute = true;
+            LockPersonality = true;
+            RemoveIPC = true;
+            RestrictNamespaces = true;
+            RestrictRealtime = true;
+            RestrictSUIDSGID = true;
+            SystemCallArchitectures = "native";
+            SystemCallFilter = [
+              "@system-service"
+              "~@privileged"
+            ];
+            SystemCallErrorNumber = "EPERM";
+            ProtectHostname = true;
+          };
+        };
+      };
+  };
+}

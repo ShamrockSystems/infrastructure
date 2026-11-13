@@ -42,6 +42,7 @@ in
     includes = [
       den.aspects.bare-metal
       den.aspects.llama-server
+      den.aspects.strata-server
     ];
 
     nixos =
