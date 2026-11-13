@@ -9,10 +9,10 @@
 #   llama-27b-p40      8081  CUDA3 (P40)         Qwen3.8-27B 4-bit, 262K
 #   llama-27b-p100     8082  CUDA2 (P100)        Qwen3.8-27B 2-bit, 262K
 #   llama-27b-2p40     8083  CUDA1+3 (P40s)      Qwen3.8-27B 8-bit, 262K + MTP
+#   llama-27b-1m       8084  CUDA1+3 (P40s)      Qwen3.8-27B 5-bit, 1M (YaRN)
 #
-# Units on different cards can run together. Flash-Next needs every card, and
-# llama-27b-2p40 shares CUDA3 with llama-27b-p40, so those pairs conflict:
-# starting one stops the other.
+# Units on different cards can run together; units sharing a card conflict,
+# so starting one stops the other. Flash-Next needs every card.
 #
 # Reached over SSH rather than the network. llama-server has no authentication
 # of its own, and dandelion0 opens nothing in its firewall, so the way in is a
@@ -153,6 +153,23 @@
 #   2 P40s + P100, tensor                 17.1   every extra card adds an
 #   all four, tensor                      13.7   all-reduce hop over the host
 #
+# llama-27b-1m stretches the trained 262K positions 4x with YaRN, to 1,048,576
+# tokens, on the same two P40s. At 1M the KV cache alone is 64 GiB at f16, 34
+# at q8_0, 18 at q4_0, and attention over it needs a ~4.4 GiB compute buffer
+# per card, so only a q4_0 cache fits, and no MTP (its own 1M cache doesn't).
+# Measured:
+#
+#   quant        KV          ubatch   VRAM per card
+#   UD-Q4_K_XL   q8_0/q4_0   128      does not fit
+#   UD-Q4_K_XL   q4_0        256      22.0 of 24 GiB
+#   UD-Q5_K_M    q4_0        256      23.0           <- this
+#
+# Decode is 20 tok/s on short chats. A 159K-token prompt processed at 140
+# tok/s (19 minutes), decoded at 7 tok/s, and a code hidden 40% of the way in
+# came back exactly. Both slow further with depth, so filling the full 1M
+# takes hours. YaRN is static, so it can slightly dull short-context answers:
+# use llama-27b-2p40 unless the context really needs to exceed 262K.
+#
 # P2P works only between the two P40s, and only since iommu=pt (see
 # dandelion0.nix); the driver reports it unsupported for any pair with the
 # P100 or P4000. llama.cpp's internal all-reduce and NCCL measured the same, so
@@ -163,7 +180,7 @@
 #   cd /data/models/qwen3.8-27b
 #   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
 #     hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf \
-#       Qwen3.8-27B-UD-Q2_K_XL.gguf Qwen3.8-27B-UD-Q8_K_XL.gguf \
+#       Qwen3.8-27B-UD-Q2_K_XL.gguf Qwen3.8-27B-UD-Q8_K_XL.gguf Qwen3.8-27B-UD-Q5_K_M.gguf \
 #       MTP/mtp-Qwen3.8-27B-Q4_0.gguf --local-dir .
 { den, ... }:
 {
@@ -363,6 +380,7 @@
             "llama-27b-p40.service"
             "llama-27b-p100.service"
             "llama-27b-2p40.service"
+            "llama-27b-1m.service"
           ];
           flags = [
             "--load-mode"
@@ -437,6 +455,51 @@
             "draft-mtp"
             "--spec-draft-n-max"
             "3"
+          ];
+        };
+
+        systemd.services.llama-27b-1m = mkServer {
+          port = 8084;
+          devices = [
+            1
+            3
+          ];
+          models = q27b;
+          model = "${q27b}/Qwen3.8-27B-UD-Q5_K_M.gguf";
+          alias = "Qwen3.8-27B-UD-Q5_K_M-1M";
+          # Same two P40s as llama-27b-2p40, one of them llama-27b-p40's.
+          conflicts = [
+            "llama-27b-p40.service"
+            "llama-27b-2p40.service"
+          ];
+          environment = {
+            GGML_CUDA_P2P = "1";
+            GGML_CUDA_ALLREDUCE = "internal";
+          };
+          flags = [
+            "--gpu-layers"
+            "all"
+            "--fit"
+            "off"
+            "--split-mode"
+            "tensor"
+            # YaRN stretches the 262K positions it was trained on 4x.
+            "--ctx-size"
+            "1048576"
+            "--rope-scaling"
+            "yarn"
+            "--rope-scale"
+            "4"
+            "--yarn-orig-ctx"
+            "262144"
+            "--cache-type-k"
+            "q4_0"
+            "--cache-type-v"
+            "q4_0"
+            # Attention over a 1M cache needs a larger compute buffer; a
+            # smaller ubatch shrinks it enough to fit.
+            "--ubatch-size"
+            "256"
           ];
         };
       };
