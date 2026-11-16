@@ -8,9 +8,15 @@
 #   strata-flash-next   CUDA1+3 (P40s)   Qwen3.8-Flash-Next UD-IQ4_XS, 128K + MTP
 #
 # It conflicts with every llama-* unit (systemd's Conflicts= works both
-# ways), so starting it stops whichever llama server was up, and starting a
-# llama server stops it. Clients use the same base URL and key as llama.cpp's
-# (see that file's header); /v1/models names the Strata model.
+# ways), so starting it stops whichever server was up. Clients use the same
+# base URL and key as llama.cpp's (see that file's header); /v1/models names
+# the model.
+#
+# The engine is loaded with a refusal-direction control vector
+# (refusalVector below), off by default. A request turns it on with
+# "experimental_speed_projection": true at the top level of its body (not
+# inside "sampling"). Switching drops the conversation cache once. Off, the
+# output is token for token the stock model's.
 #
 # Strata (github.com/Niko1221/Strata) is built around a MoE engine whose
 # experts live in RAM, with the hottest of them cached on the GPUs and the
@@ -151,79 +157,123 @@
 
         stateDir = "/var/lib/strata";
 
+        # The control vector Strata ships as its "experimental speed
+        # projection": one direction per layer, which the engine projects out
+        # of the residual stream after layers 4-44 (h -= (h.v) v). Its package
+        # describes it as a refusal direction. Made from the original
+        # Flash-Next's activations and measured by its authors on Unsloth's
+        # UD-Q2_K_XL. The same bytes as
+        # huggingface.co/cjxzdzh/Qwen3.8-Flash-Next-refusal-direction-qwen4exp-cvec
+        # (sha256 ef0724c5...).
+        refusalVector = "${src}/data/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf";
+
         # The run config Strata's setup wrote for this layout, with the store
         # paths in place of the checkout's.
-        runConfig = pkgs.writeText "strata-flash-next.json" (
-          builtins.toJSON {
-            exe = "${engine}/bin/strata";
-            args = [
-              "--pack"
-              "${data}/packs/unsloth-ud-iq4_xs"
-              "--native"
-              "${models}/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf"
-              # Which experts are hottest, so the GPU caches hold those.
-              "--expert-profile"
-              "${src}/data/expert-profile.bin"
-              "--expert-cache"
-              "auto"
-              "--prefill"
-              "auto"
-              # MTP drafts up to 4 tokens ahead.
-              "--spec"
-              "4"
-              "--spec-min-p"
-              "0.5"
-              "--mtp"
-              "${data}/mtp/rt"
-              "--max-context"
-              "131072"
-              "--kv"
-              "int8"
-              # /data is a spinning disk: random reads of the 29 GB PLE table
-              # from it stall prompts for minutes, so it is held in RAM.
-              "--ple-io"
-              "ram"
-              # 32K tokens of KV on the cards, the rest of the context in RAM.
-              "--kv-resident"
-              "32768"
-            ];
-            cwd = stateDir;
-            tokenizer = "${data}/packs/unsloth-ud-iq4_xs/tokenizer";
-            model_name = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
-            log = "${stateDir}/engine.log";
-            cuda = 12;
-            env = {
-              # setup's choice when every expert is in RAM.
-              STRATA_ROUTE_TAIL_SKIP = "0";
-            };
-            # The two P40s, as nvidia-smi numbers them. The server sets the
-            # engine's CUDA_DEVICE_ORDER and CUDA_VISIBLE_DEVICES itself.
-            gpu = [
-              1
-              3
-            ];
-            layer_split = "auto";
-            open_browser = false;
-          }
-        );
+        mkRunConfig =
+          name: modelName:
+          pkgs.writeText "${name}.json" (
+            builtins.toJSON {
+              exe = "${engine}/bin/strata";
+              args = [
+                "--pack"
+                "${data}/packs/unsloth-ud-iq4_xs"
+                "--native"
+                "${models}/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf"
+                # Which experts are hottest, so the GPU caches hold those.
+                "--expert-profile"
+                "${src}/data/expert-profile.bin"
+                "--expert-cache"
+                "auto"
+                "--prefill"
+                "auto"
+                # MTP drafts up to 4 tokens ahead.
+                "--spec"
+                "4"
+                "--spec-min-p"
+                "0.5"
+                "--mtp"
+                "${data}/mtp/rt"
+                "--max-context"
+                "131072"
+                "--kv"
+                "int8"
+                # /data is a spinning disk: random reads of the 29 GB PLE table
+                # from it stall prompts for minutes, so it is held in RAM.
+                "--ple-io"
+                "ram"
+                # 32K tokens of KV on the cards, the rest of the context in RAM.
+                "--kv-resident"
+                "32768"
+                # The refusal vector, as Strata's setup loads it. Whether a
+                # request uses it is up to the request (sampling below).
+                "--control-vector-scaled"
+                "${refusalVector}:1.0"
+                "--control-vector-layer-range"
+                "4"
+                "44"
+                "--cvec-mode"
+                "project"
+                "--cvec-dir"
+                "per-layer"
+              ];
+              # Defaults for requests that leave a key out; a request's own
+              # value wins. The vector stays off unless a request sends
+              # "experimental_speed_projection": true.
+              sampling = {
+                experimental_speed_projection = false;
+              };
+              cwd = stateDir;
+              tokenizer = "${data}/packs/unsloth-ud-iq4_xs/tokenizer";
+              model_name = modelName;
+              log = "${stateDir}/${name}.log";
+              cuda = 12;
+              env = {
+                # setup's choice when every expert is in RAM.
+                STRATA_ROUTE_TAIL_SKIP = "0";
+                STRATA_ROUTE_PRIOR = "0";
+                STRATA_KVA = "0";
+              };
+              # The two P40s, as nvidia-smi numbers them. The server sets the
+              # engine's CUDA_DEVICE_ORDER and CUDA_VISIBLE_DEVICES itself.
+              gpu = [
+                1
+                3
+              ];
+              layer_split = "auto";
+              open_browser = false;
+            }
+          );
+
+        # Each becomes systemd unit strata-<name>.
+        servers = {
+          flash-next = mkRunConfig "flash-next" "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+        };
 
         # The server takes its key from the environment, not a file.
-        start = pkgs.writeShellScript "strata-flash-next" ''
-          STRATA_API_KEY="$(< "$CREDENTIALS_DIRECTORY/api-key")"
-          export STRATA_API_KEY
-          exec ${python}/bin/python ${src}/serve/server.py \
-            --engine strata --config ${runConfig} \
-            --host 0.0.0.0 --port ${toString port} --offline
-        '';
-      in
-      {
-        systemd.services.strata-flash-next = {
-          description = "Strata server: Qwen3.8-Flash-Next-UD-IQ4_XS";
-          after = [ "network.target" ];
-          # Same port as the llama.cpp units.
-          conflicts = map (n: "${n}.service") (
-            lib.filter (lib.hasPrefix "llama-") (builtins.attrNames config.systemd.services)
+        mkStart =
+          name: runConfig:
+          pkgs.writeShellScript "strata-${name}" ''
+            STRATA_API_KEY="$(< "$CREDENTIALS_DIRECTORY/api-key")"
+            export STRATA_API_KEY
+            exec ${python}/bin/python ${src}/serve/server.py \
+              --engine strata --config ${runConfig} \
+              --host 0.0.0.0 --port ${toString port} --offline
+          '';
+
+        # Same port as the llama.cpp units and each other: conflicts with all
+        # of them (Conflicts= works both ways).
+        others =
+          name:
+          map (n: "${n}.service") (
+            lib.filter (n: lib.hasPrefix "llama-" n || (lib.hasPrefix "strata-" n && n != "strata-${name}")) (
+              builtins.attrNames config.systemd.services
+            )
           );
+
+        mkServer = name: runConfig: {
+          description = "Strata server: ${name}";
+          after = [ "network.target" ];
+          conflicts = others name;
 
           environment = {
             STRATA_EXPERIMENTAL_SM60 = "1";
@@ -237,7 +287,7 @@
 
           serviceConfig = {
             Type = "idle";
-            ExecStart = start;
+            ExecStart = mkStart name runConfig;
             # The key llama-server.nix declares, shared by every unit.
             LoadCredential = [ "api-key:${config.sops.secrets."llama-server/api-key".path}" ];
 
@@ -293,6 +343,11 @@
             ProtectHostname = true;
           };
         };
+      in
+      {
+        systemd.services = lib.mapAttrs' (
+          name: runConfig: lib.nameValuePair "strata-${name}" (mkServer name runConfig)
+        ) servers;
       };
   };
 }
