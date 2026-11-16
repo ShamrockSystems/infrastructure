@@ -1,0 +1,352 @@
+# Shamrock infrastructure
+
+The whole Shamrock estate as one Nix flake: the NixOS hosts (a home router, a
+GPU server, cloud VMs, Raspberry Pi UPS monitors), the configs of two switches,
+the Cloudflare account (DNS, tunnels, Access, mTLS) through terranix/OpenTofu,
+and the secrets they all need, sops-encrypted in git.
+
+This file is a map. It says where each fact lives and doesn't copy it. Where
+this file and the code disagree, the code wins, and this file should be
+updated. Most files open with a long header comment explaining *why* they are
+the way they are; read it before changing the file.
+
+`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md`.
+
+---
+
+## Layout
+
+| Path | What it holds |
+|---|---|
+| `flake.nix` | Inputs, and a bare `lib.evalModules` over `import-tree ./modules`. No flake-parts. |
+| `modules/den.nix` | den entrypoint: imports den, sets up what every host gets. |
+| `modules/hosts.nix` | **The fleet.** Every host, its platform, `stateVersion`, and freeform attrs (`swapSizeGB`, `ups`). |
+| `modules/outputs.nix` | Non-host flake outputs: `ipam`, switch deploy tools, SD images, the HA VM provisioner, the devShell (sops toolchain). |
+| `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `greennet`, `dandelion0`, `nut-node` are host roles. |
+| `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
+| `modules/aspects/services/` | One file per service, holding its NixOS config, DNS records and Cloudflare resources together. |
+| `hosts/<name>/hardware-configuration.nix` | `nixos-generate-config` output, trimmed. Hardware only. |
+| `ipam/default.nix` | **The address plan.** Networks, VLANs, leases, statics, switch port roles, ASNs. Plain Nix, no `lib`. |
+| `keys/default.nix` | Public SSH keys shared by the hosts and the Arista. |
+| `arista/` | Arista 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. |
+| `easysmart/` | TL-SG1024DE VLAN/PVID generator (from IPAM) and its deploy tool (Node, over an ssh forward through greennet). |
+| `incus/home-assistant.nix` | One-shot script that imports the HAOS image and creates the VM on greennet. |
+| `tf/cloudflare/` | terranix modules: provider, zones, account, IdPs, WAF, mTLS, and `services/` records grouped by purpose. |
+| `secrets/` + `.sops.yaml` | sops-encrypted YAML (`common.yaml`, `hosts/<host>.yaml`, operator-only `cloudflare.yaml`, `easysmart.yaml`). `.sops.yaml` decides who can decrypt what. |
+| `mtls/` | Client-cert tooling; CSRs are committed under `mtls/csr/<zone>/`. Private keys never are. |
+| `wrappers/nushell.nix` | The `shamrock` user's configured nushell (nix-wrapper-modules). |
+| `reference/` | Hand-loaded ESPHome configs and vendored firmware sources for devices this repo doesn't deploy. Reference only. |
+| `justfile` | Every operational workflow. `just` lists them. |
+
+---
+
+## Architecture
+
+### den aspects
+
+Everything in `modules/` is a [den](https://github.com/denful/den) module,
+loaded automatically by import-tree. If you add a file under `modules/`, it is
+imported. You don't have to register it anywhere.
+
+- A host is declared in `modules/hosts.nix` under `den.hosts.<system>.<name>`.
+  den creates `den.aspects.<name>` for it, and the host's own aspect adds its
+  `includes`: its platform (`cloud-vm` or `bare-metal`), its role, and its
+  services.
+- Fleet-wide config goes on `den.schema.host.includes` (see `base.nix`,
+  `sops.nix`, `dns.nix`). Platform config is opt-in per host so that, for
+  example, greennet never gets the cloud images' GRUB settings.
+- Aspects that need host facts take `{ host, ... }:` and read freeform attrs
+  such as `host.swapSizeGB` or `host.ups`.
+
+### Custom classes: one aspect, several kinds of consequence
+
+Two den classes besides `nixos` let one service aspect carry everything it
+needs:
+
+- **`terranix`** (`modules/aspects/terranix.nix`): Cloudflare resources. They
+  are collected at *flake* scope into a single OpenTofu stack (`.#cloudflare`),
+  so an aspect included on any host contributes its records to the one
+  account-wide config.
+- **`dns`** (`modules/aspects/dns.nix`): internal DNS records. These are routed
+  into `nixos` as `shamrock.dns` and rendered only on greennet
+  (`router/dns.nix`). On any other host they do nothing.
+
+The pattern is `modules/aspects/services/home-assistant.nix`: an internal
+record, the Cloudflare tunnel, its ingress, and the public CNAME, all in one
+aspect that greennet includes. `cloudflare.nix` also picks up every file in
+`tf/cloudflare/services/`, for records that don't belong to a service in this
+repo.
+
+### IPAM is the source of truth
+
+`ipam/default.nix` holds the address plan. greennet's networkd, Kea, nftables,
+FRR prefix-lists, chrony and bind, the Arista startup-config, and the
+TL-SG1024DE config are all generated from it, so the router and the switches
+can't disagree.
+
+- The VLAN id is the anchor: VLAN *N* is `10.N.0.0/16` (reserved whole) and
+  `fd91:c924:a9ee:N::/64` (ULA). The GUA subnet id is also *N*, which works
+  while VLAN ids stay ≤ 99.
+- `gatewayOn` says which box routes a network: `greennet` (it gets an interface
+  there) or `arista` (greennet learns it over BGP).
+- Use the derived views and lookups: `localNetworks`, `routedNetworks`,
+  `internetNetworks`, `isolatedNetworks`, `reservationByName`, `staticByName`,
+  `nodeByName`, `ulaOf`. The lookups **throw** when a name is missing, so a
+  typo fails evaluation instead of handing out a random MAC or address.
+- It's importable from anywhere (`import ../../ipam`), and exported as
+  `nix eval .#ipam`.
+
+### Routing and policy
+
+- **greennet** is the border router. It holds the WAN (Fios, DHCPv6-PD /56)
+  and the gateways for `home`, `shamrock-mgmt`, `shamrock-oob`,
+  `shamrock-power` and `shamrock-swmgmt`.
+- The **Arista** is the L3 gateway for the shamrock server VLANs (30, 40, 50).
+  It runs eBGP with greennet (AS 65001 to AS 65000) over a transit /31 on the
+  trunk's native VLAN 20. Management networks are deliberately not routed by
+  the switch, so they keep working when its routing is broken.
+- **"No internet" is enforced by the firewall, not by routing.**
+  `router/firewall.nix` (notnft DSL emitting nftables JSON, applied by the
+  repo's own unit with a dry run first) decides what crosses greennet.
+  `br-home` is unfilterable between home devices (`bridge-nf-call-iptables=0`).
+  That's why sensitive devices on it (SLZB-MR3U, nut-office) are reached
+  through WireGuard tunnels into greennet.
+
+### Public access
+
+Things reachable from outside go through **remotely configured Cloudflare
+tunnels**: the ingress is declared in terranix, and the connector needs only a
+token. Tunnel tokens are created out of band and pasted into sops. They are
+never read back through the provider, because that would write a live
+credential into OpenTofu state. Operator-only apps sit behind the
+`cloudflare_zero_trust_access_policy.operator` Access policy
+(`dandelion0.nix`). From inside the home network, bind's RPZ resolves public
+names such as `ha.greencappuccino.net` straight to the internal address.
+
+---
+
+## Physical estate
+
+### greennet: home router and hypervisor
+
+Bare-metal Intel machine. It is in a different room from the rack, with two
+cables between them.
+
+| Interface | Role |
+|---|---|
+| `enp1s0f1` | 10G (ixgbe), WAN to the Fios ONT (links at 1G) |
+| `enp1s0f0` | 10G (ixgbe), trunk to Arista Et48: transit (native VLAN 20), plus tagged 60 `mgmt60`, 62 `power62`, 63 `swmgmt63` |
+| `enp6s0` | 1G, the only port of `br-home` (home network, untagged) |
+| `enp4s0f0` | 1G, dedicated out-of-band link to the Arista's Management1 (`shamrock-oob`, ZTP) |
+
+It runs incus with a single VM (Home Assistant OS) bridged onto `br-home`.
+
+### Arista DCS-7050TX-64: rack core switch
+
+48× 10GBASE-T (Et1–48) and 4× QSFP+. EOS 4.28.11M, an EOL image, kept offline
+on purpose. Config is generated by `arista/startup-config.nix`, delivered once
+by ZTP, and changed after that with `just arista-diff` / `arista-apply`.
+
+- Et48: trunk to greennet. Et47: trunk to the TL-SG1024DE (native VLAN 63).
+  Et33: dandelion0, access VLAN 30. Management1: OOB cable to greennet.
+- **Fans:** the stock fans were replaced with lower-RPM ones that ignore PWM.
+  The speed command is pinned to 38% (`ipam switches.arista.fanSpeedPercent`).
+  Commanding more makes EOS mark the fans Failed and **shut the switch down**.
+  Don't change it.
+
+### TP-Link TL-SG1024DE: rack edge switch (Easy Smart)
+
+This is for gear that can't link on the Arista's 10GBASE-T ports (10/100
+management equipment, the NUT Pis). Port roles come from IPAM
+`switches.easysmart` and `easysmart/config.nix`:
+
+- port 1: uplink trunk to the Arista
+- ports 2 and 3: NUT Pis (VLAN 62)
+- port 24: recovery port (VLAN 63; plug in a laptop as 10.63.0.3/29)
+- every other port: `shamrock-mgmt` (VLAN 60)
+
+Its web UI and management live on the `shamrock-swmgmt` /29 and are reachable
+only from greennet. `easysmart-deploy` reaches it through an ssh forward.
+
+### dandelion0: rack GPU node
+
+Threadripper 2920X on an MSI X399 Gaming Pro Carbon AC, with 128 GB of DDR4.
+GPUs: Quadro P4000, Tesla P100, and 2× Tesla P40, all Pascal. The NVIDIA
+driver is pinned to `legacy_580` and CUDA to 12.x, the last versions that
+support Pascal. Root is an SSD. `/data` is a 2 TB SMR HDD (ST2000DM008) for
+models that can be downloaded again; it isn't backed up. Its onboard NIC is on
+`shamrock-internet` (10.30.0.10). A NanoKVM is attached by USB, and its gadget
+NICs are deliberately left unmanaged.
+
+Hardware facts that aren't obvious from the config:
+
+- **Only 3 of 4 memory channels work.** The board was salvaged and the socket
+  repaired; channel B is dead for good. Never suggest moving DIMMs into it.
+  NUMA node 1 has more bandwidth, so pin bandwidth-heavy CPU work there.
+- **P40 power brake:** the board asserts PCIe pin B30 (PWRBRK#), and both P40s
+  have Kapton tape over it. If P40 performance drops to about ¼, check
+  `clocks_event_reasons` for 0x80 and check the tape. `nvidia-smi` clock
+  readings hide this.
+- **GPU P2P** works only between the two P40s, and only with `iommu=pt` (set in
+  `dandelion0.nix`). Units opt in with `GGML_CUDA_P2P=1`. If `iommu=pt` is ever
+  removed, P2P corrupts data or hangs.
+- llama.cpp on `/data` (SMR): use `-lzm off -lm none`.
+
+### NUT nodes: Raspberry Pi Zero 2 W ×3
+
+Each Pi reads one UPS over USB and serves it with NUT on `shamrock-power`.
+They have 512 MB of RAM, so **nothing is ever built on them**: builds happen
+on `helianthus-oci-a1flex4-24-000`.
+
+| Host | UPS | Attachment |
+|---|---|---|
+| `nut-office` | CyberPower SL750U, office network shelf | WireGuard overlay over a home lease |
+| `nut-rack-2200` | Tripp Lite SMART2200RM2U, rack | VLAN 62, TL-SG1024DE port 3 |
+| `nut-rack-1500` | Tripp Lite SMART1500RM2U, rack | VLAN 62, TL-SG1024DE port 2 |
+
+### Home network devices
+
+Smart-home devices, cameras (ESP32-S3-CAM), printers, the SLZB-MR3U Zigbee and
+Thread coordinator (custom ESPHome firmware, `reference/slzb-mr3u.yaml`) and
+others. The list lives in `ipam.networks.home.dhcp.reservations`, along with
+the address bands and how each MAC was identified.
+
+### Not recorded in the repo yet
+
+TODO(operator): rack layout and power distribution, greennet's chassis and
+board model, the PoE switch on `br-home`, BMCs and PDUs on `shamrock-mgmt`,
+and the NanoKVM's address.
+
+---
+
+## Virtual estate
+
+### Cloud VMs (`cloud-vm` platform: qemu guest, GRUB, swapfile, disko LVM)
+
+| Host | Where | Notes |
+|---|---|---|
+| `helianthus-gcp-e2micro-000` | GCP e2-micro, x86_64 | 1 GB |
+| `helianthus-oci-e2-1micro-000` | OCI E2.1.Micro, x86_64 | 1 GB |
+| `helianthus-oci-e2-1micro-001` | OCI E2.1.Micro, x86_64 | 1 GB |
+| `helianthus-oci-a1flex4-24-000` | OCI A1.Flex 4 OCPU / 24 GB, aarch64 | Transit Tracker API; the fleet's aarch64 builder |
+
+### Networks (from `ipam/default.nix`)
+
+| VLAN | Name | IPv4 | Gateway on | Internet |
+|---|---|---|---|---|
+| 10 | home | 10.10.0.0/16 | greennet (`br-home`) | yes |
+| 20 | transit | 10.20.0.0/31 | p2p greennet ↔ arista | n/a |
+| 30 | shamrock-internet | 10.30.0.0/24 | arista | yes |
+| 40 | shamrock-cluster | 10.40.0.0/24 | arista | no |
+| 50 | shamrock-storage | 10.50.0.0/24 | arista | no |
+| 60 | shamrock-mgmt | 10.60.0.0/24 | greennet | no |
+| 61 | shamrock-oob | 10.61.0.0/29 | greennet | no |
+| 62 | shamrock-power | 10.62.0.0/24 | greennet (VLAN + `wg-power`) | no |
+| 63 | shamrock-swmgmt | 10.63.0.0/29 | greennet | no |
+
+Internal zones served by bind on greennet: `lan.greencappuccino.net` and
+`lan.shamrock.systems`. Public zones are in `tf/cloudflare/zones.nix`.
+
+### Services
+
+| Service | Runs on | Reached by | File |
+|---|---|---|---|
+| Router: Kea, bind+RPZ, chrony, FRR, nftables, ZTP nginx | greennet | internal networks | `modules/aspects/router/*` |
+| Home Assistant OS (VM) | greennet incus | `ha.greencappuccino.net` via a tunnel (connector is an HAOS add-on), RPZ shortcut inside; mTLS client certs | `services/home-assistant.nix`, `incus.nix`, `tf/cloudflare/mtls.nix` |
+| SLZB-MR3U coordinator tunnel | greennet `wg0` ↔ device | WireGuard; only HA may reach the radios | `services/slzb-mr3u.nix` |
+| UPS monitoring (NUT) | NUT Pis; greennet terminates the network | `shamrock-power`, tcp/3493 from HA and server VLANs | `nut-node.nix`, `services/shamrock-power.nix` |
+| llama.cpp / Strata inference | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key. **One unit at a time**; all are manual-start and conflict with each other | `services/llama-server.nix`, `services/strata-server.nix` |
+| dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
+| Transit Tracker API (+ Postgres, Valkey) | helianthus-oci-a1flex4-24-000 | `transit-tracker.greencappuccino.net` via a tunnel | `services/transit-tracker-api.nix` |
+| Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `tf/cloudflare/services/home-assistant-kerria.nix` |
+| Email routing, GitHub Pages, SendGrid, site verification, Minecraft records | Cloudflare | DNS only | `tf/cloudflare/services/*` |
+
+---
+
+## Workflows
+
+Everything is a `just` recipe. Read the comment above a recipe before running
+it.
+
+| Task | Recipe |
+|---|---|
+| Evaluate everything | `just check` (`nix flake check`) |
+| Build / try / deploy a host (builds on the target) | `just build <h>`, `just test <h>` (a reboot reverts it), `just switch <h>` |
+| Deploy to a host with no internet | `just offline-test <h>`, `just offline-switch <h>` |
+| NUT Pis | `just pi-image <h>` (first flash), `just pi-switch <h>` |
+| Arista | `just arista-diff`, then `just arista-apply` (commit timer auto-reverts if verification fails) |
+| TL-SG1024DE | `just easysmart-diff`, then `just easysmart-apply` |
+| Cloudflare | `just cf-plan`, then `just cf-apply`. There is deliberately no destroy recipe. |
+| Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
+| Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
+| mTLS client certs | `just mtls-key`, commit the CSR, `cf-apply`, `just mtls-p12` |
+| Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#cloudflare.config`, `nix eval .#ipam...` |
+
+### Checklists
+
+- **New host:** add it to `modules/hosts.nix` (pick a platform aspect; set
+  `stateVersion` to the installer's release), add
+  `hosts/<h>/hardware-configuration.nix`, add it to `hosts` (or `pis`) in the
+  `justfile`, then `just secrets-host-keys`, paste the key into `.sops.yaml`,
+  add a `secrets/hosts/<h>.yaml` creation rule, and run `just secrets-rekey`.
+- **New NUT node:** all of the above, plus a `ups` attr in `hosts.nix`, a
+  `members` or `peers` entry in `ipam.networks.shamrock-power`, an SD image
+  output in `modules/outputs.nix`, and a `pis` entry in the `justfile`. See
+  `nut-node.nix`.
+- **New secret:** `just secrets-edit hosts/<h>.yaml` (per-host is the default;
+  use `common.yaml` only if every host needs it), then declare it in the
+  aspect that uses it. See the header of `modules/aspects/sops.nix`.
+- **New service:** one file in `modules/aspects/services/` with its `nixos`,
+  `dns` and `terranix` parts, included from the host's aspect. Open any port
+  in that host's firewall, and in greennet's `router/firewall.nix` if traffic
+  crosses greennet.
+- **New address or device:** IPAM first. Never hard-code an address that IPAM
+  could provide.
+
+---
+
+## Conventions
+
+- **Comments explain why.** Every file opens with a header saying what it is
+  for, what was decided and why, and what was tried and rejected, with
+  measurements and dates where they matter. Keep doing this. Update comments
+  when the code under them changes.
+- **One home per fact.** Addresses and ports go in IPAM, SSH keys in `keys/`,
+  age recipients in `.sops.yaml`, zone ids in `tf/cloudflare/zones.nix`.
+  Derive from these instead of copying.
+- **Secrets never enter the Nix store.** Pass the service a `/run/secrets/...`
+  path; use `sops.templates` for config files that need the value inline, or
+  `LoadCredential` for `DynamicUser` units. Never `builtins.readFile` a secret.
+  Never write decrypted output to a file in the repo (`.gitignore` catches
+  `*.dec` / `*.plain`, but don't rely on it).
+- **`stateVersion` is never bumped.**
+- **Remote login shell is nushell.** Commands run over ssh should print one
+  plain line. A nushell `ls` prints a table, not paths.
+- **Format** Nix with `nixfmt`.
+- **Commits:** an imperative subject that states the outcome ("Serve
+  dandelion0's llama.cpp API on one port, with a key, to the LAN"), and a
+  wrapped body explaining why. Match `git log`.
+
+---
+
+## Safety rules for agents
+
+These machines are live, and greennet is the router for the home network.
+
+- **Safe without asking:** reading files, `nix eval`, `nix build`,
+  `just check`, `just cf-plan`, `just arista-diff`, `just easysmart-diff`,
+  `just build <h>`.
+- **Ask the operator first:** `just test` / `switch` / `offline-*` /
+  `pi-switch`, `arista-apply`, `easysmart-apply`, `cf-apply`, `secrets-rekey`,
+  `ha-provision`, `mtls-*`, anything that runs `sudo` or `systemctl` on a host,
+  and anything that prints decrypted secrets.
+- **greennet changes can cut off your own access.** A bad networkd or firewall
+  change drops the path you are deploying over. Prefer `just test greennet`,
+  which a reboot reverts. The Arista apply has a 5-minute commit timer for
+  the same reason.
+- **Inference units on dandelion0 conflict.** Starting one stops whichever is
+  running, which may be in use.
+- **Planned:** all access to the shamrock side (servers, mgmt, NUT) will move
+  behind an ssh jump through greennet, and home → shamrock forwarding will be
+  removed. Don't add new paths that depend on home devices reaching those
+  networks directly.
