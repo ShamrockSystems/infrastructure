@@ -1,37 +1,26 @@
-# llama-server on dandelion0: an OpenAI-compatible API on the LAN, with one
-# systemd unit per model and card layout. None starts on its own -- not at
-# boot, not on switch. Start and stop them by hand:
+# llama-server on dandelion0: one systemd unit per model and card layout, each
+# an OpenAI-compatible server on localhost. Clients reach them through LiteLLM
+# (services/llm-gateway.nix: base URL, key, and the port map), by model name.
+#
+#   unit               port   cards            model                        starts
+#   llama-9b-p4000     8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        at boot
+#   llama-flash-next   8081   all four         Qwen3.8-Flash-Next, 160K+MTP by hand
+#   llama-27b-p40      8081   CUDA3 (P40)      Qwen3.8-27B 4-bit, 262K      by hand
+#   llama-27b-p100     8081   CUDA2 (P100)     Qwen3.8-27B 2-bit, 262K      by hand
+#   llama-27b-2p40     8081   CUDA1+3 (P40s)   Qwen3.8-27B 8-bit, 262K+MTP  by hand
+#   llama-27b-1m       8081   CUDA1+3 (P40s)   Qwen3.8-27B 5-bit, 1M (YaRN) by hand
 #
 #   sudo systemctl start llama-27b-2p40      # stop / status / journalctl -u ...
 #
-#   unit               cards               model
-#   llama-flash-next   all four            Qwen3.8-Flash-Next, 160K + MTP
-#   llama-27b-p40      CUDA3 (P40)         Qwen3.8-27B 4-bit, 262K
-#   llama-27b-p100     CUDA2 (P100)        Qwen3.8-27B 2-bit, 262K
-#   llama-27b-2p40     CUDA1+3 (P40s)      Qwen3.8-27B 8-bit, 262K + MTP
-#   llama-27b-1m       CUDA1+3 (P40s)      Qwen3.8-27B 5-bit, 1M (YaRN)
+# Each unit conflicts with every other that shares its port or any of its
+# cards, so starting one stops those. The 8081 units also conflict with
+# strata-flash-next (services/strata-server.nix), which holds 8081 from boot:
+# starting one by hand swaps it in for Strata until Strata is started again
+# or the host reboots. llama-flash-next uses the P4000 too, so it stops the 9B
+# as well.
 #
-# All of them serve on the same port, so exactly one runs at a time: each
-# conflicts with every other, and starting one stops whichever was running.
-# Clients get whichever model is up; /v1/models names it.
-#
-#   base URL   http://llm.lan.shamrock.systems:8080/v1
-#   auth       Authorization: Bearer <key>
-#
-# The key is a sops secret, llama-server/api-key in
-# secrets/hosts/dandelion0.yaml; read it with
-#
-#   sops -d --extract '["llama-server"]["api-key"]' secrets/hosts/dandelion0.yaml
-#
-# Everything but /health needs it. Rotating it takes a `just secrets-edit`, a
-# deploy, and a restart of whichever unit is running.
-#
-# Who reaches the port is greennet's decision (router/firewall.nix): the home
-# network can reach the shamrock side, and Home Assistant -- otherwise fenced
-# off from it -- has one rule for this port on dandelion0. The name is served
-# by greennet too, from llama-server-dns below.
-#
-# Each server answers 503 until its model has loaded off the HDD.
+# Each unit takes the key LiteLLM presents as --api-key-file. Every unit
+# answers 503 until its model has loaded off the HDD.
 #
 # ── Qwen3.8-Flash-Next ───────────────────────────────────────────────────────
 #
@@ -193,10 +182,32 @@
 #     hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf \
 #       Qwen3.8-27B-UD-Q2_K_XL.gguf Qwen3.8-27B-UD-Q8_K_XL.gguf Qwen3.8-27B-UD-Q5_K_M.gguf \
 #       MTP/mtp-Qwen3.8-27B-Q4_0.gguf --local-dir .
-{ den, ... }:
-let
-  ipam = import ../../../ipam;
-in
+#
+# ── Qwen3.5-9B ───────────────────────────────────────────────────────────────
+#
+# On the P4000 (8 GB), the one card Strata leaves free, so a small model is
+# always up next to Flash-Next. Unsloth's UD-Q4_K_XL (6.0 GB), their most
+# accurate 4-bit, as for the 27B. Like the 27B it is mostly Gated DeltaNet:
+# 8 of its 32 layers keep a KV cache, so context is cheap. Measured
+# 2026-11-16, every layer on the card, q8_0 KV, thinking off:
+#
+#   context   vision   VRAM used     decode tok/s      prompt tok/s
+#                                    short / at ctx    at 90% of ctx
+#   64K       no       6.8 of 8 GB   22-25 / 15        199 (50K tokens)
+#   96K       no       7.5           25 / 13.5         166 (75K)   <- this
+#   64K       yes      7.9-8.0       22 / 15.5         199 (50K)
+#   128K      no       does not load: KV fits, the 0.7 GB compute buffer
+#                      doesn't
+#
+# The vision tower (mmproj-F16, 0.9 GB) works -- it read an image's shapes and
+# colours correctly -- but with an image in flight 64K left ~180 MB free, too
+# little for the CUDA pool to grow into (the 27B's IQ3_XXS lesson). So no
+# vision, and the context it would have cost.
+#
+#   cd /data/models/qwen3.5-9b
+#   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
+#     hf download unsloth/Qwen3.5-9B-GGUF Qwen3.5-9B-UD-Q4_K_XL.gguf --local-dir .
+{ ... }:
 {
   den.aspects.llama-server = {
     nixos =
@@ -210,6 +221,7 @@ in
       let
         flashNext = "/data/models/qwen3.8-flash-next";
         q27b = "/data/models/qwen3.8-27b";
+        q9b = "/data/models/qwen3.5-9b";
 
         # qwen4exp needs llama.cpp b10660 or newer; nixpkgs has b9190. Pinned
         # to v0.8.0 (b11960), the release benchmarked here.
@@ -247,21 +259,36 @@ in
           ];
         });
 
-        # Every unit serves on the same port, so only one can run at a time.
-        port = 8080;
+        # The port Strata holds from boot (strata-server.nix), which the big
+        # by-hand units take over when started. Others bring their own.
+        sharedPort = 8081;
 
-        # The key every client presents as `Authorization: Bearer <key>`.
-        # Read by systemd, not by the DynamicUser service, and handed over as a
+        # The key LiteLLM presents as `Authorization: Bearer <key>`. Read by
+        # systemd, not by the DynamicUser service, and handed over as a
         # credential -- so the secret itself can stay root-only.
         apiKey = config.sops.secrets."llama-server/api-key".path;
 
+        # The units this one conflicts with: the llama units that share its
+        # port or any of its cards, and Strata if it is on Strata's port.
+        # Conflicts= works both ways, so Strata need not list these.
+        conflictsOf =
+          name: server:
+          let
+            clashes =
+              other:
+              other.port or sharedPort == server.port or sharedPort
+              || lib.intersectLists other.devices server.devices != [ ];
+            llamas = lib.attrNames (lib.filterAttrs (n: other: n != name && clashes other) servers);
+            stratas = lib.filter (lib.hasPrefix "strata-") (builtins.attrNames config.systemd.services);
+          in
+          map (n: "llama-${n}.service") llamas
+          ++ lib.optionals (server.port or sharedPort == sharedPort) (map (n: "${n}.service") stratas);
+
         # One llama-server unit. The body is nixpkgs' services.llama-cpp,
         # which runs a single instance and always starts it at boot; these
-        # are wanted by nothing.
+        # start at boot only if they say so.
         mkServer =
-          # The other units, all of which this one conflicts with: they share
-          # the port, so starting one stops whichever was running.
-          others:
+          conflicts:
           {
             # CUDA device indices in PCI bus order, as nvidia-smi numbers them.
             # Inside the unit they are renumbered from CUDA0.
@@ -271,11 +298,14 @@ in
             alias,
             flags,
             environment ? { },
+            port ? sharedPort,
+            autostart ? false,
           }:
           {
             description = "llama.cpp server: ${alias}";
             after = [ "network.target" ];
-            conflicts = map (n: "llama-${n}.service") others;
+            wantedBy = lib.optionals autostart [ "multi-user.target" ];
+            inherit conflicts;
 
             environment = {
               CUDA_DEVICE_ORDER = "PCI_BUS_ID";
@@ -296,10 +326,9 @@ in
               ExecStart = "${llama-cpp}/bin/llama-server ${
                 utils.escapeSystemdExecArgs (
                   [
-                    # Every interface: the LAN reaches it, and the API key is
-                    # what gates it. See the header for the network path.
+                    # Localhost: clients come in through LiteLLM.
                     "--host"
-                    "0.0.0.0"
+                    "127.0.0.1"
                     "--port"
                     (toString port)
                     "--model"
@@ -405,6 +434,28 @@ in
 
         # Each becomes systemd unit llama-<name>.
         servers = {
+          # Beside Strata, on the card Strata leaves free.
+          "9b-p4000" = {
+            devices = [ 0 ];
+            port = 8082;
+            autostart = true;
+            models = q9b;
+            model = "${q9b}/Qwen3.5-9B-UD-Q4_K_XL.gguf";
+            alias = "Qwen3.5-9B-UD-Q4_K_XL";
+            flags = [
+              "--gpu-layers"
+              "all"
+              "--fit"
+              "off"
+              "--ctx-size"
+              "98304"
+              "--cache-type-k"
+              "q8_0"
+              "--cache-type-v"
+              "q8_0"
+            ];
+          };
+
           flash-next = {
             devices = [
               0
@@ -514,23 +565,21 @@ in
         environment.systemPackages = [ llama-cpp ];
 
         systemd.services = lib.mapAttrs' (
-          name: server:
-          lib.nameValuePair "llama-${name}" (
-            mkServer (lib.remove name (builtins.attrNames servers)) server
-          )
+          name: server: lib.nameValuePair "llama-${name}" (mkServer (conflictsOf name server) server)
         ) servers;
 
         sops.secrets."llama-server/api-key".sopsFile = ../../../secrets/hosts/dandelion0.yaml;
 
-        # The API on the LAN. greennet decides who reaches it: the home
-        # network, and Home Assistant through its own rule
-        # (router/firewall.nix).
-        networking.firewall.allowedTCPPorts = [ port ];
+        # Each model on LiteLLM's list (llm-gateway.nix), by its alias. A
+        # model whose unit is stopped stays listed; requests for it fail.
+        services.litellm.settings.model_list = lib.mapAttrsToList (_: server: {
+          model_name = server.alias;
+          litellm_params = {
+            model = "openai/${server.alias}";
+            api_base = "http://127.0.0.1:${toString (server.port or sharedPort)}/v1";
+            api_key = "os.environ/BACKEND_API_KEY";
+          };
+        }) servers;
       };
   };
-
-  # A name for the API, served by greennet.
-  den.aspects.llama-server-dns.dns.records."llm.lan.shamrock.systems".a = [
-    (ipam.staticByName ipam.networks.shamrock-internet "dandelion0").ipAddress
-  ];
 }

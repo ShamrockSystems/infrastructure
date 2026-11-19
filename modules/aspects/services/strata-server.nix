@@ -1,16 +1,18 @@
-# Strata on dandelion0: a second inference server for Qwen3.8-Flash-Next, as
-# an alternative to llama.cpp (services/llama-server.nix), on the same port
-# and with the same API key. Wanted by nothing; start it by hand:
-#
-#   sudo systemctl start strata-flash-next
+# Strata on dandelion0: the inference server for Qwen3.8-Flash-Next, faster
+# than llama.cpp's (services/llama-server.nix). It starts at boot, on
+# localhost:8081, and clients reach it through LiteLLM
+# (services/llm-gateway.nix) by the model name below.
 #
 #   unit                cards            model
 #   strata-flash-next   CUDA1+3 (P40s)   Qwen3.8-Flash-Next UD-IQ4_XS, 128K + MTP
 #
-# It conflicts with every llama-* unit (systemd's Conflicts= works both
-# ways), so starting it stops whichever server was up. Clients use the same
-# base URL and key as llama.cpp's (see that file's header); /v1/models names
-# the model.
+# The llama-* units that use port 8081 conflict with it (they declare it;
+# Conflicts= works both ways): starting one of them by hand stops Strata until
+#
+#   sudo systemctl start strata-flash-next
+#
+# or a reboot. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it.
+# A switch that changes this unit restarts it: 4-9 minutes of reloading.
 #
 # The engine is loaded with a refusal-direction control vector
 # (refusalVector below), off by default. A request turns it on with
@@ -74,7 +76,8 @@
         ...
       }:
       let
-        port = 8080;
+        # Strata's port; the by-hand llama units on it take it over.
+        port = 8081;
         data = "/data/strata";
         models = "/data/models/qwen3.8-flash-next";
 
@@ -244,9 +247,10 @@
             }
           );
 
-        # Each becomes systemd unit strata-<name>.
+        # Each becomes systemd unit strata-<name>, serving the model by this
+        # name.
         servers = {
-          flash-next = mkRunConfig "flash-next" "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+          flash-next = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
         };
 
         # The server takes its key from the environment, not a file.
@@ -257,15 +261,15 @@
             export STRATA_API_KEY
             exec ${python}/bin/python ${src}/serve/server.py \
               --engine strata --config ${runConfig} \
-              --host 0.0.0.0 --port ${toString port} --offline
+              --host 127.0.0.1 --port ${toString port} --offline
           '';
 
-        # Same port as the llama.cpp units and each other: conflicts with all
-        # of them (Conflicts= works both ways).
+        # The other Strata units share the port. The llama units that share it
+        # declare their own conflict with this one (llama-server.nix).
         others =
           name:
           map (n: "${n}.service") (
-            lib.filter (n: lib.hasPrefix "llama-" n || (lib.hasPrefix "strata-" n && n != "strata-${name}")) (
+            lib.filter (n: lib.hasPrefix "strata-" n && n != "strata-${name}") (
               builtins.attrNames config.systemd.services
             )
           );
@@ -273,6 +277,7 @@
         mkServer = name: runConfig: {
           description = "Strata server: ${name}";
           after = [ "network.target" ];
+          wantedBy = [ "multi-user.target" ];
           conflicts = others name;
 
           environment = {
@@ -346,8 +351,18 @@
       in
       {
         systemd.services = lib.mapAttrs' (
-          name: runConfig: lib.nameValuePair "strata-${name}" (mkServer name runConfig)
+          name: modelName: lib.nameValuePair "strata-${name}" (mkServer name (mkRunConfig name modelName))
         ) servers;
+
+        # On LiteLLM's list (llm-gateway.nix), with the key it presents.
+        services.litellm.settings.model_list = lib.mapAttrsToList (_: modelName: {
+          model_name = modelName;
+          litellm_params = {
+            model = "openai/${modelName}";
+            api_base = "http://127.0.0.1:${toString port}/v1";
+            api_key = "os.environ/BACKEND_API_KEY";
+          };
+        }) servers;
       };
   };
 }

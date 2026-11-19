@@ -19,7 +19,7 @@
       den.aspects.router-dns
       den.aspects.incus
       den.aspects.home-assistant-dns
-      den.aspects.llama-server-dns
+      den.aspects.llm-gateway-dns
       den.aspects.slzb-mr3u
       den.aspects.shamrock-power
     ];

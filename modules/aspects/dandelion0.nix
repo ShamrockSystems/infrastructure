@@ -43,6 +43,7 @@ in
       den.aspects.bare-metal
       den.aspects.llama-server
       den.aspects.strata-server
+      den.aspects.llm-gateway
     ];
 
     nixos =

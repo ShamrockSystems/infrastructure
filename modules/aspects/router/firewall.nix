@@ -40,7 +40,7 @@
       # The only host allowed to reach the coordinator through its tunnel.
       ha = ipam.reservationByName home "home-assistant";
 
-      # The GPU node serving the llama.cpp API (services/llama-server.nix).
+      # The GPU node serving the LLM API (services/llm-gateway.nix).
       dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
 
       # Source prefixes allowed to egress. Everything else that arrives on the
@@ -217,7 +217,7 @@
                 # Egress for the networks that are allowed it.
                 [ (is.eq meta.oifname wan) accept ]
 
-                # Home Assistant: NUT on the power network and the llama.cpp
+                # Home Assistant: NUT on the power network and the LLM
                 # API on dandelion0, and nothing else on the shamrock side.
                 # These rules sit ahead of the broad home accepts below, which
                 # would otherwise let HA reach mgmt, oob and everything behind
