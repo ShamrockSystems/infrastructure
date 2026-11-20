@@ -22,6 +22,10 @@
       den.aspects.llm-gateway-dns
       den.aspects.slzb-mr3u
       den.aspects.shamrock-power
+      den.aspects.wg-herdr
+      den.aspects.agent-ro
+      den.aspects.agent-jump
+      den.aspects.nanokvm-mcp-proxy
     ];
 
     nixos = {

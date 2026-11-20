@@ -9,10 +9,13 @@
 #     with zero active SSH sessions.
 #   - Isolation: runs under cloud-hypervisor on a host-internal NAT bridge
 #     (`br-microvm`, 10.200.0.0/24). dandelion0's nftables forward filter allows
-#     the VM to reach greennet DNS/NTP (10.20.0.0) and the internet, and
-#     dandelion0's input rules allow LiteLLM (:8080), while rejecting all other
-#     RFC1918 traffic so agents cannot poke home devices, BMCs, switches, or
-#     UPSes.
+#     the VM to reach greennet DNS/NTP (10.200.0.10 -> 10.20.0.0), the
+#     `wg-herdr` WireGuard overlay port on greennet, and the internet, while
+#     rejecting all other RFC1918 traffic so agents cannot poke home devices,
+#     BMCs, switches, or UPSes. dandelion0's input rules allow LiteLLM (:8080)
+#     and explicitly reject direct SSH (:22) from `br-microvm`; all internal
+#     agent SSH and NanoKVM MCP access rides `wg-herdr` and terminates on
+#     greennet (`agent-ro`, `agent-jump`, `nanokvm-mcp-proxy`).
 #   - Shared Nix store + hybrid storage: mounts host `/nix/store` read-only via
 #     virtiofs so the VM does not duplicate packages on dandelion0's 108 GB root
 #     SSD, paired with a 16 GiB sparse ext4 writable overlay on `/data/agents`
@@ -23,10 +26,11 @@
 #   - Non-CUDA pkgs: dandelion0 sets `nixpkgs.config.cudaSupport = true`
 #     globally for llama.cpp/Strata. Passing a separate non-CUDA pkgs instance
 #     to the MicroVM avoids triggering CUDA rebuilds for ordinary CLI tools.
-#   - Local LLM access: exposes ONLY `llama-server/api-key` via a single-file
-#     read-only virtiofs share (`/run/secrets/llm-api-key`) and pre-seeds Pi's
-#     `~/.pi/agent/models.json` against dandelion0's LiteLLM gateway
-#     (Qwen3.8-Flash-Next via Strata and Qwen3.5-9B via llama.cpp).
+#   - Scoped secrets share: exposes ONLY `llm-api-key`, `ssh-agent-key`, and
+#     the `wg-herdr` WireGuard keys via a read-only virtiofs share
+#     (`/run/secrets`) with per-file ownership matching guest UIDs (never
+#     `/run/secrets/rendered`), and pre-seeds Pi's `~/.pi/agent/models.json`
+#     and `~/.ssh/config.d/herdr-agents.conf`.
 #   - Memory budget: Strata holds ~85 GiB of dandelion0's 125 GiB RAM. The VM
 #     gets 12 GiB max with `balloon = true` (which enables virtio free-page
 #     reporting on cloud-hypervisor so idle pages return to the host).
@@ -42,6 +46,10 @@ let
 
   mvm = ipam.microvm;
   vm = mvm.hosts.herdr;
+  wg = ipam.agentOverlay;
+  wgPeer = wg.peers.herdr;
+  dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
+  nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
   sshName = "herdr.shamrock.systems";
   tunnel = "cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh";
 in
@@ -159,6 +167,66 @@ in
           You are running inside a persistent Herdr terminal on dandelion0 using the local Qwen3.8-Flash-Next model.
           If a parent agent assigned this task, report back with `hc send` when done or blocked.
         '';
+
+        # Managed SSH client aliases for the fleet, included from ~/.ssh/config.
+        # Plain hostnames (`greennet`, `dandelion0`, `nut-*`) use Tier 0
+        # read-only `agent-ro`; `<host>-ops` aliases use Tier 2 short-lived
+        # SSH CA certificates pushed by `just agent-grant <host> [ttl]`.
+        jumpTargets = [
+          {
+            hostname = "dandelion0";
+            ipAddress = dandelion0.ipAddress;
+          }
+        ]
+        ++ nutNodes;
+
+        mkJumpTargetConf = t: ''
+          Host ${t.hostname}
+            HostName ${t.ipAddress}
+            User agent-ro
+            ProxyJump agent-jump-greennet
+            IdentityFile /run/secrets/ssh-agent-key
+            IdentitiesOnly yes
+            StrictHostKeyChecking accept-new
+
+          Host ${t.hostname}-ops
+            HostName ${t.ipAddress}
+            User shamrock
+            ProxyJump agent-jump-greennet
+            IdentityFile /run/secrets/ssh-agent-key
+            CertificateFile ~/.ssh/certs/${t.hostname}-cert.pub
+            IdentitiesOnly yes
+            StrictHostKeyChecking accept-new
+        '';
+
+        herdrSshAgentsConf = pkgs.writeText "herdr-agents.conf" ''
+          # Managed by herdr-vm.nix -- overwritten on VM boot.
+          # Put custom SSH entries in ~/.ssh/config outside this include.
+
+          Host agent-jump-greennet
+            HostName ${wg.greennet}
+            User agent-jump
+            IdentityFile /run/secrets/ssh-agent-key
+            IdentitiesOnly yes
+            StrictHostKeyChecking accept-new
+
+          Host greennet
+            HostName ${wg.greennet}
+            User agent-ro
+            IdentityFile /run/secrets/ssh-agent-key
+            IdentitiesOnly yes
+            StrictHostKeyChecking accept-new
+
+          Host greennet-ops
+            HostName ${wg.greennet}
+            User shamrock
+            IdentityFile /run/secrets/ssh-agent-key
+            CertificateFile ~/.ssh/certs/greennet-cert.pub
+            IdentitiesOnly yes
+            StrictHostKeyChecking accept-new
+
+          ${lib.concatMapStringsSep "\n" mkJumpTargetConf jumpTargets}
+        '';
       in
       {
         imports = [ inputs.microvm.nixosModules.host ];
@@ -199,6 +267,19 @@ in
               }
             '';
           };
+          tables.microvm-input = {
+            family = "inet";
+            content = ''
+              chain input {
+                type filter hook input priority filter; policy accept;
+                # base.nix enables services.openssh.openFirewall globally
+                # (TCP 22 on every interface). Explicitly reject SSH arriving
+                # from the MicroVM bridge so herdr reaches dandelion0 only
+                # through greennet's audited bastion over wg-herdr.
+                iifname "${mvm.bridge}" tcp dport 22 reject
+              }
+            '';
+          };
         };
 
         networking.firewall = {
@@ -207,25 +288,34 @@ in
           filterForward = true;
           interfaces.${mvm.bridge}.allowedTCPPorts = [ 8080 ];
           extraForwardRules = ''
-            # Allow greennet DNS and NTP; reject every other RFC1918 destination
-            # so autonomous agents cannot reach home, mgmt, oob, power, or swmgmt.
+            # Allow greennet DNS, NTP, and the wg-herdr WireGuard overlay;
+            # reject every other RFC1918 destination so autonomous agents
+            # cannot reach home, mgmt, oob, power, swmgmt, or Arista VLANs
+            # directly without passing through greennet's policy choke point.
             iifname "${mvm.bridge}" ip daddr ${ipam.transit.greennet} tcp dport 53 accept
-            iifname "${mvm.bridge}" ip daddr ${ipam.transit.greennet} udp dport { 53, 123 } accept
+            iifname "${mvm.bridge}" ip daddr ${ipam.transit.greennet} udp dport { 53, 123, ${toString wg.listenPort} } accept
             iifname "${mvm.bridge}" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } reject
             iifname "${mvm.bridge}" accept
             oifname "${mvm.bridge}" ct state { established, related } accept
           '';
         };
 
-        # ── Single-secret host share for LiteLLM ──────────────────────────
+        # ── Scoped host secret share for herdr ────────────────────────────
         #
-        # Only `llama-server/api-key` is placed in `/run/herdr-vm-secrets`,
-        # never `/run/secrets/rendered` (which also holds cloudflared-ssh.env).
-        # Copied as a regular file rather than a sops.templates symlink because
-        # virtiofsd's sandbox cannot follow symlinks outside the shared dir.
-        # Group `users` (GID 100) matches user `shamrock` inside the guest.
+        # Only explicitly enumerated secrets are materialized into
+        # `/run/herdr-vm-secrets`, never `/run/secrets/rendered` (which also
+        # holds cloudflared-ssh.env). Copied as regular files rather than
+        # symlinks because virtiofsd's sandbox cannot follow symlinks outside
+        # the shared directory.
+        #
+        # Directory mode is 0755 root:root so systemd-network (UID/GID 152 on
+        # both dandelion0 and herdr) can traverse into it; per-file modes lock
+        # each secret strictly to its consumer:
+        #   - llm-api-key:            0440 root:users  (shamrock / Pi)
+        #   - ssh-agent-key:          0400 1000:100    (OpenSSH requires 0400/0600)
+        #   - wg-herdr-{private,preshared}-key: 0400 152:152 (systemd-network)
         systemd.services.herdr-vm-secrets = {
-          description = "Materialize LiteLLM API key for the herdr MicroVM";
+          description = "Materialize scoped secrets for the herdr MicroVM";
           before = [ "microvm-virtiofsd@herdr.service" ];
           wantedBy = [ "microvm-virtiofsd@herdr.service" ];
           serviceConfig = {
@@ -233,14 +323,35 @@ in
             RemainAfterExit = true;
           };
           script = ''
-            install -d -m 0750 -o root -g users /run/herdr-vm-secrets
+            install -d -m 0755 -o root -g root /run/herdr-vm-secrets
             install -m 0440 -o root -g users \
               ${config.sops.secrets."llama-server/api-key".path} \
               /run/herdr-vm-secrets/llm-api-key
+            install -m 0400 -o 1000 -g 100 \
+              ${config.sops.secrets."herdr/ssh-agent-key".path} \
+              /run/herdr-vm-secrets/ssh-agent-key
+            install -m 0400 -o 152 -g 152 \
+              ${config.sops.secrets."wireguard/herdr/private-key".path} \
+              /run/herdr-vm-secrets/wg-herdr-private-key
+            install -m 0400 -o 152 -g 152 \
+              ${config.sops.secrets."wireguard/herdr/preshared-key".path} \
+              /run/herdr-vm-secrets/wg-herdr-preshared-key
           '';
         };
 
         sops.secrets."llama-server/api-key".restartUnits = [ "herdr-vm-secrets.service" ];
+        sops.secrets."herdr/ssh-agent-key" = {
+          sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+          restartUnits = [ "herdr-vm-secrets.service" ];
+        };
+        sops.secrets."wireguard/herdr/private-key" = {
+          sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+          restartUnits = [ "herdr-vm-secrets.service" ];
+        };
+        sops.secrets."wireguard/herdr/preshared-key" = {
+          sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+          restartUnits = [ "herdr-vm-secrets.service" ];
+        };
 
         # Hybrid storage layout:
         #   SSD: /var/lib/herdr-vm/{home,ssh} (under root-owned /var/lib so
@@ -250,7 +361,7 @@ in
         # an unsafe tmpfiles transition) with group `kvm` and mode 0775 so the
         # `microvm` user can create and open the writable Nix store image there.
         systemd.tmpfiles.rules = [
-          "d /run/herdr-vm-secrets 0750 root users -"
+          "d /run/herdr-vm-secrets 0755 root root -"
           "d /var/lib/herdr-vm 0755 root root -"
           "d /var/lib/herdr-vm/ssh 0700 root root -"
           "d /var/lib/herdr-vm/home 0700 1000 100 -"
@@ -291,6 +402,42 @@ in
                 gateway = [ mvm.gateway ];
                 dns = [ ipam.transit.greennet ];
                 linkConfig.RequiredForOnline = "routable";
+              };
+
+              # Point-to-point WireGuard overlay to greennet. Declared as plain
+              # networkd units (same pattern as slzb-mr3u / nut-node) so a
+              # missing secret never prevents eth0 from coming up.
+              systemd.network.netdevs."40-${wg.interface}" = {
+                netdevConfig = {
+                  Name = wg.interface;
+                  Kind = "wireguard";
+                };
+                wireguardConfig = {
+                  PrivateKeyFile = "/run/secrets/wg-herdr-private-key";
+                  RouteTable = "main";
+                };
+                wireguardPeers = [
+                  {
+                    PublicKey = wg.greennetPublicKey;
+                    PresharedKeyFile = "/run/secrets/wg-herdr-preshared-key";
+                    Endpoint = "${ipam.transit.greennet}:${toString wg.listenPort}";
+                    AllowedIPs = [ "${wg.greennet}/32" ];
+                    PersistentKeepalive = 25;
+                  }
+                ];
+              };
+
+              systemd.network.networks."40-${wg.interface}" = {
+                matchConfig.Name = wg.interface;
+                address = [ "${wgPeer.ipAddress}/32" ];
+                linkConfig.RequiredForOnline = "no";
+              };
+
+              # Ensure /run/secrets is mounted before networkd reads the
+              # WireGuard key files.
+              systemd.services.systemd-networkd = {
+                after = [ "run-secrets.mount" ];
+                wants = [ "run-secrets.mount" ];
               };
 
               time.timeZone = "America/New_York";
@@ -368,6 +515,7 @@ in
               fileSystems."/home/shamrock".neededForBoot = false;
               fileSystems."/home/shamrock/work".depends = [ "/home/shamrock" ];
               fileSystems."/var/lib/ssh-host-keys".neededForBoot = true;
+              fileSystems."/run/secrets".neededForBoot = true;
 
               # ── SSH, user, and lingering ────────────────────────────────
               #
@@ -466,16 +614,18 @@ in
                 gnutar
                 gzip
                 openssh
+                wireguard-tools
                 libsecret
               ];
 
-              # ── Seed Pi model config & Herdr templates on boot ──────────
+              # ── Seed Pi model config, SSH aliases & Herdr templates ─────
               #
-              # Files are written only if missing (except models.json, which is
-              # refreshed if unchanged or absent) so the operator can customize
-              # them persistently in /home/shamrock without Nix clobbering edits.
+              # User-editable files (models.json, templates, ~/.ssh/config) are
+              # seeded without clobbering customizations; the fleet SSH include
+              # (~/.ssh/config.d/herdr-agents.conf) is refreshed on every boot
+              # so IPAM host additions propagate automatically.
               systemd.services.herdr-seed-config = {
-                description = "Seed Pi LLM config and Herdr agent templates for shamrock";
+                description = "Seed Pi LLM config, SSH aliases, and Herdr templates for shamrock";
                 wantedBy = [ "multi-user.target" ];
                 after = [ "home-shamrock.mount" ];
                 requires = [ "home-shamrock.mount" ];
@@ -486,6 +636,24 @@ in
                 };
                 script = ''
                   mkdir -p /home/shamrock/.pi/agent /home/shamrock/.config/herdr-core/templates /home/shamrock/.local/npm/bin
+                  mkdir -p /home/shamrock/.ssh/config.d /home/shamrock/.ssh/certs
+                  chmod 0700 /home/shamrock/.ssh /home/shamrock/.ssh/config.d /home/shamrock/.ssh/certs
+
+                  cp ${herdrSshAgentsConf} /home/shamrock/.ssh/config.d/herdr-agents.conf
+                  chmod 0600 /home/shamrock/.ssh/config.d/herdr-agents.conf
+
+                  if [ ! -e /home/shamrock/.ssh/config ]; then
+                    printf 'Include ~/.ssh/config.d/*.conf\n' > /home/shamrock/.ssh/config
+                    chmod 0600 /home/shamrock/.ssh/config
+                  elif ! grep -qF 'Include ~/.ssh/config.d/*.conf' /home/shamrock/.ssh/config; then
+                    tmp="$(mktemp /home/shamrock/.ssh/config.XXXXXX)"
+                    {
+                      printf 'Include ~/.ssh/config.d/*.conf\n\n'
+                      cat /home/shamrock/.ssh/config
+                    } > "$tmp"
+                    chmod 0600 "$tmp"
+                    mv "$tmp" /home/shamrock/.ssh/config
+                  fi
 
                   if [ ! -e /home/shamrock/.pi/agent/models.json ]; then
                     cp ${piModelsJson} /home/shamrock/.pi/agent/models.json

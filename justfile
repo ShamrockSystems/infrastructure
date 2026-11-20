@@ -238,3 +238,50 @@ mtls-p12 device:
 # What exists, and how far along each device is.
 mtls-list:
     nix run .#mtls-client-cert -- list
+
+# --- Coding-agent Tier 2 SSH grants ------------------------------------------
+# Mints a short-lived, single-host SSH certificate for `keys.herdrAgent` using
+# the operator CA key kept on this workstation (~/.shamrock/ssh-ca/agent-ca)
+# and pushes it to `herdr` at ~/.ssh/certs/<host>-cert.pub. Target hosts only
+# accept principal `agent-ops-<host>` under `Match User shamrock`, so a grant
+# cannot cross hosts or authenticate as root / agent-ro / agent-jump.
+#
+# Override HERDR_SSH=herdr.shamrock.systems when granting away from home.
+agent-grant host ttl="30m":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ca_key="${AGENT_CA_KEY:-$HOME/.shamrock/ssh-ca/agent-ca}"
+    herdr="${HERDR_SSH:-herdr-lan}"
+    host="{{host}}"
+    ttl="{{ttl}}"
+
+    if [ ! -f "$ca_key" ]; then
+      echo "error: CA private key not found at $ca_key (override with AGENT_CA_KEY)" >&2
+      exit 1
+    fi
+
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+
+    nix eval --raw --file keys/default.nix herdrAgent > "$tmp/herdr.pub"
+    printf '\n' >> "$tmp/herdr.pub"
+
+    ssh-keygen -q -s "$ca_key" \
+      -I "agent-grant:${host}:$(date -u +%Y%m%dT%H%M%SZ)" \
+      -n "agent-ops-${host}" \
+      -V "+${ttl}" \
+      "$tmp/herdr.pub"
+
+    ssh "$herdr" "mkdir -p ~/.ssh/certs && chmod 700 ~/.ssh/certs && cat > ~/.ssh/certs/${host}-cert.pub && chmod 644 ~/.ssh/certs/${host}-cert.pub" \
+      < "$tmp/herdr-cert.pub"
+
+    echo "==> Granted Tier 2 SSH cert for '${host}-ops' on ${herdr} (TTL ${ttl}):"
+    ssh-keygen -L -f "$tmp/herdr-cert.pub" | grep -E 'Key ID:|Valid:|agent-ops-'
+
+# Remove a pushed Tier 2 cert from `herdr` early (cryptographic expiry is still the TTL).
+agent-revoke host:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    herdr="${HERDR_SSH:-herdr-lan}"
+    ssh "$herdr" "rm -f ~/.ssh/certs/{{host}}-cert.pub"
+    echo "==> Removed ~/.ssh/certs/{{host}}-cert.pub on ${herdr}"
