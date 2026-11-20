@@ -452,8 +452,9 @@ in
           restartUnits = [ "nanokvm-mcp-proxy.service" ];
         };
 
-        # Allow binding 172.27.67.1 even if wg-herdr is still coming up.
-        boot.kernel.sysctl."net.ipv4.ip_nonlocal_bind" = 1;
+        # Binding 172.27.67.1 before wg-herdr is up relies on
+        # net.ipv4.ip_nonlocal_bind = 1, which router/ztp.nix already sets on
+        # greennet. Not repeated here: a second definition fails evaluation.
 
         systemd.services.nanokvm-mcp-proxy = {
           description = "NanoKVM MCP reverse proxy for coding agents";
