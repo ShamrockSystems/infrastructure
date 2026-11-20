@@ -214,8 +214,8 @@ the address bands and how each MAC was identified.
 ### Not recorded in the repo yet
 
 TODO(operator): rack layout and power distribution, greennet's chassis and
-board model, the PoE switch on `br-home`, BMCs and PDUs on `shamrock-mgmt`,
-and the NanoKVM's address.
+board model, the PoE switch on `br-home`, and BMCs/PDUs/Hellebore NanoKVMs on
+`shamrock-mgmt` (`nanokvm-dandelion0` is reserved at `10.60.0.20`).
 
 ---
 
@@ -258,6 +258,8 @@ Internal zones served by bind on greennet: `lan.greencappuccino.net` and
 | LLM inference: LiteLLM in front of Strata (Flash-Next, P40s) and llama.cpp (Qwen3.5-9B, P4000), both at boot, plus by-hand llama.cpp units | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
+| Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
+| NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | Transit Tracker API (+ Postgres, Valkey) | helianthus-oci-a1flex4-24-000 | `transit-tracker.greencappuccino.net` via a tunnel | `services/transit-tracker-api.nix` |
 | Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `tf/cloudflare/services/home-assistant-kerria.nix` |
 | Email routing, GitHub Pages, SendGrid, site verification, Minecraft records | Cloudflare | DNS only | `tf/cloudflare/services/*` |
@@ -281,6 +283,7 @@ it.
 | Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
 | Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
 | mTLS client certs | `just mtls-key`, commit the CSR, `cf-apply`, `just mtls-p12` |
+| Agent Tier 2 SSH grant | `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
 | Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#cloudflare.config`, `nix eval .#ipam...` |
 
 ### Checklists

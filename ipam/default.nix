@@ -177,6 +177,30 @@ rec {
     };
   };
 
+  # Point-to-point WireGuard overlay between coding-agent MicroVMs and greennet.
+  # Deliberately outside 10.0.0.0/8 (following slzb-mr3u's 172.27.66.0/24) and
+  # outside `networks`: this is an overlay tunnel, not a VLAN, so it must not
+  # appear in localNetworks/isolatedNetworks/BGP/DNS ACLs.
+  #
+  # All internal agent access (greennet read-only SSH, agent-jump bastion to
+  # rack hosts, and the NanoKVM MCP proxy) terminates on greennet over this
+  # interface. greennet drops all forwarded traffic from it and disables
+  # IPv4Forwarding on the interface, so agents never gain L3 reachability to
+  # shamrock-mgmt, oob, power, swmgmt, or home.
+  agentOverlay = {
+    interface = "wg-herdr";
+    ipv4 = "172.27.67.0/24";
+    greennet = "172.27.67.1";
+    listenPort = 51822;
+    mcpProxyPort = 8090;
+    greennetPublicKey = "inHIFzQrVUJL6lQLgjQTd7GclMOtOa1mUT0ayidps2c=";
+    peers.herdr = {
+      hostname = "herdr";
+      ipAddress = "172.27.67.2";
+      publicKey = "JF6aiyoK8q9n0DgFpEwcYCmMhXuCQzIvltHJsZ0lMWE=";
+    };
+  };
+
   networks = {
     home = mkNetwork "home" {
       vlan = 10;
@@ -427,7 +451,16 @@ rec {
           start = "10.60.0.100";
           end = "10.60.0.199";
         };
-        reservations = [ ];
+        reservations = [
+          # dandelion0's NanoKVM Full (Ethernet on TL-SG1024DE, VLAN 60).
+          # Its USB gadget NIC on dandelion0 (48:da:35:6d:42:ce) stays unmanaged;
+          # admin and MCP proxy access reach it strictly via shamrock-mgmt.
+          {
+            hostname = "nanokvm-dandelion0";
+            hwAddress = "48:da:35:6f:42:ce";
+            ipAddress = "10.60.0.20";
+          }
+        ];
       };
     };
 

@@ -8,4 +8,14 @@
 # sops CLI reads directly and which cannot read Nix.
 {
   shamrock = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC3lKHLCCuKIML3lMMY3tK+uUrc9XUViU3P8O8r0bFmZ";
+
+  # Dedicated key for coding agents inside the herdr MicroVM. Grants only
+  # read-only diagnostics (`agent-ro`) and allowlisted bastion forwarding
+  # (`agent-jump`), never standing wheel/root privileges.
+  herdrAgent = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINFxGTELkq/dYseRupypdCmsNW8IKhmDN3lHCqNhCF0h herdr-agent@shamrock";
+
+  # Operator SSH user CA public key for Tier 2 time-bounded elevation
+  # (`just agent-grant <host> [ttl]`). The private CA key lives only on the
+  # operator workstation (~/.shamrock/ssh-ca/agent-ca).
+  agentCa = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEl3cD7GcG3cZcPT1aMeXYh3/uxtxUMZb/i5YJ3vkQ8Y shamrock-agent-ca";
 }

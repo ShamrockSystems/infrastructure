@@ -25,6 +25,7 @@
       oob = ipam.networks.shamrock-oob;
       power = ipam.networks.shamrock-power;
       swmgmt = ipam.networks.shamrock-swmgmt;
+      wgHerdr = ipam.agentOverlay;
 
       # shamrock-power arrives two ways (see ipam/default.nix): VLAN 62 from
       # the Arista, and the WireGuard overlay. Policy treats them as one.
@@ -94,12 +95,39 @@
                 # what guarantees SSH keeps working during a bad ruleset.
                 [ (is.eq meta.iifname home.interface) accept ]
 
-                # Transit: only the switch's control plane and management.
+                # Transit: BGP from the Arista peer only (both families). SSH
+                # on transit is dropped -- operator SSH arrives from home or
+                # oob, and coding-agent SSH arrives over wg-herdr.
                 [
                   (is.eq meta.iifname transit.interface)
+                  (is.eq ip.saddr (cidr "${transit.arista}/32"))
+                  (is.eq tcp.dport 179)
+                  accept
+                ]
+                [
+                  (is.eq meta.iifname transit.interface)
+                  (is.eq ip6.saddr (cidr "${transit.ulaArista}/128"))
+                  (is.eq tcp.dport 179)
+                  accept
+                ]
+
+                # herdr MicroVM WireGuard overlay (masqueraded behind dandelion0).
+                [
+                  (is.eq meta.iifname transit.interface)
+                  (is.eq ip.saddr (cidr "${dandelion0.ipAddress}/32"))
+                  (is.eq udp.dport wgHerdr.listenPort)
+                  accept
+                ]
+
+                # Agent overlay (wg-herdr): only SSH (agent-ro / agent-jump /
+                # Tier 2 CA) and the NanoKVM MCP proxy. Nothing else on
+                # greennet is exposed, and nothing is forwarded off this link.
+                [
+                  (is.eq meta.iifname wgHerdr.interface)
+                  (is.eq ip.saddr (cidr "${wgHerdr.peers.herdr.ipAddress}/32"))
                   (is.eq tcp.dport (set [
                     22
-                    179
+                    wgHerdr.mcpProxyPort
                   ]))
                   accept
                 ]
@@ -196,6 +224,11 @@
                 [ (is.eq meta.iifname swmgmt.interface) drop ]
                 [ (is.eq meta.oifname swmgmt.interface) drop ]
 
+                # Agent overlay terminates on greennet (SSH bastion + MCP
+                # proxy): nothing is ever forwarded to or from wg-herdr.
+                [ (is.eq meta.iifname wgHerdr.interface) drop ]
+                [ (is.eq meta.oifname wgHerdr.interface) drop ]
+
                 # IPv4: only internet=true sources may reach the WAN.
                 [
                   (is.eq meta.oifname wan)
@@ -241,11 +274,16 @@
                 [
                   (is.eq meta.iifname home.interface)
                   (is.eq ip.saddr (cidr "${ha.ipAddress}/32"))
-                  (is.eq meta.oifname (set ([
-                    transit.interface
-                    mgmt.interface
-                    oob.interface
-                  ] ++ powerIfs)))
+                  (is.eq meta.oifname (
+                    set (
+                      [
+                        transit.interface
+                        mgmt.interface
+                        oob.interface
+                      ]
+                      ++ powerIfs
+                    )
+                  ))
                   drop
                 ]
 
@@ -262,10 +300,15 @@
                 # initiating into the home network is never something we want.
                 [
                   (is.eq meta.iifname home.interface)
-                  (is.eq meta.oifname (set ([
-                    mgmt.interface
-                    oob.interface
-                  ] ++ powerIfs)))
+                  (is.eq meta.oifname (
+                    set (
+                      [
+                        mgmt.interface
+                        oob.interface
+                      ]
+                      ++ powerIfs
+                    )
+                  ))
                   accept
                 ]
 

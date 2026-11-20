@@ -36,6 +36,7 @@ in
       den.aspects.strata-server
       den.aspects.llm-gateway
       den.aspects.herdr-vm
+      den.aspects.agent-ro
     ];
 
     nixos =

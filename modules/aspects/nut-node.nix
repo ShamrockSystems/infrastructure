@@ -15,8 +15,10 @@
 # under `members` for a node cabled to the Arista on VLAN 62, under `peers`
 # for one that dials in over WireGuard from the home network -- and a freeform
 # `ups` attribute on the host (modules/hosts.nix) naming the UPS it watches.
+{ den, ... }:
 {
   den.aspects.nut-node.includes = [
+    den.aspects.agent-ro
     (
       { host, ... }:
       {
@@ -158,8 +160,7 @@
                 Name = power.interface;
                 Kind = "wireguard";
               };
-              wireguardConfig.PrivateKeyFile =
-                config.sops.secrets."wireguard/shamrock-power/private-key".path;
+              wireguardConfig.PrivateKeyFile = config.sops.secrets."wireguard/shamrock-power/private-key".path;
               wireguardPeers = [
                 {
                   PublicKey =

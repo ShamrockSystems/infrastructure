@@ -1,0 +1,230 @@
+# Least-privilege SSH access for autonomous coding agents inside `herdr`.
+#
+# Three layered pieces, all keyed off `keys/default.nix` and `ipam/default.nix`:
+#
+#   1. `agent-ro` (opt-in per host: greennet, dandelion0, nut-*):
+#      A normal user with POSIX bash (not nushell, which trips up coding agents
+#      expecting POSIX sh), NOT in `wheel`, in `systemd-journal`, authorized for
+#      `keys.herdrAgent`. Privileged read-only inspection goes through an
+#      immutable Nix-store `agent-diag` wrapper with strict subcommands --
+#      never sudoers glob rules -- so prompt injection cannot pivot to root or
+#      read `/run/secrets/*`.
+#
+#   2. Tier 2 SSH User CA (bundled into `agent-ro` hosts):
+#      Scoped strictly inside `Match User shamrock`: `TrustedUserCAKeys` trusts
+#      `keys.agentCa` (private key stays on the operator workstation) and
+#      `AuthorizedPrincipalsFile` accepts ONLY `agent-ops-<hostname>`.
+#      - Certificates can never log in as `root`, `agent-ro`, or `agent-jump`.
+#      - A short-lived cert minted for `dandelion0` (`just agent-grant`) is
+#        rejected on `greennet` and every other host.
+#      - Ordinary `keys.shamrock` public-key auth is unaffected.
+#
+#   3. `agent-jump` (greennet only):
+#      Restricted SSH ProxyJump bastion for `herdr` over `wg-herdr`. Locked to
+#      `from="172.27.67.2",restrict,port-forwarding` in authorized_keys AND a
+#      `Match User agent-jump` block with `ForceCommand nologin`, `PermitTTY no`,
+#      and an IPAM-generated `PermitOpen` list of exact `<ip>:22` targets.
+#      Zero L3 forwarding off `wg-herdr`, full audit trail in greennet's sshd
+#      journal, and aligned with the planned greennet-jump network tightening.
+{ ... }:
+let
+  ipam = import ../../ipam;
+  keys = import ../../keys;
+
+  wg = ipam.agentOverlay;
+  herdrWgIp = wg.peers.herdr.ipAddress;
+
+  # Exact host:port targets `agent-jump` on greennet is allowed to forward to.
+  # greennet itself is reached directly over wg-herdr at 172.27.67.1:22.
+  dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
+  nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
+  permitOpenTargets = [ "${dandelion0.ipAddress}:22" ] ++ map (n: "${n.ipAddress}:22") nutNodes;
+in
+{
+  den.aspects.agent-ro.includes = [
+    (
+      { host, ... }:
+      {
+        nixos =
+          {
+            pkgs,
+            lib,
+            ...
+          }:
+          let
+            hostName = host.hostName;
+            isGreennet = hostName == "greennet";
+            isDandelion0 = hostName == "dandelion0";
+            isNut = lib.hasPrefix "nut-" hostName;
+
+            agentCaFile = pkgs.writeText "agent-ca.pub" "${keys.agentCa}\n";
+            principalsFile = pkgs.writeText "shamrock-principals-${hostName}" "agent-ops-${hostName}\n";
+
+            # Immutable read-only diagnostic wrapper invoked via NOPASSWD sudo.
+            # Subcommands are fixed cases with zero user-supplied flags or eval.
+            agentDiag = pkgs.writeShellApplication {
+              name = "agent-diag";
+              runtimeInputs =
+                with pkgs;
+                [
+                  coreutils
+                  iproute2
+                  systemd
+                ]
+                ++ lib.optionals isGreennet [
+                  nftables
+                  frr
+                  wireguard-tools
+                ]
+                ++ lib.optionals isDandelion0 [
+                  nftables
+                  smartmontools
+                  util-linux
+                ]
+                ++ lib.optionals isNut [
+                  nut
+                  usbutils
+                ];
+              text = ''
+                case "''${1:-help}" in
+                  network)
+                    ip -br addr
+                    echo "--- ipv4 routes ---"
+                    ip route
+                    echo "--- ipv6 routes ---"
+                    ip -6 route
+                    ;;
+                  sockets)
+                    ss -tulpn
+                    ;;
+                  failed)
+                    systemctl list-units --failed --no-pager
+                    ;;
+                  ${lib.optionalString isGreennet ''
+                    nft)
+                      nft list ruleset
+                      ;;
+                    bgp)
+                      vtysh -c 'show bgp summary' -c 'show ip route bgp' -c 'show ipv6 route bgp'
+                      ;;
+                    wg)
+                      # `wg show` prints public keys, endpoints, and handshakes -- never private keys.
+                      wg show
+                      ;;
+                    leases)
+                      cat /var/lib/kea/dhcp4.leases
+                      ;;
+                    incus)
+                      /run/current-system/sw/bin/incus list
+                      ;;
+                  ''}
+                  ${lib.optionalString isDandelion0 ''
+                    nft)
+                      nft list ruleset
+                      ;;
+                    smart)
+                      smartctl -a /dev/disk/by-id/ata-ST2000DM008-2FR102_ZFL46XJP || true
+                      ;;
+                    gpus)
+                      /run/current-system/sw/bin/nvidia-smi
+                      ;;
+                    disks)
+                      lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINT
+                      ;;
+                  ''}
+                  ${lib.optionalString isNut ''
+                    ups)
+                      for u in $(upsc -l 2>/dev/null); do
+                        echo "=== $u ==="
+                        upsc "$u@localhost"
+                      done
+                      ;;
+                    usb)
+                      lsusb
+                      ;;
+                  ''}
+                  help|-h|--help)
+                    echo "usage: sudo agent-diag <subcommand>"
+                    echo "common:  network | sockets | failed"
+                    ${lib.optionalString isGreennet ''echo "greennet: nft | bgp | wg | leases | incus"''}
+                    ${lib.optionalString isDandelion0 ''echo "dandelion0: nft | smart | gpus | disks"''}
+                    ${lib.optionalString isNut ''echo "nut: ups | usb"''}
+                    ;;
+                  *)
+                    echo "agent-diag: unknown subcommand '$1' (try 'help')" >&2
+                    exit 2
+                    ;;
+                esac
+              '';
+            };
+          in
+          {
+            users.users.agent-ro = {
+              isNormalUser = true;
+              description = "Read-only diagnostic user for coding agents";
+              shell = pkgs.bashInteractive;
+              extraGroups = [ "systemd-journal" ];
+              openssh.authorizedKeys.keys = [
+                (
+                  if isGreennet then
+                    ''from="${herdrWgIp}",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ${keys.herdrAgent}''
+                  else
+                    "no-port-forwarding,no-agent-forwarding,no-X11-forwarding ${keys.herdrAgent}"
+                )
+              ];
+            };
+
+            environment.systemPackages = [ agentDiag ];
+
+            security.sudo.extraRules = [
+              {
+                users = [ "agent-ro" ];
+                commands = [
+                  {
+                    command = "/run/current-system/sw/bin/agent-diag";
+                    options = [ "NOPASSWD" ];
+                  }
+                ];
+              }
+            ];
+
+            # Tier 2 SSH User CA: scoped strictly to `shamrock` and a single
+            # per-host principal so a short-lived grant cannot cross hosts or
+            # authenticate as `root` / `agent-ro` / `agent-jump`.
+            services.openssh.extraConfig = lib.mkAfter ''
+              Match User shamrock
+                TrustedUserCAKeys ${agentCaFile}
+                AuthorizedPrincipalsFile ${principalsFile}
+            '';
+          };
+      }
+    )
+  ];
+
+  den.aspects.agent-jump.nixos =
+    { pkgs, lib, ... }:
+    {
+      users.groups.agent-jump = { };
+      users.users.agent-jump = {
+        isSystemUser = true;
+        group = "agent-jump";
+        description = "Restricted SSH ProxyJump bastion for coding agents";
+        # Real shell so sshd allows `-W` / ProxyJump; interactive sessions are
+        # unconditionally killed by `ForceCommand` + `PermitTTY no` below.
+        shell = pkgs.bashInteractive;
+        openssh.authorizedKeys.keys = [
+          ''from="${herdrWgIp}",restrict,port-forwarding ${keys.herdrAgent}''
+        ];
+      };
+
+      services.openssh.extraConfig = lib.mkAfter ''
+        Match User agent-jump
+          AllowTcpForwarding local
+          PermitTTY no
+          X11Forwarding no
+          AllowAgentForwarding no
+          ForceCommand ${pkgs.shadow}/bin/nologin
+          PermitOpen ${builtins.concatStringsSep " " permitOpenTargets}
+      '';
+    };
+}
