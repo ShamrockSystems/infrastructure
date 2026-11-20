@@ -57,9 +57,6 @@ in
             isDandelion0 = hostName == "dandelion0";
             isNut = lib.hasPrefix "nut-" hostName;
 
-            agentCaFile = pkgs.writeText "agent-ca.pub" "${keys.agentCa}\n";
-            principalsFile = pkgs.writeText "shamrock-principals-${hostName}" "agent-ops-${hostName}\n";
-
             # Immutable read-only diagnostic wrapper invoked via NOPASSWD sudo.
             # Subcommands are fixed cases with zero user-supplied flags or eval.
             agentDiag = pkgs.writeShellApplication {
@@ -191,10 +188,24 @@ in
             # Tier 2 SSH User CA: scoped strictly to `shamrock` and a single
             # per-host principal so a short-lived grant cannot cross hosts or
             # authenticate as `root` / `agent-ro` / `agent-jump`.
+            #
+            # `mode = "0644"` makes setup-etc copy these as real root-owned
+            # files under /etc/ssh instead of symlinking into /nix/store
+            # (/nix/store is 1775 root:nixbld, which OpenSSH StrictModes
+            # rejects for AuthorizedPrincipalsFile).
+            environment.etc."ssh/agent-ca.pub" = {
+              text = "${keys.agentCa}\n";
+              mode = "0644";
+            };
+            environment.etc."ssh/authorized_principals.d/shamrock" = {
+              text = "agent-ops-${hostName}\n";
+              mode = "0644";
+            };
+
             services.openssh.extraConfig = lib.mkAfter ''
               Match User shamrock
-                TrustedUserCAKeys ${agentCaFile}
-                AuthorizedPrincipalsFile ${principalsFile}
+                TrustedUserCAKeys /etc/ssh/agent-ca.pub
+                AuthorizedPrincipalsFile /etc/ssh/authorized_principals.d/shamrock
             '';
           };
       }
