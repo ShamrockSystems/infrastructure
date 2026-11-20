@@ -361,6 +361,9 @@
             model = "openai/${modelName}";
             api_base = "http://127.0.0.1:${toString port}/v1";
             api_key = "os.environ/BACKEND_API_KEY";
+            # Strata natively handles reasoning_effort (none/low/medium/high/xhigh);
+            # LiteLLM rejects it on custom openai/ models unless explicitly allowed.
+            allowed_openai_params = [ "reasoning_effort" ];
           };
         }) servers;
       };

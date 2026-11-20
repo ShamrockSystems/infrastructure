@@ -257,6 +257,7 @@ Internal zones served by bind on greennet: `lan.greencappuccino.net` and
 | UPS monitoring (NUT) | NUT Pis; greennet terminates the network | `shamrock-power`, tcp/3493 from HA and server VLANs | `nut-node.nix`, `services/shamrock-power.nix` |
 | LLM inference: LiteLLM in front of Strata (Flash-Next, P40s) and llama.cpp (Qwen3.5-9B, P4000), both at boot, plus by-hand llama.cpp units | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
+| Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
 | Transit Tracker API (+ Postgres, Valkey) | helianthus-oci-a1flex4-24-000 | `transit-tracker.greencappuccino.net` via a tunnel | `services/transit-tracker-api.nix` |
 | Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `tf/cloudflare/services/home-assistant-kerria.nix` |
 | Email routing, GitHub Pages, SendGrid, site verification, Minecraft records | Cloudflare | DNS only | `tf/cloudflare/services/*` |

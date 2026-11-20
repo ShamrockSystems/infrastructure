@@ -578,6 +578,8 @@
             model = "openai/${server.alias}";
             api_base = "http://127.0.0.1:${toString (server.port or sharedPort)}/v1";
             api_key = "os.environ/BACKEND_API_KEY";
+            # Forward OpenAI reasoning_effort through LiteLLM to llama-server.
+            allowed_openai_params = [ "reasoning_effort" ];
           };
         }) servers;
       };

@@ -59,19 +59,34 @@ let
   # terranix modules can import it, which rules out lib.toHexString.
   hexDigits = "0123456789abcdef";
   hexValue = {
-    "0" = 0; "1" = 1; "2" = 2; "3" = 3; "4" = 4; "5" = 5; "6" = 6; "7" = 7;
-    "8" = 8; "9" = 9;
-    "a" = 10; "b" = 11; "c" = 12; "d" = 13; "e" = 14; "f" = 15;
-    "A" = 10; "B" = 11; "C" = 12; "D" = 13; "E" = 14; "F" = 15;
+    "0" = 0;
+    "1" = 1;
+    "2" = 2;
+    "3" = 3;
+    "4" = 4;
+    "5" = 5;
+    "6" = 6;
+    "7" = 7;
+    "8" = 8;
+    "9" = 9;
+    "a" = 10;
+    "b" = 11;
+    "c" = 12;
+    "d" = 13;
+    "e" = 14;
+    "f" = 15;
+    "A" = 10;
+    "B" = 11;
+    "C" = 12;
+    "D" = 13;
+    "E" = 14;
+    "F" = 15;
   };
 
-  byteOf =
-    s:
-    hexValue.${builtins.substring 0 1 s} * 16 + hexValue.${builtins.substring 1 1 s};
+  byteOf = s: hexValue.${builtins.substring 0 1 s} * 16 + hexValue.${builtins.substring 1 1 s};
 
   hexOf =
-    n:
-    builtins.substring (n / 16) 1 hexDigits + builtins.substring (n - (n / 16) * 16) 1 hexDigits;
+    n: builtins.substring (n / 16) 1 hexDigits + builtins.substring (n - (n / 16) * 16) 1 hexDigits;
 
   # Hextets are written without leading zeros, so "0216" is "216".
   stripZeros =
@@ -114,7 +129,12 @@ let
     // attrs;
 in
 rec {
-  inherit ulaPrefix48 delegatedPrefixLength subnetIdOf eui64;
+  inherit
+    ulaPrefix48
+    delegatedPrefixLength
+    subnetIdOf
+    eui64
+    ;
   ulaPrefix = "${ulaPrefix48}::/48";
 
   asn = {
@@ -142,6 +162,20 @@ rec {
   };
 
   wan.interface = "enp1s0f1"; # 10G ixgbe, cabled to the Fios ONT (links at 1G)
+
+  # Host-internal NAT bridge for MicroVMs on dandelion0. Not routed by the
+  # Arista or greennet: dandelion0 masquerades egress and filters forwarding so
+  # autonomous coding agents can reach the internet and LiteLLM without seeing
+  # the rest of the LAN (home, mgmt, oob, power, swmgmt).
+  microvm = {
+    bridge = "br-microvm";
+    ipv4 = "10.200.0.0/24";
+    gateway = "10.200.0.1";
+    hosts.herdr = {
+      ipAddress = "10.200.0.10";
+      mac = "02:00:00:c8:00:10";
+    };
+  };
 
   networks = {
     home = mkNetwork "home" {
@@ -277,7 +311,7 @@ rec {
             hwAddress = "b8:1f:3f:ab:c9:20";
             ipAddress = "10.10.2.30";
           }
-          
+
           # ESP32-S3-CAM, Living Room
           {
             hostname = "camera-living-room";

@@ -1,14 +1,3 @@
-# dandelion0 -- the rack's GPU node. Threadripper 2920X, 128 GB, and four
-# Pascal cards: a Quadro P4000, a Tesla P100 and two Tesla P40s.
-#
-# Captured from a manual install (NixOS 25.11, channels), hence the 25.11
-# stateVersion. Its config is carried over as it was, except for what the
-# fleet does differently: networkd rather than NetworkManager, and the repo's
-# nixpkgs rather than a nixos-unstable channel.
-#
-# On shamrock-internet (ipam switches.arista.accessPorts), so it builds on
-# itself like the rest of `hosts`. It still trusts @wheel to import pushed
-# closures: `just offline-switch` is the way back in if its own internet is
 # what is broken.
 #
 # Reached from outside over SSH through a Cloudflare tunnel whose connector
@@ -32,8 +21,10 @@
 let
   zones = import ../../tf/cloudflare/zones.nix;
   account = import ../../tf/cloudflare/account.nix;
+  ipam = import ../../ipam;
 
   sshName = "dandelion0.shamrock.systems";
+  herdrSshName = "herdr.shamrock.systems";
 
   tunnel = "cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh";
 in
@@ -44,12 +35,12 @@ in
       den.aspects.llama-server
       den.aspects.strata-server
       den.aspects.llm-gateway
+      den.aspects.herdr-vm
     ];
 
     nixos =
       { config, pkgs, ... }:
       let
-        ipam = import ../../ipam;
         net = ipam.networks.shamrock-internet;
         self = ipam.staticByName net "dandelion0";
         # "10.30.0.0/24" -> "24"
@@ -275,6 +266,10 @@ in
           {
             hostname = sshName;
             service = "ssh://127.0.0.1:22";
+          }
+          {
+            hostname = herdrSshName;
+            service = "ssh://${ipam.microvm.hosts.herdr.ipAddress}:22";
           }
           # cloudflared requires a terminating rule; without it the config is
           # rejected. Anything not matched above is not ours to serve.
