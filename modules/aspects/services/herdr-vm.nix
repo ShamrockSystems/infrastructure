@@ -18,8 +18,10 @@
 #     greennet (`agent-ro`, `agent-jump`, `nanokvm-mcp-proxy`).
 #   - Shared Nix store + hybrid storage: mounts host `/nix/store` read-only via
 #     virtiofs so the VM does not duplicate packages on dandelion0's 108 GB root
-#     SSD, paired with a 16 GiB sparse ext4 writable overlay on `/data/agents`
-#     (`/nix/.rw-store`) so agents can run `nix develop` / `nix shell`. Agent
+#     SSD, paired with a 256 GiB sparse ext4 writable overlay on `/data/agents`
+#     (`/nix/.rw-store`) so agents can run `nix develop` / `nix shell`. The
+#     overlay is recreated empty every time the VM process starts (see the
+#     volume definition for why). Agent
 #     state and credentials (`/home/shamrock`) and SSH host keys live on the SSD
 #     under `/var/lib/herdr-vm` for fast random I/O; larger repos live on
 #     `/data/agents/work` mounted at `~/work`.
@@ -52,6 +54,7 @@ let
   nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
   sshName = "herdr.shamrock.systems";
   tunnel = "cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh";
+  herdrStoreOverlayImage = "/data/agents/herdr-nix-store-overlay.img";
 in
 {
   den.aspects.herdr-vm = {
@@ -470,6 +473,7 @@ in
         #   SSD: /var/lib/herdr-vm/{home,ssh} (under root-owned /var/lib so
         #        systemd-tmpfiles sees no unsafe ownership transitions)
         #   HDD: /data/agents/work (1.4 TiB free for repos) + sparse nix overlay
+        #        (recreated on every VM start; see `microvm@herdr` below)
         # /data/agents stays owned by shamrock (same owner as /data, avoiding
         # an unsafe tmpfiles transition) with group `kvm` and mode 0775 so the
         # `microvm` user can create and open the writable Nix store image there.
@@ -489,7 +493,25 @@ in
           wants = [ "herdr-vm-secrets.service" ];
           unitConfig.RequiresMountsFor = [ "/data" ];
         };
-        systemd.services."microvm@herdr".unitConfig.RequiresMountsFor = [ "/data" ];
+        #
+        # Delete the writable Nix store overlay image before each VM start, so
+        # microvm-run's createVolumesScript makes a fresh sparse one at the
+        # configured size. Nothing useful is lost: the guest's root (and with
+        # it /nix/var/nix/db) is tmpfs, so after a restart every path in the
+        # upper layer is unregistered and Nix will never reuse it. It deletes
+        # and rebuilds/re-substitutes instead. Before this reset, the old 16 GiB
+        # image filled with those orphans (2026-11-21: 15 GiB, 18k paths, every
+        # sampled one invalid), which no in-guest GC could see.
+        # The reset only runs when the cloud-hypervisor process starts (host
+        # boot, a deploy that changes the VM, `systemctl restart microvm@herdr`).
+        # A reboot from inside the guest that the hypervisor handles in-process
+        # skips it.
+        systemd.services."microvm@herdr" = {
+          unitConfig.RequiresMountsFor = [ "/data" ];
+          serviceConfig.ExecStartPre = [
+            "${pkgs.coreutils}/bin/rm -f ${herdrStoreOverlayImage}"
+          ];
+        };
 
         microvm.autostart = [ "herdr" ];
 
@@ -609,15 +631,27 @@ in
                   }
                 ];
 
-                # Overlay /nix/store with a sparse 16 GiB ext4 image on /data so
-                # agents can run `nix develop` / `nix shell` / `nix flake check`
-                # without touching dandelion0's host store or filling the SSD.
+                # Overlay /nix/store with a sparse 256 GiB ext4 image on /data
+                # (HDD) so agents can run `nix develop` / `nix shell` /
+                # `nix flake check` without touching dandelion0's host store or
+                # filling the SSD. Sparse, so it only costs what is written; the
+                # host recreates it empty on every VM start (see the
+                # `microvm@herdr` ExecStartPre above).
+                #
+                # Don't run `nix-collect-garbage` in the guest. Host store paths
+                # seen through the lower layer aren't in the guest's database,
+                # so GC "deletes" them by writing whiteouts that hide them. If
+                # the overlay fills up between restarts, restart the VM.
+                #
+                # A virtiofs directory as the upper layer ("unbounded") was
+                # rejected: overlayfs needs trusted xattrs and other features
+                # that virtiofs doesn't reliably provide for an upper dir.
                 writableStoreOverlay = "/nix/.rw-store";
                 volumes = [
                   {
-                    image = "/data/agents/herdr-nix-store-overlay.img";
+                    image = herdrStoreOverlayImage;
                     mountPoint = "/nix/.rw-store";
-                    size = 16384;
+                    size = 262144;
                     fsType = "ext4";
                     autoCreate = true;
                   }
