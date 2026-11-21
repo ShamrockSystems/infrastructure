@@ -188,6 +188,10 @@ in
         # Not auto-connecting: this is a tool for being away, not a default.
         switch_locked = false;
         allowed_to_leave = true;
+        # include and exclude are exclusive, but the provider reports exclude
+        # as unknown on every plan, which also churns the computed policy_id.
+        # Nothing here manages exclude, so its drift is noise.
+        lifecycle.ignore_changes = [ "exclude" ];
       };
 
       # Account-wide singleton. Private-network routing rides Gateway's L4
@@ -197,6 +201,15 @@ in
         account_id = account;
         gateway_proxy_enabled = true;
         gateway_udp_proxy_enabled = true;
+        # Pinned to what the account already had (cf-plan, 2026-11-21). Every
+        # attribute here is optional and none is computed, so leaving one out
+        # plans it to null, and the API rejects that PUT with 400 code 2024.
+        # use_zt_virtual_ip gives each WARP device a CGNAT 100.96.0.0/12
+        # address; the hosts on shamrock-internet see the tunnel's source
+        # (greennet) either way.
+        disable_for_time = 0;
+        root_certificate_installation_enabled = false;
+        use_zt_virtual_ip = true;
       };
     };
   };
