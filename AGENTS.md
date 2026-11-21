@@ -324,12 +324,82 @@ it.
   Never write decrypted output to a file in the repo (`.gitignore` catches
   `*.dec` / `*.plain`, but don't rely on it).
 - **`stateVersion` is never bumped.**
-- **Remote login shell is nushell.** Commands run over ssh should print one
-  plain line. A nushell `ls` prints a table, not paths.
+- **Remote login shell is nushell for `shamrock`, POSIX `bash` for `agent-ro`.**
+  Commands run over ssh as `shamrock` (`<host>-ops`) should print one plain
+  line (`ls` in nushell prints a table, not paths; wrap POSIX pipelines in
+  `bash -c '...'`). Tier 0 `agent-ro` (`ssh <host>` from `herdr`) uses `bash`.
 - **Format** Nix with `nixfmt`.
 - **Commits:** an imperative subject that states the outcome ("Serve
   dandelion0's llama.cpp API on one port, with a key, to the LAN"), and a
   wrapped body explaining why. Match `git log`.
+
+---
+
+## Operating from inside the `herdr` MicroVM
+
+Coding agents inside `herdr` (`10.200.0.10` on `br-microvm`, `172.27.67.2` on
+`wg-herdr`) reach the estate exclusively over `wg-herdr` to `greennet`
+(`172.27.67.1`). Direct RFC1918 traffic from `br-microvm` is rejected by
+`dandelion0`, and `greennet` drops all L3 forwarding off `wg-herdr` — never
+connect to `10.*` addresses directly from `herdr`.
+
+### 1. Tier 0 — Always-on read-only SSH (`agent-ro`, POSIX `bash`)
+
+Pre-configured in `~/.ssh/config.d/herdr-agents.conf` (using
+`/run/secrets/ssh-agent-key` and `ProxyJump agent-jump-greennet` for rack
+hosts):
+
+| Command | Target | `sudo agent-diag <subcommand>` |
+|---|---|---|
+| `ssh greennet` | `172.27.67.1` (`wg-herdr`) | `network`, `sockets`, `failed`, `nft`, `bgp`, `wg`, `leases`, `incus` |
+| `ssh dandelion0` | `10.30.0.10` (via `agent-jump`) | `network`, `sockets`, `failed`, `nft`, `smart`, `gpus`, `disks` |
+| `ssh nut-office` | `10.62.0.10` (via `agent-jump`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+| `ssh nut-rack-2200` | `10.62.0.11` (via `agent-jump`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+| `ssh nut-rack-1500` | `10.62.0.12` (via `agent-jump`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+
+- `agent-ro` is in `systemd-journal`: `journalctl -u <unit> -n 100 --no-pager`
+  and `systemctl status <unit>` work directly without `sudo`.
+- `sudo agent-diag <subcommand>` is the only `NOPASSWD` sudo command for
+  `agent-ro`. It takes fixed subcommands with no flags.
+
+### 2. Tier 2 — Time-bounded elevated SSH (`<host>-ops`, `shamrock` / `wheel`, `nushell`)
+
+- Aliases: `ssh greennet-ops`, `ssh dandelion0-ops`, `ssh nut-office-ops`,
+  `ssh nut-rack-2200-ops`, `ssh nut-rack-1500-ops` (using
+  `~/.ssh/certs/<host>-cert.pub`).
+- Requires the operator to mint a short-lived, single-host certificate on
+  `hawthorn`: `just agent-grant <host> [ttl=30m]` (revoke early with
+  `just agent-revoke <host>`). A certificate minted for `dandelion0` is
+  rejected on `greennet` and every other host.
+- Authenticates as `shamrock` (`wheel`, passwordless `sudo`), whose login shell
+  is **nushell**.
+
+### 3. NanoKVM MCP reverse proxy (`http://172.27.67.1:8090`)
+
+- Health & configured targets: `curl -s http://172.27.67.1:8090/healthz`
+- `dandelion0` NanoKVM Full MCP endpoint (Streamable HTTP JSON-RPC 2.0):
+  `http://172.27.67.1:8090/dandelion0/mcp`
+  - Pre-registered as MCP server `nanokvm-dandelion0` in `~/.gemini/config/mcp_config.json`
+    (`agy`) and `~/.claude.json` (`claude`).
+  - `greennet` injects the Bearer API key from `sops` and logs every tool call
+    to `journald`.
+  - Tools: `cube_screenshot`, `cube_click_mouse`, `cube_move_mouse`,
+    `cube_press_keys`, `cube_scroll_mouse`, `cube_type_text`.
+
+### 4. Local LLM gateway (`dandelion0` LiteLLM)
+
+- OpenAI-compatible endpoint: `http://10.200.0.1:8080/v1`
+- Bearer token file: `/run/secrets/llm-api-key`
+- Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (2× Tesla P40) and
+  `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
+
+### 5. What stays on the operator workstation (`hawthorn`)
+
+- Operator `sops` age key (`~/.config/sops/age/keys.txt`), `keys.shamrock` SSH
+  private key, Tier 2 SSH CA private key (`~/.shamrock/ssh-ca/agent-ca`), and
+  operator-only secrets (`cloudflare.yaml`, `easysmart.yaml`).
+- `hc` is one-way (`hawthorn → herdr`); agents inside `herdr` cannot initiate
+  `hc` connections back to `hawthorn`.
 
 ---
 

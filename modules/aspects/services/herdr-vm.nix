@@ -140,13 +140,117 @@ in
           }
         );
 
+        mcpProxyUrl = "http://${wg.greennet}:${toString wg.mcpProxyPort}";
+        nanokvmDandelion0McpUrl = "${mcpProxyUrl}/dandelion0/mcp";
+
+        # Global environment and fleet access guide seeded into every coding
+        # agent's global rules location (~/.gemini/config/GEMINI.md,
+        # ~/.claude/CLAUDE.md, ~/.pi/agent/AGENTS.md) so agents started in any
+        # directory know how to use the wg-herdr SSH aliases, agent-diag,
+        # Tier 2 certs, NanoKVM MCP proxy, and local LiteLLM gateway.
+        herdrGlobalAgentDoc = pkgs.writeText "herdr-agent-guide.md" ''
+          # Shamrock `herdr` Agent Environment & Fleet Access Guide
+
+          You are running inside the `herdr` persistent coding-agent MicroVM on
+          `dandelion0` (`10.200.0.10` on `br-microvm`, `${wgPeer.ipAddress}` on
+          `${wg.interface}`). The infrastructure flake checkout lives at
+          `/home/shamrock/work/infrastructure` (read its `AGENTS.md` when doing
+          infrastructure work).
+
+          ## 1. Network Isolation & `wg-herdr` Choke Point
+
+          - Direct RFC1918 traffic (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+            from `herdr` is rejected by `dandelion0`'s firewall, and `greennet`
+            drops all L3 forwarding off `${wg.interface}`.
+          - **Never connect to `10.*` addresses directly.** All internal fleet
+            access rides `${wg.interface}` to `greennet` (`${wg.greennet}`)
+            using the pre-configured SSH aliases in
+            `~/.ssh/config.d/herdr-agents.conf` or the NanoKVM MCP reverse proxy
+            at `${mcpProxyUrl}`.
+
+          ## 2. Tier 0 — Always-On Read-Only Fleet SSH (`agent-ro`, POSIX `bash`)
+
+          Use plain hostnames for unattended read-only inspection (authenticates
+          as `agent-ro` with `/run/secrets/ssh-agent-key`; rack hosts
+          automatically `ProxyJump` through `agent-jump@${wg.greennet}`):
+
+          | Command | Target | Allowed `sudo agent-diag <subcommand>` |
+          |---|---|---|
+          | `ssh greennet` | Border router (`${wg.greennet}`) | `network`, `sockets`, `failed`, `nft`, `bgp`, `wg`, `leases`, `incus` |
+          | `ssh dandelion0` | Rack GPU node (`10.30.0.10`) | `network`, `sockets`, `failed`, `nft`, `smart`, `gpus`, `disks` |
+          | `ssh nut-office` | Office UPS Pi (`10.62.0.10`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+          | `ssh nut-rack-2200` | Rack 2200VA UPS Pi (`10.62.0.11`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+          | `ssh nut-rack-1500` | Rack 1500VA UPS Pi (`10.62.0.12`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+
+          - `agent-ro`'s login shell is **POSIX `bash`**.
+          - `agent-ro` is in `systemd-journal`, so `journalctl -u <unit> -n 100 --no-pager`
+            and `systemctl status <unit>` work directly without `sudo`.
+          - `sudo agent-diag <subcommand>` is an immutable Nix-store wrapper and
+            the only passwordless `sudo` command available to `agent-ro`.
+
+          ## 3. Tier 2 — Time-Bounded Elevated SSH (`<host>-ops`, `shamrock` / `wheel`, `nushell`)
+
+          - Aliases: `ssh greennet-ops`, `ssh dandelion0-ops`,
+            `ssh nut-office-ops`, `ssh nut-rack-2200-ops`,
+            `ssh nut-rack-1500-ops`.
+          - These use short-lived, single-host SSH certificates at
+            `~/.ssh/certs/<host>-cert.pub`. They fail with `Permission denied`
+            until the operator mints a grant from `hawthorn`:
+            `just agent-grant <host> [ttl=30m]` (revoked early with
+            `just agent-revoke <host>`).
+          - `<host>-ops` logs in as `shamrock` (`wheel`, passwordless `sudo`).
+            **Important:** `shamrock`'s login shell is **nushell** (`ls` prints
+            a table, not paths; wrap POSIX shell pipelines in `bash -c '...'`).
+
+          ## 4. NanoKVM MCP Reverse Proxy (`${mcpProxyUrl}`)
+
+          - Health & target discovery: `curl -s ${mcpProxyUrl}/healthz`
+          - `dandelion0` NanoKVM Full Streamable HTTP MCP endpoint:
+            `${nanokvmDandelion0McpUrl}`
+            - Pre-registered as MCP server `nanokvm-dandelion0` in `agy`
+              (`~/.gemini/config/mcp_config.json`) and `claude`
+              (`~/.claude.json`).
+            - `greennet` injects the upstream Bearer API key from `sops` and
+              logs every tool call to `journald`.
+            - Tools: `cube_screenshot`, `cube_click_mouse`, `cube_move_mouse`,
+              `cube_press_keys`, `cube_scroll_mouse`, `cube_type_text`.
+
+          ## 5. Local LLM Gateway (`dandelion0` LiteLLM)
+
+          - OpenAI-compatible base URL: `http://${mvm.gateway}:8080/v1`
+          - API key file: `/run/secrets/llm-api-key`
+          - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (2× Tesla P40) and
+            `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
+
+          ## 6. Operator-Only Boundaries (`hawthorn`)
+
+          - The operator `sops` age key, `keys.shamrock` private SSH key, the
+            Tier 2 SSH CA private key (`~/.shamrock/ssh-ca/agent-ca`), and
+            operator-only secrets (`cloudflare.yaml`, `easysmart.yaml`) live
+            exclusively on `hawthorn` and are never present in `herdr`.
+          - `hc` is one-way (`hawthorn -> herdr`); agents inside `herdr` cannot
+            initiate `hc` commands back to `hawthorn`.
+        '';
+
+        herdrTemplateFooter = ''
+          If a parent agent assigned this task, report back with `hc send` when done or blocked.
+
+          Fleet access quick reference (over `${wg.interface}` to `greennet` `${wg.greennet}`):
+          - Tier 0 read-only SSH (POSIX bash, `systemd-journal`, `sudo agent-diag <subcommand>`):
+            `ssh greennet` | `ssh dandelion0` | `ssh nut-office` | `ssh nut-rack-2200` | `ssh nut-rack-1500`
+          - Tier 2 elevated SSH (`shamrock` / nushell, after operator runs `just agent-grant <host>` on hawthorn):
+            `ssh <host>-ops`
+          - NanoKVM MCP server (`nanokvm-dandelion0`): `${nanokvmDandelion0McpUrl}` (`${mcpProxyUrl}/healthz`)
+          - Local LiteLLM gateway: `http://${mvm.gateway}:8080/v1` (key at `/run/secrets/llm-api-key`)
+        '';
+
         herdrTemplateClaude = pkgs.writeText "claude.md" ''
           ---
           description: Claude Code interactive coding agent
           command: claude
           ---
           You are running inside a persistent Herdr terminal on dandelion0.
-          If a parent agent assigned this task, report back with `hc send` when done or blocked.
+          ${herdrTemplateFooter}
         '';
 
         herdrTemplateAgy = pkgs.writeText "agy.md" ''
@@ -156,7 +260,7 @@ in
           ready: quiet
           ---
           You are running inside a persistent Herdr terminal on dandelion0.
-          If a parent agent assigned this task, report back with `hc send` when done or blocked.
+          ${herdrTemplateFooter}
         '';
 
         herdrTemplatePi = pkgs.writeText "pi.md" ''
@@ -165,7 +269,7 @@ in
           command: pi
           ---
           You are running inside a persistent Herdr terminal on dandelion0 using the local Qwen3.8-Flash-Next model.
-          If a parent agent assigned this task, report back with `hc send` when done or blocked.
+          ${herdrTemplateFooter}
         '';
 
         # Managed SSH client aliases for the fleet, included from ~/.ssh/config.
@@ -618,24 +722,32 @@ in
                 libsecret
               ];
 
-              # ── Seed Pi model config, SSH aliases & Herdr templates ─────
+              # ── Seed Pi model config, SSH aliases, MCP & agent docs ─────
               #
-              # User-editable files (models.json, templates, ~/.ssh/config) are
-              # seeded without clobbering customizations; the fleet SSH include
-              # (~/.ssh/config.d/herdr-agents.conf) is refreshed on every boot
-              # so IPAM host additions propagate automatically.
+              # User-editable model/settings files and ~/.ssh/config are seeded
+              # without clobbering customizations; fleet-managed artifacts
+              # (~/.ssh/config.d/herdr-agents.conf, global agent guides, Herdr
+              # templates, and the nanokvm-dandelion0 MCP server entry) are
+              # refreshed on every boot so IPAM host and tool additions
+              # propagate automatically.
               systemd.services.herdr-seed-config = {
-                description = "Seed Pi LLM config, SSH aliases, and Herdr templates for shamrock";
+                description = "Seed Pi LLM config, SSH aliases, MCP servers, and agent docs for shamrock";
                 wantedBy = [ "multi-user.target" ];
                 after = [ "home-shamrock.mount" ];
                 requires = [ "home-shamrock.mount" ];
+                path = [ pkgs.jq ];
                 serviceConfig = {
                   Type = "oneshot";
                   User = "shamrock";
                   Group = "users";
                 };
                 script = ''
-                  mkdir -p /home/shamrock/.pi/agent /home/shamrock/.config/herdr-core/templates /home/shamrock/.local/npm/bin
+                  mkdir -p \
+                    /home/shamrock/.pi/agent \
+                    /home/shamrock/.gemini/config \
+                    /home/shamrock/.claude \
+                    /home/shamrock/.config/herdr-core/templates \
+                    /home/shamrock/.local/npm/bin
                   mkdir -p /home/shamrock/.ssh/config.d /home/shamrock/.ssh/certs
                   chmod 0700 /home/shamrock/.ssh /home/shamrock/.ssh/config.d /home/shamrock/.ssh/certs
 
@@ -665,19 +777,45 @@ in
                     chmod 0644 /home/shamrock/.pi/agent/settings.json
                   fi
 
-                  if [ ! -e /home/shamrock/.config/herdr-core/templates/claude.md ]; then
-                    cp ${herdrTemplateClaude} /home/shamrock/.config/herdr-core/templates/claude.md
-                    chmod 0644 /home/shamrock/.config/herdr-core/templates/claude.md
-                  fi
+                  # Global agent rules across agy, claude, and pi so agents
+                  # started in any directory discover the fleet SSH aliases,
+                  # agent-diag subcommands, Tier 2 grants, and NanoKVM MCP.
+                  for dst in \
+                    /home/shamrock/.gemini/config/GEMINI.md \
+                    /home/shamrock/.claude/CLAUDE.md \
+                    /home/shamrock/.pi/agent/AGENTS.md; do
+                    cp ${herdrGlobalAgentDoc} "$dst"
+                    chmod 0644 "$dst"
+                  done
 
-                  if [ ! -e /home/shamrock/.config/herdr-core/templates/agy.md ]; then
-                    cp ${herdrTemplateAgy} /home/shamrock/.config/herdr-core/templates/agy.md
-                    chmod 0644 /home/shamrock/.config/herdr-core/templates/agy.md
-                  fi
+                  # Herdr templates (refreshed on boot so fleet documentation
+                  # stays in sync with IPAM).
+                  cp ${herdrTemplateClaude} /home/shamrock/.config/herdr-core/templates/claude.md
+                  chmod 0644 /home/shamrock/.config/herdr-core/templates/claude.md
+                  cp ${herdrTemplateAgy} /home/shamrock/.config/herdr-core/templates/agy.md
+                  chmod 0644 /home/shamrock/.config/herdr-core/templates/agy.md
+                  cp ${herdrTemplatePi} /home/shamrock/.config/herdr-core/templates/pi.md
+                  chmod 0644 /home/shamrock/.config/herdr-core/templates/pi.md
 
-                  if [ ! -e /home/shamrock/.config/herdr-core/templates/pi.md ]; then
-                    cp ${herdrTemplatePi} /home/shamrock/.config/herdr-core/templates/pi.md
-                    chmod 0644 /home/shamrock/.config/herdr-core/templates/pi.md
+                  # Non-destructively register nanokvm-dandelion0 in agy's
+                  # ~/.gemini/config/mcp_config.json and Claude Code's
+                  # ~/.claude.json, preserving any existing keys or servers.
+                  agy_mcp="/home/shamrock/.gemini/config/mcp_config.json"
+                  tmp="$(mktemp /home/shamrock/.gemini/config/mcp_config.json.XXXXXX)"
+                  if [ -s "$agy_mcp" ] && jq -e 'type == "object"' "$agy_mcp" >/dev/null 2>&1; then
+                    jq '.mcpServers = ((.mcpServers // {}) + {"nanokvm-dandelion0": {"url": "${nanokvmDandelion0McpUrl}"}})' "$agy_mcp" > "$tmp"
+                  else
+                    jq -n '{"mcpServers": {"nanokvm-dandelion0": {"url": "${nanokvmDandelion0McpUrl}"}}}' > "$tmp"
+                  fi
+                  chmod 0644 "$tmp"
+                  mv "$tmp" "$agy_mcp"
+
+                  claude_cfg="/home/shamrock/.claude.json"
+                  if [ -s "$claude_cfg" ] && jq -e 'type == "object"' "$claude_cfg" >/dev/null 2>&1; then
+                    tmp="$(mktemp /home/shamrock/.claude.json.XXXXXX)"
+                    jq '.mcpServers = ((.mcpServers // {}) + {"nanokvm-dandelion0": {"type": "http", "url": "${nanokvmDandelion0McpUrl}"}})' "$claude_cfg" > "$tmp"
+                    chmod 0600 "$tmp"
+                    mv "$tmp" "$claude_cfg"
                   fi
                 '';
               };
