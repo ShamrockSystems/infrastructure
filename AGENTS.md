@@ -213,10 +213,11 @@ all three networks.
 - **RAM:** 64 GB DDR4-3200 (2×32 GB in `DDR4_A2`, `DDR4_B2`)
 - **Boot NVMe:** Crucial P310 500 GB (`nvme-CT500P310SSD8_25184FE99A10`)
 - **NICs:** Onboard 1G r8169 (`enp5s0`, `10:ff:e0:c3:a3:a4`, Arista Et1, VLAN 30
-  `10.30.0.20`), dual-port Intel X540-AT2 10G (`enp6s0f0` `1a:4b:24:aa:f6:ad`
-  / `enp6s0f1` `1a:4b:24:aa:f6:ae`, Arista Et17 VLAN 40 `10.40.0.20` and Et20
-  VLAN 50 `10.50.0.20`; which port goes to which switch port is still to be
-  confirmed with LLDP). The X540 MACs are locally administered but permanent.
+  `10.30.0.20`), dual-port Intel X540-AT2 10G, crossed relative to port order:
+  `enp6s0f1` `1a:4b:24:aa:f6:ae` on Arista Et17 VLAN 40 `10.40.0.20`, and
+  `enp6s0f0` `1a:4b:24:aa:f6:ad` on Et20 VLAN 50 `10.50.0.20` (verified by
+  ARP against the Arista's SVIs). The X540 MACs are locally administered but
+  permanent.
 - **GPU:** GeForce GT 1030 (display only)
 - **TPM / Secure Boot:** AMD fTPM 2.0 enabled; Secure Boot in setup mode (no
   keys enrolled). CSM is enabled, which hides the Secure Boot menu.

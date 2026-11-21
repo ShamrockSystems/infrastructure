@@ -8,18 +8,17 @@
 # keeps the same last octet on all three networks:
 #
 #   enp5s0    r8169 onboard 1G   10:ff:e0:c3:a3:a4  Et1   VLAN 30  shamrock-internet
-#   enp6s0f0  X540-AT2 port 0    1a:4b:24:aa:f6:ad  Et17  VLAN 40  shamrock-cluster
-#   enp6s0f1  X540-AT2 port 1    1a:4b:24:aa:f6:ae  Et20  VLAN 50  shamrock-storage
+#   enp6s0f1  X540-AT2 port 1    1a:4b:24:aa:f6:ae  Et17  VLAN 40  shamrock-cluster
+#   enp6s0f0  X540-AT2 port 0    1a:4b:24:aa:f6:ad  Et20  VLAN 50  shamrock-storage
 #
 # The X540's MACs have the locally-administered bit set, but they are what
 # the card's EEPROM holds (addr_assign_type 0, permanent), not random per
 # boot, so they are safe to match on.
 #
-# TODO(verify): which X540 port is cabled to Et17 and which to Et20 is assumed
-# from port order, not observed -- all three links were down at install time
-# because the Arista ports were not yet configured. After `just arista-apply`,
-# `networkctl lldp` on this host names the Arista port each NIC sees; swap the
-# two MACs below if they disagree.
+# The X540 ports cross over: port 1 goes to cluster and port 0 to storage, the
+# reverse of port order. Observed from the live ISO on 2026-11-21 by putting
+# each address on each port in turn: only this pairing got ARP replies from
+# the Arista's VLAN 40 and 50 gateways (both 28:99:3a:7f:8d:6b).
 #
 # Also seen at install, deliberately not configured:
 #   - enp2s0f0u7 (48:da:35:6d:f7:4f, rndis_host): the NanoKVM PCIe's USB
@@ -133,12 +132,12 @@ in
             linkConfig.RequiredForOnline = "routable";
           };
           "20-cluster" = {
-            matchConfig.PermanentMACAddress = "1a:4b:24:aa:f6:ad";
+            matchConfig.PermanentMACAddress = "1a:4b:24:aa:f6:ae";
             address = [ (addressOn cluster) ];
             linkConfig.RequiredForOnline = "no";
           };
           "30-storage" = {
-            matchConfig.PermanentMACAddress = "1a:4b:24:aa:f6:ae";
+            matchConfig.PermanentMACAddress = "1a:4b:24:aa:f6:ad";
             address = [ (addressOn storage) ];
             linkConfig.RequiredForOnline = "no";
           };
