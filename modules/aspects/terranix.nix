@@ -120,10 +120,9 @@ in
             # The provider reads its credential straight from the environment,
             # so no `variable` block is needed for it.
             CLOUDFLARE_API_TOKEN = "api_token";
-            # OAuth client secrets for the Zero Trust identity providers. These
-            # feed `variable` blocks -- see tf/cloudflare/idps.nix.
-            TF_VAR_entra_client_secret = "entra_client_secret";
-            TF_VAR_github_client_secret = "github_client_secret";
+            # Pocket ID's OIDC client secret for the Access identity provider.
+            # Feeds a `variable` block -- see tf/cloudflare/idps.nix.
+            TF_VAR_pocket_id_client_secret = "pocket_id_client_secret";
           };
         };
       intoAttr = [

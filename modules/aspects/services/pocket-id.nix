@@ -3,9 +3,8 @@
 # A passkey-only OIDC provider. Cloudflare Access trusts it (tf/cloudflare/
 # idps.nix), and through Access it gates every operator-only app and WARP
 # device enrollment. It replaces Entra and GitHub, which had stopped working,
-# and the email one-time PIN. Until the Cloudflare OIDC client exists (it is
-# created in Pocket ID's admin UI after first deploy), idps.nix still lists the
-# old providers.
+# and the email one-time PIN. The Cloudflare OIDC client was created in Pocket
+# ID's admin UI; its id is in idps.nix and its secret in cloudflare.yaml.
 #
 # Why greennet: it is the one host whose failure takes everything at home down
 # regardless, so an IdP here adds no new way to be locked out of a working
@@ -20,8 +19,8 @@
 # Deliberately NOT behind Access: it is the thing Access asks. Its own admin UI
 # is protected by the admin's passkey.
 #
-# Accepted risk (operator's call, 2026-11-21): Pocket ID becomes the only
-# Access IdP, with no one-time-PIN fallback. If it is down or the passkeys are
+# Accepted risk (operator's call, 2026-11-21): Pocket ID is the only Access
+# IdP, with no one-time-PIN fallback. If it is down or the passkeys are
 # lost, no new Access session can be made anywhere -- ha.kerria.dev included.
 # Keep at least two passkeys registered (workstation and phone).
 #

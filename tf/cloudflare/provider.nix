@@ -9,6 +9,11 @@
 # Provider v5 renamed things -- it is `cloudflare_dns_record`, not
 # `cloudflare_record`, and records carry `content`, not `value`.
 #
+# The WARP device profile and device settings (services/greennet-tunnel.nix)
+# need Account > Zero Trust > Edit on the token, on top of its tunnel and
+# Access scopes. Without it /devices/policy and /devices/settings answer 403
+# code 10000, as the first apply did on 2026-11-21.
+#
 # Zone settings are also in reach of this token (Zone.Zone Settings:Edit), but
 # are not adopted wholesale: there are 56 of them per zone. Take one
 # deliberately when it matters:

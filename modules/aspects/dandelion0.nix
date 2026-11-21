@@ -291,8 +291,8 @@ in
 
       # The account's first Access policy, so named for who it admits rather
       # than for this app: anything else that is operator-only can reuse it.
-      # Any of the identity providers in tf/cloudflare/idps.nix will do, as
-      # long as the identity they vouch for is this address.
+      # The identity comes from Pocket ID, the only provider in
+      # tf/cloudflare/idps.nix; this checks the address it vouches for.
       resource.cloudflare_zero_trust_access_policy.operator = {
         account_id = account;
         name = "Operator";
@@ -306,6 +306,9 @@ in
         type = "self_hosted";
         domain = sshName;
         session_duration = "24h";
+        # Pocket ID is the only IdP (tf/cloudflare/idps.nix): skip the picker.
+        allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_pocket_id.id}" ];
+        auto_redirect_to_identity = true;
         policies = [
           {
             id = "\${cloudflare_zero_trust_access_policy.operator.id}";

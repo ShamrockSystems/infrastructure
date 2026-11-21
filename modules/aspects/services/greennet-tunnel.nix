@@ -163,6 +163,9 @@ in
         name = "Warp Login App";
         type = "warp";
         session_duration = "24h";
+        # Pocket ID is the only IdP (tf/cloudflare/idps.nix): skip the picker.
+        allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_pocket_id.id}" ];
+        auto_redirect_to_identity = true;
         policies = [
           {
             id = "\${cloudflare_zero_trust_access_policy.operator.id}";
