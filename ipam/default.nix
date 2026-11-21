@@ -399,8 +399,10 @@ rec {
       gateway = "10.30.0.1";
       internet = true;
 
-      # Hosts with a fixed address here, from .10 up. There is no DHCP on
-      # this network -- the Arista is the gateway and Kea does not reach
+      # Hosts with a fixed address here, from .10 up (.10-.19 for standalone
+      # servers like dandelion0; .20-.29 for the hellebore cluster nodes so each
+      # node keeps the same last octet across VLANs 30, 40, and 50). There is no
+      # DHCP on this network -- the Arista is the gateway and Kea does not reach
       # across transit -- so each host configures its own address from this
       # entry. DNS and NTP are greennet's transit address, which bind and
       # chrony both listen on and which the firewall accepts from transit.
@@ -410,6 +412,11 @@ rec {
           hostname = "dandelion0";
           ipAddress = "10.30.0.10";
         }
+        # Rack compute node 0, 1G onboard NIC on Arista Et1 (patch panel #1).
+        {
+          hostname = "hellebore0";
+          ipAddress = "10.30.0.20";
+        }
       ];
     };
 
@@ -418,6 +425,15 @@ rec {
       description = "Kubernetes node-to-node traffic. No internet.";
       ipv4 = "10.40.0.0/24";
       gateway = "10.40.0.1";
+
+      # Fixed host addresses matching each node's shamrock-internet octet.
+      statics = [
+        # Rack compute node 0, 10G NIC on Arista Et17 (patch panel #7).
+        {
+          hostname = "hellebore0";
+          ipAddress = "10.40.0.20";
+        }
+      ];
     };
 
     shamrock-storage = mkNetwork "shamrock-storage" {
@@ -425,6 +441,15 @@ rec {
       description = "Storage traffic. No internet.";
       ipv4 = "10.50.0.0/24";
       gateway = "10.50.0.1";
+
+      # Fixed host addresses matching each node's shamrock-internet octet.
+      statics = [
+        # Rack compute node 0, 10G NIC on Arista Et20 (patch panel #10).
+        {
+          hostname = "hellebore0";
+          ipAddress = "10.50.0.20";
+        }
+      ];
     };
 
     # Terminated on greennet, NOT behind the Arista. The switch's own
@@ -632,6 +657,27 @@ rec {
 
     # Servers cabled straight to a 10GBASE-T port, untagged in one VLAN.
     accessPorts = [
+      # hellebore0: 1G onboard NIC on shamrock-internet (patch panel #1) and
+      # dual-port 10G NIC split across shamrock-cluster (#7) and
+      # shamrock-storage (#10).
+      {
+        port = "Ethernet1";
+        host = "hellebore0";
+        description = "hellebore0 :: shamrock-internet";
+        vlan = 30;
+      }
+      {
+        port = "Ethernet17";
+        host = "hellebore0";
+        description = "hellebore0 :: shamrock-cluster";
+        vlan = 40;
+      }
+      {
+        port = "Ethernet20";
+        host = "hellebore0";
+        description = "hellebore0 :: shamrock-storage";
+        vlan = 50;
+      }
       # dandelion0's motherboard NIC, on shamrock-internet. Its address is
       # the `statics` entry there.
       {

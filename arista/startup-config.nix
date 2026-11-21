@@ -54,14 +54,14 @@ let
   accessPortDefs = concatStringsSep "\n!\n" (
     map (p: ''
       interface ${p.port}
-         description ${p.host}
+         description ${p.description or p.host}
          switchport
          switchport mode access
          switchport access vlan ${toString p.vlan}
          spanning-tree portfast'') sw.accessPorts
   );
 
-  v4Advertise =concatStringsSep "\n" (map (n: "      network ${n.ipv4}") svis);
+  v4Advertise = concatStringsSep "\n" (map (n: "      network ${n.ipv4}") svis);
   v6Advertise = concatStringsSep "\n" (map (n: "      network ${n.ula}") svis);
 
   indexed =
