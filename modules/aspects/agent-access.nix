@@ -36,9 +36,9 @@ let
 
   # Exact host:port targets `agent-jump` on greennet is allowed to forward to.
   # greennet itself is reached directly over wg-herdr at 172.27.67.1:22.
-  dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
+  internetHosts = ipam.networks.shamrock-internet.statics;
   nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
-  permitOpenTargets = [ "${dandelion0.ipAddress}:22" ] ++ map (n: "${n.ipAddress}:22") nutNodes;
+  permitOpenTargets = map (h: "${h.ipAddress}:22") (internetHosts ++ nutNodes);
 in
 {
   den.aspects.agent-ro.includes = [
@@ -55,6 +55,7 @@ in
             hostName = host.hostName;
             isGreennet = hostName == "greennet";
             isDandelion0 = hostName == "dandelion0";
+            isHellebore = lib.hasPrefix "hellebore" hostName;
             isNut = lib.hasPrefix "nut-" hostName;
 
             # Immutable read-only diagnostic wrapper invoked via NOPASSWD sudo.
@@ -76,6 +77,9 @@ in
                 ++ lib.optionals isDandelion0 [
                   nftables
                   smartmontools
+                  util-linux
+                ]
+                ++ lib.optionals isHellebore [
                   util-linux
                 ]
                 ++ lib.optionals isNut [
@@ -129,6 +133,11 @@ in
                       lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINT
                       ;;
                   ''}
+                  ${lib.optionalString isHellebore ''
+                    disks)
+                      lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINT
+                      ;;
+                  ''}
                   ${lib.optionalString isNut ''
                     ups)
                       for u in $(upsc -l 2>/dev/null); do
@@ -145,6 +154,7 @@ in
                     echo "common:  network | sockets | failed"
                     ${lib.optionalString isGreennet ''echo "greennet: nft | bgp | wg | leases | incus"''}
                     ${lib.optionalString isDandelion0 ''echo "dandelion0: nft | smart | gpus | disks"''}
+                    ${lib.optionalString isHellebore ''echo "hellebore: disks"''}
                     ${lib.optionalString isNut ''echo "nut: ups | usb"''}
                     ;;
                   *)
