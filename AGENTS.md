@@ -386,6 +386,9 @@ hosts):
     to `journald`.
   - Tools: `cube_screenshot`, `cube_click_mouse`, `cube_move_mouse`,
     `cube_press_keys`, `cube_scroll_mouse`, `cube_type_text`.
+- `hellebore0` NanoKVM PCIe MCP endpoint (same tools, key injection and
+  logging): `http://172.27.67.1:8090/hellebore0/mcp`, pre-registered as MCP
+  server `nanokvm-hellebore0` in `agy` and `claude`.
 
 ### 4. Local LLM gateway (`dandelion0` LiteLLM)
 

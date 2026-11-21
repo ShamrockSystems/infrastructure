@@ -142,6 +142,15 @@ in
 
         mcpProxyUrl = "http://${wg.greennet}:${toString wg.mcpProxyPort}";
         nanokvmDandelion0McpUrl = "${mcpProxyUrl}/dandelion0/mcp";
+        nanokvmHellebore0McpUrl = "${mcpProxyUrl}/hellebore0/mcp";
+
+        # MCP servers registered in agy and claude on every boot, one per
+        # nanokvm-mcp-proxy target. Passed to jq as JSON, so adding a KVM here
+        # is the only change the seed script needs.
+        nanokvmMcpServers = builtins.toJSON {
+          nanokvm-dandelion0 = nanokvmDandelion0McpUrl;
+          nanokvm-hellebore0 = nanokvmHellebore0McpUrl;
+        };
 
         # Global environment and fleet access guide seeded into every coding
         # agent's global rules location (~/.gemini/config/GEMINI.md,
@@ -214,6 +223,11 @@ in
               logs every tool call to `journald`.
             - Tools: `cube_screenshot`, `cube_click_mouse`, `cube_move_mouse`,
               `cube_press_keys`, `cube_scroll_mouse`, `cube_type_text`.
+          - `hellebore0` NanoKVM PCIe (in the node that will become
+            `hellebore0`) Streamable HTTP MCP endpoint:
+            `${nanokvmHellebore0McpUrl}`
+            - Pre-registered as MCP server `nanokvm-hellebore0` in `agy` and
+              `claude`, with the same tools, key injection and logging.
 
           ## 5. Local LLM Gateway (`dandelion0` LiteLLM)
 
@@ -240,7 +254,7 @@ in
             `ssh greennet` | `ssh dandelion0` | `ssh nut-office` | `ssh nut-rack-2200` | `ssh nut-rack-1500`
           - Tier 2 elevated SSH (`shamrock` / nushell, after operator runs `just agent-grant <host>` on hawthorn):
             `ssh <host>-ops`
-          - NanoKVM MCP server (`nanokvm-dandelion0`): `${nanokvmDandelion0McpUrl}` (`${mcpProxyUrl}/healthz`)
+          - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}`
           - Local LiteLLM gateway: `http://${mvm.gateway}:8080/v1` (key at `/run/secrets/llm-api-key`)
         '';
 
@@ -727,7 +741,7 @@ in
               # User-editable model/settings files and ~/.ssh/config are seeded
               # without clobbering customizations; fleet-managed artifacts
               # (~/.ssh/config.d/herdr-agents.conf, global agent guides, Herdr
-              # templates, and the nanokvm-dandelion0 MCP server entry) are
+              # templates, and the nanokvm-* MCP server entries) are
               # refreshed on every boot so IPAM host and tool additions
               # propagate automatically.
               systemd.services.herdr-seed-config = {
@@ -797,15 +811,17 @@ in
                   cp ${herdrTemplatePi} /home/shamrock/.config/herdr-core/templates/pi.md
                   chmod 0644 /home/shamrock/.config/herdr-core/templates/pi.md
 
-                  # Non-destructively register nanokvm-dandelion0 in agy's
+                  # Non-destructively register the nanokvm-* servers in agy's
                   # ~/.gemini/config/mcp_config.json and Claude Code's
                   # ~/.claude.json, preserving any existing keys or servers.
                   agy_mcp="/home/shamrock/.gemini/config/mcp_config.json"
                   tmp="$(mktemp /home/shamrock/.gemini/config/mcp_config.json.XXXXXX)"
                   if [ -s "$agy_mcp" ] && jq -e 'type == "object"' "$agy_mcp" >/dev/null 2>&1; then
-                    jq '.mcpServers = ((.mcpServers // {}) + {"nanokvm-dandelion0": {"url": "${nanokvmDandelion0McpUrl}"}})' "$agy_mcp" > "$tmp"
+                    jq --argjson kvms '${nanokvmMcpServers}' \
+                      '.mcpServers = ((.mcpServers // {}) + ($kvms | map_values({url: .})))' "$agy_mcp" > "$tmp"
                   else
-                    jq -n '{"mcpServers": {"nanokvm-dandelion0": {"url": "${nanokvmDandelion0McpUrl}"}}}' > "$tmp"
+                    jq -n --argjson kvms '${nanokvmMcpServers}' \
+                      '{mcpServers: ($kvms | map_values({url: .}))}' > "$tmp"
                   fi
                   chmod 0644 "$tmp"
                   mv "$tmp" "$agy_mcp"
@@ -813,7 +829,8 @@ in
                   claude_cfg="/home/shamrock/.claude.json"
                   if [ -s "$claude_cfg" ] && jq -e 'type == "object"' "$claude_cfg" >/dev/null 2>&1; then
                     tmp="$(mktemp /home/shamrock/.claude.json.XXXXXX)"
-                    jq '.mcpServers = ((.mcpServers // {}) + {"nanokvm-dandelion0": {"type": "http", "url": "${nanokvmDandelion0McpUrl}"}})' "$claude_cfg" > "$tmp"
+                    jq --argjson kvms '${nanokvmMcpServers}' \
+                      '.mcpServers = ((.mcpServers // {}) + ($kvms | map_values({type: "http", url: .})))' "$claude_cfg" > "$tmp"
                     chmod 0600 "$tmp"
                     mv "$tmp" "$claude_cfg"
                   fi
