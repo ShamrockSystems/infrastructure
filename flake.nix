@@ -14,6 +14,12 @@
       url = "https://flakehub.com/f/nix-community/disko/1.12";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Secure Boot for bare-metal hosts: signs its own UKIs with keys enrolled
+    # in the firmware. Pinned to a release tag. See ./modules/aspects/secure-boot.nix.
+    lanzaboote = {
+      url = "github:nix-community/lanzaboote/v1.2.0";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     import-tree.url = "github:denful/import-tree";
     den.url = "github:denful/den";
     nix-wrapper-modules = {

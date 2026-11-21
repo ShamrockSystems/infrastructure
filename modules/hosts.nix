@@ -38,6 +38,14 @@
       stateVersion = "25.11";
       users.shamrock = { };
     };
+
+    # Rack compute node 0, installed fresh from the 26.05 minimal ISO over an
+    # old Talos install. No swap at all (Kubernetes). Its aspect is
+    # ./aspects/hellebore0.nix.
+    hellebore0 = {
+      stateVersion = "26.05";
+      users.shamrock = { };
+    };
   };
 
   den.hosts.aarch64-linux.helianthus-oci-a1flex4-24-000 = {
