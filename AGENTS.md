@@ -123,6 +123,14 @@ credential into OpenTofu state. Operator-only apps sit behind the
 (`dandelion0.nix`). From inside the home network, bind's RPZ resolves public
 names such as `ha.greencappuccino.net` straight to the internal address.
 
+greennet runs its own tunnel connector (`services/greennet-tunnel.nix`). It
+publishes Pocket ID, the Access identity provider, at `id.shamrock.systems`,
+and carries **WARP private-network routing** for `shamrock-internet` only, so
+SSH and deploys to the rack servers work from away without depending on
+dandelion0. The connector runs on greennet itself, so the forward chain never
+sees its traffic. Its reach is enforced by the `tunnel_out` output chain in
+`router/firewall.nix`, keyed on the `cloudflared` user.
+
 ---
 
 ## Physical estate
@@ -346,6 +354,8 @@ Internal zones served by bind on greennet: `lan.greencappuccino.net` and
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
+| Pocket ID (passkey OIDC IdP for Cloudflare Access) | greennet (`127.0.0.1` only) | `id.shamrock.systems` via greennet's tunnel; deliberately not behind Access | `services/pocket-id.nix` |
+| greennet Cloudflare tunnel + WARP routing to `shamrock-internet` | greennet | WARP client enrolled through the `warp` Access app; split tunnel includes only `10.30.0.0/24` | `services/greennet-tunnel.nix`, `router/firewall.nix` |
 | Transit Tracker API (+ Postgres, Valkey) | helianthus-oci-a1flex4-24-000 | `transit-tracker.greencappuccino.net` via a tunnel | `services/transit-tracker-api.nix` |
 | Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `tf/cloudflare/services/home-assistant-kerria.nix` |
 | Email routing, GitHub Pages, SendGrid, site verification, Minecraft records | Cloudflare | DNS only | `tf/cloudflare/services/*` |

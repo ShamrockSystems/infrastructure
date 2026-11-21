@@ -13,9 +13,20 @@
 { inputs, ... }:
 {
   den.aspects.router-firewall.nixos =
-    { pkgs, lib, ... }:
+    {
+      config,
+      pkgs,
+      lib,
+      ...
+    }:
     let
       ipam = import ../../../ipam;
+      # The Cloudflare tunnel connector's user and the one network WARP may
+      # reach through it (services/greennet-tunnel.nix). Taken from config so
+      # the rule cannot name a user that does not exist -- nft would refuse
+      # the whole ruleset at load.
+      tunnelUser = config.users.users.cloudflared.name;
+      tunnelNet = ipam.networks.shamrock-internet;
       notnft = inputs.notnft.lib.x86_64-linux;
 
       wan = ipam.wan.interface;
@@ -357,14 +368,69 @@
                   accept
                 ];
 
-            # Needs at least one rule: `add chain` without rules stays a
-            # partially applied function rather than becoming a chain.
-            output = add chain {
-              type = f: f.filter;
-              hook = f: f.output;
-              prio = f: f.filter;
-              policy = f: f.accept;
-            } [ accept ];
+            # ---- output: open, except for the tunnel connector ----------
+            #
+            # cloudflared (services/greennet-tunnel.nix) carries WARP traffic
+            # from outside and opens its connections from greennet itself, so
+            # none of the forward-chain segmentation applies to it. Its sockets
+            # get their own allowlist instead: loopback (Pocket ID, the resolved
+            # stub), the Cloudflare edge over the WAN, and shamrock-internet --
+            # the only network routed to it. Everything else it tries is
+            # dropped, so a compromised or misrouted tunnel cannot reach mgmt,
+            # oob, power, swmgmt, home or the switches.
+            output =
+              add chain
+                {
+                  type = f: f.filter;
+                  hook = f: f.output;
+                  prio = f: f.filter;
+                  policy = f: f.accept;
+                }
+                [
+                  (is.eq meta.skuid tunnelUser)
+                  (jump "tunnel_out")
+                ]
+                [ accept ];
+
+            tunnel_out =
+              add chain
+                [
+                  (vmap ct.state {
+                    established = accept;
+                    related = accept;
+                    invalid = drop;
+                  })
+                ]
+                [ (is.eq meta.oifname "lo") accept ]
+                # The edge: 7844 for the tunnel itself (QUIC or HTTP/2), 443
+                # for the API calls cloudflared makes when it starts.
+                [
+                  (is.eq meta.oifname wan)
+                  (is.eq meta.l4proto (
+                    f:
+                    with f;
+                    set [
+                      tcp
+                      udp
+                    ]
+                  ))
+                  (is.eq th.dport (set [
+                    443
+                    7844
+                  ]))
+                  accept
+                ]
+                [
+                  (is.eq ip.daddr (cidr tunnelNet.ipv4))
+                  accept
+                ]
+                [
+                  (counter {
+                    packets = 0;
+                    bytes = 0;
+                  })
+                  drop
+                ];
           };
 
           # ---- NAT44. IPv6 is globally addressed and never translated. ----
