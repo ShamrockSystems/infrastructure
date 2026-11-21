@@ -214,8 +214,9 @@ the address bands and how each MAC was identified.
 ### Not recorded in the repo yet
 
 TODO(operator): rack layout and power distribution, greennet's chassis and
-board model, the PoE switch on `br-home`, and BMCs/PDUs/Hellebore NanoKVMs on
-`shamrock-mgmt` (`nanokvm-dandelion0` is reserved at `10.60.0.20`).
+board model, the PoE switch on `br-home`, and BMCs/PDUs on `shamrock-mgmt`
+(the NanoKVMs are recorded: `nanokvm-dandelion0` at `10.60.0.20`,
+`nanokvm-hellebore0` at `10.60.0.21`).
 
 ---
 

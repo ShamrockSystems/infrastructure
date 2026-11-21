@@ -23,11 +23,15 @@ let
   wg = ipam.agentOverlay;
   mgmt = ipam.networks.shamrock-mgmt;
   nanokvmDandelion0 = ipam.reservationByName mgmt "nanokvm-dandelion0";
+  nanokvmHellebore0 = ipam.reservationByName mgmt "nanokvm-hellebore0";
 in
 {
   den.aspects.nanokvm-mcp-proxy = {
     dns.records."nanokvm-dandelion0.lan.shamrock.systems".a = [
       nanokvmDandelion0.ipAddress
+    ];
+    dns.records."nanokvm-hellebore0.lan.shamrock.systems".a = [
+      nanokvmHellebore0.ipAddress
     ];
 
     nixos =
@@ -39,8 +43,8 @@ in
       let
         # Declarative per-target routing and tool policy (no secrets here).
         # `allowedTools = null` permits every tool not in `deniedTools`.
-        # Future Hellebore or read-only targets can restrict `allowedTools` or
-        # add destructive tools to `deniedTools` per host.
+        # Read-only targets can restrict `allowedTools` or add destructive
+        # tools to `deniedTools` per host.
         proxyConfig = pkgs.writeText "nanokvm-mcp-proxy.json" (
           builtins.toJSON {
             listenHost = wg.greennet;
@@ -52,6 +56,19 @@ in
                 tlsVerify = true;
                 # Operator explicitly accepted full interactive (HID + power)
                 # access on dandelion0's NanoKVM.
+                allowedTools = null;
+                deniedTools = [ ];
+              };
+              hellebore0 = {
+                # HTTPS: this unit 307-redirects plain HTTP, and the proxy
+                # (http.client) does not follow redirects. Its cert is the
+                # firmware's self-signed CN=localhost, which cannot verify
+                # against an IP; the hop is greennet -> mgmt60, on a VLAN
+                # only greennet routes.
+                upstream = "https://${nanokvmHellebore0.ipAddress}/api/mcp";
+                credential = "hellebore0";
+                tlsVerify = false;
+                # Same full access as dandelion0, matching its wiring.
                 allowedTools = null;
                 deniedTools = [ ];
               };
@@ -451,6 +468,11 @@ in
           mode = "0400";
           restartUnits = [ "nanokvm-mcp-proxy.service" ];
         };
+        sops.secrets."nanokvm/hellebore0/mcp-api-key" = {
+          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          mode = "0400";
+          restartUnits = [ "nanokvm-mcp-proxy.service" ];
+        };
 
         # Binding 172.27.67.1 before wg-herdr is up relies on
         # net.ipv4.ip_nonlocal_bind = 1, which router/ztp.nix already sets on
@@ -465,6 +487,7 @@ in
             DynamicUser = true;
             LoadCredential = [
               "dandelion0:${config.sops.secrets."nanokvm/dandelion0/mcp-api-key".path}"
+              "hellebore0:${config.sops.secrets."nanokvm/hellebore0/mcp-api-key".path}"
             ];
             ExecStart = "${pkgs.python3}/bin/python3 ${proxyScript} ${proxyConfig}";
             Restart = "always";

@@ -460,6 +460,15 @@ rec {
             hwAddress = "48:da:35:6f:42:ce";
             ipAddress = "10.60.0.20";
           }
+          # hellebore0's NanoKVM PCIe (in the node, its own Ethernet onto
+          # VLAN 60). Found 2026-11-20 on a pool lease (10.60.0.100) serving
+          # the NanoKVM UI. Unlike dandelion0's, it redirects HTTP to HTTPS
+          # with a self-signed CN=localhost cert.
+          {
+            hostname = "nanokvm-hellebore0";
+            hwAddress = "48:da:35:6f:f7:4f";
+            ipAddress = "10.60.0.21";
+          }
         ];
       };
     };
