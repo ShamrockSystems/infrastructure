@@ -53,13 +53,15 @@
 #   from the checkout's server alike; NUMA policy made no difference.
 #
 # State the engine reads, made once by Strata's own setup from the llama.cpp
-# unit's GGUF files, at the same Strata commit as `src` below:
+# unit's GGUF files, at 0.2.13 (13eedf55). The 0.2.20 engine is run against
+# these unchanged (the pack writer, terminal/tools/iq_pack.py, writes the same
+# files); if it refuses them, rebuild them at `src`'s commit:
 #
 #   /data/strata/packs/unsloth-ud-iq4_xs   the pack: index, dense weights,
 #                                          tokenizer (1.4 GB)
 #   /data/strata/mtp/rt                    the MTP draft layer (6.5 GB)
 #
-# Rebuild them after changing the commit (from a checkout of it, in a shell
+# To rebuild them (from a checkout of that commit, in a shell
 # with CUDA 12, cmake, ninja, python3 and uv, and a python3 -m venv .venv):
 #
 #   STRATA_EXPERIMENTAL_SM60=1 ./setup.sh --family unsloth --model UD-IQ4_XS \
@@ -81,12 +83,14 @@
         data = "/data/strata";
         models = "/data/models/qwen3.8-flash-next";
 
-        # Strata 0.2.13 (engine 0.1.59.1), the commit benchmarked here.
+        # Strata 0.2.20 (engine 0.1.66). The numbers in the header were
+        # measured on 0.2.13 (engine 0.1.59.1, 13eedf55). Since 0.2.16 the
+        # engine is under engine/, and the server and its data under terminal/.
         src = pkgs.fetchFromGitHub {
           owner = "Niko1221";
           repo = "Strata";
-          rev = "13eedf552417a6a791a7d13c6597e24300ee3a09";
-          hash = "sha256-50Z0ks2k6f+UsSJwOq528l4eIUnh+12/PH/KU+5sR0Y=";
+          rev = "a34979fc94f3d126b9bb8210f4ad311345688b52";
+          hash = "sha256-ctXqRX9SrUXeib8OVNDSI5Iq8jdImoZsJvIDwRyZWqg=";
         };
 
         # nixpkgs' default cudaPackages is 12.x on this host and targets 6.0
@@ -95,8 +99,11 @@
 
         engine = cudaPackages.backendStdenv.mkDerivation {
           pname = "strata-engine";
-          version = "0.1.59.1";
+          version = "0.1.66";
           inherit src;
+
+          # The CMake project is engine/, not the repository root.
+          cmakeDir = "../engine";
 
           nativeBuildInputs = [
             pkgs.cmake
@@ -125,13 +132,16 @@
 
           # No install rules upstream. The server reads BUILD.json beside the
           # engine for its version and the architectures it holds code for.
+          # libstrata_kq.so is built only with -DSTRATA_MMQ=ON (off by
+          # default since 0.2.16), as tools/packaging/build_cuda_linux.sh does.
           installPhase = ''
             runHook preInstall
-            install -Dm755 -t $out/bin strata libstrata_kq.so
+            install -Dm755 -t $out/bin strata
+            if [ -f libstrata_kq.so ]; then install -Dm755 -t $out/bin libstrata_kq.so; fi
             echo '${
               builtins.toJSON {
                 source = "local";
-                version = "0.1.59.1";
+                version = "0.1.66";
                 archs = [
                   60
                   61
@@ -168,7 +178,7 @@
         # UD-Q2_K_XL. The same bytes as
         # huggingface.co/cjxzdzh/Qwen3.8-Flash-Next-refusal-direction-qwen4exp-cvec
         # (sha256 ef0724c5...).
-        refusalVector = "${src}/data/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf";
+        refusalVector = "${src}/terminal/data/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf";
 
         # The run config Strata's setup wrote for this layout, with the store
         # paths in place of the checkout's.
@@ -184,7 +194,7 @@
                 "${models}/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf"
                 # Which experts are hottest, so the GPU caches hold those.
                 "--expert-profile"
-                "${src}/data/expert-profile.bin"
+                "${src}/terminal/data/expert-profile.bin"
                 "--expert-cache"
                 "auto"
                 "--prefill"
@@ -259,7 +269,7 @@
           pkgs.writeShellScript "strata-${name}" ''
             STRATA_API_KEY="$(< "$CREDENTIALS_DIRECTORY/api-key")"
             export STRATA_API_KEY
-            exec ${python}/bin/python ${src}/serve/server.py \
+            exec ${python}/bin/python ${src}/terminal/serve/server.py \
               --engine strata --config ${runConfig} \
               --host 127.0.0.1 --port ${toString port} --offline
           '';
