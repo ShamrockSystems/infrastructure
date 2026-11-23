@@ -42,7 +42,7 @@ let
   # Providers come from the store, not the network: nixpkgs lays them out as a
   # filesystem mirror and points tofu at it with NIX_TERRAFORM_PLUGIN_DIR, so
   # `tofu init` needs no registry access.
-  tofu = pkgs.opentofu.withPlugins (p: [ p.cloudflare ]);
+  tofu = pkgs.opentofu.withPlugins (p: [ p.cloudflare_cloudflare ]);
 
   # One runnable stack. `apply` is the derivation; the others hang off passthru,
   # which is how terranix exposes its own scripts -- a flake output has to be a
