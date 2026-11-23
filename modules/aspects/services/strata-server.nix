@@ -38,6 +38,26 @@
 #   strata-flash-next (2x P40)         45-46          360-410 / 530
 #   llama-flash-next (all four)        33-34          265-270 / 247
 #
+# Decode speed depends heavily on the text: it is mostly how many MTP drafts
+# are accepted, and in the run above one of its two prompts decoded at 47-51
+# and the other at 39-42. The 45-46 can't be reproduced, because its prompts
+# weren't kept. On 2026-11-23 (kernel 6.18.64, NVIDIA 580.178.04, the 0.2.13
+# pack) both engines ran the same six fixed topics with 400-token replies,
+# back to back, through LiteLLM. Each figure is the mean decode tok/s:
+#
+#                                   think on, t=0.7   think off, greedy
+#   0.2.20 (engine 0.1.66)              38.6              42.2
+#   0.2.13 (engine 0.1.59.1, old build) 36.1              39.1
+#   prompts on 0.2.20: 370 / 520 tok/s at 4K / 16K
+#
+# 0.2.20 is the faster of the two. Each verify step takes 49-54 ms, against
+# 55-61 ms for 0.1.59.1 now and 58-67 ms on 2026-11-13, so the new driver
+# costs nothing. It accepts fewer drafts per step, but still comes out ahead.
+# Thinking (on by default) and sampled requests (temperature > 0) each cost
+# about 10% of decode because fewer drafts are accepted. Clients that want
+# speed should send chat_template_kwargs.enable_thinking=false and omit
+# temperature, or set it to 0. Load took 4-8.5 min.
+#
 # Also tried, and left out:
 #
 #   P100 + both P40s, --layer-split 12,30 with STRATA_STAGE_TRIM=1: 94% of
