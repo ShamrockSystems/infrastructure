@@ -715,6 +715,18 @@ in
 
               programs.nix-ld.enable = true;
 
+              # Commits made by agents in herdr are attributed to them, not to
+              # the operator. System-wide (/etc/gitconfig), so it holds for
+              # every agent and survives a fresh home; ~/.gitconfig can
+              # still override it.
+              programs.git = {
+                enable = true;
+                config.user = {
+                  name = "Shamrock Agents";
+                  email = "agents@shamrock.systems";
+                };
+              };
+
               # Keep global npm installs (including `pi install npm:...`) on
               # persistent /home/shamrock instead of the read-only /nix/store
               # nodejs prefix, and expose user-installed CLIs on PATH.
