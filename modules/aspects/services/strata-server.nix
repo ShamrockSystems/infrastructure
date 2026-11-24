@@ -58,6 +58,17 @@
 # speed should send chat_template_kwargs.enable_thinking=false and omit
 # temperature, or set it to 0. Load took 4-8.5 min.
 #
+# Thinking level: the chat template's own default is xhigh (and it maps
+# "high" to xhigh), which on 2026-11-24 spent 23k reasoning tokens (394 s)
+# on a coding question that low answered correctly in 2.0k (39 s) and
+# medium in 2.3k. The run config's reasoning_effort sets low instead, for
+# requests that name no level. A request that sends reasoning_effort,
+# reasoning, or chat_template_kwargs.enable_thinking / reasoning_effort
+# keeps its own (serve/server.py with_shared): pi always does, so pi's
+# --thinking still decides. Chat settings POSTed to /settings would win
+# over the config until a restart; they can't be saved, because they live
+# beside the config in the store.
+#
 # Also tried, and left out:
 #
 #   P100 + both P40s, --layer-split 12,30 with STRATA_STAGE_TRIM=1: 94% of
@@ -255,6 +266,8 @@
               sampling = {
                 experimental_speed_projection = false;
               };
+              # The thinking level for requests that name none (header).
+              reasoning_effort = "low";
               cwd = stateDir;
               tokenizer = "${data}/packs/unsloth-ud-iq4_xs/tokenizer";
               model_name = modelName;
