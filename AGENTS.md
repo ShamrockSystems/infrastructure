@@ -521,6 +521,13 @@ These machines are live, and greennet is the router for the home network.
 - **Inference units on dandelion0 conflict.** Starting a by-hand llama unit
   stops Strata (and llama-flash-next also stops the 9B), which may be in use.
   A switch that changes strata-flash-next restarts it: 4-9 minutes to reload.
+- **A dandelion0 switch that changes the herdr VM restarts it**
+  (`microvm.vms.herdr.restartIfChanged`), which ends every agent and
+  terminal inside it, including the `nixos-rebuild` driving the deploy if it
+  runs there. From inside `herdr`, deploy the rest first, then build the
+  VM change on the host and hand activation to a delayed, detached unit
+  (`sudo systemd-run --on-active=2min … switch-to-configuration switch`)
+  after committing and reporting. Or deploy it from hawthorn.
 - **Planned:** all access to the shamrock side (servers, mgmt, NUT) will move
   behind an ssh jump through greennet, and home → shamrock forwarding will be
   removed. Don't add new paths that depend on home devices reaching those
