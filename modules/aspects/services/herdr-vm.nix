@@ -82,6 +82,9 @@ in
           ];
         };
 
+        # The Strata model as LiteLLM names it (strata-server.nix).
+        strataModelId = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+
         piModelsJson = pkgs.writeText "pi-models.json" (
           let
             # Both Strata (serve/frontend.py) and llama-server natively parse
@@ -116,7 +119,7 @@ in
               authHeader = true;
               models = [
                 {
-                  id = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+                  id = strataModelId;
                   name = "Qwen3.8 Flash Next (Strata 2xP40)";
                   reasoning = true;
                   contextWindow = 131072;
@@ -139,7 +142,7 @@ in
         piSettingsJson = pkgs.writeText "pi-settings.json" (
           builtins.toJSON {
             defaultProvider = "dandelion0";
-            defaultModel = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+            defaultModel = strataModelId;
           }
         );
 
@@ -281,10 +284,19 @@ in
           ${herdrTemplateFooter}
         '';
 
+        # The model and thinking level are pinned here rather than taken from
+        # ~/.pi/agent/settings.json, which is seeded once and user-editable.
+        # Thinking low: on 2026-11-24 four pi agents (off/low/medium/high)
+        # did the same rackviz feature task and all passed the hidden tests;
+        # low used the fewest output tokens (8.6k vs 10.7-11.4k) and tool
+        # calls (23 vs 25-32). Off made up for it with more tool round-trips,
+        # and high once spent 23k reasoning tokens (394 s) on a question that
+        # medium answered in 2.3k. Strata serves one request at a time, so
+        # tokens are wall time.
         herdrTemplatePi = pkgs.writeText "pi.md" ''
           ---
-          description: Pi coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata)
-          command: pi
+          description: Pi coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata), thinking low
+          command: pi --model dandelion0/${strataModelId} --thinking low
           ---
           You are running inside a persistent Herdr terminal on dandelion0 using the local Qwen3.8-Flash-Next model.
           ${herdrTemplateFooter}
