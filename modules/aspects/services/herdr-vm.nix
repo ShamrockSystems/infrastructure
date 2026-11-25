@@ -28,8 +28,9 @@
 #   - Non-CUDA pkgs: dandelion0 sets `nixpkgs.config.cudaSupport = true`
 #     globally for llama.cpp/Strata. Passing a separate non-CUDA pkgs instance
 #     to the MicroVM avoids triggering CUDA rebuilds for ordinary CLI tools.
-#   - Scoped secrets share: exposes ONLY `llm-api-key`, `ssh-agent-key`, and
-#     the `wg-herdr` WireGuard keys via a read-only virtiofs share
+#   - Scoped secrets share: exposes ONLY `llm-api-key`, `ssh-agent-key`, the
+#     `wg-herdr` WireGuard keys, and one admin kubeconfig per Kubernetes
+#     cluster (`kubeconfig-<cluster>`) via a read-only virtiofs share
 #     (`/run/secrets`) with per-file ownership matching guest UIDs (never
 #     `/run/secrets/rendered`), and pre-seeds Pi's `~/.pi/agent/models.json`
 #     and `~/.ssh/config.d/herdr-agents.conf`.
@@ -52,6 +53,11 @@ let
   wgPeer = wg.peers.herdr;
   internetHosts = ipam.networks.shamrock-internet.statics;
   nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
+  # Kubernetes clusters the agents get an admin kubeconfig for, created on
+  # hawthorn with `just k8s-agent-kubeconfig <cluster>` into dandelion0's
+  # sops file. Reached through an ssh forward via greennet's agent-jump
+  # (agent-access.nix allows exactly these targets).
+  k8sClusters = builtins.attrValues ipam.kubernetes.clusters;
   sshName = "herdr.shamrock.systems";
   tunnel = "cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh";
   herdrStoreOverlayImage = "/data/agents/herdr-nix-store-overlay.img";
@@ -243,7 +249,22 @@ in
           - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (2× Tesla P40) and
             `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
 
-          ## 6. Operator-Only Boundaries (`hawthorn`)
+          ## 6. Kubernetes (admin kubeconfig per cluster)
+
+          - `KUBECONFIG` lists `/run/secrets/kubeconfig-<cluster>` (identity
+            `shamrock-agents`, group `shamrock:agents`, bound to
+            `cluster-admin` by RBAC). Each points at `https://127.0.0.1:6443`.
+          - Open the forward first: `ssh -f k8s-<cluster>` (the cluster's API
+            ClusterIP, announced over BGP once Cilium is up), or
+            `ssh -f k8s-<cluster>-<node>` (one node's API server directly,
+            for bootstrapping). Only one can hold 127.0.0.1:6443 at a time.
+          ${lib.concatMapStringsSep "\n" (
+            c: "- `${c.name}`: nodes ${lib.concatStringsSep ", " c.nodes}; API `${c.api.name}`."
+          ) k8sClusters}
+          - Admin access is for bootstrapping; it may be replaced by
+            grant-based access once an IdP is set up.
+
+          ## 7. Operator-Only Boundaries (`hawthorn`)
 
           - The operator `sops` age key, `keys.shamrock` private SSH key, the
             Tier 2 SSH CA private key (`~/.shamrock/ssh-ca/agent-ca`), and
@@ -263,6 +284,7 @@ in
             `ssh <host>-ops`
           - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}`
           - Local LiteLLM gateway: `http://${mvm.gateway}:8080/v1` (key at `/run/secrets/llm-api-key`)
+          - Kubernetes: `ssh -f k8s-<cluster>` then `kubectl` (kubeconfigs already in `KUBECONFIG`)
         '';
 
         herdrTemplateClaude = pkgs.writeText "claude.md" ''
@@ -327,6 +349,29 @@ in
             StrictHostKeyChecking accept-new
         '';
 
+        mkK8sForward = name: target: ''
+          Host ${name}
+            HostName ${wg.greennet}
+            User agent-jump
+            IdentityFile /run/secrets/ssh-agent-key
+            IdentitiesOnly yes
+            StrictHostKeyChecking accept-new
+            SessionType none
+            ExitOnForwardFailure yes
+            LocalForward 127.0.0.1:6443 ${target}
+        '';
+        mkK8sForwardConf =
+          c:
+          lib.concatStringsSep "\n" (
+            [ (mkK8sForward "k8s-${c.name}" "${c.api.clusterIp}:443") ]
+            ++ map (
+              n:
+              mkK8sForward "k8s-${c.name}-${n}" "${
+                (ipam.staticByName ipam.networks.${c.networks.service} n).ipAddress
+              }:${toString c.api.port}"
+            ) c.nodes
+          );
+
         herdrSshAgentsConf = pkgs.writeText "herdr-agents.conf" ''
           # Managed by herdr-vm.nix -- overwritten on VM boot.
           # Put custom SSH entries in ~/.ssh/config outside this include.
@@ -354,10 +399,29 @@ in
             StrictHostKeyChecking accept-new
 
           ${lib.concatMapStringsSep "\n" mkJumpTargetConf jumpTargets}
+
+          # Kubernetes API forwards: `ssh -f k8s-<cluster>` holds
+          # 127.0.0.1:<port> open to the cluster's API (its announced
+          # ClusterIP); `k8s-<cluster>-<node>` goes to one node's API server
+          # directly, for before Cilium announces the ClusterIP.
+          ${lib.concatMapStringsSep "\n" mkK8sForwardConf k8sClusters}
         '';
       in
       {
-        imports = [ inputs.microvm.nixosModules.host ];
+        imports = [
+          inputs.microvm.nixosModules.host
+          {
+            sops.secrets = builtins.listToAttrs (
+              map (c: {
+                name = "herdr/kubeconfig-${c.name}";
+                value = {
+                  sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+                  restartUnits = [ "herdr-vm-secrets.service" ];
+                };
+              }) k8sClusters
+            );
+          }
+        ];
 
         # ── Host bridge, NAT, and isolation firewall ──────────────────────
         #
@@ -464,6 +528,11 @@ in
             install -m 0400 -o 152 -g 152 \
               ${config.sops.secrets."wireguard/herdr/preshared-key".path} \
               /run/herdr-vm-secrets/wg-herdr-preshared-key
+            ${lib.concatMapStringsSep "\n" (c: ''
+              install -m 0400 -o 1000 -g 100 \
+                ${config.sops.secrets."herdr/kubeconfig-${c.name}".path} \
+                /run/herdr-vm-secrets/kubeconfig-${c.name}
+            '') k8sClusters}
           '';
         };
 
@@ -746,6 +815,10 @@ in
               environment.sessionVariables = {
                 NPM_CONFIG_PREFIX = "$HOME/.local/npm";
                 PATH = [ "$HOME/.local/npm/bin" ];
+                # Every cluster's admin kubeconfig, read-only from the
+                # secrets share; each talks to 127.0.0.1:6443, the local end
+                # of `ssh -f k8s-<cluster>`.
+                KUBECONFIG = lib.concatMapStringsSep ":" (c: "/run/secrets/kubeconfig-${c.name}") k8sClusters;
               };
 
               # ── Herdr core + coding agents + developer toolchain ────────
@@ -787,6 +860,11 @@ in
                 openssh
                 wireguard-tools
                 libsecret
+
+                # Kubernetes clusters (see KUBECONFIG above)
+                kubectl
+                kubernetes-helm
+                cilium-cli
               ];
 
               # ── Seed Pi model config, SSH aliases, MCP & agent docs ─────
