@@ -155,6 +155,9 @@
           }
           current "$pki/apiserver.crt" "$pki/ca.crt" \
             || { stale=1; reason="''${reason:+$reason, }apiserver certificate missing, expiring or from another CA"; }
+          ( current "$pki/apiserver-kubelet-client.crt" "$pki/ca.crt" \
+              && openssl x509 -in "$pki/apiserver-kubelet-client.crt" -noout -subject | grep -q 'system:masters' ) \
+            || { stale=1; reason="''${reason:+$reason, }apiserver-kubelet-client certificate missing or lacks system:masters"; }
           current "$pki/etcd/server.crt" "$pki/etcd/ca.crt" \
             || { stale=1; reason="''${reason:+$reason, }etcd certificate missing, expiring or from another CA"; }
           current "$kp/kubelet.crt" "$pki/ca.crt" \
@@ -174,7 +177,7 @@
                 "$pki"/etcd/{server,peer,healthcheck-client}.{crt,key} \
                 "$kc"/*.conf "$kp"/kubelet.{crt,key}
 
-          for phase in apiserver apiserver-kubelet-client apiserver-etcd-client \
+          for phase in apiserver apiserver-etcd-client \
                        front-proxy-client etcd-server etcd-peer etcd-healthcheck-client; do
             kubeadm init phase certs "$phase" --config "$config"
           done
@@ -182,9 +185,28 @@
             kubeadm init phase kubeconfig "$k" --config "$config" --kubeconfig-dir "$kc"
           done
 
-          # The kubelet's serving certificate, from the cluster CA.
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
+
+          # The API server's client certificate to the kubelets. Issued here
+          # rather than by kubeadm: kubeadm 1.36 dropped system:masters from
+          # it and creates a system:kubelet-api-admin binding during its RBAC
+          # phase, which we do not run.
+          openssl req -new -nodes \
+            -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -keyout "$pki/apiserver-kubelet-client.key" \
+            -subj "/O=system:masters/CN=kube-apiserver-kubelet-client" \
+            -out "$tmp/kc.csr"
+          cat > "$tmp/kc.ext" <<EOF
+          basicConstraints = critical, CA:FALSE
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = clientAuth
+          EOF
+          openssl x509 -req -in "$tmp/kc.csr" \
+            -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
+            -days 365 -sha256 -extfile "$tmp/kc.ext" -out "$pki/apiserver-kubelet-client.crt"
+
+          # The kubelet's serving certificate, from the cluster CA.
           openssl req -new -nodes \
             -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
             -keyout "$kp/kubelet.key" \
@@ -206,9 +228,9 @@
 
           printf '%s' "$config" > "$pki/.kubeadm-config"
 
-          if [ "''${KUBERNETES_PKI_RESTART:-0}" = 1 ]; then
-            systemctl try-restart ${lib.concatMapStringsSep " " (c: "${c}.service") components}
-          fi
+          # Tell anything already running to pick up the new files; at boot
+          # those units have not started yet, so try-restart does nothing.
+          systemctl try-restart ${lib.concatMapStringsSep " " (c: "${c}.service") components}
         '';
       };
     in
@@ -245,7 +267,6 @@
 
         systemd.services.kubernetes-pki-renew = {
           description = "Renew this node's Kubernetes certificates when they near expiry";
-          environment.KUBERNETES_PKI_RESTART = "1";
           serviceConfig = {
             Type = "oneshot";
             ExecStart = lib.getExe issue;

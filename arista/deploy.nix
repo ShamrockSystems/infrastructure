@@ -101,7 +101,7 @@ pkgs.writeShellApplication {
       printf '%s\n' "$out"
 
       local bad
-      bad=$(printf '%s' "$out" | grep -cE '% (Invalid input|Cannot enter session|Incomplete command)' || true)
+      bad=$(printf '%s' "$out" | grep -cE '^% ' || true)
       if [ "$bad" -gt 0 ]; then
         echo >&2
         echo "==> $bad line(s) of config were REJECTED by EOS." >&2

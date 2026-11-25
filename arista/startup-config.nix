@@ -138,11 +138,13 @@ let
     map
       (c: ''
         neighbor ${peerGroup c} peer group
+        neighbor ${peerGroup c} remote-as ${toString c.asn}
         neighbor ${peerGroup c} description ${c.name} kubernetes nodes
         neighbor ${peerGroup6 c} peer group
+        neighbor ${peerGroup6 c} remote-as ${toString c.asn}
         neighbor ${peerGroup6 c} description ${c.name} kubernetes nodes v6
-        bgp listen range ${c.bgpListen.ipv4} peer group ${peerGroup c} remote-as ${toString c.asn}
-        bgp listen range ${c.bgpListen.ipv6} peer group ${peerGroup6 c} remote-as ${toString c.asn}'')
+        bgp listen range ${c.bgpListen.ipv4} peer-group ${peerGroup c} remote-as ${toString c.asn}
+        bgp listen range ${c.bgpListen.ipv6} peer-group ${peerGroup6 c} remote-as ${toString c.asn}'')
       clusters
   );
   clusterAf4 = concatStringsSep "\n" (
