@@ -174,7 +174,12 @@ in
             account_id = account;
             tunnel_id = "\${${tunnel}.id}";
             network = t.ipv4;
-            comment = "${t.description} (ports enforced by greennet's nftables)";
+            # Cloudflare caps route comments at 100 characters (error 1115).
+            comment =
+              let
+                c = "${t.name}: ${t.description}";
+              in
+              if builtins.stringLength c > 100 then builtins.substring 0 100 c else c;
           };
         }) ipam.warp.targets
       );
