@@ -30,7 +30,36 @@
       # the rule cannot name a user that does not exist -- nft would refuse
       # the whole ruleset at load.
       tunnelUser = config.users.users.cloudflared.name;
-      tunnelNet = ipam.networks.shamrock-internet;
+
+      # What WARP devices may reach through that connector (ipam.warp): one
+      # rule per target and protocol, ports as IPAM gives them.
+      warpRules =
+        with notnft.dsl;
+        with payload;
+        builtins.concatMap (
+          t:
+          let
+            dst = is.eq ip.daddr (cidr t.ipv4);
+          in
+          if t.tcp == null && t.udp == null then
+            [
+              [
+                dst
+                accept
+              ]
+            ]
+          else
+            lib.optional (t.tcp != [ ]) [
+              dst
+              (is.eq tcp.dport (set t.tcp))
+              accept
+            ]
+            ++ lib.optional (t.udp != [ ]) [
+              dst
+              (is.eq udp.dport (set t.udp))
+              accept
+            ]
+        ) ipam.warp.targets;
       notnft = inputs.notnft.lib.x86_64-linux;
 
       wan = ipam.wan.interface;
@@ -391,10 +420,15 @@
             # from outside and opens its connections from greennet itself, so
             # none of the forward-chain segmentation applies to it. Its sockets
             # get their own allowlist instead: loopback (Pocket ID, the resolved
-            # stub), the Cloudflare edge over the WAN, and shamrock-internet --
-            # the only network routed to it. Everything else it tries is
-            # dropped, so a compromised or misrouted tunnel cannot reach mgmt,
-            # oob, power, swmgmt, home or the switches.
+            # stub), the Cloudflare edge over the WAN, and the WARP targets in
+            # ipam.warp with their ports. Everything else it tries is dropped,
+            # so a compromised or misrouted tunnel cannot reach mgmt, oob,
+            # power, swmgmt, the switches, or anything at home but HA.
+            #
+            # Loopback is matched by address, not `oifname lo`: a connection
+            # to any of greennet's own addresses also leaves through lo, so
+            # the interface match would have let WARP reach every socket on
+            # greennet the moment one of its addresses was routed.
             output =
               add chain
                 {
@@ -409,8 +443,10 @@
                 ]
                 [ accept ];
 
+            # notnft chains take their rules as successive arguments, so the
+            # generated WARP rules are applied one by one with a fold.
             tunnel_out =
-              add chain
+              (builtins.foldl' (chain: rule: chain rule) (add chain
                 [
                   (vmap ct.state {
                     established = accept;
@@ -418,7 +454,8 @@
                     invalid = drop;
                   })
                 ]
-                [ (is.eq meta.oifname "lo") accept ]
+                [ (is.eq ip.daddr (cidr "127.0.0.0/8")) accept ]
+                [ (is.eq ip6.daddr (cidr "::1/128")) accept ]
                 # The edge: 7844 for the tunnel itself (QUIC or HTTP/2), 443
                 # for the API calls cloudflared makes when it starts.
                 [
@@ -437,10 +474,7 @@
                   ]))
                   accept
                 ]
-                [
-                  (is.eq ip.daddr (cidr tunnelNet.ipv4))
-                  accept
-                ]
+              ) warpRules)
                 [
                   (counter {
                     packets = 0;

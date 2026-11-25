@@ -12,24 +12,38 @@
 #
 #   outside  id.shamrock.systems -> Cloudflare edge -> tunnel
 #                                -> http://127.0.0.1:<pocket-id>
-#   WARP     enrolled device -> Cloudflare -> tunnel -> 10.30.0.0/24
+#   WARP     enrolled device -> Cloudflare -> tunnel -> ipam.warp.targets
 #
 # Private-network routing needs no switch on the tunnel any more (provider v5
 # has no warp_routing attribute): a cloudflared_route pointing a CIDR at the
 # tunnel is what makes the connector serve WARP traffic for it. Device
 # enrollment is gated by the Operator Access policy through a `warp` Access
-# app, and the default device profile splits only shamrock-internet into the
+# app, and the default device profile splits only the WARP targets into the
 # tunnel, so the client leaves the rest of whatever network it is on alone --
 # a hotel or a relative's 10.x LAN stays reachable, and clashes are limited to
-# one /24.
+# those few prefixes.
 #
-# Scope is deliberately just shamrock-internet (dandelion0, hellebore*), where
-# SSH and `just build/switch` happen. Not mgmt (NanoKVMs, BMCs), not oob, not
-# home. cloudflared runs on greennet itself, so its connections are greennet's
-# *output*, which the forward-chain segmentation never sees. What enforces the
-# scope is the output rule in router/firewall.nix keyed on this unit's user --
-# which is why the user is static here and not DynamicUser as on dandelion0:
-# nftables matches a socket's uid, and it needs a name that exists at load.
+# Scope is ipam.warp.targets, everything an operator away from home needs to
+# run the deploy recipes:
+#   - shamrock-internet (dandelion0, hellebore*), where SSH and `just
+#     build/switch` happen;
+#   - greennet itself on its transit address, ssh (deploys to greennet, and
+#     the jump to the Arista's out-of-band address) and DNS;
+#   - Home Assistant's web UI;
+#   - each Kubernetes cluster's API ClusterIP and load balancers.
+# Not mgmt (NanoKVMs, BMCs), not oob, not power, not the rest of home.
+# cloudflared runs on greennet itself, so its connections are greennet's
+# *output*, which the forward-chain segmentation never sees. What enforces
+# the scope, ports included, is the output rule in router/firewall.nix keyed
+# on this unit's user -- which is why the user is static here and not
+# DynamicUser as on dandelion0: nftables matches a socket's uid, and it needs
+# a name that exists at load.
+#
+# Names: WARP's local domain fallback sends the lan.* zones to greennet's
+# bind on its transit address (through the tunnel, like any other target),
+# so ha.lan.greencappuccino.net and api.hellebore.lan.shamrock.systems
+# resolve away from home. greennet.lan.shamrock.systems is its home address,
+# which is not routed: reach greennet as 10.20.0.0.
 #
 # The token is created out of band (dashboard, after `just cf-apply` creates
 # the tunnel) and pasted into sops, as for every other tunnel: reading it back
@@ -40,7 +54,6 @@ let
   zones = import ../../../tf/cloudflare/zones.nix;
   account = import ../../../tf/cloudflare/account.nix;
 
-  internet = ipam.networks.shamrock-internet;
   pocketIdName = "id.shamrock.systems";
 
   tunnel = "cloudflare_zero_trust_tunnel_cloudflared.greennet";
@@ -146,13 +159,52 @@ in
 
       # ---- WARP -------------------------------------------------------------
 
-      # The route is what turns on private-network routing for this CIDR.
+      # A route is what turns on private-network routing for a CIDR.
       # Default virtual network: there is only one private address space here.
-      resource.cloudflare_zero_trust_tunnel_cloudflared_route.greennet_shamrock_internet = {
+      # The shamrock-internet route keeps its original resource name so
+      # adding the others does not replace it.
+      resource.cloudflare_zero_trust_tunnel_cloudflared_route = builtins.listToAttrs (
+        map (t: {
+          name =
+            if t.name == "shamrock-internet" then
+              "greennet_shamrock_internet"
+            else
+              "greennet_warp_${builtins.replaceStrings [ "-" ] [ "_" ] t.name}";
+          value = {
+            account_id = account;
+            tunnel_id = "\${${tunnel}.id}";
+            network = t.ipv4;
+            comment = "${t.description} (ports enforced by greennet's nftables)";
+          };
+        }) ipam.warp.targets
+      );
+
+      # Replaces the account's whole fallback list, so Cloudflare's defaults
+      # (resolved by whatever network the client is on) are restated here.
+      resource.cloudflare_zero_trust_device_default_profile_local_domain_fallback.default = {
         account_id = account;
-        tunnel_id = "\${${tunnel}.id}";
-        network = internet.ipv4;
-        comment = "shamrock-internet via greennet (scope enforced by greennet's nftables)";
+        domains =
+          map (z: {
+            suffix = z;
+            description = "Internal zone, resolved by greennet through the tunnel";
+            dns_server = [ ipam.transit.greennet ];
+          }) ipam.warp.dnsZones
+          ++ map (suffix: { inherit suffix; }) [
+            "intranet"
+            "internal"
+            "private"
+            "localdomain"
+            "domain"
+            "lan"
+            "home"
+            "host"
+            "corp"
+            "local"
+            "localhost"
+            "home.arpa"
+            "invalid"
+            "test"
+          ];
       };
 
       # Who may enroll a WARP client. Cloudflare keeps one `warp` app per
@@ -174,17 +226,15 @@ in
         ];
       };
 
-      # Account-wide singleton. Include mode: only shamrock-internet goes into
+      # Account-wide singleton. Include mode: only the WARP targets go into
       # the tunnel, everything else leaves the client's own network as usual.
-      # The CIDR comes from IPAM, so the split and the route cannot disagree.
+      # The CIDRs come from IPAM, so the split and the routes cannot disagree.
       resource.cloudflare_zero_trust_device_default_profile.default = {
         account_id = account;
-        include = [
-          {
-            address = internet.ipv4;
-            description = "shamrock-internet (dandelion0, hellebore*) via greennet";
-          }
-        ];
+        include = map (t: {
+          address = t.ipv4;
+          inherit (t) description;
+        }) ipam.warp.targets;
         # Not auto-connecting: this is a tool for being away, not a default.
         switch_locked = false;
         allowed_to_leave = true;

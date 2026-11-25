@@ -930,6 +930,74 @@ rec {
     in
     if matches == [ ] then null else builtins.head matches;
 
+  # What an enrolled WARP device may reach through greennet's Cloudflare
+  # tunnel (modules/aspects/services/greennet-tunnel.nix). Each target becomes
+  # a tunnel route and a split-tunnel include at Cloudflare, and an allow rule
+  # in the connector's own output chain on greennet (router/firewall.nix),
+  # which is what actually enforces the ports: Cloudflare will carry anything
+  # to a routed address. `tcp`/`udp` null means every port.
+  #
+  # greennet is reached on its transit address, not its home one: 10.20.0.0
+  # is unlikely to collide with whatever network a remote client is on, and
+  # it answers from home too (home may reach greennet's every address).
+  # Its DNS is the resolver WARP clients use for the lan.* zones (local
+  # domain fallback), so internal names work away from home.
+  warp.targets =
+    let
+      ha = reservationByName networks.home "home-assistant";
+    in
+    [
+      {
+        name = "shamrock-internet";
+        description = "shamrock-internet (dandelion0, hellebore*) via greennet";
+        ipv4 = networks.shamrock-internet.ipv4;
+        tcp = null;
+        udp = null;
+      }
+      {
+        name = "greennet";
+        description = "greennet itself: ssh and lan.* DNS";
+        ipv4 = "${transit.greennet}/32";
+        tcp = [
+          22
+          53
+        ];
+        udp = [ 53 ];
+      }
+      {
+        name = "home-assistant";
+        description = "Home Assistant (https://ha.lan.greencappuccino.net)";
+        ipv4 = "${ha.ipAddress}/32";
+        tcp = [
+          443
+          8123
+        ];
+        udp = [ ];
+      }
+    ]
+    ++ builtins.concatMap (c: [
+      {
+        name = "${c.name}-api";
+        description = "${c.name} Kubernetes API (${c.api.name})";
+        ipv4 = "${c.api.clusterIp}/32";
+        tcp = [ 443 ];
+        udp = [ ];
+      }
+      {
+        name = "${c.name}-load-balancers";
+        description = "${c.name} Kubernetes load balancers";
+        ipv4 = c.loadBalancers.ipv4;
+        tcp = null;
+        udp = null;
+      }
+    ]) (builtins.attrValues kubernetes.clusters);
+
+  # The zones WARP clients resolve through greennet rather than locally.
+  warp.dnsZones = [
+    "lan.shamrock.systems"
+    "lan.greencappuccino.net"
+  ];
+
   # --- Derived views, so consumers do not re-implement these filters ---
 
   # Networks greennet itself terminates (has an interface and an address in).
