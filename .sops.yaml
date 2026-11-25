@@ -99,6 +99,18 @@ creation_rules:
       - age:
           - *admin
           - *dandelion0
+
+  # The hellebore Kubernetes cluster: its certificate authorities, the
+  # service-account signing key, and the ACME DNS-01 token. Every control-plane
+  # node needs all of it, so it is shared across the nodes rather than per
+  # host. Add hellebore1/2 here, then `just secrets-rekey`, as they are
+  # installed.
+  - path_regex: ^secrets/clusters/hellebore\.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *hellebore0
+
   # Fleet-wide. Readable by every machine, so put something here only if every
   # machine genuinely needs it.
   - path_regex: ^secrets/common\.yaml$
