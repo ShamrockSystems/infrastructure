@@ -58,6 +58,7 @@ in
       den.aspects.bare-metal
       den.aspects.secure-boot
       den.aspects.agent-ro
+      den.aspects.kubernetes
     ];
 
     nixos =
