@@ -89,7 +89,12 @@ let
             )}
 
             cd ${workdir}
-            tofu init -input=false >/dev/null
+            # -upgrade: the provider is whatever this nixpkgs builds, and the
+            # mirror holds only that build. The gitignored lock file pins the
+            # checksum of the last one seen, so without this every nixpkgs bump
+            # that rebuilds the provider fails init with a checksum mismatch
+            # (2026-11-24, 5.19.1). Nix is the pin; the lock file is a cache.
+            tofu init -input=false -upgrade >/dev/null
             exec tofu ${subcommand} "$@"
           '';
         };
