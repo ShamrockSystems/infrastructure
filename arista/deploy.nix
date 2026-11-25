@@ -22,7 +22,11 @@
 let
   sw = ipam.switches.arista;
   session = "shamrock-deploy";
-  expectedPrefixes = toString (builtins.length ipam.routedNetworks);
+  # The prefixes greennet must have learned through us for an apply to be
+  # confirmed. Checked by name, not counted: Kubernetes load balancers come
+  # and go through the same session, so a count would fail (and revert) the
+  # moment a cluster announced one.
+  expectedPrefixes = toString (map (n: n.ipv4) ipam.routedNetworks);
 in
 pkgs.writeShellApplication {
   name = "arista-deploy";
@@ -121,11 +125,17 @@ pkgs.writeShellApplication {
 
       # Check greennet actually has the prefixes in its FIB, not just that the
       # switch claims a session -- the routes are the thing that matters.
-      local got
-      got=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$JUMP" \
-              "^bash -c \"sudo -n vtysh -c 'show ip route bgp' | grep -c '^B'\"" 2>/dev/null | tr -d '\r' | tail -1 || echo 0)
-      echo "  - prefixes in greennet's FIB: $got (want $EXPECTED_PREFIXES)"
-      [ "$got" = "$EXPECTED_PREFIXES" ] || rc=1
+      local routes p missing=0
+      routes=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$JUMP" \
+              "^bash -c \"sudo -n vtysh -c 'show ip route bgp'\"" 2>/dev/null | tr -d '\r' || true)
+      for p in $EXPECTED_PREFIXES; do
+        if ! printf '%s\n' "$routes" | grep -qE "^B.* $p "; then
+          echo "    missing from greennet's FIB: $p"
+          missing=$((missing + 1))
+        fi
+      done
+      echo "  - shamrock prefixes missing from greennet's FIB: $missing (want 0)"
+      [ "$missing" -eq 0 ] || rc=1
 
       return $rc
     }

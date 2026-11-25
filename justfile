@@ -192,10 +192,30 @@ secrets-rekey:
     set -euo pipefail
     nix develop -c bash -c '
       shopt -s nullglob
-      for f in secrets/*.yaml secrets/hosts/*.yaml; do
+      for f in secrets/*.yaml secrets/hosts/*.yaml secrets/clusters/*.yaml; do
         echo "rekey $f"
         sops updatekeys --yes "$f"
       done'
+
+# --- Kubernetes ----------------------------------------------------------------
+# A cluster's CAs live in secrets/clusters/<cluster>.yaml and every node issues
+# its own certificates from them (modules/aspects/kubernetes/pki.nix). These
+# recipes are the parts that need a CA key off the cluster, so they run here,
+# with the operator age key. See kubernetes/pki-tool.nix.
+
+# Create a cluster's CAs and service-account key, once, into sops. Refuses to
+# replace existing ones.
+k8s-pki-init cluster="hellebore":
+    nix develop -c nix run .#k8s-pki -- init {{cluster}}
+
+# An admin kubeconfig for a person, to ~/.kube/<cluster>-<name>.yaml.
+k8s-kubeconfig name cluster="hellebore":
+    nix develop -c nix run .#k8s-pki -- kubeconfig {{cluster}} {{name}}
+
+# The coding agents' admin kubeconfig, into secrets/hosts/dandelion0.yaml for
+# herdr. Deliver it with `just switch dandelion0`, which restarts herdr.
+k8s-agent-kubeconfig cluster="hellebore":
+    nix develop -c nix run .#k8s-pki -- agent-kubeconfig {{cluster}}
 
 # --- Cloudflare / OpenTofu ---------------------------------------------------
 # DNS as Nix, under tf/cloudflare. The token comes out of sops at run

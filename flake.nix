@@ -43,6 +43,14 @@
       url = "github:GreenCappuccino/transit-tracker-api-fork/njt-deploy";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # containerd snapshotter that serves image layers straight from the Nix
+    # store, so the hellebore cluster can run `nix:0/nix/store/...` images
+    # built here alongside ordinary registry images. See
+    # ./modules/aspects/kubernetes/containerd.nix.
+    nix-snapshotter = {
+      url = "github:pdtpartners/nix-snapshotter";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     # Typed nftables-as-Nix for greennet's ruleset. Pinned: upstream's last
     # activity was 2025-03-23, and it emits JSON that we apply ourselves.
     notnft = {

@@ -10,6 +10,7 @@
 #
 # Returns the config as a plain string.
 {
+  lib,
   ipam ? import ../ipam,
   keys ? import ../keys,
 }:
@@ -38,28 +39,129 @@ let
          name ${n.name}'') svis
   );
 
+  # `mtu` only where the network is jumbo: the SVI routes for it, and its
+  # hosts send 9000-byte packets to the gateway. Switchports already pass
+  # 9214-byte frames, so the ports themselves need nothing.
+  #
+  # Router advertisements are switched off on networks with no internet.
+  # They carried a default router lifetime, so every host on them took an
+  # IPv6 default route out of an isolated network (hellebore0 had three).
+  # Hosts there are addressed statically from IPAM. `all` because without it
+  # EOS still answers router solicitations.
   sviDefs = concatStringsSep "\n!\n" (
-    map (n: ''
-      interface Vlan${toString n.vlan}
-         description ${n.name} gateway
-         no autostate
-         ip address ${n.gateway}/${prefixLen n.ipv4}
-         ipv6 enable
-         ipv6 address ${n.ulaGateway}/64'') svis
+    map (
+      n:
+      concatStringsSep "\n" (
+        [
+          "interface Vlan${toString n.vlan}"
+          "   description ${n.name} gateway"
+          "   no autostate"
+        ]
+        ++ lib.optional (n.mtu != 1500) "   mtu ${toString n.mtu}"
+        ++ [
+          "   ip address ${n.gateway}/${prefixLen n.ipv4}"
+          "   ipv6 enable"
+          "   ipv6 address ${n.ulaGateway}/64"
+        ]
+        ++ lib.optional (!n.internet) "   ipv6 nd ra disabled all"
+      )
+    ) svis
   );
 
   # Hosts cabled straight to the switch. portfast because these are end
   # hosts: without it STP holds the port in listening/learning for ~30s after
   # every link-up, which is long enough to lose a DHCP exchange at boot.
-  accessPortDefs = concatStringsSep "\n!\n" (
-    map (p: ''
-      interface ${p.port}
-         description ${p.description or p.host}
-         switchport
-         switchport mode access
-         switchport access vlan ${toString p.vlan}
-         spanning-tree portfast'') sw.accessPorts
+  #
+  # Server trunks tag every VLAN, the native one included (`native vlan
+  # tag`), so an untagged frame from the host is dropped rather than landing
+  # in VLAN 1. See ipam switches.arista.serverPorts for why nothing is native.
+  serverPortDefs = concatStringsSep "\n!\n" (
+    map (
+      p:
+      concatStringsSep "\n" (
+        [
+          "interface ${p.port}"
+          "   description ${p.description or p.host}"
+          "   switchport"
+        ]
+        ++ (
+          if p.mode == "access" then
+            [
+              "   switchport mode access"
+              "   switchport access vlan ${toString p.vlan}"
+            ]
+          else if p.mode == "trunk" then
+            [
+              "   switchport mode trunk"
+              "   switchport trunk native vlan tag"
+              "   switchport trunk allowed vlan ${concatStringsSep "," (map toString p.vlans)}"
+            ]
+          else
+            throw "arista: ${p.port} has unknown mode '${p.mode}'"
+        )
+        ++ [ "   spanning-tree portfast" ]
+      )
+    ) sw.serverPorts
   );
+
+  # Kubernetes clusters peer with the switch over BGP from their service
+  # network, as dynamic neighbours: a listen range covers every node, so a
+  # new node needs no switch change. One peer group per address family,
+  # because a session carries only the family of its transport here.
+  clusters = builtins.attrValues ipam.kubernetes.clusters;
+  peerGroup = c: lib.toUpper c.name;
+  peerGroup6 = c: "${peerGroup c}6";
+
+  clusterPolicy = concatStringsSep "\n!\n" (
+    map (c: ''
+      ${concatStringsSep "\n" (
+        lib.imap0 (
+          i: m: "ip prefix-list ${peerGroup c}-IN seq ${toString (10 + i * 10)} permit ${m}"
+        ) c.announcedIpv4
+      )}
+      ipv6 prefix-list ${peerGroup c}-IN6
+      ${concatStringsSep "\n" (
+        lib.imap0 (i: m: "   seq ${toString (10 + i * 10)} permit ${m}") c.announcedIpv6
+      )}
+      !
+      route-map ${peerGroup c}-IN permit 10
+         match ip address prefix-list ${peerGroup c}-IN
+      !
+      route-map ${peerGroup c}-IN6 permit 10
+         match ipv6 address prefix-list ${peerGroup c}-IN6
+      !
+      ! The nodes need nothing from us: their default route is static.
+      route-map ${peerGroup c}-OUT deny 10'') clusters
+  );
+
+  clusterNeighbours = concatStringsSep "\n" (
+    map
+      (c: ''
+        neighbor ${peerGroup c} peer group
+        neighbor ${peerGroup c} description ${c.name} kubernetes nodes
+        neighbor ${peerGroup6 c} peer group
+        neighbor ${peerGroup6 c} description ${c.name} kubernetes nodes v6
+        bgp listen range ${c.bgpListen.ipv4} peer group ${peerGroup c} remote-as ${toString c.asn}
+        bgp listen range ${c.bgpListen.ipv6} peer group ${peerGroup6 c} remote-as ${toString c.asn}'')
+      clusters
+  );
+  clusterAf4 = concatStringsSep "\n" (
+    map (c: ''
+      neighbor ${peerGroup c} activate
+      neighbor ${peerGroup c} route-map ${peerGroup c}-IN in
+      neighbor ${peerGroup c} route-map ${peerGroup c}-OUT out'') clusters
+  );
+  clusterAf6 = concatStringsSep "\n" (
+    map (c: ''
+      neighbor ${peerGroup6 c} activate
+      neighbor ${peerGroup6 c} route-map ${peerGroup c}-IN6 in
+      neighbor ${peerGroup6 c} route-map ${peerGroup c}-OUT out'') clusters
+  );
+
+  # Re-indent a multi-line block to sit under a config mode.
+  indent =
+    pad: text:
+    concatStringsSep "\n" (map (l: if l == "" then l else pad + l) (lib.splitString "\n" text));
 
   v4Advertise = concatStringsSep "\n" (map (n: "      network ${n.ipv4}") svis);
   v6Advertise = concatStringsSep "\n" (map (n: "      network ${n.ula}") svis);
@@ -68,14 +170,30 @@ let
     f:
     concatStringsSep "\n" (builtins.genList (i: f i (builtins.elemAt svis i)) (builtins.length svis));
 
-  v4OutList = indexed (
-    i: n: "ip prefix-list SHAMROCK-OUT seq ${toString (10 + i * 5)} permit ${n.ipv4}"
-  );
+  # Our own prefixes, then whatever the clusters may announce, so greennet
+  # learns load balancers and the API address through us.
+  clusterV4 = lib.concatMap (c: c.announcedIpv4) clusters;
+  clusterV6 = lib.concatMap (c: c.announcedIpv6) clusters;
+  nSvis = builtins.length svis;
+
+  v4OutList =
+    indexed (i: n: "ip prefix-list SHAMROCK-OUT seq ${toString (10 + i * 5)} permit ${n.ipv4}")
+    + "\n"
+    + concatStringsSep "\n" (
+      lib.imap0 (
+        i: m: "ip prefix-list SHAMROCK-OUT seq ${toString (10 + (nSvis + i) * 5)} permit ${m}"
+      ) clusterV4
+    );
   # EOS takes IPv6 prefix-lists as a config sub-mode, not the single-line form
   # IPv4 uses. Emitting the v4 shape is silently rejected on 4.28, leaving the
   # route-maps pointing at prefix-lists that do not exist -- and a route-map
   # matching a missing prefix-list denies everything, in both directions.
-  v6OutList = indexed (i: n: "   seq ${toString (10 + i * 5)} permit ${n.ula}");
+  v6OutList =
+    indexed (i: n: "   seq ${toString (10 + i * 5)} permit ${n.ula}")
+    + "\n"
+    + concatStringsSep "\n" (
+      lib.imap0 (i: m: "   seq ${toString (10 + (nSvis + i) * 5)} permit ${m}") clusterV6
+    );
 in
 ''
   ! ${sw.hostname} -- ${sw.model} running EOS ${sw.eosVersion}
@@ -158,9 +276,8 @@ in
      switchport trunk native vlan ${toString edge.uplinkNativeVlan}
      switchport trunk allowed vlan ${toString mgmt.vlan},${toString power.vlan},${toString swmgmt.vlan}
   !
-  ! Servers, each untagged in the one VLAN ipam.switches.arista.accessPorts
-  ! gives it.
-  ${accessPortDefs}
+  ! Servers, as ipam.switches.arista.serverPorts gives them.
+  ${serverPortDefs}
   !
   ! BGP peering interface with greennet. /31 per RFC 3021 -- point to point.
   interface Vlan${toString sw.transitVlan}
@@ -231,6 +348,9 @@ in
   route-map GREENNET-OUT6 permit 10
      match ipv6 address prefix-list SHAMROCK-OUT6
   !
+  ! Kubernetes clusters: accept only what each may announce.
+  ${clusterPolicy}
+  !
   router bgp ${toString sw.asn}
      router-id ${sw.transitIpv4}
      no bgp default ipv4-unicast
@@ -239,17 +359,20 @@ in
      neighbor ${t.greennet} description greennet
      neighbor ${t.ulaGreennet} remote-as ${toString ipam.asn.greennet}
      neighbor ${t.ulaGreennet} description greennet-v6
+  ${indent "   " clusterNeighbours}
      !
      address-family ipv4
         neighbor ${t.greennet} activate
         neighbor ${t.greennet} route-map GREENNET-IN in
         neighbor ${t.greennet} route-map GREENNET-OUT out
+  ${indent "      " clusterAf4}
   ${v4Advertise}
      !
      address-family ipv6
         neighbor ${t.ulaGreennet} activate
         neighbor ${t.ulaGreennet} route-map GREENNET-IN6 in
         neighbor ${t.ulaGreennet} route-map GREENNET-OUT6 out
+  ${indent "      " clusterAf6}
   ${v6Advertise}
   !
   end

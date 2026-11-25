@@ -23,7 +23,9 @@
 #      Restricted SSH ProxyJump bastion for `herdr` over `wg-herdr`. Locked to
 #      `from="172.27.67.2",restrict,port-forwarding` in authorized_keys AND a
 #      `Match User agent-jump` block with `ForceCommand nologin`, `PermitTTY no`,
-#      and an IPAM-generated `PermitOpen` list of exact `<ip>:22` targets.
+#      and an IPAM-generated `PermitOpen` list of exact `<ip>:22` targets, plus
+#      the Kubernetes API endpoints (`<ip>:6443` per node, the API ClusterIP
+#      on 443).
 #      Zero L3 forwarding off `wg-herdr`, full audit trail in greennet's sshd
 #      journal, and aligned with the planned greennet-jump network tightening.
 { ... }:
@@ -38,7 +40,20 @@ let
   # greennet itself is reached directly over wg-herdr at 172.27.67.1:22.
   internetHosts = ipam.networks.shamrock-internet.statics;
   nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
-  permitOpenTargets = map (h: "${h.ipAddress}:22") (internetHosts ++ nutNodes);
+  # Plus each Kubernetes cluster's API, for the admin kubeconfig herdr holds
+  # (services/herdr-vm.nix): the `kubernetes` Service's ClusterIP, which the
+  # cluster announces over BGP once Cilium is up, and each node's own API
+  # server on its service-network address, for before that and for when it
+  # is not.
+  clusters = builtins.attrValues ipam.kubernetes.clusters;
+  apiTargets = builtins.concatMap (
+    c:
+    [ "${c.api.clusterIp}:443" ]
+    ++ map (
+      n: "${(ipam.staticByName ipam.networks.${c.networks.service} n).ipAddress}:${toString c.api.port}"
+    ) c.nodes
+  ) clusters;
+  permitOpenTargets = map (h: "${h.ipAddress}:22") (internetHosts ++ nutNodes) ++ apiTargets;
 in
 {
   den.aspects.agent-ro.includes = [

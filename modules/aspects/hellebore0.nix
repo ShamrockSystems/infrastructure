@@ -1,15 +1,29 @@
 # hellebore0 -- rack compute node 0 (U15-U17), the first of three planned
-# hellebore nodes. Replaces an old Talos v1.10.1 install with plain NixOS,
-# brought to parity with the rest of the fleet first; the cluster workload
-# lands here later.
+# hellebore nodes and the first member of the hellebore Kubernetes cluster
+# (./kubernetes, ipam.kubernetes.clusters.hellebore). Replaced an old Talos
+# v1.10.1 install with plain NixOS.
 #
-# Three NICs, one per server VLAN, each untagged on its own Arista access port
-# (ipam switches.arista.accessPorts), each addressed .20 from IPAM so the node
-# keeps the same last octet on all three networks:
+# The X540's two 10G ports carry all three server VLANs; the 1G onboard is a
+# spare. Addressed .20 (and ::20) from IPAM on every network, so the node
+# keeps the same last octet everywhere:
 #
-#   enp5s0    r8169 onboard 1G   10:ff:e0:c3:a3:a4  Et1   VLAN 30  shamrock-internet
-#   enp6s0f1  X540-AT2 port 1    1a:4b:24:aa:f6:ae  Et17  VLAN 40  shamrock-cluster
-#   enp6s0f0  X540-AT2 port 0    1a:4b:24:aa:f6:ad  Et20  VLAN 50  shamrock-storage
+#   trunk0     X540-AT2 port 1   1a:4b:24:aa:f6:ae  Et17  VLANs 30 + 40, both tagged
+#     internet30                                          VLAN 30  shamrock-internet  MTU 1500
+#     cluster40                                           VLAN 40  shamrock-cluster   MTU 9000
+#   storage50  X540-AT2 port 0   1a:4b:24:aa:f6:ad  Et20  VLAN 50  shamrock-storage   MTU 9000
+#   enp5s0     r8169 onboard 1G  10:ff:e0:c3:a3:a4  Et1   spare, unconfigured (Et1 stays in VLAN 30)
+#
+# Internet used to be on the 1G NIC. It moved onto the X540 so that what the
+# cluster serves and fetches is not capped at 1G when greennet's link to the
+# Arista is 10G (and Fios may go past 1G). Both VLANs are tagged, none
+# native, because cluster40 needs a 9000-byte parent and an untagged VLAN 30
+# would inherit that MTU on a 1500-byte network (see ipam serverPorts).
+#
+# The X540 ports are renamed by MAC (.link files) rather than left as
+# enp6s0f*: the HBA's riser sits on the chipset, and putting it back
+# renumbers the PCI buses behind it, which would rename the X540's ports and
+# break every rule keyed on an interface name. The renames take effect at
+# boot (udev), not at `switch`.
 #
 # The X540's MACs have the locally-administered bit set, but they are what
 # the card's EEPROM holds (addr_assign_type 0, permanent), not random per
@@ -52,9 +66,26 @@ in
         prefixLen = cidr: builtins.elemAt (builtins.split "/" cidr) 2;
         addressOn = net: "${(ipam.staticByName net "hellebore0").ipAddress}/${prefixLen net.ipv4}";
 
+        address6On = net: "${ipam.ulaStaticOf net (ipam.staticByName net "hellebore0")}/64";
+
         internet = ipam.networks.shamrock-internet;
         cluster = ipam.networks.shamrock-cluster;
         storage = ipam.networks.shamrock-storage;
+
+        # Interface names are the cluster's (Cilium's device list is
+        # cluster-wide), so every hellebore uses the same ones.
+        ifs = (ipam.kubernetesClusterOf "hellebore0").interfaces;
+
+        trunkMac = "1a:4b:24:aa:f6:ae";
+        storageMac = "1a:4b:24:aa:f6:ad";
+
+        # Static everywhere: router advertisements are off on the isolated
+        # networks, and on shamrock-internet the address must be the one IPAM
+        # and the Arista's BGP listen range expect, not a SLAAC one.
+        static = {
+          IPv6AcceptRA = false;
+          LinkLocalAddressing = "ipv6";
+        };
       in
       {
         imports = [ ../../hosts/hellebore0/hardware-configuration.nix ];
@@ -114,34 +145,106 @@ in
         #
         # Static, from IPAM: the Arista routes these VLANs and Kea does not
         # reach them, so there is no DHCP. Only shamrock-internet carries the
-        # default route; cluster and storage are on-link only (no internet by
-        # design, and routing them through the Arista would be pointless).
-        # DNS and NTP are greennet's transit address, as on dandelion0.
-        # Matched by permanent MAC, not name -- see the header.
+        # default routes; cluster and storage are on-link only (no internet by
+        # design). DNS and NTP are greennet's transit addresses, as on
+        # dandelion0. Matched by permanent MAC, not name -- see the header.
         networking.useNetworkd = true;
         networking.useDHCP = false;
         networking.networkmanager.enable = false;
         networking.timeServers = [ ipam.transit.greennet ];
 
-        systemd.network.networks = {
-          "10-internet" = {
-            matchConfig.PermanentMACAddress = "10:ff:e0:c3:a3:a4";
-            address = [ (addressOn internet) ];
-            gateway = [ internet.gateway ];
-            dns = [ ipam.transit.greennet ];
-            linkConfig.RequiredForOnline = "routable";
+        systemd.network.links = {
+          "10-trunk0" = {
+            matchConfig.PermanentMACAddress = trunkMac;
+            linkConfig.Name = "trunk0";
           };
-          "20-cluster" = {
-            matchConfig.PermanentMACAddress = "1a:4b:24:aa:f6:ae";
-            address = [ (addressOn cluster) ];
-            linkConfig.RequiredForOnline = "no";
-          };
-          "30-storage" = {
-            matchConfig.PermanentMACAddress = "1a:4b:24:aa:f6:ad";
-            address = [ (addressOn storage) ];
-            linkConfig.RequiredForOnline = "no";
+          "10-storage" = {
+            matchConfig.PermanentMACAddress = storageMac;
+            linkConfig.Name = ifs.storage;
           };
         };
+
+        systemd.network.netdevs = {
+          "20-internet30" = {
+            netdevConfig = {
+              Kind = "vlan";
+              Name = ifs.service;
+              MTUBytes = toString internet.mtu;
+            };
+            vlanConfig.Id = internet.vlan;
+          };
+          "20-cluster40" = {
+            netdevConfig = {
+              Kind = "vlan";
+              Name = ifs.node;
+              MTUBytes = toString cluster.mtu;
+            };
+            vlanConfig.Id = cluster.vlan;
+          };
+        };
+
+        systemd.network.networks = {
+          # The trunk itself carries no address, only the two VLANs. Its MTU
+          # is the larger of theirs.
+          "10-trunk0" = {
+            matchConfig.PermanentMACAddress = trunkMac;
+            vlan = [
+              ifs.service
+              ifs.node
+            ];
+            networkConfig = {
+              IPv6AcceptRA = false;
+              LinkLocalAddressing = "no";
+            };
+            linkConfig = {
+              MTUBytes = toString cluster.mtu;
+              RequiredForOnline = "carrier";
+            };
+          };
+          "20-internet30" = {
+            matchConfig.Name = ifs.service;
+            address = [
+              (addressOn internet)
+              (address6On internet)
+            ];
+            gateway = [
+              internet.gateway
+              internet.ulaGateway
+            ];
+            dns = [
+              ipam.transit.greennet
+              ipam.transit.ulaGreennet
+            ];
+            networkConfig = static;
+            linkConfig.RequiredForOnline = "routable";
+          };
+          "20-cluster40" = {
+            matchConfig.Name = ifs.node;
+            address = [
+              (addressOn cluster)
+              (address6On cluster)
+            ];
+            networkConfig = static;
+            linkConfig.RequiredForOnline = "routable";
+          };
+          "30-storage50" = {
+            matchConfig.PermanentMACAddress = storageMac;
+            address = [
+              (addressOn storage)
+              (address6On storage)
+            ];
+            networkConfig = static;
+            linkConfig = {
+              MTUBytes = toString storage.mtu;
+              RequiredForOnline = "no";
+            };
+          };
+        };
+
+        # nftables from the start, not the iptables default. Cilium still
+        # writes its few iptables rules through iptables-nft, into its own
+        # tables; ./kubernetes keeps NixOS from flushing them.
+        networking.nftables.enable = true;
       };
   };
 }

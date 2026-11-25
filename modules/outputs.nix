@@ -14,7 +14,7 @@
   # fallback if ZTP does not engage.
   flake.packages.x86_64-linux.arista-startup-config =
     inputs.nixpkgs.legacyPackages.x86_64-linux.writeText "arista-startup-config"
-      (import ../arista/startup-config.nix { });
+      (import ../arista/startup-config.nix { inherit (inputs.nixpkgs) lib; });
 
   # Day-2 config management for the switch: converge it to the generated file
   # above, with a commit timer so a config that cuts our own path self-reverts.
@@ -60,14 +60,20 @@
   #   nix develop -c sops secrets/common.yaml   (or: just secrets-edit common.yaml)
   # sops looks for the operator age key at ~/.config/sops/age/keys.txt on its
   # own, so there is nothing to export.
-  flake.devShells.x86_64-linux.default =
-    inputs.nixpkgs.legacyPackages.x86_64-linux.mkShellNoCC {
-      packages = with inputs.nixpkgs.legacyPackages.x86_64-linux; [
-        sops
-        age
-        ssh-to-age
-      ];
-    };
+  flake.devShells.x86_64-linux.default = inputs.nixpkgs.legacyPackages.x86_64-linux.mkShellNoCC {
+    packages = with inputs.nixpkgs.legacyPackages.x86_64-linux; [
+      sops
+      age
+      ssh-to-age
+    ];
+  };
+
+  # Operator-side Kubernetes PKI: create a cluster's CAs in sops, and issue
+  # admin kubeconfigs from them.  just k8s-pki-init / k8s-kubeconfig /
+  # k8s-agent-kubeconfig
+  flake.packages.x86_64-linux.k8s-pki = import ../kubernetes/pki-tool.nix {
+    pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
+  };
 
   # Client certificates for the mTLS in front of Home Assistant. The private
   # key stays on the workstation; only the CSR and the signed certificate are

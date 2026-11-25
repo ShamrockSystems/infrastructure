@@ -10,13 +10,13 @@
 # 200 in the log was the right client.
 {
   den.aspects.router-ztp.nixos =
-    { pkgs, ... }:
+    { pkgs, lib, ... }:
     let
       ipam = import ../../../ipam;
       oob = ipam.networks.shamrock-oob;
 
       startupConfig = pkgs.writeText "arista-startup-config" (
-        import ../../../arista/startup-config.nix { }
+        import ../../../arista/startup-config.nix { inherit lib; }
       );
     in
     {

@@ -6,6 +6,10 @@
 # the internet is that they are neither forwarded to WAN nor masqueraded.
 # "No internet" is a firewall property, not a routing one.
 #
+# The internet=true networks behind the Arista have only ULA, so their IPv6
+# egress is NAT66'd here (the `nat6` table). That is the one place IPv6 is
+# translated.
+#
 # notnft emits nftables JSON and NixOS's networking.nftables only consumes
 # text, so we own the apply path: a systemd unit running `nft -j -f`, with an
 # `nft -c -j -f` dry run first to replace the validation that the stock
@@ -58,6 +62,16 @@
       # Source prefixes allowed to egress. Everything else that arrives on the
       # transit link is deliberately not in this set.
       internetV4 = map (n: notnft.dsl.cidr n.ipv4) ipam.internetNetworks;
+
+      # Networks allowed the internet that have no GUA: the ones behind the
+      # Arista. The Fios /56 is delegated to us and changes when Fios
+      # renumbers, and nothing routes a piece of it to the switch, so their
+      # hosts (and the Kubernetes pods masqueraded behind them) hold only ULA.
+      # Their IPv6 egress is masqueraded here instead (NAT66), to greennet's
+      # own WAN address. Home is not in this set: it has a GUA.
+      nat66Ula = map (n: notnft.dsl.cidr n.ula) (
+        builtins.filter (n: n.gatewayOn == "arista") ipam.internetNetworks
+      );
 
       fwRuleset =
         with notnft.dsl;
@@ -232,13 +246,11 @@
                 #
                 # Nothing is routed to or from the edge switch's management:
                 # the one path to it is greennet itself, over an ssh forward.
-                [ (is.eq meta.iifname swmgmt.interface) drop ]
-                [ (is.eq meta.oifname swmgmt.interface) drop ]
+                [ (is.eq meta.iifname swmgmt.interface) drop ] [ (is.eq meta.oifname swmgmt.interface) drop ]
 
                 # Agent overlay terminates on greennet (SSH bastion + MCP
                 # proxy): nothing is ever forwarded to or from wg-herdr.
-                [ (is.eq meta.iifname wgHerdr.interface) drop ]
-                [ (is.eq meta.oifname wgHerdr.interface) drop ]
+                [ (is.eq meta.iifname wgHerdr.interface) drop ] [ (is.eq meta.oifname wgHerdr.interface) drop ]
 
                 # IPv4: only internet=true sources may reach the WAN.
                 [
@@ -247,11 +259,16 @@
                   drop
                 ]
                 # IPv6: ULA is not globally routable and is how every isolated
-                # network is addressed, so it must never egress. Only networks
-                # we hand a GUA to (internet=true) have a source that survives
-                # this, which is what makes the isolated ones isolated -- there
-                # is no v6 equivalent of the v4 source list because the
-                # delegated prefix is dynamic.
+                # network is addressed, so it must never egress -- except from
+                # the internet=true networks behind the Arista, which have
+                # nothing but ULA and are NAT66'd below. Otherwise only
+                # networks we hand a GUA to have a source that survives this,
+                # which is what makes the isolated ones isolated.
+                [
+                  (is.eq meta.oifname wan)
+                  (is.eq ip6.saddr (set nat66Ula))
+                  accept
+                ]
                 [
                   (is.eq meta.oifname wan)
                   (is.eq ip6.saddr (cidr ipam.ulaPrefix))
@@ -433,7 +450,28 @@
                 ];
           };
 
-          # ---- NAT44. IPv6 is globally addressed and never translated. ----
+          # ---- NAT66, for ULA-only networks allowed the internet. --------
+          #
+          # Masquerade picks greennet's WAN GUA (SLAAC on the WAN link), the
+          # same source greennet's own IPv6 traffic leaves with. Nothing else
+          # is translated: home holds GUAs from the delegated prefix.
+          nat6 = add table { family = f: f.ip6; } {
+            postrouting =
+              add chain
+                {
+                  type = f: f.nat;
+                  hook = f: f.postrouting;
+                  prio = f: f.srcnat;
+                  policy = f: f.accept;
+                }
+                [
+                  (is.eq meta.oifname wan)
+                  (is.eq ip6.saddr (set nat66Ula))
+                  masquerade
+                ];
+          };
+
+          # ---- NAT44. ------------------------------------------------------
           nat = add table { family = f: f.ip; } {
             postrouting =
               add chain

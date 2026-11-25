@@ -21,12 +21,19 @@
       # Only the prefixes IPAM says live behind the switch are accepted. If the
       # Arista announces anything else -- a default, someone's home prefix, a
       # typo -- we drop it rather than let it steer our routing table.
+      #
+      # That includes what the Kubernetes clusters announce through it: their
+      # load balancers and API address, as /32s and /128s inside ranges IPAM
+      # reserves (ipam.kubernetes). Pod and service ranges are never accepted.
+      clusters = builtins.attrValues ipam.kubernetes.clusters;
+      v4Matches = map (n: n.ipv4) ipam.routedNetworks ++ lib.concatMap (c: c.announcedIpv4) clusters;
+      v6Matches = map (n: n.ula) ipam.routedNetworks ++ lib.concatMap (c: c.announcedIpv6) clusters;
       v4In = lib.imap0 (
-        i: n: "ip prefix-list SHAMROCK-IN seq ${toString (10 + i * 5)} permit ${n.ipv4}"
-      ) ipam.routedNetworks;
+        i: m: "ip prefix-list SHAMROCK-IN seq ${toString (10 + i * 5)} permit ${m}"
+      ) v4Matches;
       v6In = lib.imap0 (
-        i: n: "ipv6 prefix-list SHAMROCK-IN6 seq ${toString (10 + i * 5)} permit ${n.ula}"
-      ) ipam.routedNetworks;
+        i: m: "ipv6 prefix-list SHAMROCK-IN6 seq ${toString (10 + i * 5)} permit ${m}"
+      ) v6Matches;
     in
     {
       services.frr = {

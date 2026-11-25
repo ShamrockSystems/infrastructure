@@ -40,8 +40,9 @@
     };
 
     # Rack compute node 0, installed fresh from the 26.05 minimal ISO over an
-    # old Talos install. No swap at all (Kubernetes). Its aspect is
-    # ./aspects/hellebore0.nix.
+    # old Talos install. No swap at all (Kubernetes): it is the first node of
+    # the hellebore cluster (ipam.kubernetes.clusters.hellebore). Its aspect
+    # is ./aspects/hellebore0.nix.
     hellebore0 = {
       stateVersion = "26.05";
       users.shamrock = { };

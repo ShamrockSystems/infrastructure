@@ -13,7 +13,11 @@
 # `<prefix>:40::/64`. Each network reserves its whole 10.<vlan>.0.0/16 even when
 # it currently only uses a /24, so growth never means renumbering.
 #
-# VLANs 70-250 are unallocated -- guest, IoT, cameras, lab.
+# VLANs 70-99 are unallocated -- guest, IoT, cameras, lab. Above 99 a VLAN
+# cannot have a GUA (see subnetIdOf), so 10.100-10.255 are effectively free
+# of the scheme: 10.200 is the microvm bridge, and 10.244-10.246 are the
+# hellebore Kubernetes cluster's pods, services and load balancers
+# (`kubernetes` below).
 #
 # ## Where gateways live
 #
@@ -125,8 +129,23 @@ let
       ipv6SubnetId = subnetIdOf attrs.vlan;
       internet = false;
       gatewayOn = "arista";
+      # Jumbo frames only where every member and the gateway agree on them.
+      # Networks that meet greennet's trunk stay at 1500: raising one end
+      # alone blackholes large packets (see arista/startup-config.nix).
+      mtu = 1500;
     }
     // attrs;
+
+  # The ULA a host with a `statics` entry is given on that network: the VLAN's
+  # /64 with the IPv4 address's last octet as the interface id, read as text.
+  # 10.40.0.20 becomes fd91:c924:a9ee:40::20, the same trick subnetIdOf plays
+  # with the VLAN id, so the two addresses can be read off each other.
+  ulaStaticOf =
+    network: static:
+    let
+      octets = builtins.filter builtins.isString (builtins.split "\\." static.ipAddress);
+    in
+    "${ulaPrefix48}:${toString network.vlan}::${builtins.elemAt octets 3}";
 in
 rec {
   inherit
@@ -134,6 +153,7 @@ rec {
     delegatedPrefixLength
     subnetIdOf
     eui64
+    ulaStaticOf
     ;
   ulaPrefix = "${ulaPrefix48}::/48";
 
@@ -415,12 +435,13 @@ rec {
       # entry. DNS and NTP are greennet's transit address, which bind and
       # chrony both listen on and which the firewall accepts from transit.
       statics = [
-        # The rack's GPU node, on Arista Et33 (switches.arista.accessPorts).
+        # The rack's GPU node, on Arista Et33 (switches.arista.serverPorts).
         {
           hostname = "dandelion0";
           ipAddress = "10.30.0.10";
         }
-        # Rack compute node 0, 1G onboard NIC on Arista Et1 (patch panel #1).
+        # Rack compute node 0, tagged on its X540 trunk (Arista Et17, panel
+        # #7). Its 1G onboard NIC (Et1, panel #1) is a spare.
         {
           hostname = "hellebore0";
           ipAddress = "10.30.0.20";
@@ -433,10 +454,13 @@ rec {
       description = "Kubernetes node-to-node traffic. No internet.";
       ipv4 = "10.40.0.0/24";
       gateway = "10.40.0.1";
+      # Only servers and the Arista's SVI are on it; nothing here crosses
+      # greennet's 1500-byte trunk.
+      mtu = 9000;
 
       # Fixed host addresses matching each node's shamrock-internet octet.
       statics = [
-        # Rack compute node 0, 10G NIC on Arista Et17 (patch panel #7).
+        # Rack compute node 0, tagged on its X540 trunk (Arista Et17, panel #7).
         {
           hostname = "hellebore0";
           ipAddress = "10.40.0.20";
@@ -449,6 +473,8 @@ rec {
       description = "Storage traffic. No internet.";
       ipv4 = "10.50.0.0/24";
       gateway = "10.50.0.1";
+      # Ceph, on the hosts' own network (Rook host networking), benefits most.
+      mtu = 9000;
 
       # Fixed host addresses matching each node's shamrock-internet octet.
       statics = [
@@ -663,27 +689,46 @@ rec {
     uplinkPort = "Ethernet48"; # trunk to greennet enp1s0f0 (10G)
     # Ethernet47, the trunk to the TL-SG1024DE, is switches.easysmart.aristaPort.
 
-    # Servers cabled straight to a 10GBASE-T port, untagged in one VLAN.
-    accessPorts = [
-      # hellebore0: 1G onboard NIC on shamrock-internet (patch panel #1) and
-      # dual-port 10G NIC split across shamrock-cluster (#7) and
-      # shamrock-storage (#10).
+    # Servers cabled straight to a 10GBASE-T port. `mode = "access"` puts the
+    # port untagged in `vlan`; `mode = "trunk"` carries `vlans` tagged, with
+    # untagged frames dropped (`native vlan tag`).
+    #
+    # The hellebore nodes trunk shamrock-internet and shamrock-cluster onto
+    # one X540 port rather than putting internet on the 1G onboard NIC: the
+    # 10G trunk to greennet (and a faster Fios plan) would otherwise be
+    # capped at 1G for everything the cluster serves or fetches. Both VLANs
+    # are tagged, none native, because a VLAN's MTU cannot exceed its
+    # parent's: cluster needs a 9000-byte parent, and an untagged internet
+    # VLAN on that parent would then send 9000-byte frames onto a 1500-byte
+    # network. The 1G onboard ports are left as spares, still in VLAN 30.
+    #
+    # No per-port MTU: EOS switchports already forward frames up to 9214
+    # bytes. Only the routed SVIs need raising, from each network's `mtu`.
+    serverPorts = [
+      # hellebore0: X540 port 1 trunks internet + cluster (patch panel #7),
+      # X540 port 0 is storage (#10). The 1G onboard (#1) is a spare.
       {
         port = "Ethernet1";
         host = "hellebore0";
-        description = "hellebore0 :: shamrock-internet";
+        description = "hellebore0 :: spare (1G onboard, unconfigured on the host)";
+        mode = "access";
         vlan = 30;
       }
       {
         port = "Ethernet17";
         host = "hellebore0";
-        description = "hellebore0 :: shamrock-cluster";
-        vlan = 40;
+        description = "hellebore0 :: shamrock-internet + shamrock-cluster";
+        mode = "trunk";
+        vlans = [
+          30
+          40
+        ];
       }
       {
         port = "Ethernet20";
         host = "hellebore0";
         description = "hellebore0 :: shamrock-storage";
+        mode = "access";
         vlan = 50;
       }
       # dandelion0's motherboard NIC, on shamrock-internet. Its address is
@@ -691,6 +736,7 @@ rec {
       {
         port = "Ethernet33";
         host = "dandelion0";
+        mode = "access";
         vlan = 30;
       }
     ];
@@ -773,6 +819,116 @@ rec {
       "63" = "swmgmt";
     };
   };
+
+  # Kubernetes clusters. Each node is a server with `statics` on the three
+  # networks named here; the node list is the cluster's membership, read by
+  # the kubernetes aspect (etcd's initial cluster, the API certificate's
+  # names), the Arista (BGP listen ranges) and greennet (prefix filters).
+  #
+  # Address families: dual-stack, IPv4 primary. IPv6 is ULA throughout,
+  # carved from subnet ids above 0x99 so no VLAN's /64 can collide, and
+  # mirroring the IPv4 numbers (10.244 -> :244::). Pods reach the IPv6
+  # internet through NAT66 on greennet (router/firewall.nix), since the
+  # Arista's networks have no GUA.
+  #
+  # Only load balancers and the API server's ClusterIP leave the cluster, as
+  # /32 and /128 routes over BGP from every node to the Arista (and on to
+  # greennet). Pod and service ranges are never announced: pods are
+  # masqueraded to their node's address when leaving the cluster.
+  kubernetes.clusters.hellebore = rec {
+    name = "hellebore";
+    asn = 65010;
+    domain = "cluster.local";
+
+    # Every member runs the control plane, etcd and workloads alike.
+    nodes = [ "hellebore0" ];
+
+    # Which network each role uses. `node` carries the kubelet's InternalIP,
+    # etcd and pod-to-pod traffic (10G, jumbo). `service` carries the default
+    # route, BGP to the Arista, load-balancer ingress and pod egress.
+    # `storage` is Ceph's public and cluster network (Rook host networking).
+    networks = {
+      node = "shamrock-cluster";
+      service = "shamrock-internet";
+      storage = "shamrock-storage";
+    };
+
+    # What each node names its interface on each of those networks. Fixed
+    # across the cluster because Cilium's device list is cluster-wide; hosts
+    # create them under these names (see modules/aspects/hellebore0.nix).
+    interfaces = {
+      node = "cluster40";
+      service = "internet30";
+      storage = "storage50";
+    };
+
+    # The API server. On a node, everything reaches its own local API server
+    # through `localName` (an /etc/hosts entry for 127.0.0.1 and ::1), so
+    # nothing in the bootstrap path depends on DNS, BGP or Cilium. Off the
+    # cluster, `name` resolves to the `kubernetes` Service's ClusterIP, which
+    # Cilium announces over BGP; it is IPv4 only because the apiserver gives
+    # that Service a single family (the primary one).
+    api = {
+      name = "api.${name}.lan.shamrock.systems";
+      localName = "k8s-api.localhost";
+      port = 6443;
+      clusterIp = "10.245.0.1"; # always the first address of services.ipv4
+    };
+
+    pods = {
+      ipv4 = "10.244.0.0/16";
+      ipv4NodeMaskSize = 24;
+      # The whole /64 is reserved and routed natively; Cilium allocates from
+      # a /96 of it, because its per-node allocator handles at most 16 bits of
+      # node index (a /96 split into /112s).
+      ipv6 = "fd91:c924:a9ee:244::/64";
+      ipv6Pool = "fd91:c924:a9ee:244::/96";
+      ipv6NodeMaskSize = 112;
+    };
+
+    services = {
+      ipv4 = "10.245.0.0/16";
+      # /108 is the largest IPv6 service range the apiserver accepts.
+      ipv6 = "fd91:c924:a9ee:245::/108";
+      dnsIpv4 = "10.245.0.10";
+      dnsIpv6 = "fd91:c924:a9ee:245::a";
+    };
+
+    loadBalancers = {
+      ipv4 = "10.246.0.0/24";
+      ipv6 = "fd91:c924:a9ee:246::/112";
+    };
+
+    # Pod MTU. Pods egress to the internet through the 1500-byte service
+    # network, so they stay at 1500 even though the node network is jumbo.
+    podMtu = 1500;
+
+    # Where the Arista accepts BGP sessions from: the .20-.29 hellebore block
+    # on the service network (ulaStaticOf maps .2x to ::2x).
+    bgpListen = {
+      ipv4 = "10.30.0.16/28";
+      ipv6 = "fd91:c924:a9ee:30::20/124";
+    };
+
+    # What the cluster may announce, as prefix-list matches that read the same
+    # in EOS and FRR. The Arista accepts these from the nodes and passes them
+    # to greennet, which accepts them from the Arista.
+    announcedIpv4 = [
+      "${loadBalancers.ipv4} ge 32"
+      "${api.clusterIp}/32"
+    ];
+    announcedIpv6 = [ "${loadBalancers.ipv6} ge 128" ];
+  };
+
+  # The cluster a host belongs to, or null.
+  kubernetesClusterOf =
+    hostname:
+    let
+      matches = builtins.filter (c: builtins.elem hostname c.nodes) (
+        builtins.attrValues kubernetes.clusters
+      );
+    in
+    if matches == [ ] then null else builtins.head matches;
 
   # --- Derived views, so consumers do not re-implement these filters ---
 
