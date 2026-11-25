@@ -20,9 +20,10 @@
 let
   inherit (import ./kustomize.nix { inherit pkgs lib; }) mkKustomization;
 
-  image = nix-snapshotter.buildImage {
+  inherit (import ./nix-image.nix { inherit pkgs nix-snapshotter; }) buildNixImage;
+
+  image = buildNixImage {
     name = "coredns";
-    resolvedByNix = true;
     config = {
       entrypoint = [ "${pkgs.coredns}/bin/coredns" ];
       cmd = [
