@@ -152,13 +152,63 @@ in
           }
         );
 
+        opencodeJson = pkgs.writeText "opencode.json" (
+          let
+            reasoningCaps = {
+              tools = true;
+              temperature = true;
+              reasoning = {
+                supported = true;
+                toggle = true;
+                effort = [
+                  "low"
+                  "medium"
+                  "high"
+                ];
+              };
+            };
+          in
+          builtins.toJSON {
+            "$schema" = "https://opencode.ai/config.json";
+            providers.dandelion0 = {
+              name = "dandelion0 LiteLLM";
+              package = "@ai-sdk/openai-compatible";
+              settings = {
+                baseURL = "http://${mvm.gateway}:8080/v1";
+                # Resolved at runtime from the read-only host secret share so
+                # the key never enters the Nix store or ~/.config/opencode/opencode.json.
+                apiKey = "{file:/run/secrets/llm-api-key}";
+              };
+              models = {
+                ${strataModelId} = {
+                  name = "Qwen3.8 Flash Next (Strata 2xP40)";
+                  limit = {
+                    context = 131072;
+                    output = 32768;
+                  };
+                  capabilities = reasoningCaps;
+                };
+                "Qwen3.5-9B-UD-Q4_K_XL" = {
+                  name = "Qwen3.5 9B (P4000)";
+                  limit = {
+                    context = 98304;
+                    output = 16384;
+                  };
+                  capabilities = reasoningCaps;
+                };
+              };
+            };
+            model = "dandelion0/${strataModelId}";
+          }
+        );
+
         mcpProxyUrl = "http://${wg.greennet}:${toString wg.mcpProxyPort}";
         nanokvmDandelion0McpUrl = "${mcpProxyUrl}/dandelion0/mcp";
         nanokvmHellebore0McpUrl = "${mcpProxyUrl}/hellebore0/mcp";
 
-        # MCP servers registered in agy and claude on every boot, one per
-        # nanokvm-mcp-proxy target. Passed to jq as JSON, so adding a KVM here
-        # is the only change the seed script needs.
+        # MCP servers registered in agy, claude, and opencode on every boot,
+        # one per nanokvm-mcp-proxy target. Passed to jq as JSON, so adding a
+        # KVM here is the only change the seed script needs.
         nanokvmMcpServers = builtins.toJSON {
           nanokvm-dandelion0 = nanokvmDandelion0McpUrl;
           nanokvm-hellebore0 = nanokvmHellebore0McpUrl;
@@ -166,9 +216,10 @@ in
 
         # Global environment and fleet access guide seeded into every coding
         # agent's global rules location (~/.gemini/config/GEMINI.md,
-        # ~/.claude/CLAUDE.md, ~/.pi/agent/AGENTS.md) so agents started in any
-        # directory know how to use the wg-herdr SSH aliases, agent-diag,
-        # Tier 2 certs, NanoKVM MCP proxy, and local LiteLLM gateway.
+        # ~/.claude/CLAUDE.md, ~/.pi/agent/AGENTS.md,
+        # ~/.config/opencode/AGENTS.md) so agents started in any directory
+        # know how to use the wg-herdr SSH aliases, agent-diag, Tier 2 certs,
+        # NanoKVM MCP proxy, and local LiteLLM gateway.
         herdrGlobalAgentDoc = pkgs.writeText "herdr-agent-guide.md" ''
           # Shamrock `herdr` Agent Environment & Fleet Access Guide
 
@@ -230,8 +281,9 @@ in
           - `dandelion0` NanoKVM Full Streamable HTTP MCP endpoint:
             `${nanokvmDandelion0McpUrl}`
             - Pre-registered as MCP server `nanokvm-dandelion0` in `agy`
-              (`~/.gemini/config/mcp_config.json`) and `claude`
-              (`~/.claude.json`).
+              (`~/.gemini/config/mcp_config.json`), `claude`
+              (`~/.claude.json`), and `opencode`
+              (`~/.config/opencode/opencode.json`).
             - `greennet` injects the upstream Bearer API key from `sops` and
               logs every tool call to `journald`.
             - Tools: `cube_screenshot`, `cube_click_mouse`, `cube_move_mouse`,
@@ -239,8 +291,9 @@ in
           - `hellebore0` NanoKVM PCIe (in the node that will become
             `hellebore0`) Streamable HTTP MCP endpoint:
             `${nanokvmHellebore0McpUrl}`
-            - Pre-registered as MCP server `nanokvm-hellebore0` in `agy` and
-              `claude`, with the same tools, key injection and logging.
+            - Pre-registered as MCP server `nanokvm-hellebore0` in `agy`,
+              `claude`, and `opencode`, with the same tools, key injection and
+              logging.
 
           ## 5. Local LLM Gateway (`dandelion0` LiteLLM)
 
@@ -319,6 +372,15 @@ in
           ---
           description: Pi coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata), thinking low
           command: pi --model dandelion0/${strataModelId} --thinking low
+          ---
+          You are running inside a persistent Herdr terminal on dandelion0 using the local Qwen3.8-Flash-Next model.
+          ${herdrTemplateFooter}
+        '';
+
+        herdrTemplateOpencode = pkgs.writeText "opencode.md" ''
+          ---
+          description: OpenCode coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata)
+          command: opencode --standalone
           ---
           You are running inside a persistent Herdr terminal on dandelion0 using the local Qwen3.8-Flash-Next model.
           ${herdrTemplateFooter}
@@ -826,11 +888,12 @@ in
                 # Persistent terminal runtime (`hc` / `herdr-core`)
                 unstable.herdr-core
 
-                # Coding agents (claude-code 2.1.327+ and pi 1.5.2+ speak
-                # OSC 7501 natively for Herdr's agent status sidebar)
+                # Coding agents (claude-code 2.1.327+, pi 1.5.2+, and opencode
+                # speak OSC 7501 natively for Herdr's agent status sidebar)
                 unstable.claude-code
                 unstable.antigravity-cli
                 unstable.pi-coding-agent
+                unstable.opencode
 
                 # Core dev tools agents rely on
                 git
@@ -891,6 +954,7 @@ in
                     /home/shamrock/.pi/agent \
                     /home/shamrock/.gemini/config \
                     /home/shamrock/.claude \
+                    /home/shamrock/.config/opencode \
                     /home/shamrock/.config/herdr-core/templates \
                     /home/shamrock/.local/npm/bin
                   mkdir -p /home/shamrock/.ssh/config.d /home/shamrock/.ssh/certs
@@ -922,13 +986,20 @@ in
                     chmod 0644 /home/shamrock/.pi/agent/settings.json
                   fi
 
-                  # Global agent rules across agy, claude, and pi so agents
-                  # started in any directory discover the fleet SSH aliases,
-                  # agent-diag subcommands, Tier 2 grants, and NanoKVM MCP.
+                  if [ ! -e /home/shamrock/.config/opencode/opencode.json ]; then
+                    cp ${opencodeJson} /home/shamrock/.config/opencode/opencode.json
+                    chmod 0644 /home/shamrock/.config/opencode/opencode.json
+                  fi
+
+                  # Global agent rules across agy, claude, pi, and opencode so
+                  # agents started in any directory discover the fleet SSH
+                  # aliases, agent-diag subcommands, Tier 2 grants, and NanoKVM
+                  # MCP.
                   for dst in \
                     /home/shamrock/.gemini/config/GEMINI.md \
                     /home/shamrock/.claude/CLAUDE.md \
-                    /home/shamrock/.pi/agent/AGENTS.md; do
+                    /home/shamrock/.pi/agent/AGENTS.md \
+                    /home/shamrock/.config/opencode/AGENTS.md; do
                     cp ${herdrGlobalAgentDoc} "$dst"
                     chmod 0644 "$dst"
                   done
@@ -941,6 +1012,8 @@ in
                   chmod 0644 /home/shamrock/.config/herdr-core/templates/agy.md
                   cp ${herdrTemplatePi} /home/shamrock/.config/herdr-core/templates/pi.md
                   chmod 0644 /home/shamrock/.config/herdr-core/templates/pi.md
+                  cp ${herdrTemplateOpencode} /home/shamrock/.config/herdr-core/templates/opencode.md
+                  chmod 0644 /home/shamrock/.config/herdr-core/templates/opencode.md
 
                   # Non-destructively register the nanokvm-* servers in agy's
                   # ~/.gemini/config/mcp_config.json and Claude Code's
@@ -964,6 +1037,15 @@ in
                       '.mcpServers = ((.mcpServers // {}) + ($kvms | map_values({type: "http", url: .})))' "$claude_cfg" > "$tmp"
                     chmod 0600 "$tmp"
                     mv "$tmp" "$claude_cfg"
+                  fi
+
+                  opencode_cfg="/home/shamrock/.config/opencode/opencode.json"
+                  if [ -s "$opencode_cfg" ] && jq -e 'type == "object"' "$opencode_cfg" >/dev/null 2>&1; then
+                    tmp="$(mktemp /home/shamrock/.config/opencode/opencode.json.XXXXXX)"
+                    jq --argjson kvms '${nanokvmMcpServers}' \
+                      '.mcp.servers = ((.mcp.servers // {}) + ($kvms | map_values({type: "remote", url: .})))' "$opencode_cfg" > "$tmp"
+                    chmod 0644 "$tmp"
+                    mv "$tmp" "$opencode_cfg"
                   fi
                 '';
               };

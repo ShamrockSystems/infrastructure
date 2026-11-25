@@ -2,8 +2,8 @@
   inputs = {
     determinate.url = "https://flakehub.com/f/DeterminateSystems/determinate/*";
     nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
-    # Latest coding agents (claude-code, pi-coding-agent, antigravity-cli) and
-    # herdr-core, used by dandelion0's agent MicroVM.
+    # Latest coding agents (claude-code, pi-coding-agent, opencode,
+    # antigravity-cli) and herdr-core, used by dandelion0's agent MicroVM.
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     # Declarative NixOS MicroVMs on dandelion0 (shared /nix/store via virtiofs).
     microvm = {
