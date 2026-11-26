@@ -572,6 +572,9 @@ hosts):
 - Bearer token file: `/run/secrets/llm-api-key`
 - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (2× Tesla P40) and
   `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
+- Hosted models (Claude, Antigravity, OpenCode Go) and the rules for
+  using them are in the global guide's "Coding Agents & Hosted Models"
+  section (`herdrGlobalAgentDoc` in `services/herdr-vm.nix`).
 
 ### 6. What stays on the operator workstation (`hawthorn`)
 

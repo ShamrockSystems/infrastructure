@@ -302,7 +302,31 @@ in
           - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (2× Tesla P40) and
             `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
 
-          ## 6. Kubernetes (admin kubeconfig per cluster)
+          ## 6. Coding Agents & Hosted Models
+
+          - CLIs: `pi`, `claude`, `agy` (Antigravity, the Gemini CLI) and
+            `opencode`. `hc` runs any of them as a sub-agent: read the
+            `herdr-subagents` skill (`~/.pi/agent/skills/herdr-subagents/`)
+            for spawning, model choice and benchmark results.
+          - pi providers (`pi --list-models`): `dandelion0` (the local
+            models above), `claude-bridge` (Claude through Claude Code's
+            login, on the operator's Claude Pro quota), `antigravity` (agy's
+            Google login) and `opencode-go` (the OpenCode Go subscription:
+            Kimi, DeepSeek, GLM, Qwen, MiniMax, Gemini 4 Argon and others).
+            The bridges are pi packages the operator installed with
+            `pi install`, not managed by this flake.
+          - Free models: use only `opencode-go/*-free`. Don't use OpenCode
+            Zen's `opencode/*-free` models (one small shared quota, and several
+            train on request data). Keep Go's "allow endpoints that train on
+            request data" setting off.
+          - Gemini via Antigravity is limited to Hydrogen and 3.8 Flash until
+            the operator's bundled Google AI Pro trial becomes paid (around
+            May 2027). Gemini 4 Argon is available now as
+            `opencode-go/gemini-4-argon`.
+          - Never paste secrets or decrypted `sops` output into a prompt for
+            any hosted model.
+
+          ## 7. Kubernetes (admin kubeconfig per cluster)
 
           - `KUBECONFIG` lists `/run/secrets/kubeconfig-<cluster>` (identity
             `shamrock-agents`, group `shamrock:agents`, bound to
@@ -317,7 +341,7 @@ in
           - Admin access is for bootstrapping; it may be replaced by
             grant-based access once an IdP is set up.
 
-          ## 7. Operator-Only Boundaries (`hawthorn`)
+          ## 8. Operator-Only Boundaries (`hawthorn`)
 
           - The operator `sops` age key, `keys.shamrock` private SSH key, the
             Tier 2 SSH CA private key (`~/.shamrock/ssh-ca/agent-ca`), and
