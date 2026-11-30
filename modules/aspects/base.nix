@@ -39,6 +39,15 @@
                 substituters = [
                   "https://cache.nixos.org"
                 ];
+
+                # Hard-link identical files as each path is added, not in a
+                # periodic `nix-optimise` pass. The pass rewrites files that
+                # already exist: on 2026-11-30 the Monday 03:00 run relinked
+                # the herdr MicroVM's openssh, which the guest reads live from
+                # the host /nix/store over virtiofs. sshd stayed up but every
+                # connection died before the banner until the VM restarted.
+                # Paths are linked here before any guest can see them.
+                auto-optimise-store = true;
               };
               # Opinionated: disable channels
               channel.enable = false;
@@ -49,20 +58,12 @@
               # SSD, and a deploy failed with "No space left on device". The
               # SSD also backs herdr's home share, so the agents ran short too.
               #
-              # Weekly, keep two weeks of generations to roll back to, then
-              # hard-link identical files across what remains.
+              # Weekly, keep two weeks of generations to roll back to.
               gc = {
                 automatic = true;
                 dates = "weekly";
                 options = "--delete-older-than 14d";
                 randomizedDelaySec = "1h";
-              };
-              # nixpkgs doesn't order nix-optimise after nix-gc, so it is
-              # scheduled three hours after the GC's Monday 00:00 (+ up to 1h)
-              # rather than hard-linking paths the GC is about to delete.
-              optimise = {
-                automatic = true;
-                dates = [ "Mon 03:00" ];
               };
             };
 
