@@ -1033,9 +1033,17 @@ in
                     mv "$tmp" /home/shamrock/.ssh/config
                   fi
 
-                  if [ ! -e /home/shamrock/.pi/agent/models.json ]; then
-                    cp ${piModelsJson} /home/shamrock/.pi/agent/models.json
-                    chmod 0644 /home/shamrock/.pi/agent/models.json
+                  pi_models="/home/shamrock/.pi/agent/models.json"
+                  if [ -s "$pi_models" ] && jq -e 'type == "object"' "$pi_models" >/dev/null 2>&1; then
+                    tmp="$(mktemp /home/shamrock/.pi/agent/models.json.XXXXXX)"
+                    jq --slurpfile seed ${piModelsJson} \
+                      '.["$schema"] //= $seed[0]["$schema"] | .providers = ((.providers // {}) + {dandelion0: $seed[0].providers.dandelion0})' \
+                      "$pi_models" > "$tmp"
+                    chmod 0644 "$tmp"
+                    mv "$tmp" "$pi_models"
+                  else
+                    cp ${piModelsJson} "$pi_models"
+                    chmod 0644 "$pi_models"
                   fi
 
                   if [ ! -e /home/shamrock/.pi/agent/settings.json ]; then
@@ -1099,8 +1107,12 @@ in
                   opencode_cfg="/home/shamrock/.config/opencode/opencode.json"
                   if [ -s "$opencode_cfg" ] && jq -e 'type == "object"' "$opencode_cfg" >/dev/null 2>&1; then
                     tmp="$(mktemp /home/shamrock/.config/opencode/opencode.json.XXXXXX)"
-                    jq --argjson kvms '${nanokvmMcpServers}' \
-                      '.mcp.servers = ((.mcp.servers // {}) + ($kvms | map_values({type: "remote", url: .})))' "$opencode_cfg" > "$tmp"
+                    jq --slurpfile seed ${opencodeJson} --argjson kvms '${nanokvmMcpServers}' \
+                      '.["$schema"] //= $seed[0]["$schema"]
+                       | .model //= $seed[0].model
+                       | .providers = ((.providers // {}) + {dandelion0: $seed[0].providers.dandelion0})
+                       | .mcp.servers = ((.mcp.servers // {}) + ($kvms | map_values({type: "remote", url: .})))' \
+                      "$opencode_cfg" > "$tmp"
                     chmod 0644 "$tmp"
                     mv "$tmp" "$opencode_cfg"
                   fi
