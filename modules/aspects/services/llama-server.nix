@@ -2,13 +2,13 @@
 # an OpenAI-compatible server on localhost. Clients reach them through LiteLLM
 # (services/llm-gateway.nix: base URL, key, and the port map), by model name.
 #
-#   unit               port   cards            model                        starts
-#   llama-9b-p4000     8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        at boot
-#   llama-flash-next   8081   all four         Qwen3.8-Flash-Next, 160K+MTP by hand
-#   llama-27b-p40      8081   CUDA3 (P40)      Qwen3.8-27B 4-bit, 262K      by hand
-#   llama-27b-p100     8081   CUDA2 (P100)     Qwen3.8-27B 2-bit, 262K      by hand
-#   llama-27b-2p40     8081   CUDA1+3 (P40s)   Qwen3.8-27B 8-bit, 262K+MTP  by hand
-#   llama-27b-1m       8081   CUDA1+3 (P40s)   Qwen3.8-27B 5-bit, 1M (YaRN) by hand
+#   unit                port   cards            model                        starts
+#   llama-9b-p4000      8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        at boot
+#   llama-inkling-p40   8083   CUDA2 (P40)      Inkling-2-Mini 4-bit, 4x64K  at boot
+#   llama-flash-next    8081   all four         Qwen3.8-Flash-Next, 160K+MTP by hand
+#   llama-27b-p40       8081   CUDA3 (P40)      Qwen3.8-27B 4-bit, 262K      by hand
+#   llama-27b-2p40      8081   CUDA1+3 (P40s)   Qwen3.8-27B 8-bit, 262K+MTP  by hand
+#   llama-27b-1m        8081   CUDA1+3 (P40s)   Qwen3.8-27B 5-bit, 1M (YaRN) by hand
 #
 #   sudo systemctl start llama-27b-2p40      # stop / status / journalctl -u ...
 #
@@ -16,8 +16,12 @@
 # cards, so starting one stops those. The 8081 units also conflict with
 # strata-flash-next (services/strata-server.nix), which holds 8081 from boot:
 # starting one by hand swaps it in for Strata until Strata is started again
-# or the host reboots. llama-flash-next uses the P4000 too, so it stops the 9B
-# as well.
+# or the host reboots. llama-flash-next uses the P4000 and CUDA2 too, so it
+# stops the 9B and Inkling as well.
+#
+# CUDA2 was a Tesla P100 (16 GB) until 2026-11-30, when a third P40 replaced
+# it; the P100's 27B unit went with it. Measurements below that name the P100
+# are from before then.
 #
 # Each unit takes the key LiteLLM presents as --api-key-file. Every unit
 # answers 503 until its model has loaded off the HDD.
@@ -114,14 +118,14 @@
 #   P40 24 GB   q8_0/q4_0    Q4_K_XL                <-    24.1
 #   P40 24 GB   q4_0/q4_0    Q5_K_M                       24.1
 #   P100 16 GB  q4_0/q4_0    IQ3_XXS                      15.7 of 16 (OOMs serving)
-#   P100 16 GB  q4_0/q4_0    Q2_K_XL                <-    14.7 of 16
+#   P100 16 GB  q4_0/q4_0    Q2_K_XL                      14.7 of 16
 #
 # On the P40, keys stay q8_0 -- they are the more sensitive half of the cache
 # -- and Q4_K_XL is Unsloth's most accurate 4-bit. Q5_K_M would need q4_0 keys.
-# The P100 gets 2-bit weights and a q4_0 cache. IQ3_XXS loads, but its first
-# request ran out of memory: the CUDA pool grows past the buffers reserved at
-# startup, so a quant needs ~1 GiB spare, not just room to load. A smaller
-# ubatch barely shrinks the 1.4 GiB compute buffer either.
+# On the P100, IQ3_XXS loaded, but its first request ran out of memory: the
+# CUDA pool grows past the buffers reserved at startup, so a quant needs
+# ~1 GiB spare, not just room to load. A smaller ubatch barely shrinks the
+# 1.4 GiB compute buffer either.
 #
 # Speed: a P40 decodes ~15 tok/s (UD-Q4_K_S, q8_0 KV; 282 tok/s prompt
 # processing). The P100 manages ~12 tok/s when cool, but thermally throttles
@@ -170,10 +174,12 @@
 # takes hours. YaRN is static, so it can slightly dull short-context answers:
 # use llama-27b-2p40 unless the context really needs to exceed 262K.
 #
-# P2P works only between the two P40s, and only since iommu=pt (see
-# dandelion0.nix); the driver reports it unsupported for any pair with the
-# P100 or P4000. llama.cpp's internal all-reduce and NCCL measured the same, so
-# no NCCL.
+# P2P works only between P40s, and only since iommu=pt (see dandelion0.nix);
+# the driver reports it unsupported for any pair with the P4000 (and did for
+# the P100). Since the third P40 (2026-11-30) `nvidia-smi topo -p2p r` reports
+# OK for all three pairs, CUDA2 sharing a root port with CUDA3; tensor
+# parallel over three P40s hasn't been measured. llama.cpp's internal
+# all-reduce and NCCL measured the same, so no NCCL.
 #
 # The quants used here:
 #
@@ -207,6 +213,54 @@
 #   cd /data/models/qwen3.5-9b
 #   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
 #     hf download unsloth/Qwen3.5-9B-GGUF Qwen3.5-9B-UD-Q4_K_XL.gguf --local-dir .
+#
+# ── Inkling-2-Mini ───────────────────────────────────────────────────────────
+#
+# Thinking Machines' 26.4B looped MoE (3.4B active; 128 experts, 8 active; the
+# middle 12 of its 24 layers run three times, so 48 layer visits a token). It
+# fits one P40, so it has the third P40 to itself beside Strata on the other
+# two: a second, independent lane for agents. Unsloth's UD-Q4_K_XL (17.6 GB).
+#
+# It needs a newer llama.cpp than the other units: inkling2_loop arrived in
+# #32694, these files need b12611 or newer (#32704), and the model's attention
+# bias reached the CUDA flash-attention kernels later still (#33063). So it
+# runs its own build, llama-cpp-inkling below, and the rest stay on the
+# release they were measured on until they are measured again.
+#
+# Measured 2026-11-30 on a P40 (b12864, flash attention, q8_0 KV):
+#
+#   one request          prompt 600 tok/s (500 at 8K deep, 406 at 24K, 263 at
+#                        64K), decode 26-28 (21 at 64K)
+#   Q3_K_XL / Q8_K_XL    the same / 15% slower: decode is bound by the many
+#                        small kernels of 48 visits, not by bandwidth
+#   batched decode       26 / 53 / 68 / 86 / 108 tok/s in all at 1/4/8/16/32
+#                        slots (llama-batched-bench, 1K prompts)
+#   coding agents        4 at once: 17.6 output tok/s in all, 88 s a turn
+#                        (median); 8 at once: 19.0, 172 s. Agent turns are
+#                        mostly prompt reading, so 4 slots fill the card.
+#
+# KV is cheap: 8 of the 48 visits attend globally (32 KiB a token at f16),
+# the other 40 over a 1024-token window. But each slot keeps its own window
+# cache, ~130 MiB at q8_0, so slots cost memory whatever their context. 4 x
+# 64K holds 22.8 GB of the card with the weights.
+#
+# Also tried, and left out: both P40s as one (-sm tensor isn't implemented
+# for inkling2_loop; layer split decoded 19 tok/s, below one card), DSpark
+# drafting (+42% greedy on code, -10% at the recommended temperature 1.0),
+# and Strata's strata-inkling engine (only its SQ-10 pack has fast Pascal
+# kernels: 250 tok/s prompts at 92% top-1 agreement; SQ-15/20 and GGUFs read
+# prompts at ~25 tok/s). Recommended sampling is temperature 1.0 with no
+# truncation, which the unit sets as the default; the model's lowest
+# reasoning effort still reasons a little, so clients should cap tokens.
+#
+#   cd /data/models/inkling-2-mini
+#   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
+#     hf download unsloth/Inkling-2-Mini-GGUF \
+#       Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file --local-dir .
+#   mv Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file Inkling-2-Mini-UD-Q4_K_XL.gguf
+#
+# (Mainline_Support holds the inkling2_loop layout mainline llama.cpp reads;
+# the repository's .gguf_file names are Unsloth's, to keep the layouts apart.)
 { ... }:
 {
   den.aspects.llama-server = {
@@ -222,13 +276,14 @@
         flashNext = "/data/models/qwen3.8-flash-next";
         q27b = "/data/models/qwen3.8-27b";
         q9b = "/data/models/qwen3.5-9b";
+        inkling = "/data/models/inkling-2-mini";
 
         # qwen4exp needs llama.cpp b10660 or newer; nixpkgs has b9190. Pinned
         # to v0.8.0 (b11960), the release benchmarked here.
         #
         # Peer access stays off unless a unit sets GGML_CUDA_P2P. It is only
-        # trustworthy between the two P40s, and only with iommu=pt: in
-        # translated mode, peer copies corrupted data or hung.
+        # trustworthy between P40s, and only with iommu=pt: in translated
+        # mode, peer copies corrupted data or hung.
         llama-cpp = pkgs.llama-cpp.overrideAttrs (old: rec {
           version = "11960";
           src = pkgs.fetchFromGitHub {
@@ -256,6 +311,40 @@
             # types (q8_0 keys, q4_0 values). Without it only matched pairs
             # are compiled.
             (lib.cmakeBool "GGML_CUDA_FA_ALL_QUANTS" true)
+          ];
+        });
+
+        # Inkling-2-Mini's build (header): b12864, the release benchmarked.
+        # Upstream has since moved the chat app to ui/, built with its own
+        # tooling, which nixpkgs' npm hooks don't know; the servers sit
+        # behind LiteLLM and need no chat app, so it is left out. The CUDA
+        # backend now includes nvml.h.
+        llama-cpp-inkling = pkgs.llama-cpp.overrideAttrs (old: rec {
+          version = "12864";
+          src = pkgs.fetchFromGitHub {
+            owner = "ggml-org";
+            repo = "llama.cpp";
+            tag = "b${version}";
+            hash = "sha256-PBdHsVRZXRj8cm06NCbTGn+LgxhKNCYNVGcA3GAMQKg=";
+            leaveDotGit = true;
+            postFetch = ''
+              git -C "$out" rev-parse --short HEAD > $out/COMMIT
+              find "$out" -name .git -print0 | xargs -0 rm -rf
+            '';
+          };
+          nativeBuildInputs = lib.filter (
+            p: p != pkgs.nodejs && p != pkgs.npmHooks.npmConfigHook
+          ) old.nativeBuildInputs;
+          buildInputs = old.buildInputs ++ [ pkgs.cudaPackages.cuda_nvml_dev ];
+          npmDeps = null;
+          preConfigure = ''
+            prependToVar cmakeFlags "-DLLAMA_BUILD_COMMIT:STRING=$(cat COMMIT)"
+          '';
+          cmakeFlags = old.cmakeFlags ++ [
+            (lib.cmakeBool "GGML_CUDA_FA_ALL_QUANTS" true)
+            (lib.cmakeBool "LLAMA_BUILD_UI" false)
+            # Otherwise it downloads a prebuilt chat app during the build.
+            (lib.cmakeBool "LLAMA_USE_PREBUILT_UI" false)
           ];
         });
 
@@ -300,6 +389,9 @@
             environment ? { },
             port ? sharedPort,
             autostart ? false,
+            # Slots served at once; they split --ctx-size between them.
+            parallel ? 1,
+            package ? llama-cpp,
           }:
           {
             description = "llama.cpp server: ${alias}";
@@ -323,7 +415,7 @@
               # %d is the unit's credentials directory. It stays outside
               # escapeSystemdExecArgs, which would double the % and pass it
               # through literally.
-              ExecStart = "${llama-cpp}/bin/llama-server ${
+              ExecStart = "${package}/bin/llama-server ${
                 utils.escapeSystemdExecArgs (
                   [
                     # Localhost: clients come in through LiteLLM.
@@ -339,10 +431,10 @@
                     alias
                     "--flash-attn"
                     "on"
-                    # One slot gets the whole context; parallel slots would
-                    # split it.
+                    # One slot gets the whole context unless a unit asks for
+                    # more; parallel slots split it.
                     "--parallel"
-                    "1"
+                    (toString parallel)
                   ]
                   ++ flags
                 )
@@ -456,6 +548,41 @@
             ];
           };
 
+          # The third P40, beside Strata on the other two (header).
+          inkling-p40 = {
+            devices = [ 2 ];
+            port = 8083;
+            autostart = true;
+            package = llama-cpp-inkling;
+            models = inkling;
+            model = "${inkling}/Inkling-2-Mini-UD-Q4_K_XL.gguf";
+            alias = "Inkling-2-Mini-UD-Q4_K_XL";
+            # Four agents fill the card; each gets 64K.
+            parallel = 4;
+            flags = [
+              "--gpu-layers"
+              "all"
+              "--fit"
+              "off"
+              "--ctx-size"
+              "262144"
+              "--cache-type-k"
+              "q8_0"
+              "--cache-type-v"
+              "q8_0"
+              "--no-webui"
+              # The model's recommended sampling, for requests that set none.
+              "--temp"
+              "1.0"
+              "--top-p"
+              "1.0"
+              "--top-k"
+              "0"
+              "--min-p"
+              "0.0"
+            ];
+          };
+
           flash-next = {
             devices = [
               0
@@ -501,14 +628,6 @@
             model = "${q27b}/Qwen3.8-27B-UD-Q4_K_XL.gguf";
             alias = "Qwen3.8-27B-UD-Q4_K_XL";
             flags = q27bFlags "q8_0" "q4_0";
-          };
-
-          "27b-p100" = {
-            devices = [ 2 ];
-            models = q27b;
-            model = "${q27b}/Qwen3.8-27B-UD-Q2_K_XL.gguf";
-            alias = "Qwen3.8-27B-UD-Q2_K_XL";
-            flags = q27bFlags "q4_0" "q4_0";
           };
 
           "27b-2p40" = twoP40 // {
@@ -563,6 +682,8 @@
         # The CLI tools too (llama-bench, llama-fit-params, ...), from the same
         # build the services run.
         environment.systemPackages = [ llama-cpp ];
+        # (llama-cpp-inkling's tools aren't on the PATH: the two builds'
+        # binaries share names. Run them from the unit's store path.)
 
         systemd.services = lib.mapAttrs' (
           name: server: lib.nameValuePair "llama-${name}" (mkServer (conflictsOf name server) server)

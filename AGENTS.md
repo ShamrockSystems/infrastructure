@@ -192,7 +192,8 @@ only from greennet. `easysmart-deploy` reaches it through an ssh forward.
 ### dandelion0: rack GPU node
 
 Threadripper 2920X on an MSI X399 Gaming Pro Carbon AC, with 128 GB of DDR4.
-GPUs: Quadro P4000, Tesla P100, and 2× Tesla P40, all Pascal. The NVIDIA
+GPUs: Quadro P4000 and 3× Tesla P40, all Pascal (the third P40 replaced a
+Tesla P100 on 2026-11-30). The NVIDIA
 driver is pinned to `legacy_580` and CUDA to 12.x, the last versions that
 support Pascal. Root is an SSD. `/data` is a 2 TB SMR HDD (ST2000DM008) for
 models that can be downloaded again; it isn't backed up. Its onboard NIC is on
@@ -204,13 +205,16 @@ Hardware facts that aren't obvious from the config:
 - **Only 3 of 4 memory channels work.** The board was salvaged and the socket
   repaired; channel B is dead for good. Never suggest moving DIMMs into it.
   NUMA node 1 has more bandwidth, so pin bandwidth-heavy CPU work there.
-- **P40 power brake:** the board asserts PCIe pin B30 (PWRBRK#), and both P40s
-  have Kapton tape over it. If P40 performance drops to about ¼, check
+- **P40 power brake:** the board asserts PCIe pin B30 (PWRBRK#), and all three
+  P40s have Kapton tape over it. If P40 performance drops to about ¼, check
   `clocks_event_reasons` for 0x80 and check the tape. `nvidia-smi` clock
   readings hide this.
-- **GPU P2P** works only between the two P40s, and only with `iommu=pt` (set in
-  `dandelion0.nix`). Units opt in with `GGML_CUDA_P2P=1`. If `iommu=pt` is ever
+- **GPU P2P** works only between the P40s (all three pairs report OK), and
+  only with `iommu=pt` (set in `dandelion0.nix`). Units opt in with `GGML_CUDA_P2P=1`. If `iommu=pt` is ever
   removed, P2P corrupts data or hangs.
+- **The third P40 (CUDA2, `41:00.0`) sits in an x8 slot** (6.7 GB/s measured,
+  against 13.2 for the others) and shares a root port with CUDA3. Its ECC is
+  off, like the others'; a P40 with ECC on shows 23040 MiB instead of 24576.
 - llama.cpp on `/data` (SMR): use `-lzm off -lm none`.
 
 ### hellebore0 (and planned hellebore1, hellebore2): rack compute nodes
@@ -418,7 +422,7 @@ control plane and workloads.
 | Home Assistant OS (VM) | greennet incus | `ha.greencappuccino.net` via a tunnel (connector is an HAOS add-on), RPZ shortcut inside; mTLS client certs | `services/home-assistant.nix`, `incus.nix`, `tf/cloudflare/mtls.nix` |
 | SLZB-MR3U coordinator tunnel | greennet `wg0` ↔ device | WireGuard; only HA may reach the radios | `services/slzb-mr3u.nix` |
 | UPS monitoring (NUT) | NUT Pis; greennet terminates the network | `shamrock-power`, tcp/3493 from HA and server VLANs | `nut-node.nix`, `services/shamrock-power.nix` |
-| LLM inference: LiteLLM in front of Strata (Flash-Next, P40s) and llama.cpp (Qwen3.5-9B, P4000), both at boot, plus by-hand llama.cpp units | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
+| LLM inference: LiteLLM in front of Strata (Flash-Next, two P40s), llama.cpp Inkling-2-Mini (the third P40) and llama.cpp Qwen3.5-9B (P4000), all at boot, plus by-hand llama.cpp units | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS) | hellebore0 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/aspects/kubernetes/`, `kubernetes/` |
@@ -570,7 +574,8 @@ hosts):
 
 - OpenAI-compatible endpoint: `http://10.200.0.1:8080/v1`
 - Bearer token file: `/run/secrets/llm-api-key`
-- Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (2× Tesla P40) and
+- Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (2× Tesla P40, 256K),
+  `Inkling-2-Mini-UD-Q4_K_XL` (Tesla P40, four 64K slots) and
   `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
 - Hosted models (Claude, Antigravity, OpenCode Go) and the rules for
   using them are in the global guide's "Coding Agents & Hosted Models"
@@ -602,7 +607,8 @@ These machines are live, and greennet is the router for the home network.
   which a reboot reverts. The Arista apply has a 5-minute commit timer for
   the same reason.
 - **Inference units on dandelion0 conflict.** Starting a by-hand llama unit
-  stops Strata (and llama-flash-next also stops the 9B), which may be in use.
+  on 8081 stops Strata (and llama-flash-next also stops the 9B and Inkling),
+  which may be in use.
   A switch that changes strata-flash-next restarts it: 4-9 minutes to reload.
 - **A dandelion0 switch that changes the herdr VM restarts it**
   (`microvm.vms.herdr.restartIfChanged`), which ends every agent and

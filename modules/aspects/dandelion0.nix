@@ -87,8 +87,9 @@ in
         # devices get identity mappings instead; VFIO can still isolate.
         boot.kernelParams = [ "iommu=pt" ];
 
-        # CUDA everywhere, compiled for exactly these cards: 6.0 is the P100,
-        # 6.1 the P40s and the P4000. CUDA 13 dropped Pascal as a target; this
+        # CUDA everywhere, compiled for these cards: 6.1 is the P40s and the
+        # P4000. 6.0 was the P100, replaced on 2026-11-30; dropping it changes
+        # every CUDA derivation, so it goes with the next deliberate rebuild. CUDA 13 dropped Pascal as a target; this
         # works because nixpkgs' default cudaPackages is still 12.x.
         nixpkgs.config.cudaSupport = true;
         nixpkgs.config.cudaCapabilities = [

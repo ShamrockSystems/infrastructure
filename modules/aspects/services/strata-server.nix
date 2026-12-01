@@ -4,14 +4,16 @@
 # (services/llm-gateway.nix) by the model name below.
 #
 #   unit                cards            model
-#   strata-flash-next   CUDA1+3 (P40s)   Qwen3.8-Flash-Next UD-IQ4_XS, 128K + MTP
+#   strata-flash-next   CUDA1+3 (P40s)   Qwen3.8-Flash-Next UD-IQ4_XS, 256K + MTP
 #
 # The llama-* units that use port 8081 conflict with it (they declare it;
 # Conflicts= works both ways): starting one of them by hand stops Strata until
 #
 #   sudo systemctl start strata-flash-next
 #
-# or a reboot. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it.
+# or a reboot. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it,
+# and neither is the third P40 (CUDA2), which serves Inkling-2-Mini
+# (llama-inkling-p40).
 # A switch that changes this unit restarts it: 4-9 minutes of reloading.
 #
 # The engine is loaded with a refusal-direction control vector
@@ -69,7 +71,41 @@
 # over the config until a restart; they can't be saved, because they live
 # beside the config in the store.
 #
-# Also tried, and left out:
+# Context: 256K (the native length), with all of its K/V on the cards. This
+# model's K/V is small (128K of it took 0.52 GiB), so --kv-resident at the
+# full context costs the expert caches little: on 2026-11-30 they still held
+# 98.7% of the routed mass, against 99.0% at 128K with 32K resident. Six
+# streamed 400-token chats (thinking off, t=0.7) and fresh random-word
+# prompts, 0.2.20, scripts in /data/bench:
+#
+#                                decode   prompt tok/s 3.7K / 15K / 75K
+#   128K, 32K resident            44.4        267 / 511-545 / -
+#   256K, all resident            46.6    361-417 / 525     / 673-726
+#
+# Also tried, 2026-11-30, and left out:
+#
+#   All three P40s (the third replaced the P100): every expert resident,
+#   46.9 decode at 128K and 47.5 at 256K with prompts 398 / 578 -- 2% over
+#   two cards at 256K, so the third card serves Inkling instead.
+#   UD-Q4_K_XL (a pack made in 44 s with terminal/tools/iq_pack.py
+#   --compat-bf16; GGUF and pack since deleted) on three P40s: 99.3% of the
+#   routed mass resident, 44.5 decode warm, prompts 277 / 534-576 / 929-950,
+#   ~85 GB of RAM. Closer to BF16 at two-card IQ4_XS speed, but needs all
+#   three cards. Both three-card runs stalled for minutes on their first
+#   requests after loading while the arena was still being read.
+#   "parallel": 4 (batch slots), the agent workload of
+#   services/llama-server.nix (4 agents, 4 turns, contexts to 24K):
+#
+#                       one stream   4 at once   agents: output tok/s, turn
+#     1 slot (queued)      46.6          -            19.6, 76 s
+#     2 P40s, 4 slots      40.2        4 x 13.3       18.0, 92 s
+#     3 P40s, 4 slots      16.9        4 x 17.2       21.4, 78 s
+#
+#   On two cards the slots' sessions (1.86 GiB each per card) shrink the
+#   expert caches; on three the slots are pipelined across the stages and one
+#   stream alone crawls.
+#
+# Tried earlier, and left out:
 #
 #   P100 + both P40s, --layer-split 12,30 with STRATA_STAGE_TRIM=1: 94% of
 #   the experts resident, decode 46-48, prompts 330 / 540 -- no real gain for
@@ -238,16 +274,16 @@
                 "--mtp"
                 "${data}/mtp/rt"
                 "--max-context"
-                "131072"
+                "262144"
                 "--kv"
                 "int8"
                 # /data is a spinning disk: random reads of the 29 GB PLE table
                 # from it stall prompts for minutes, so it is held in RAM.
                 "--ple-io"
                 "ram"
-                # 32K tokens of KV on the cards, the rest of the context in RAM.
+                # All of the context's KV on the cards (header).
                 "--kv-resident"
-                "32768"
+                "262144"
                 # The refusal vector, as Strata's setup loads it. Whether a
                 # request uses it is up to the request (sampling below).
                 "--control-vector-scaled"
