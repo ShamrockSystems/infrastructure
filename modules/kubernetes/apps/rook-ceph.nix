@@ -130,6 +130,23 @@ let
     "argocd.argoproj.io/sync-options" = "SkipDryRunOnMissingResource=true";
   };
 
+  # Keys for the kernel's Ceph clients (krbd and CephFS, from the CSI node
+  # plugins on the hellebores and from dandelion0's mount): the AES cipher,
+  # not AES256K. Tentacle v20.2.4 makes every new key AES256K, which the
+  # kernel only understands from Linux 7.0; on 6.18 every map and mount
+  # failed with "adding ceph secret key to kernel failed: Invalid
+  # argument" (2026-12-02). Rook's documented answer
+  # (Documentation/Storage-Configuration/Advanced/cephx-key-rotation.md) is
+  # to pin these keys to aes, which with KeyGeneration takes a rotation:
+  # generation 1 was the AES256K key Rook made at creation. Ceph's own
+  # daemons keep AES256K. When the nodes and dandelion0 run 7.0+, set
+  # aes256k and bump the generation.
+  kernelKeys = {
+    keyRotationPolicy = "KeyGeneration";
+    keyGeneration = 2;
+    keyType = "aes";
+  };
+
   replicated = {
     failureDomain = "host";
     replicated = {
@@ -426,6 +443,8 @@ in
             mgr = "system-cluster-critical";
           };
           disruptionManagement.managePodBudgets = true;
+          # See kernelKeys in the let.
+          security.cephx.csi = kernelKeys;
           storage = {
             useAllNodes = false;
             useAllDevices = false;
@@ -524,10 +543,14 @@ in
           inherit namespace;
           annotations = crdKind;
         };
-        spec.caps = {
-          mon = "allow r fsname=dandelion";
-          mds = "allow rw fsname=dandelion path=/volumes/dandelion";
-          osd = "allow rw tag cephfs data=dandelion";
+        spec = {
+          caps = {
+            mon = "allow r fsname=dandelion";
+            mds = "allow rw fsname=dandelion path=/volumes/dandelion";
+            osd = "allow rw tag cephfs data=dandelion";
+          };
+          # dandelion0 mounts with the kernel client too.
+          security.cephx = kernelKeys;
         };
       };
     in

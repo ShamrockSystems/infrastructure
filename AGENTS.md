@@ -492,8 +492,10 @@ control plane and workloads.
   (`modules/kubernetes/apps/cert-manager.nix`, Let's Encrypt DNS-01 with the
   API certificate's Cloudflare token), and an hourly CronJob restarts any
   RGW pod still serving the old certificate after a renewal (RGW reads it
-  only at start). Toolbox: `kubectl -n rook-ceph exec deploy/rook-ceph-tools
-  -- ceph -s`.
+  only at start). Keys the kernel uses (CSI, `client.dandelion`) are pinned
+  to the AES cipher: Tentacle makes new keys AES256K, which the kernel reads
+  only from Linux 7.0 (`kernelKeys` in `rook-ceph.nix`). Toolbox:
+  `kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s`.
 - **Adding a node**: IPAM statics on 30/40/50 and a `serverPorts` trunk +
   storage port, append it to `nodes`, add its age key to the
   `secrets/clusters/hellebore.yaml` rule and rekey. etcd membership is
