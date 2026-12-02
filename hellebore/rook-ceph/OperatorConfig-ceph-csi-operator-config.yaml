@@ -1,0 +1,26 @@
+apiVersion: csi.ceph.io/v1
+kind: OperatorConfig
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  name: ceph-csi-operator-config
+  namespace: rook-ceph
+spec:
+  driverSpecDefaults:
+    cephFsClientType: kernel
+    controllerPlugin:
+      deploymentStrategy:
+        type: Recreate
+      priorityClassName: system-cluster-critical
+    deployCsiAddons: false
+    enableMetadata: true
+    fsGroupPolicy: File
+    generateOMapInfo: false
+    imageSet:
+      name: rook-csi-operator-image-set-configmap
+    log:
+      verbosity: 0
+    nodePlugin:
+      enableSeLinuxHostMount: false
+      kubeletDirPath: /var/lib/kubelet
+      priorityClassName: system-node-critical

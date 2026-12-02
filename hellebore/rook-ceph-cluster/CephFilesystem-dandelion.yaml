@@ -17,6 +17,8 @@ spec:
         dataChunks: 2
       failureDomain: host
       name: ec
+      parameters:
+        min_size: "3"
   metadataPool:
     failureDomain: host
     replicated:
