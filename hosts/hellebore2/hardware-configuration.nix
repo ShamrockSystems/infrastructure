@@ -5,7 +5,7 @@
 #
 # The same as hellebore1's scan, including its one edit: the HBA was in at
 # scan time (mpt3sas, sd_mod), SVM was already on (kvm-amd), and the scan put
-# dm-snapshot in boot.initrd.kernelModules because two SAS disks still carry
+# dm-snapshot in boot.initrd.kernelModules because two SAS disks then carried
 # LVM from an old Ceph cluster. Root is plain ext4 on the NVMe and nothing at
 # boot needs LVM, so it is dropped.
 {
