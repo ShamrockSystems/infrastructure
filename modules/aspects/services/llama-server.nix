@@ -4,7 +4,7 @@
 #
 #   unit                port   cards            model                        starts
 #   llama-9b-p4000      8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        at boot
-#   llama-inkling-p40   8083   CUDA2 (P40)      Inkling-2-Mini 4-bit, 4x64K  at boot
+#   llama-inkling-p40   8083   CUDA2 (P40)      Inkling-2-Mini 4-bit, 4x64K  by hand
 #   llama-flash-next    8081   all four         Qwen3.8-Flash-Next, 160K+MTP by hand
 #   llama-27b-p40       8081   CUDA3 (P40)      Qwen3.8-27B 4-bit, 262K      by hand
 #   llama-27b-2p40      8081   CUDA1+3 (P40s)   Qwen3.8-27B 8-bit, 262K+MTP  by hand
@@ -16,8 +16,10 @@
 # cards, so starting one stops those. The 8081 units also conflict with
 # strata-flash-next (services/strata-server.nix), which holds 8081 from boot:
 # starting one by hand swaps it in for Strata until Strata is started again
-# or the host reboots. llama-flash-next uses the P4000 and CUDA2 too, so it
-# stops the 9B and Inkling as well.
+# or the host reboots. llama-flash-next uses the P4000 too, so it stops the
+# 9B as well. Strata holds all three P40s since 2026-12-01, so it also
+# conflicts with llama-inkling-p40 (declared in strata-server.nix, from the
+# cards), which swaps Inkling in for Strata the same way.
 #
 # CUDA2 was a Tesla P100 (16 GB) until 2026-11-30, when a third P40 replaced
 # it; the P100's 27B unit went with it. Measurements below that name the P100
@@ -218,8 +220,10 @@
 #
 # Thinking Machines' 26.4B looped MoE (3.4B active; 128 experts, 8 active; the
 # middle 12 of its 24 layers run three times, so 48 layer visits a token). It
-# fits one P40, so it has the third P40 to itself beside Strata on the other
-# two: a second, independent lane for agents. Unsloth's UD-Q4_K_XL (17.6 GB).
+# fits one P40. From 2026-11-30 it had the third P40 to itself beside Strata
+# on the other two, a second lane for agents; since 2026-12-01 Strata uses
+# all three (strata-server.nix), and this unit runs only by hand, stopping
+# Strata. Unsloth's UD-Q4_K_XL (17.6 GB).
 #
 # It needs a newer llama.cpp than the other units: inkling2_loop arrived in
 # #32694, these files need b12611 or newer (#32704), and the model's attention
@@ -548,11 +552,10 @@
             ];
           };
 
-          # The third P40, beside Strata on the other two (header).
+          # The third P40; by hand, as Strata holds it (header).
           inkling-p40 = {
             devices = [ 2 ];
             port = 8083;
-            autostart = true;
             package = llama-cpp-inkling;
             models = inkling;
             model = "${inkling}/Inkling-2-Mini-UD-Q4_K_XL.gguf";

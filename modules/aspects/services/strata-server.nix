@@ -3,18 +3,65 @@
 # localhost:8081, and clients reach it through LiteLLM
 # (services/llm-gateway.nix) by the model name below.
 #
-#   unit                cards            model
-#   strata-flash-next   CUDA1+3 (P40s)   Qwen3.8-Flash-Next UD-IQ4_XS, 256K + MTP
+#   unit                cards              model
+#   strata-flash-next   CUDA1-3 (3 P40s)   Qwen3.8-Flash-Next UD-IQ4_XS, 512K (YaRN x2) + MTP
 #
 # The llama-* units that use port 8081 conflict with it (they declare it;
 # Conflicts= works both ways): starting one of them by hand stops Strata until
 #
 #   sudo systemctl start strata-flash-next
 #
-# or a reboot. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it,
-# and neither is the third P40 (CUDA2), which serves Inkling-2-Mini
-# (llama-inkling-p40).
+# or a reboot. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it.
+# Since 2026-12-01 all three P40s are, so llama-inkling-p40 (CUDA2) is a
+# by-hand unit that stops Strata, like the 8081 ones: the unit conflicts with
+# every llama unit that shares one of its cards (`others` below).
 # A switch that changes this unit restarts it: 4-9 minutes of reloading.
+#
+# Measured 2026-12-01 (engine 0.1.70 at 8db8753, kernel 6.18.64, NVIDIA
+# 580.178.04; the same clients as below, scripts and every number in
+# dandelion0:/data/bench/opus/RESULTS.md):
+#
+#                                        decode   prompt tok/s 3.7K / 15K
+#   0.1.66, 2 P40s, 256K (until now)      46.6    361-417 / 525
+#   0.1.70, 3 P40s, 256K                  50.5    304-349 / 575-580
+#   0.1.70, 3 P40s, 512K YaRN x2  <-      49.5    363-414 / 589-591
+#   0.1.70, 3 P40s, 1M YaRN x4            48.3    292-333 / 535-541
+#   0.1.70, 3 P40s, 256K, UD-Q4_K_XL      42.2    274-301 / 524-550
+#
+# All of the context's K/V stays on the cards even at 1M, with 99.5% of the
+# routed mass still in the expert caches. A needle test (three codes at 10,
+# 50 and 90% of the prompt) read 478,607 tokens in 673 s at 512K and
+# 1,005,509 in 1962 s at 1M, all three codes back in order each time; a
+# follow-up turn then started in 1 s from the cache and decoded at 33.6 and
+# 27.0 tok/s. 512K is the default because YaRN is static: it rescales every
+# position, short prompts included, and Qwen's card advises the smallest
+# factor that covers the context in use. Its short-prompt speed is unchanged.
+#
+# Several agents at once: one slot is best. Other conversations are parked
+# in RAM (the conversation cache) and resume without being read again.
+# Simulated agents (inkling/agentsim: output tok/s in all, median turn):
+#
+#                                        4 agents, contexts to 24K / 44K
+#   1 slot, 256K / 512K                   18.2, 91 s  /  18.7, 88 s
+#   4 slots, 256K                         17.1, 103 s /  -
+#   2 slots, 512K                         -           /  14.7, 127 s
+#
+# Slots reuse less of the cache (345K of 628K prompt tokens at two slots,
+# against 485K at one), so they re-read history. Slots with --kv-resident
+# below the context (K/V streamed from pinned RAM) hung or died at start.
+#
+# llama.cpp b12900 with -sm tensor over the three P40s (P2P, NCCL), every
+# expert on the cards and its MTP head alone on the P4000, decoded at 45 and
+# served short-context agents more fairly (4 agents: 21.8 tok/s, 9 s to the
+# first token, against 78 s here), but holds only ~256K of K/V on the cards
+# in all, and at 44K contexts managed 10.0 tok/s against 18.7 here: its
+# prompts slow to 172 tok/s by 147K deep. ik_llama.cpp has no graph split
+# for this model (22-26 tok/s layer split). UD-Q4_K_XL (closer to BF16)
+# runs at the speed above, with ~89 GB of RAM held; Q5_K_XL and larger
+# don't fit in RAM beside the PLE table.
+#
+# The text below, down to "State the engine reads", is from the two-card
+# layout of November.
 #
 # The engine is loaded with a refusal-direction control vector
 # (refusalVector below), off by default. A request turns it on with
@@ -147,17 +194,23 @@
       let
         # Strata's port; the by-hand llama units on it take it over.
         port = 8081;
+        # Its cards, in nvidia-smi numbering (the three P40s).
+        gpus = [
+          1
+          2
+          3
+        ];
         data = "/data/strata";
         models = "/data/models/qwen3.8-flash-next";
 
-        # Strata 0.2.20 (engine 0.1.66). The numbers in the header were
-        # measured on 0.2.13 (engine 0.1.59.1, 13eedf55). Since 0.2.16 the
-        # engine is under engine/, and the server and its data under terminal/.
+        # Strata main after 0.2.23 (engine 0.1.70), as measured 2026-12-01.
+        # Since 0.2.16 the engine is under engine/, and the server and its
+        # data under terminal/.
         src = pkgs.fetchFromGitHub {
           owner = "Niko1221";
           repo = "Strata";
-          rev = "a34979fc94f3d126b9bb8210f4ad311345688b52";
-          hash = "sha256-ctXqRX9SrUXeib8OVNDSI5Iq8jdImoZsJvIDwRyZWqg=";
+          rev = "8db8753d55850a1e36cf61db19faf8f08fa90f30";
+          hash = "sha256-D0bjiWpbitgb/ZixLxbAYhsjLlfp62uzqU1HZbzm6II=";
         };
 
         # nixpkgs' default cudaPackages is 12.x on this host and targets 6.0
@@ -166,7 +219,7 @@
 
         engine = cudaPackages.backendStdenv.mkDerivation {
           pname = "strata-engine";
-          version = "0.1.66";
+          version = "0.1.70";
           inherit src;
 
           # The CMake project is engine/, not the repository root.
@@ -208,7 +261,7 @@
             echo '${
               builtins.toJSON {
                 source = "local";
-                version = "0.1.66";
+                version = "0.1.70";
                 archs = [
                   60
                   61
@@ -273,8 +326,13 @@
                 "0.5"
                 "--mtp"
                 "${data}/mtp/rt"
+                # Twice the trained 262,144 positions, by YaRN (header).
                 "--max-context"
-                "262144"
+                "524288"
+                "--rope-scaling"
+                "yarn"
+                "--rope-scale"
+                "2"
                 "--kv"
                 "int8"
                 # /data is a spinning disk: random reads of the 29 GB PLE table
@@ -283,7 +341,7 @@
                 "ram"
                 # All of the context's KV on the cards (header).
                 "--kv-resident"
-                "262144"
+                "524288"
                 # The refusal vector, as Strata's setup loads it. Whether a
                 # request uses it is up to the request (sampling below).
                 "--control-vector-scaled"
@@ -315,12 +373,9 @@
                 STRATA_ROUTE_PRIOR = "0";
                 STRATA_KVA = "0";
               };
-              # The two P40s, as nvidia-smi numbers them. The server sets the
-              # engine's CUDA_DEVICE_ORDER and CUDA_VISIBLE_DEVICES itself.
-              gpu = [
-                1
-                3
-              ];
+              # The three P40s, as nvidia-smi numbers them. The server sets
+              # the engine's CUDA_DEVICE_ORDER and CUDA_VISIBLE_DEVICES itself.
+              gpu = gpus;
               layer_split = "auto";
               open_browser = false;
             }
@@ -343,12 +398,21 @@
               --host 127.0.0.1 --port ${toString port} --offline
           '';
 
-        # The other Strata units share the port. The llama units that share it
-        # declare their own conflict with this one (llama-server.nix).
+        # The other Strata units share the port, and so do some llama units,
+        # which declare their own conflict with this one (llama-server.nix).
+        # The llama units on any of Strata's cards (by their
+        # CUDA_VISIBLE_DEVICES) are added here; Conflicts= works both ways.
+        onOurCards =
+          n:
+          lib.hasPrefix "llama-" n
+          &&
+            lib.intersectLists (map toString gpus) (
+              lib.splitString "," (config.systemd.services.${n}.environment.CUDA_VISIBLE_DEVICES or "")
+            ) != [ ];
         others =
           name:
           map (n: "${n}.service") (
-            lib.filter (n: lib.hasPrefix "strata-" n && n != "strata-${name}") (
+            lib.filter (n: (lib.hasPrefix "strata-" n && n != "strata-${name}") || onOurCards n) (
               builtins.attrNames config.systemd.services
             )
           );

@@ -422,7 +422,7 @@ control plane and workloads.
 | Home Assistant OS (VM) | greennet incus | `ha.greencappuccino.net` via a tunnel (connector is an HAOS add-on), RPZ shortcut inside; mTLS client certs | `services/home-assistant.nix`, `incus.nix`, `tf/cloudflare/mtls.nix` |
 | SLZB-MR3U coordinator tunnel | greennet `wg0` ↔ device | WireGuard; only HA may reach the radios | `services/slzb-mr3u.nix` |
 | UPS monitoring (NUT) | NUT Pis; greennet terminates the network | `shamrock-power`, tcp/3493 from HA and server VLANs | `nut-node.nix`, `services/shamrock-power.nix` |
-| LLM inference: LiteLLM in front of Strata (Flash-Next, two P40s), llama.cpp Inkling-2-Mini (the third P40) and llama.cpp Qwen3.5-9B (P4000), all at boot, plus by-hand llama.cpp units | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
+| LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS) | hellebore0 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/aspects/kubernetes/`, `kubernetes/` |
@@ -574,9 +574,10 @@ hosts):
 
 - OpenAI-compatible endpoint: `http://10.200.0.1:8080/v1`
 - Bearer token file: `/run/secrets/llm-api-key`
-- Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (2× Tesla P40, 256K),
-  `Inkling-2-Mini-UD-Q4_K_XL` (Tesla P40, four 64K slots) and
-  `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
+- Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40, 512K,
+  one request at a time) and `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
+  `Inkling-2-Mini-UD-Q4_K_XL` is listed but runs only when started by
+  hand, which stops Strata.
 - Hosted models (Claude, Antigravity, OpenCode Go) and the rules for
   using them are in the global guide's "Coding Agents & Hosted Models"
   section (`herdrGlobalAgentDoc` in `services/herdr-vm.nix`).
@@ -607,8 +608,8 @@ These machines are live, and greennet is the router for the home network.
   which a reboot reverts. The Arista apply has a 5-minute commit timer for
   the same reason.
 - **Inference units on dandelion0 conflict.** Starting a by-hand llama unit
-  on 8081 stops Strata (and llama-flash-next also stops the 9B and Inkling),
-  which may be in use.
+  on 8081, or llama-inkling-p40, stops Strata (and llama-flash-next also
+  stops the 9B), which may be in use.
   A switch that changes strata-flash-next restarts it: 4-9 minutes to reload.
 - **A dandelion0 switch that changes the herdr VM restarts it**
   (`microvm.vms.herdr.restartIfChanged`), which ends every agent and
