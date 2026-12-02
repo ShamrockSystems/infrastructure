@@ -1,0 +1,15 @@
+apiVersion: v1
+data:
+  toolbox.sh: |
+    set -eu
+    mons=$(sed 's/[a-z0-9_-]\+=//g' /etc/rook/mon-endpoints)
+    printf '[global]\nmon_host = %s\n[client.admin]\nkeyring = /etc/ceph/keyring\n' "$mons" \
+      > /etc/ceph/ceph.conf
+    printf '[%s]\nkey = %s\n' "$ROOK_CEPH_USERNAME" "$(cat /var/lib/rook-ceph-mon/secret.keyring)" \
+      > /etc/ceph/keyring
+    echo "toolbox ready: mons $mons"
+    exec sleep infinity
+kind: ConfigMap
+metadata:
+  name: rook-ceph-tools
+  namespace: rook-ceph

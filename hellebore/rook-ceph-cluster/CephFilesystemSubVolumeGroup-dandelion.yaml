@@ -1,0 +1,11 @@
+apiVersion: ceph.rook.io/v1
+kind: CephFilesystemSubVolumeGroup
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: dandelion
+  namespace: rook-ceph
+spec:
+  dataPoolName: dandelion-ec
+  filesystemName: dandelion
+  name: dandelion

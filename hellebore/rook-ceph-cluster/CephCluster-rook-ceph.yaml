@@ -1,0 +1,66 @@
+apiVersion: ceph.rook.io/v1
+kind: CephCluster
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: rook-ceph
+  namespace: rook-ceph
+spec:
+  cephVersion:
+    image: quay.io/ceph/ceph:v20.2.4
+  dashboard:
+    enabled: true
+    ssl: false
+  dataDirHostPath: /var/lib/rook
+  disruptionManagement:
+    managePodBudgets: true
+  mgr:
+    allowMultiplePerNode: false
+    count: 2
+    modules:
+      - enabled: true
+        name: rook
+  mon:
+    allowMultiplePerNode: false
+    count: 3
+  network:
+    addressRanges:
+      cluster:
+        - 10.50.0.0/24
+      public:
+        - 10.50.0.0/24
+    connections:
+      requireMsgr2: true
+    provider: host
+  priorityClassNames:
+    mgr: system-cluster-critical
+    mon: system-node-critical
+    osd: system-node-critical
+  storage:
+    nodes:
+      - devices:
+          - name: /dev/disk/by-id/wwn-0x5000cca01bc75ac4
+          - name: /dev/disk/by-id/wwn-0x5000cca01bcb9ed8
+          - name: /dev/disk/by-id/wwn-0x5000cca01bcda460
+          - name: /dev/disk/by-id/wwn-0x5000cca01cdcb08c
+          - name: /dev/disk/by-id/wwn-0x5000cca01cdcf644
+          - name: /dev/disk/by-id/wwn-0x5000cca047005db0
+        name: hellebore0
+      - devices:
+          - name: /dev/disk/by-id/wwn-0x5000cca01bd9d3c4
+          - name: /dev/disk/by-id/wwn-0x5000cca01bdf42a0
+          - name: /dev/disk/by-id/wwn-0x5000cca01cdc3500
+          - name: /dev/disk/by-id/wwn-0x5000cca01cdca514
+          - name: /dev/disk/by-id/wwn-0x5000cca01cdca824
+          - name: /dev/disk/by-id/wwn-0x5000cca0480015a8
+        name: hellebore1
+      - devices:
+          - name: /dev/disk/by-id/wwn-0x5000cca01bc9c270
+          - name: /dev/disk/by-id/wwn-0x5000cca01bcb66e8
+          - name: /dev/disk/by-id/wwn-0x5000cca047004fc4
+          - name: /dev/disk/by-id/wwn-0x5000cca047005514
+          - name: /dev/disk/by-id/wwn-0x5000cca0470056d0
+          - name: /dev/disk/by-id/wwn-0x5000cca04702e9f8
+        name: hellebore2
+    useAllDevices: false
+    useAllNodes: false

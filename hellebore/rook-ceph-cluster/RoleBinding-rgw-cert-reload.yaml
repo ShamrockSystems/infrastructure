@@ -1,0 +1,13 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rgw-cert-reload
+  namespace: rook-ceph
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rgw-cert-reload
+subjects:
+  - kind: ServiceAccount
+    name: rgw-cert-reload
+    namespace: rook-ceph

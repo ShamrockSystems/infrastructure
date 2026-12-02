@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: rook-ceph-tools
+  name: rook-ceph-tools
+  namespace: rook-ceph
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rook-ceph-tools
+  template:
+    metadata:
+      labels:
+        app: rook-ceph-tools
+    spec:
+      containers:
+        - command:
+            - /bin/bash
+            - /scripts/toolbox.sh
+          env:
+            - name: ROOK_CEPH_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  key: ceph-username
+                  name: rook-ceph-mon
+          image: quay.io/ceph/ceph:v20.2.4
+          name: rook-ceph-tools
+          securityContext:
+            capabilities:
+              drop:
+                - ALL
+            runAsGroup: 2016
+            runAsNonRoot: true
+            runAsUser: 2016
+          volumeMounts:
+            - mountPath: /etc/ceph
+              name: ceph-config
+            - mountPath: /etc/rook
+              name: mon-endpoints
+            - mountPath: /var/lib/rook-ceph-mon
+              name: ceph-admin-secret
+              readOnly: true
+            - mountPath: /scripts
+              name: scripts
+      serviceAccountName: rook-ceph-default
+      volumes:
+        - emptyDir: {}
+          name: ceph-config
+        - configMap:
+            items:
+              - key: data
+                path: mon-endpoints
+            name: rook-ceph-mon-endpoints
+          name: mon-endpoints
+        - name: ceph-admin-secret
+          secret:
+            items:
+              - key: ceph-secret
+                path: secret.keyring
+            secretName: rook-ceph-mon
+        - configMap:
+            name: rook-ceph-tools
+          name: scripts

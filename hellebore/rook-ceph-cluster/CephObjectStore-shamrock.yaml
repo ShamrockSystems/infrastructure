@@ -1,0 +1,32 @@
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStore
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: shamrock
+  namespace: rook-ceph
+spec:
+  dataPool:
+    erasureCoded:
+      codingChunks: 1
+      dataChunks: 2
+    failureDomain: host
+  gateway:
+    instances: 2
+    port: 80
+    priorityClassName: system-cluster-critical
+    securePort: 443
+    sslCertificateRef: rgw-shamrock-tls
+  hosting:
+    advertiseEndpoint:
+      dnsName: s3.hellebore.shamrock.systems
+      port: 443
+      useTls: true
+    dnsNames:
+      - s3.hellebore.shamrock.systems
+  metadataPool:
+    failureDomain: host
+    replicated:
+      requireSafeReplicaSize: true
+      size: 3
+  preservePoolsOnDelete: true

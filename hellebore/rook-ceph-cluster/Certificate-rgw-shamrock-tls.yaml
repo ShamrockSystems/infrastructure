@@ -1,0 +1,19 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  name: rgw-shamrock-tls
+  namespace: rook-ceph
+spec:
+  dnsNames:
+    - s3.hellebore.shamrock.systems
+    - '*.s3.hellebore.shamrock.systems'
+  issuerRef:
+    kind: ClusterIssuer
+    name: letsencrypt
+  privateKey:
+    algorithm: ECDSA
+    rotationPolicy: Always
+    size: 256
+  secretName: rgw-shamrock-tls

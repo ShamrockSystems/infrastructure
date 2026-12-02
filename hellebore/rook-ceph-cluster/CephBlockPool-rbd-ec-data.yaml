@@ -1,0 +1,12 @@
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: rbd-ec-data
+  namespace: rook-ceph
+spec:
+  erasureCoded:
+    codingChunks: 1
+    dataChunks: 2
+  failureDomain: host

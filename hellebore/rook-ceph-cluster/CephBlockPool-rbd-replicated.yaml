@@ -1,0 +1,12 @@
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: rbd-replicated
+  namespace: rook-ceph
+spec:
+  failureDomain: host
+  replicated:
+    requireSafeReplicaSize: true
+    size: 3

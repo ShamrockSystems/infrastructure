@@ -1,0 +1,37 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rgw-cert-reload
+  namespace: rook-ceph
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          containers:
+            - command:
+                - python3
+                - /scripts/reload.py
+              image: quay.io/ceph/ceph:v20.2.4
+              name: reload
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+                runAsNonRoot: true
+                runAsUser: 65534
+              volumeMounts:
+                - mountPath: /scripts
+                  name: scripts
+          restartPolicy: Never
+          serviceAccountName: rgw-cert-reload
+          volumes:
+            - configMap:
+                name: rgw-cert-reload
+              name: scripts
+  schedule: 17 * * * *
+  successfulJobsHistoryLimit: 1
