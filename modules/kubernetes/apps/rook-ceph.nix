@@ -21,11 +21,15 @@
 #                   without inside clients leaving the building.
 #
 # Every pool's failure domain is the host. With three hosts, EC 2+1 is the
-# only profile that survives losing one, and min_size (k+1 = 3) means EC I/O
-# pauses while any node is down: a reboot is a stall, not a risk (min_size is
-# set explicitly; Ceph would otherwise make it k). Replicated
-# pools keep going on two. Set `noout` before a planned reboot so Ceph does
-# not start rebalancing 6 OSDs' worth of data for a node that is coming back.
+# only profile that survives losing one. Its min_size is k = 2: with a node
+# down, EC pools keep taking writes, held on two chunks with no redundancy
+# until the node is back, so a disk failing elsewhere in that window loses
+# those writes. min_size 3 (stall instead) was tried and dropped on
+# 2026-12-02: with min_size = size, Ceph never reports any OSD ok-to-stop,
+# so Rook's rolling OSD updates (any spec change, any Rook or Ceph upgrade)
+# wait forever. Replicated pools are size 3 / min_size 2. Set `noout`
+# before a planned reboot so Ceph does not start rebalancing 6 OSDs' worth
+# of data for a node that is coming back, and keep the window short.
 # Usable space is about 21 TiB of 32.7 TiB raw if everything were EC.
 #
 # ── Networking ───────────────────────────────────────────────────────────
@@ -160,11 +164,11 @@ let
       dataChunks = 2;
       codingChunks = 1;
     };
-    # k+1, so an EC pool stops taking writes when a host is down rather
-    # than accepting them with no redundancy left. Ceph v20.2.4 created
-    # these pools with min_size 2 (= k); Rook sets `parameters` with
-    # `ceph osd pool set` on every reconcile, so this holds.
-    parameters.min_size = "3";
+    # k, what Ceph v20.2.4 creates them with, written out because the pools
+    # were briefly set to 3 and Rook only sets the parameters it is given
+    # (`ceph osd pool set`, every reconcile); dropping the key would have
+    # left them at 3. See the header for why not k+1.
+    parameters.min_size = "2";
   };
 
   # A replicated default data pool (CephFS keeps every file's backtrace

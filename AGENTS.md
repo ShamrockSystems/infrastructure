@@ -754,11 +754,14 @@ These machines are live, and greennet is the router for the home network.
   store or the CephCluster from the aspect does not delete it (Argo
   `Prune=false,Delete=false`), but deleting the object by hand, or setting
   a cleanupPolicy, wipes it. Ask first; disks are chosen by WWN, never sdX.
-- **A hellebore node down pauses Ceph's EC pools.** EC 2+1 across three
-  hosts has min_size 3, so the EC StorageClasses, both CephFS file pools
-  and RGW's data stall until the node is back. Replicated pools keep going
-  on two. Before a planned reboot, `ceph osd set noout` (unset after), and
-  reboot one node at a time, waiting for `HEALTH_OK` in between.
+- **A hellebore node down leaves Ceph's EC pools without redundancy.** EC
+  2+1 across three hosts runs at min_size 2 (k): the EC StorageClasses,
+  both CephFS file pools and RGW's data keep taking writes on two chunks
+  until the node is back, and a disk lost in that window loses them. (min_size
+  3 would stall them instead, but then no OSD is ever ok-to-stop and Rook's
+  rolling OSD updates hang.) Before a planned reboot, `ceph osd set noout`
+  (unset after), keep the window short, and reboot one node at a time,
+  waiting for `HEALTH_OK` in between.
 - **Planned:** all access to the shamrock side (servers, mgmt, NUT) will move
   behind an ssh jump through greennet, and home → shamrock forwarding will be
   removed. Don't add new paths that depend on home devices reaching those
