@@ -63,6 +63,10 @@ let
   # sops file. Reached through an ssh forward via greennet's agent-jump
   # (agent-access.nix allows exactly these targets).
   k8sClusters = builtins.attrValues ipam.kubernetes.clusters;
+  # Every forward binds the same 127.0.0.1:6443 (the kubeconfigs are minted
+  # with that server), so only one cluster can be kubectl's default: the
+  # first by name, held open by the `k8s-api-forward` user unit in the VM.
+  k8sDefaultCluster = builtins.head k8sClusters;
   sshName = "herdr.shamrock.systems";
   tunnel = "cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh";
   herdrStoreOverlayImage = "/data/agents/herdr-nix-store-overlay.img";
@@ -360,10 +364,16 @@ in
           - `KUBECONFIG` lists `/run/secrets/kubeconfig-<cluster>` (identity
             `shamrock-agents`, group `shamrock:agents`, bound to
             `cluster-admin` by RBAC). Each points at `https://127.0.0.1:6443`.
-          - Open the forward first: `ssh -f k8s-<cluster>` (the cluster's API
-            ClusterIP, announced over BGP once Cilium is up), or
-            `ssh -f k8s-<cluster>-<node>` (one node's API server directly,
-            for bootstrapping). Only one can hold 127.0.0.1:6443 at a time.
+          - `kubectl` works with no setup: the `k8s-api-forward` user unit
+            keeps `ssh k8s-${k8sDefaultCluster.name}` (the cluster's API
+            ClusterIP, announced over BGP once Cilium is up) holding
+            127.0.0.1:6443 open, reconnecting if it drops
+            (`systemctl --user status k8s-api-forward`).
+          - Only one forward can hold 127.0.0.1:6443 at a time. To reach one
+            node's API server directly (bootstrapping, or Cilium down):
+            `systemctl --user stop k8s-api-forward`, then
+            `ssh -f k8s-<cluster>-<node>`; kill it and
+            `systemctl --user start k8s-api-forward` when done.
           ${lib.concatMapStringsSep "\n" (
             c: "- `${c.name}`: nodes ${lib.concatStringsSep ", " c.nodes}; API `${c.api.name}`."
           ) k8sClusters}
@@ -390,7 +400,7 @@ in
             `ssh <host>-ops`
           - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}` | `nanokvm-hellebore2` `${nanokvmHellebore2McpUrl}`
           - Local LiteLLM gateway: `http://${mvm.gateway}:8080/v1` (key at `/run/secrets/llm-api-key`)
-          - Kubernetes: `ssh -f k8s-<cluster>` then `kubectl` (kubeconfigs already in `KUBECONFIG`)
+          - Kubernetes: `kubectl` just works (`KUBECONFIG` is set; the `k8s-api-forward` user unit holds the API forward)
         '';
 
         herdrTemplateClaude = pkgs.writeText "claude.md" ''
@@ -894,6 +904,42 @@ in
 
               security.sudo.wheelNeedsPassword = false;
 
+              # ── Kubernetes API forward ──────────────────────────────────
+              #
+              # kubectl's default kubeconfig talks to 127.0.0.1:6443, which is
+              # only open while an `ssh k8s-<cluster>` forward runs. Holding
+              # it from a lingering user unit makes kubectl work with no
+              # setup, and lets agents stop it without sudo when they need
+              # the port for a per-node forward (`k8s-<cluster>-<node>`).
+              # It reads the managed alias file from the store rather than
+              # ~/.ssh/config, so it does not race herdr-seed-config at boot.
+              # Keepalives notice a dead path (greennet reboot, wg-herdr
+              # rekey) within ~45 s; Restart reconnects, never giving up, and
+              # ExitOnForwardFailure makes it retry while a manual forward
+              # holds the port.
+              systemd.user.services.k8s-api-forward = {
+                description = "Kubernetes API forward to ${k8sDefaultCluster.name} on 127.0.0.1:6443";
+                wantedBy = [ "default.target" ];
+                unitConfig.StartLimitIntervalSec = 0;
+                serviceConfig = {
+                  ExecStart = lib.escapeShellArgs [
+                    "${pkgs.openssh}/bin/ssh"
+                    "-F"
+                    "${herdrSshAgentsConf}"
+                    "-N"
+                    "-o"
+                    "BatchMode=yes"
+                    "-o"
+                    "ServerAliveInterval=15"
+                    "-o"
+                    "ServerAliveCountMax=3"
+                    "k8s-${k8sDefaultCluster.name}"
+                  ];
+                  Restart = "always";
+                  RestartSec = "10s";
+                };
+              };
+
               # ── Nix & dynamic binary compatibility inside the VM ────────
               nix = {
                 settings = {
@@ -932,7 +978,7 @@ in
                 PATH = [ "$HOME/.local/npm/bin" ];
                 # Every cluster's admin kubeconfig, read-only from the
                 # secrets share; each talks to 127.0.0.1:6443, the local end
-                # of `ssh -f k8s-<cluster>`.
+                # of `ssh k8s-<cluster>` (held by `k8s-api-forward` below).
                 KUBECONFIG = lib.concatMapStringsSep ":" (c: "/run/secrets/kubeconfig-${c.name}") k8sClusters;
               };
 

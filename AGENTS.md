@@ -678,10 +678,12 @@ hosts):
 
 - `KUBECONFIG` lists `/run/secrets/kubeconfig-<cluster>` (group
   `shamrock:agents`, bound to `cluster-admin`), each pointing at
-  `https://127.0.0.1:6443`. Open the forward first: `ssh -f k8s-<cluster>`
-  (the announced API ClusterIP) or `ssh -f k8s-<cluster>-<node>` (one node's
-  API server, for bootstrapping). `agent-jump`'s `PermitOpen` allows exactly
-  these targets.
+  `https://127.0.0.1:6443`. The `k8s-api-forward` user unit keeps
+  `ssh k8s-<cluster>` (the announced API ClusterIP, for the first cluster by
+  name) holding that port, so `kubectl` works with no setup. For one node's
+  API server (bootstrapping): `systemctl --user stop k8s-api-forward`, then
+  `ssh -f k8s-<cluster>-<node>`; start the unit again after.
+  `agent-jump`'s `PermitOpen` allows exactly these targets.
 
 ### 5. Local LLM gateway (`dandelion0` LiteLLM)
 
