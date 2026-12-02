@@ -42,10 +42,30 @@
     # Rack compute node 0, installed fresh from the 26.05 minimal ISO over an
     # old Talos install. No swap at all (Kubernetes): it is the first node of
     # the hellebore cluster (ipam.kubernetes.clusters.hellebore). Its aspect
-    # is ./aspects/hellebore0.nix.
+    # is ./aspects/hellebore0.nix; `hellebore` is read by
+    # ./aspects/hellebore-node.nix.
     hellebore0 = {
       stateVersion = "26.05";
       users.shamrock = { };
+      hellebore = {
+        trunkMac = "1a:4b:24:aa:f6:ae";
+        storageMac = "1a:4b:24:aa:f6:ad";
+        nvme = "nvme-CT500P310SSD8_25184FE99A10";
+      };
+    };
+
+    # Rack compute node 1, installed from the 26.05 minimal ISO over an old
+    # install, like hellebore0. Not in the hellebore cluster yet: it joins
+    # after it is up (an etcd member add, see ipam.kubernetes). Its aspect is
+    # ./aspects/hellebore1.nix. MACs confirmed by LLDP from the live ISO.
+    hellebore1 = {
+      stateVersion = "26.05";
+      users.shamrock = { };
+      hellebore = {
+        trunkMac = "1a:4b:24:aa:a8:a7";
+        storageMac = "1a:4b:24:aa:a8:a6";
+        nvme = "nvme-CT500P310SSD8_25184FE9A0B9";
+      };
     };
   };
 

@@ -22,7 +22,7 @@ the way they are; read it before changing the file.
 | `modules/den.nix` | den entrypoint: imports den, sets up what every host gets. |
 | `modules/hosts.nix` | **The fleet.** Every host, its platform, `stateVersion`, and freeform attrs (`swapSizeGB`, `ups`). |
 | `modules/outputs.nix` | Non-host flake outputs: `ipam`, switch deploy tools, SD images, the HA VM provisioner, the devShell (sops toolchain). |
-| `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `greennet`, `dandelion0`, `nut-node` are host roles. |
+| `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `greennet`, `dandelion0`, `nut-node` are host roles; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`. |
 | `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
 | `modules/aspects/services/` | One file per service, holding its NixOS config, DNS records and Cloudflare resources together. |
 | `modules/aspects/kubernetes/` | Kubernetes nodes: containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, and the bootstrap applier. |
@@ -166,7 +166,8 @@ changed after that with `just arista-diff` / `arista-apply`.
 - Et48: trunk to greennet. Et47: trunk to the TL-SG1024DE (native VLAN 63).
   Et17: `hellebore0` trunk (VLANs 30 + 40, both tagged). Et20: `hellebore0`
   storage (access VLAN 50). Et1: `hellebore0`'s spare 1G (access VLAN 30,
-  unconfigured on the host). Et33: `dandelion0` (access VLAN 30). Et52/1 (bottom-right QSFP+ via QSA to SFP+
+  unconfigured on the host). Et18 / Et21 / Et2: the same for `hellebore1`.
+  Et33: `dandelion0` (access VLAN 30). Et52/1 (bottom-right QSFP+ via QSA to SFP+
   10GBASE-T): `dandelion0` 5GbE storage NIC (cabled, not yet configured in EOS).
   Management1: OOB cable to greennet. See the patch panel table below for the
   full 24-port map.
@@ -217,12 +218,20 @@ Hardware facts that aren't obvious from the config:
   off, like the others'; a P40 with ECC on shows 23040 MiB instead of 24576.
 - llama.cpp on `/data` (SMR): use `-lzm off -lm none`.
 
-### hellebore0 (and planned hellebore1, hellebore2): rack compute nodes
+### hellebore0, hellebore1 (and planned hellebore2): rack compute nodes
 
 3U rack nodes (`hellebore0`–`hellebore2`), allocated `.20`–`.22` across
 `shamrock-internet` (VLAN 30), `shamrock-cluster` (VLAN 40), and
 `shamrock-storage` (VLAN 50) so each node shares the same last octet across
-all three networks.
+all three networks. The hardware is the same apart from the GPU SKU, so
+`modules/aspects/hellebore-node.nix` holds the shared disk and network config
+and each node's MACs and NVMe id are attrs in `modules/hosts.nix`.
+
+`hellebore1` (Et18 trunk from X540 port 1 `1a:4b:24:aa:a8:a7`, Et21 storage
+from port 0 `1a:4b:24:aa:a8:a6`, spare 1G `10:ff:e0:c3:a2:df` on Et2; pairing
+confirmed by LLDP from the live ISO 2026-12-01) is declared but **not yet
+installed** and **not yet a cluster member**. SVM was turned on and CSM off
+in its BIOS on 2026-12-01; Secure Boot is in setup mode.
 
 `hellebore0` hardware (verified from BIOS and the NixOS live ISO):
 
@@ -284,16 +293,16 @@ odd-top / even-bottom numbering as the 10GBASE-T ports: `49`/`51` top,
 | Panel # | Label | Device Connection | Arista Port | VLAN / Network | Purpose & Notes |
 |---|---|---|---|---|---|
 | 1 | `Wa-hel0` | `hellebore0` 1G NIC (`enp6s0`, `10:ff:e0:c3:a3:a4`) | `Ethernet1` | VLAN 30 `shamrock-internet` | Spare (unconfigured on the host) |
-| 2 | `Wa-hel1` | `hellebore1` 1G NIC | `Ethernet2` | VLAN 30 `shamrock-internet` (planned `.21`) | Internet (not yet configured in EOS) |
+| 2 | `Wa-hel1` | `hellebore1` 1G NIC (`enp6s0`, `10:ff:e0:c3:a2:df`) | `Ethernet2` | VLAN 30 `shamrock-internet` | Spare (unconfigured on the host) |
 | 3 | `Wa-hel2` | `hellebore2` 1G NIC | `Ethernet3` | VLAN 30 `shamrock-internet` (planned `.22`) | Internet (not yet configured in EOS) |
 | 4 | *(spare)* | — | `Ethernet4` | — | Unassigned |
 | 5 | *(spare)* | — | `Ethernet5` | — | Unassigned |
 | 6 | *(spare)* | — | `Ethernet6` | — | Unassigned |
 | 7 | `Cl-hel0` | `hellebore0` 10G NIC (`trunk0`) | `Ethernet17` | Trunk: tagged 30 `shamrock-internet` (`10.30.0.20`) + 40 `shamrock-cluster` (`10.40.0.20`) | Internet, BGP and LB ingress + cluster LAN |
-| 8 | `Cl-hel1` | `hellebore1` 10G NIC | `Ethernet18` | VLAN 40 `shamrock-cluster` (planned `.21`) | Cluster LAN (not yet configured in EOS) |
+| 8 | `Cl-hel1` | `hellebore1` 10G NIC (`trunk0`) | `Ethernet18` | Trunk: tagged 30 `shamrock-internet` (`10.30.0.21`) + 40 `shamrock-cluster` (`10.40.0.21`) | Internet, BGP and LB ingress + cluster LAN |
 | 9 | `Cl-hel2` | `hellebore2` 10G NIC | `Ethernet19` | VLAN 40 `shamrock-cluster` (planned `.22`) | Cluster LAN (not yet configured in EOS) |
 | 10 | `St-hel0` | `hellebore0` 10G NIC (`storage50`) | `Ethernet20` | VLAN 50 `shamrock-storage` (`10.50.0.20`) | Storage / Ceph (no internet), MTU 9000 |
-| 11 | `St-hel1` | `hellebore1` 10G NIC | `Ethernet21` | VLAN 50 `shamrock-storage` (planned `.21`) | Storage / Ceph (not yet configured in EOS) |
+| 11 | `St-hel1` | `hellebore1` 10G NIC (`storage50`) | `Ethernet21` | VLAN 50 `shamrock-storage` (`10.50.0.21`) | Storage / Ceph (no internet), MTU 9000 |
 | 12 | `St-hel2` | `hellebore2` 10G NIC | `Ethernet22` | VLAN 50 `shamrock-storage` (planned `.22`) | Storage / Ceph (not yet configured in EOS) |
 | 13 | `Co-dan0` | `dandelion0` 1G NIC (`enp8s0`, `30:9c:23:64:e9:83`) | `Ethernet33` | VLAN 30 `shamrock-internet` (`10.30.0.10`) | Internet + planned Cluster LAN (currently access VLAN 30 in EOS) |
 | 14 | *(spare)* | — | `Ethernet34` | — | Unassigned |
@@ -570,7 +579,8 @@ hosts):
     `cube_press_keys`, `cube_scroll_mouse`, `cube_type_text`.
 - `hellebore0` NanoKVM PCIe MCP endpoint (same tools, key injection and
   logging): `http://172.27.67.1:8090/hellebore0/mcp`, pre-registered as MCP
-  server `nanokvm-hellebore0` in `agy` and `claude`.
+  server `nanokvm-hellebore0` in `agy`, `claude`, `opencode` and `pi`
+  (`~/.pi/agent/mcp.json`, deferred exposure: load the tools with `tool_search`).
 - `hellebore1` NanoKVM PCIe MCP endpoint (same again):
   `http://172.27.67.1:8090/hellebore1/mcp`, pre-registered as MCP server
   `nanokvm-hellebore1`.

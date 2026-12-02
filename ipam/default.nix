@@ -446,6 +446,12 @@ rec {
           hostname = "hellebore0";
           ipAddress = "10.30.0.20";
         }
+        # Rack compute node 1, tagged on its X540 trunk (Arista Et18, panel
+        # #8). Its 1G onboard NIC (Et2, panel #2) is a spare.
+        {
+          hostname = "hellebore1";
+          ipAddress = "10.30.0.21";
+        }
       ];
     };
 
@@ -465,6 +471,11 @@ rec {
           hostname = "hellebore0";
           ipAddress = "10.40.0.20";
         }
+        # Rack compute node 1, on its X540 trunk (Arista Et18, panel #8).
+        {
+          hostname = "hellebore1";
+          ipAddress = "10.40.0.21";
+        }
       ];
     };
 
@@ -482,6 +493,11 @@ rec {
         {
           hostname = "hellebore0";
           ipAddress = "10.50.0.20";
+        }
+        # Rack compute node 1, 10G NIC on Arista Et21 (patch panel #11).
+        {
+          hostname = "hellebore1";
+          ipAddress = "10.50.0.21";
         }
       ];
     };
@@ -738,6 +754,33 @@ rec {
         port = "Ethernet20";
         host = "hellebore0";
         description = "hellebore0 :: shamrock-storage";
+        mode = "access";
+        vlan = 50;
+      }
+      # hellebore1: the same as hellebore0, one port along. Confirmed by LLDP
+      # from the live ISO on 2026-12-01: X540 port 1 sees Et18, port 0 sees
+      # Et21, the onboard 1G sees Et2.
+      {
+        port = "Ethernet2";
+        host = "hellebore1";
+        description = "hellebore1 :: spare (1G onboard, unconfigured on the host)";
+        mode = "access";
+        vlan = 30;
+      }
+      {
+        port = "Ethernet18";
+        host = "hellebore1";
+        description = "hellebore1 :: shamrock-internet + shamrock-cluster";
+        mode = "trunk";
+        vlans = [
+          30
+          40
+        ];
+      }
+      {
+        port = "Ethernet21";
+        host = "hellebore1";
+        description = "hellebore1 :: shamrock-storage";
         mode = "access";
         vlan = 50;
       }

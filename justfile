@@ -1,4 +1,4 @@
-hosts := "helianthus-gcp-e2micro-000 helianthus-oci-e2-1micro-000 helianthus-oci-e2-1micro-001 helianthus-oci-a1flex4-24-000 greennet dandelion0 hellebore0"
+hosts := "helianthus-gcp-e2micro-000 helianthus-oci-e2-1micro-000 helianthus-oci-e2-1micro-001 helianthus-oci-a1flex4-24-000 greennet dandelion0 hellebore0 hellebore1"
 
 # NUT nodes. Kept out of `hosts`: those build on themselves, and a 512 MB Pi
 # cannot. These build on the fleet's aarch64 machine instead.
