@@ -528,6 +528,15 @@ rec {
             hwAddress = "48:da:35:6f:f7:4f";
             ipAddress = "10.60.0.21";
           }
+          # hellebore1's NanoKVM PCIe, wired like hellebore0's. First seen
+          # 2026-12-01 20:21 on a pool lease (10.60.0.100), when hellebore1
+          # was plugged in. Its stock firmware had no /api/mcp (404); the
+          # operator upgraded it the same evening. Redirects HTTP to HTTPS.
+          {
+            hostname = "nanokvm-hellebore1";
+            hwAddress = "48:da:35:6f:06:e5";
+            ipAddress = "10.60.0.22";
+          }
         ];
       };
     };

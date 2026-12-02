@@ -210,6 +210,7 @@ in
         mcpProxyUrl = "http://${wg.greennet}:${toString wg.mcpProxyPort}";
         nanokvmDandelion0McpUrl = "${mcpProxyUrl}/dandelion0/mcp";
         nanokvmHellebore0McpUrl = "${mcpProxyUrl}/hellebore0/mcp";
+        nanokvmHellebore1McpUrl = "${mcpProxyUrl}/hellebore1/mcp";
 
         # MCP servers registered in agy, claude, and opencode on every boot,
         # one per nanokvm-mcp-proxy target. Passed to jq as JSON, so adding a
@@ -217,6 +218,7 @@ in
         nanokvmMcpServers = builtins.toJSON {
           nanokvm-dandelion0 = nanokvmDandelion0McpUrl;
           nanokvm-hellebore0 = nanokvmHellebore0McpUrl;
+          nanokvm-hellebore1 = nanokvmHellebore1McpUrl;
         };
 
         # Global environment and fleet access guide seeded into every coding
@@ -299,6 +301,11 @@ in
             - Pre-registered as MCP server `nanokvm-hellebore0` in `agy`,
               `claude`, and `opencode`, with the same tools, key injection and
               logging.
+          - `hellebore1` NanoKVM PCIe Streamable HTTP MCP endpoint:
+            `${nanokvmHellebore1McpUrl}`
+            - Pre-registered as MCP server `nanokvm-hellebore1` in `agy`,
+              `claude`, and `opencode`, with the same tools, key injection and
+              logging.
 
           ## 5. Local LLM Gateway (`dandelion0` LiteLLM)
 
@@ -366,7 +373,7 @@ in
             `ssh greennet` | `ssh dandelion0` | `ssh hellebore0` | `ssh nut-office` | `ssh nut-rack-2200` | `ssh nut-rack-1500`
           - Tier 2 elevated SSH (`shamrock` / nushell, after operator runs `just agent-grant <host>` on hawthorn):
             `ssh <host>-ops`
-          - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}`
+          - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}`
           - Local LiteLLM gateway: `http://${mvm.gateway}:8080/v1` (key at `/run/secrets/llm-api-key`)
           - Kubernetes: `ssh -f k8s-<cluster>` then `kubectl` (kubeconfigs already in `KUBECONFIG`)
         '';

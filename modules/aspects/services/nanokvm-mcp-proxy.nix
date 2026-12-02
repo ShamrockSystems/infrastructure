@@ -24,6 +24,7 @@ let
   mgmt = ipam.networks.shamrock-mgmt;
   nanokvmDandelion0 = ipam.reservationByName mgmt "nanokvm-dandelion0";
   nanokvmHellebore0 = ipam.reservationByName mgmt "nanokvm-hellebore0";
+  nanokvmHellebore1 = ipam.reservationByName mgmt "nanokvm-hellebore1";
 in
 {
   den.aspects.nanokvm-mcp-proxy = {
@@ -32,6 +33,9 @@ in
     ];
     dns.records."nanokvm-hellebore0.lan.shamrock.systems".a = [
       nanokvmHellebore0.ipAddress
+    ];
+    dns.records."nanokvm-hellebore1.lan.shamrock.systems".a = [
+      nanokvmHellebore1.ipAddress
     ];
 
     nixos =
@@ -69,6 +73,14 @@ in
                 credential = "hellebore0";
                 tlsVerify = false;
                 # Same full access as dandelion0, matching its wiring.
+                allowedTools = null;
+                deniedTools = [ ];
+              };
+              hellebore1 = {
+                # Same hardware and firmware behaviour as hellebore0's.
+                upstream = "https://${nanokvmHellebore1.ipAddress}/api/mcp";
+                credential = "hellebore1";
+                tlsVerify = false;
                 allowedTools = null;
                 deniedTools = [ ];
               };
@@ -473,6 +485,11 @@ in
           mode = "0400";
           restartUnits = [ "nanokvm-mcp-proxy.service" ];
         };
+        sops.secrets."nanokvm/hellebore1/mcp-api-key" = {
+          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          mode = "0400";
+          restartUnits = [ "nanokvm-mcp-proxy.service" ];
+        };
 
         # Binding 172.27.67.1 before wg-herdr is up relies on
         # net.ipv4.ip_nonlocal_bind = 1, which router/ztp.nix already sets on
@@ -488,6 +505,7 @@ in
             LoadCredential = [
               "dandelion0:${config.sops.secrets."nanokvm/dandelion0/mcp-api-key".path}"
               "hellebore0:${config.sops.secrets."nanokvm/hellebore0/mcp-api-key".path}"
+              "hellebore1:${config.sops.secrets."nanokvm/hellebore1/mcp-api-key".path}"
             ];
             ExecStart = "${pkgs.python3}/bin/python3 ${proxyScript} ${proxyConfig}";
             Restart = "always";
