@@ -245,8 +245,8 @@ before rebooting, or the board falls back to the ISO.
 `hellebore2` (Et19 trunk from X540 port 1 `1a:4b:24:aa:f6:bc`, Et22 storage
 from port 0 `1a:4b:24:aa:f6:bb`, spare 1G `10:ff:e0:c3:a3:76` on Et3; pairing
 confirmed by LLDP from the live ISO 2026-12-02) was installed with
-nixos-anywhere on 2026-12-02, the same way as hellebore1; it is not in the
-cluster yet. Its sshd host keys were generated into the target before the
+nixos-anywhere on 2026-12-02, the same way as hellebore1, and joined to the
+cluster like hellebore1. Its sshd host keys were generated into the target before the
 first boot (`ssh-keygen -A -f /mnt`), so the `.sops.yaml` entry could be
 added before the host ever booted. SVM was turned on and CSM off in its
 BIOS; Secure Boot is on with lanzaboote's own keys enrolled (`bootctl`:
@@ -460,7 +460,7 @@ control plane and workloads.
 | LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
-| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS) | hellebore0, hellebore1 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/aspects/kubernetes/`, `kubernetes/` |
+| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/aspects/kubernetes/`, `kubernetes/` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | Pocket ID (passkey OIDC IdP for Cloudflare Access) | greennet (`127.0.0.1` only) | `id.shamrock.systems` via greennet's tunnel; deliberately not behind Access | `services/pocket-id.nix` |

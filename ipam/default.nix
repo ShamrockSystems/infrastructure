@@ -949,6 +949,7 @@ rec {
     nodes = [
       "hellebore0"
       "hellebore1"
+      "hellebore2"
     ];
 
     # Which network each role uses. `node` carries the kubelet's InternalIP,

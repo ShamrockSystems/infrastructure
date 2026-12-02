@@ -34,10 +34,10 @@
 # (2026-12-02). AMD fTPM is on.
 #
 # Installed with nixos-anywhere on 2026-12-02 (see AGENTS.md for the steps).
-# Not in the hellebore Kubernetes cluster yet. Joining it is the same as
-# hellebore1's: add it to ipam.kubernetes.clusters.hellebore.nodes and the
-# cluster's sops rule, include den.aspects.kubernetes here with
-# `initialClusterState = "existing"`, and `etcdctl member add` it first.
+# Joins the hellebore Kubernetes cluster (./kubernetes,
+# ipam.kubernetes.clusters.hellebore) the same way hellebore1 did: an etcd
+# member add on a running member first, then `initialClusterState =
+# "existing"` here.
 { den, ... }:
 {
   den.aspects.hellebore2 = {
@@ -45,7 +45,11 @@
       den.aspects.bare-metal
       den.aspects.secure-boot
       den.aspects.agent-ro
+      den.aspects.kubernetes
       den.aspects.hellebore-node
     ];
+
+    # Joins an existing etcd cluster rather than bootstrapping from empty.
+    nixos.services.etcd.initialClusterState = "existing";
   };
 }
