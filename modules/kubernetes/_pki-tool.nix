@@ -23,7 +23,7 @@
 #       cluster CA, which signs the certificate the API server presents to a
 #       client that sends no name.
 #
-# Admin groups are bound to cluster-admin by RBAC (./_bootstrap/default.nix),
+# Admin groups are bound to cluster-admin by RBAC (./apps/rbac.nix),
 # so either group can be cut off by deleting its binding, without touching
 # the CA. Keys are made in a private temporary directory (on tmpfs when
 # XDG_RUNTIME_DIR is set) that is removed on exit, and are never printed.

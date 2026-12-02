@@ -8,7 +8,7 @@
 # pkg/volume has no cloud volume plugins left. What remains is the
 # `--cloud-provider=external` interface, which nothing here enables.
 #
-# The minor is held at the newest one Cilium has tested (see ../_bootstrap/cilium.nix):
+# The minor is held at the newest one Cilium has tested (see ../apps/cilium.nix):
 # 1.36 for Cilium 1.20, checked 2026-11-24 against
 # docs.cilium.io/en/v1.20/network/kubernetes/compatibility. 1.37 is out but
 # untested there.

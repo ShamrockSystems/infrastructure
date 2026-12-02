@@ -1,0 +1,13 @@
+# The hellebore cluster's aspect: which apps it runs. Its facts (nodes,
+# networks, address ranges) are ipam.kubernetes.clusters.hellebore; its nodes
+# are the hosts hellebore0-2, which include den.aspects.kubernetes.
+{ den, ... }:
+{
+  den.aspects.hellebore.includes = [
+    # k8s-bootstrap: applied by every node (./node/bootstrap.nix).
+    den.aspects.rbac
+    den.aspects.cilium
+    den.aspects.coredns
+    den.aspects.cilium-bgp
+  ];
+}

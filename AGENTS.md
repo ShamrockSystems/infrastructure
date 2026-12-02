@@ -34,7 +34,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
 | `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
 | `modules/aspects/services/` | One file (or directory) per service, holding its NixOS config, DNS records and Cloudflare resources together. `home-assistant/` also holds the one-shot HAOS VM provisioner. |
-| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `_bootstrap/`: the Cilium/CoreDNS/RBAC bootstrap set. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
+| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS). `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
 | `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. |
@@ -80,6 +80,9 @@ Den classes besides `nixos` let one service aspect carry everything it needs:
   radius apart; adding OCI or GCP is one `stacks.<name>` declaration (provider,
   sops keys) and then `oci.resource...` on the aspects that need it. Aspects
   get zone and account ids from the `cloudflare` module argument.
+- **`k8s-bootstrap`** and **`k8s`** (`modules/kubernetes/clusters.nix`):
+  Kubernetes manifests as nixidy modules, collected at each cluster entity.
+  See the Kubernetes section.
 - **`dns`** (`modules/aspects/dns.nix`): internal DNS records. These are routed
   into `nixos` as `shamrock.dns` and rendered only on greennet
   (`router/dns.nix`). On any other host they do nothing.
@@ -448,10 +451,18 @@ control plane and workloads.
   `shamrock:cluster-admins` (people, `just k8s kubeconfig <name>`) and
   `shamrock:agents` (herdr, `just k8s agent-kubeconfig`). On a node,
   `sudo kubectl` uses kubeadm's admin.conf.
-- **Manifests** are Kustomizations (`modules/kubernetes/_bootstrap/kustomize.nix`); Helm charts
-  are rendered by Nix, remote manifests fetched with pinned hashes. The
-  bootstrap set (RBAC, Cilium, CoreDNS, Cilium BGP) is applied by
-  `kubernetes-bootstrap.service`. Argo is planned for the rest.
+- **Manifests** are den aspects rendered by nixidy
+  (`modules/kubernetes/clusters.nix`). Each cluster is a den `cluster`
+  entity; its aspect (`modules/kubernetes/hellebore.nix`) includes app
+  aspects (`modules/kubernetes/apps/`) whose `k8s-bootstrap` or `k8s` key is
+  a nixidy module (typed resources, Helm releases from pinned charts, or
+  `yamls` for CRD kinds nixidy has no types for). `k8s-bootstrap` (RBAC,
+  Cilium, CoreDNS, Cilium BGP) renders to `.#nixidyEnvs.x86_64-linux.<cluster>-bootstrap`
+  and is applied by every node's `kubernetes-bootstrap.service` in
+  `bootstrapWave` order. `k8s` (day-2) renders to
+  `.#nixidyEnvs.x86_64-linux.<cluster>` for Argo CD. An app aspect must be
+  included by the cluster aspect, not a host: a class key lands in the
+  scope that includes it.
 - **Storage (planned)**: Rook with host networking, Ceph public and cluster
   network both on `shamrock-storage` (`addressRanges`), no Multus. Cilium
   OSS still has no multi-homing (cilium/cilium#20129); add Multus only if a

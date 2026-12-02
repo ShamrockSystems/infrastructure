@@ -12,8 +12,9 @@
 #   ./control-plane.nix  etcd, kube-apiserver, controller-manager, scheduler,
 #                        and the API name's ACME certificate
 #   ./kubelet.nix        the kubelet
-#   ./bootstrap.nix      applies the bootstrap Kustomizations (Cilium, CoreDNS,
-#                        RBAC, BGP) from ../_bootstrap/default.nix
+#   ./bootstrap.nix      applies the cluster's bootstrap environment (RBAC,
+#                        Cilium, CoreDNS, BGP: ../apps/, collected by
+#                        ../clusters.nix)
 #
 # Why systemd units built by Nix, not kubeadm: kubeadm runs the control plane
 # as static pods from registry.k8s.io images, so the binaries would be

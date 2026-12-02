@@ -964,7 +964,7 @@ rec {
 
     # What each node names its interface on each of those networks. Fixed
     # across the cluster because Cilium's device list is cluster-wide; hosts
-    # create them under these names (see modules/aspects/hellebore0.nix).
+    # create them under these names (see modules/aspects/hellebore-node.nix).
     interfaces = {
       node = "cluster40";
       service = "internet30";

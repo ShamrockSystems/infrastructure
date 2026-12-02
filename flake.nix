@@ -51,6 +51,15 @@
       url = "github:pdtpartners/nix-snapshotter";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Kubernetes manifests as Nix modules, rendered per Argo CD Application.
+    # The hellebore cluster's manifests are den aspects with `k8s-bootstrap` /
+    # `k8s` keys, instantiated into nixidy environments; see
+    # ./modules/kubernetes/clusters.nix. On main, pinned by flake.lock: the
+    # newest tag (v0.9.0, 2024-11) predates the build layout used here.
+    nixidy = {
+      url = "github:arnarg/nixidy";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     # Typed nftables-as-Nix for greennet's ruleset. Pinned: upstream's last
     # activity was 2025-03-23, and it emits JSON that we apply ourselves.
     notnft = {

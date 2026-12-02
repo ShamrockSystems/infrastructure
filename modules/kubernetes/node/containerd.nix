@@ -12,7 +12,7 @@
 # So a bug in it stops every image pull, not only Nix ones. Its maintenance
 # is thin (last commit 2026-02-24, v0.4.0, built against containerd 2.0.5's
 # API while nixpkgs ships 2.3). CoreDNS runs from a Nix image
-# (../_bootstrap/coredns.nix) so a regression shows up at once.
+# (../apps/coredns.nix) so a regression shows up at once.
 #
 # Only the package is taken from the flake; its NixOS modules are not used.
 # They write containerd config for runc with SystemdCgroup off and drag in
