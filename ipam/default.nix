@@ -894,7 +894,10 @@ rec {
     domain = "cluster.local";
 
     # Every member runs the control plane, etcd and workloads alike.
-    nodes = [ "hellebore0" ];
+    nodes = [
+      "hellebore0"
+      "hellebore1"
+    ];
 
     # Which network each role uses. `node` carries the kubelet's InternalIP,
     # etcd and pod-to-pod traffic (10G, jumbo). `service` carries the default

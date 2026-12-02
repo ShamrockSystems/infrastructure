@@ -55,9 +55,8 @@
     };
 
     # Rack compute node 1, installed from the 26.05 minimal ISO over an old
-    # install, like hellebore0. Not in the hellebore cluster yet: it joins
-    # after it is up (an etcd member add, see ipam.kubernetes). Its aspect is
-    # ./aspects/hellebore1.nix. MACs confirmed by LLDP from the live ISO.
+    # install, like hellebore0, and joined to the hellebore cluster. Its
+    # aspect is ./aspects/hellebore1.nix. MACs confirmed by LLDP from the live ISO.
     hellebore1 = {
       stateVersion = "26.05";
       users.shamrock = { };

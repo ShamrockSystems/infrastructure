@@ -230,7 +230,7 @@ and each node's MACs and NVMe id are attrs in `modules/hosts.nix`.
 `hellebore1` (Et18 trunk from X540 port 1 `1a:4b:24:aa:a8:a7`, Et21 storage
 from port 0 `1a:4b:24:aa:a8:a6`, spare 1G `10:ff:e0:c3:a2:df` on Et2; pairing
 confirmed by LLDP from the live ISO 2026-12-01) was installed with
-nixos-anywhere on 2026-12-01 and is **not yet a cluster member**. SVM was
+nixos-anywhere on 2026-12-01. SVM was
 turned on and CSM off in its BIOS; Secure Boot is on with lanzaboote's own
 keys enrolled (`bootctl`: "enabled (user)", 2026-12-01).
 nixos-anywhere notes from that install: with the kexec phase skipped it logs
@@ -447,7 +447,7 @@ control plane and workloads.
 | LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
-| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS) | hellebore0 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/aspects/kubernetes/`, `kubernetes/` |
+| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS) | hellebore0, hellebore1 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/aspects/kubernetes/`, `kubernetes/` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | Pocket ID (passkey OIDC IdP for Cloudflare Access) | greennet (`127.0.0.1` only) | `id.shamrock.systems` via greennet's tunnel; deliberately not behind Access | `services/pocket-id.nix` |
@@ -553,6 +553,7 @@ hosts):
 | `ssh greennet` | `172.27.67.1` (`wg-herdr`) | `network`, `sockets`, `failed`, `nft`, `bgp`, `wg`, `leases`, `incus` |
 | `ssh dandelion0` | `10.30.0.10` (via `agent-jump`) | `network`, `sockets`, `failed`, `nft`, `smart`, `gpus`, `disks` |
 | `ssh hellebore0` | `10.30.0.20` (via `agent-jump`) | `network`, `sockets`, `failed`, `disks` |
+| `ssh hellebore1` | `10.30.0.21` (via `agent-jump`) | `network`, `sockets`, `failed`, `disks` |
 | `ssh nut-office` | `10.62.0.10` (via `agent-jump`) | `network`, `sockets`, `failed`, `ups`, `usb` |
 | `ssh nut-rack-2200` | `10.62.0.11` (via `agent-jump`) | `network`, `sockets`, `failed`, `ups`, `usb` |
 | `ssh nut-rack-1500` | `10.62.0.12` (via `agent-jump`) | `network`, `sockets`, `failed`, `ups`, `usb` |
@@ -565,8 +566,8 @@ hosts):
 ### 2. Tier 2 — Time-bounded elevated SSH (`<host>-ops`, `shamrock` / `wheel`, `nushell`)
 
 - Aliases: `ssh greennet-ops`, `ssh dandelion0-ops`, `ssh hellebore0-ops`,
-  `ssh nut-office-ops`, `ssh nut-rack-2200-ops`, `ssh nut-rack-1500-ops`
-  (using `~/.ssh/certs/<host>-cert.pub`).
+  `ssh hellebore1-ops`, `ssh nut-office-ops`, `ssh nut-rack-2200-ops`,
+  `ssh nut-rack-1500-ops` (using `~/.ssh/certs/<host>-cert.pub`).
 - Requires the operator to mint a short-lived, single-host certificate on
   `hawthorn`: `just agent-grant <host> [ttl=30m]` (revoke early with
   `just agent-revoke <host>`). A certificate minted for `dandelion0` is

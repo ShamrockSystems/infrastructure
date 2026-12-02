@@ -29,8 +29,9 @@
 # mode, which is what lanzaboote's key enrolment on the second boot needs
 # (./secure-boot.nix). TPM 2.0 is present.
 #
-# Not a cluster member yet, so no ./kubernetes: that comes after the host is
-# up, with an etcd member add on hellebore0 first (see ipam.kubernetes).
+# Joined the hellebore Kubernetes cluster (./kubernetes,
+# ipam.kubernetes.clusters.hellebore) after initial install via an etcd member
+# add on hellebore0 and `initialClusterState = "existing"`.
 { den, ... }:
 {
   den.aspects.hellebore1 = {
@@ -38,7 +39,11 @@
       den.aspects.bare-metal
       den.aspects.secure-boot
       den.aspects.agent-ro
+      den.aspects.kubernetes
       den.aspects.hellebore-node
     ];
+
+    # Joined an existing etcd cluster rather than bootstrapping from empty.
+    nixos.services.etcd.initialClusterState = "existing";
   };
 }

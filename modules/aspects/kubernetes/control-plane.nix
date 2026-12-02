@@ -80,7 +80,7 @@
         listenPeerUrls = [ facts.etcdPeerUrl ];
         initialAdvertisePeerUrls = [ facts.etcdPeerUrl ];
         initialCluster = facts.etcdInitialCluster;
-        initialClusterState = "new";
+        initialClusterState = lib.mkDefault "new";
         initialClusterToken = "etcd-${cluster.name}";
         clientCertAuth = true;
         trustedCaFile = "${pki}/etcd/ca.crt";
