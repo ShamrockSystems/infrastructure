@@ -231,8 +231,8 @@ and each node's MACs and NVMe id are attrs in `modules/hosts.nix`.
 from port 0 `1a:4b:24:aa:a8:a6`, spare 1G `10:ff:e0:c3:a2:df` on Et2; pairing
 confirmed by LLDP from the live ISO 2026-12-01) was installed with
 nixos-anywhere on 2026-12-01 and is **not yet a cluster member**. SVM was
-turned on and CSM off in its BIOS; Secure Boot keys were generated on first
-boot and enroll from setup mode on the next reboot.
+turned on and CSM off in its BIOS; Secure Boot is on with lanzaboote's own
+keys enrolled (`bootctl`: "enabled (user)", 2026-12-01).
 nixos-anywhere notes from that install: with the kexec phase skipped it logs
 in as root, so the key must be in the ISO's /root/.ssh too; `--build-on
 remote` fails (the ISO rejects unsigned inputs from herdr), so build locally,
