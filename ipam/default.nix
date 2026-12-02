@@ -553,6 +553,15 @@ rec {
             hwAddress = "48:da:35:6f:06:e5";
             ipAddress = "10.60.0.22";
           }
+          # hellebore2's NanoKVM PCIe, wired like hellebore0's. First seen
+          # 2026-12-02 00:36 on a pool lease (10.60.0.100) after moving off
+          # the TL-SG1024DE recovery port (24) onto VLAN 60. Redirects HTTP
+          # to HTTPS.
+          {
+            hostname = "nanokvm-hellebore2";
+            hwAddress = "48:da:35:6f:7c:e5";
+            ipAddress = "10.60.0.23";
+          }
         ];
       };
     };

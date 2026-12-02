@@ -286,7 +286,7 @@ Ordered top to bottom (U20 down to U1):
 | U18 | 1U | Blank plate | Airflow / spacing |
 | U15–U17 | 3U | `hellebore0` | Compute node 0 (NanoKVM PCIe at `10.60.0.21`) |
 | U12–U14 | 3U | `hellebore1` | Compute node 1 (NanoKVM PCIe at `10.60.0.22`) |
-| U9–U11 | 3U | `hellebore2` | Compute node 2 |
+| U9–U11 | 3U | `hellebore2` | Compute node 2 (NanoKVM PCIe at `10.60.0.23`) |
 | U5–U8 | 4U | `dandelion0` | GPU node (NanoKVM Full at `10.60.0.20`) |
 | U3–U4 | 2U | Tripp Lite SMART1500RM2U | 1500VA UPS (`nut-rack-1500`, `10.62.0.12`) |
 | U1–U2 | 2U | Tripp Lite SMART2200RM2U | 2200VA UPS (`nut-rack-2200`, `10.62.0.11`) |
@@ -350,7 +350,8 @@ TODO(operator): rack power distribution (which hosts/switches plug into the
 1500VA vs 2200VA UPS), greennet's chassis and board model, the PoE switch on
 `br-home`, and any remaining BMCs/PDUs on `shamrock-mgmt` (the NanoKVMs are
 recorded: `nanokvm-dandelion0` at `10.60.0.20`, `nanokvm-hellebore0` at
-`10.60.0.21`, `nanokvm-hellebore1` at `10.60.0.22`).
+`10.60.0.21`, `nanokvm-hellebore1` at `10.60.0.22`, `nanokvm-hellebore2` at
+`10.60.0.23`).
 
 ---
 

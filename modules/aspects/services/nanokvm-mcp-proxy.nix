@@ -25,6 +25,7 @@ let
   nanokvmDandelion0 = ipam.reservationByName mgmt "nanokvm-dandelion0";
   nanokvmHellebore0 = ipam.reservationByName mgmt "nanokvm-hellebore0";
   nanokvmHellebore1 = ipam.reservationByName mgmt "nanokvm-hellebore1";
+  nanokvmHellebore2 = ipam.reservationByName mgmt "nanokvm-hellebore2";
 in
 {
   den.aspects.nanokvm-mcp-proxy = {
@@ -36,6 +37,9 @@ in
     ];
     dns.records."nanokvm-hellebore1.lan.shamrock.systems".a = [
       nanokvmHellebore1.ipAddress
+    ];
+    dns.records."nanokvm-hellebore2.lan.shamrock.systems".a = [
+      nanokvmHellebore2.ipAddress
     ];
 
     nixos =
