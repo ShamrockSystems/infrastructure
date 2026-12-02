@@ -289,8 +289,10 @@ in
             `${nanokvmDandelion0McpUrl}`
             - Pre-registered as MCP server `nanokvm-dandelion0` in `agy`
               (`~/.gemini/config/mcp_config.json`), `claude`
-              (`~/.claude.json`), and `opencode`
-              (`~/.config/opencode/opencode.json`).
+              (`~/.claude.json`), `opencode`
+              (`~/.config/opencode/opencode.json`), and `pi`
+              (`~/.pi/agent/mcp.json`, `deferred`: find the tools with
+              `tool_search`).
             - `greennet` injects the upstream Bearer API key from `sops` and
               logs every tool call to `journald`.
             - Tools: `cube_screenshot`, `cube_click_mouse`, `cube_move_mouse`,
@@ -299,12 +301,12 @@ in
             `hellebore0`) Streamable HTTP MCP endpoint:
             `${nanokvmHellebore0McpUrl}`
             - Pre-registered as MCP server `nanokvm-hellebore0` in `agy`,
-              `claude`, and `opencode`, with the same tools, key injection and
+              `claude`, `opencode`, and `pi`, with the same tools, key injection and
               logging.
           - `hellebore1` NanoKVM PCIe Streamable HTTP MCP endpoint:
             `${nanokvmHellebore1McpUrl}`
             - Pre-registered as MCP server `nanokvm-hellebore1` in `agy`,
-              `claude`, and `opencode`, with the same tools, key injection and
+              `claude`, `opencode`, and `pi`, with the same tools, key injection and
               logging.
 
           ## 5. Local LLM Gateway (`dandelion0` LiteLLM)
@@ -1062,8 +1064,9 @@ in
                   chmod 0644 /home/shamrock/.config/herdr-core/templates/opencode.md
 
                   # Non-destructively register the nanokvm-* servers in agy's
-                  # ~/.gemini/config/mcp_config.json and Claude Code's
-                  # ~/.claude.json, preserving any existing keys or servers.
+                  # ~/.gemini/config/mcp_config.json, Claude Code's
+                  # ~/.claude.json, opencode and pi, preserving any existing
+                  # keys or servers.
                   agy_mcp="/home/shamrock/.gemini/config/mcp_config.json"
                   tmp="$(mktemp /home/shamrock/.gemini/config/mcp_config.json.XXXXXX)"
                   if [ -s "$agy_mcp" ] && jq -e 'type == "object"' "$agy_mcp" >/dev/null 2>&1; then
@@ -1097,6 +1100,24 @@ in
                     chmod 0644 "$tmp"
                     mv "$tmp" "$opencode_cfg"
                   fi
+
+                  # pi's user-level MCP config. Without it, pi agents fell
+                  # back to hand-rolled curl JSON-RPC against the proxy and
+                  # had to save screenshots to disk to look at them; native,
+                  # they get the images inline. `deferred` keeps the 6 tools
+                  # per KVM out of every prompt until tool_search loads one.
+                  pi_mcp="/home/shamrock/.pi/agent/mcp.json"
+                  mkdir -p /home/shamrock/.pi/agent
+                  tmp="$(mktemp /home/shamrock/.pi/agent/mcp.json.XXXXXX)"
+                  if [ -s "$pi_mcp" ] && jq -e 'type == "object"' "$pi_mcp" >/dev/null 2>&1; then
+                    jq --argjson kvms '${nanokvmMcpServers}' \
+                      '.mcpServers = ((.mcpServers // {}) + ($kvms | with_entries(.value = {url: .value, exposure: "deferred", description: ("NanoKVM console (screenshot, keyboard, mouse) of " + (.key | ltrimstr("nanokvm-")))})))' "$pi_mcp" > "$tmp"
+                  else
+                    jq -n --argjson kvms '${nanokvmMcpServers}' \
+                      '{mcpServers: ($kvms | with_entries(.value = {url: .value, exposure: "deferred", description: ("NanoKVM console (screenshot, keyboard, mouse) of " + (.key | ltrimstr("nanokvm-")))}))}' > "$tmp"
+                  fi
+                  chmod 0644 "$tmp"
+                  mv "$tmp" "$pi_mcp"
                 '';
               };
             };
