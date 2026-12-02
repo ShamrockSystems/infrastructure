@@ -31,9 +31,16 @@ in
     k8s-bootstrap =
       { config, pkgs, ... }:
       {
+        # Its own wave: kubectl applies a directory in file-name order, so in
+        # one app the ConfigMaps would land before the Namespace they are in.
+        applications.argocd-namespace = {
+          namespace = "argocd";
+          bootstrapWave = 35;
+          resources.namespaces.argocd = { };
+        };
+
         applications.argocd = {
           namespace = "argocd";
-          createNamespace = true;
           bootstrapWave = 40;
           helm.releases.argocd = {
             chart = pkgs.fetchurl {
@@ -64,7 +71,8 @@ in
 
         # The root of the app-of-apps: the directory of Application objects
         # nixidy generates for the `k8s` environment. Its own app, one wave
-        # after Argo, because its kind is a CRD the chart above brings.
+        # after Argo, because its kind is a CRD the chart above brings (the
+        # unit waits for that CRD to be Established before this wave).
         applications.argocd-root = {
           namespace = "argocd";
           bootstrapWave = 45;

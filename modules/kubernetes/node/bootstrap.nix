@@ -9,11 +9,20 @@
 # harmless. It uses super-admin.conf (system:masters) because it has to work
 # before any RBAC binding exists, including the ones it creates.
 #
+# Each app directory in nixidy's environment is a symlink to the app's own
+# store path, and kubectl reads a symlink given as `-f <dir>` as a file ("is
+# a directory"), so the paths end in `/`, which resolves the link
+# (2026-12-02, the first switch after the move to nixidy).
+#
 # Only the applications' own directories are applied, never nixidy's `apps/`
 # (the Argo CD Application objects it generates for every environment): the
 # bootstrap set is this unit's, and Argo does not manage it.
 #
-# Until the API server answers, or while a later app's CRDs are not yet
+# kubectl applies a directory's files in name order, not dependency order, so
+# an app's Namespace goes in an earlier wave than the app, and the unit waits
+# for any CRDs an app ships to be Established before the next app. CRDs that
+# appear later (Cilium's, registered by its agent) are covered by the retry:
+# until the API server answers, or while a later app's kinds are not yet
 # registered, a pass fails and the unit retries every 15 s, forever.
 #
 # Last, it gives Argo CD its credential for this (private) repository: a
@@ -76,8 +85,15 @@ in
           kubectl get --raw /readyz >/dev/null
           ${lib.concatMapStringsSep "\n" (app: ''
             echo "applying ${app.name}"
+            dir=${env.environmentPackage}/${app.output.path}/
             kubectl apply --server-side --force-conflicts \
-              --field-manager=shamrock-bootstrap -f ${env.environmentPackage}/${app.output.path}
+              --field-manager=shamrock-bootstrap -f "$dir"
+            # CRDs this app brings must be served before a later app uses them.
+            for crd in "$dir"CustomResourceDefinition-*.yaml; do
+              if [ -e "$crd" ]; then
+                kubectl wait --for=condition=Established --timeout=60s -f "$crd"
+              fi
+            done
           '') apps}
           ${lib.optionalString cfg.argocd.repoKey repoSecret}
         '';
