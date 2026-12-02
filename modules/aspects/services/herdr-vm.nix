@@ -90,8 +90,10 @@ in
 
         # The Strata model as LiteLLM names it (strata-server.nix).
         strataModelId = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
-        # Inkling-2-Mini on the third P40 (llama-server.nix).
-        inklingModelId = "Inkling-2-Mini-UD-Q4_K_XL";
+        # Inkling-2-Mini isn't listed: it runs only by hand since Strata took
+        # its P40 (llama-server.nix). Its client settings, when it was: a
+        # reasoning_effort chat-template kwarg, with "none" for thinking off
+        # (its template defaults to high), 64K context (d8dadb3).
 
         piModelsJson = pkgs.writeText "pi-models.json" (
           let
@@ -114,17 +116,6 @@ in
                 };
               };
             };
-            # Inkling's chat template reads only reasoning_effort (none,
-            # minimal ... xhigh) and defaults to 0.9 (high) without it, so
-            # thinking off sends "none" rather than omitting it. Its lowest
-            # setting still reasons a little.
-            inklingCompat = {
-              supportsDeveloperRole = false;
-              thinkingFormat = "chat-template";
-              chatTemplateKwargs.reasoning_effort = {
-                "$var" = "thinking.effort";
-              };
-            };
           in
           builtins.toJSON {
             "$schema" = "https://pi.dev/schemas/models.schema.json";
@@ -139,21 +130,12 @@ in
               models = [
                 {
                   id = strataModelId;
-                  name = "Qwen3.8 Flash Next (Strata 2xP40)";
+                  name = "Qwen3.8 Flash Next (Strata 3xP40)";
                   reasoning = true;
-                  contextWindow = 262144;
+                  # YaRN x2 over the trained 256K (strata-server.nix).
+                  contextWindow = 524288;
                   maxTokens = 32768;
                   compat = qwenCompat;
-                }
-                {
-                  id = inklingModelId;
-                  name = "Inkling 2 Mini (P40)";
-                  reasoning = true;
-                  # A quarter of the unit's 256K: it serves four at once.
-                  contextWindow = 65536;
-                  maxTokens = 16384;
-                  thinkingLevelMap.off = "none";
-                  compat = inklingCompat;
                 }
                 {
                   id = "Qwen3.5-9B-UD-Q4_K_XL";
@@ -204,18 +186,10 @@ in
               };
               models = {
                 ${strataModelId} = {
-                  name = "Qwen3.8 Flash Next (Strata 2xP40)";
+                  name = "Qwen3.8 Flash Next (Strata 3xP40)";
                   limit = {
-                    context = 262144;
+                    context = 524288;
                     output = 32768;
-                  };
-                  capabilities = reasoningCaps;
-                };
-                ${inklingModelId} = {
-                  name = "Inkling 2 Mini (P40)";
-                  limit = {
-                    context = 65536;
-                    output = 16384;
                   };
                   capabilities = reasoningCaps;
                 };
@@ -330,10 +304,10 @@ in
 
           - OpenAI-compatible base URL: `http://${mvm.gateway}:8080/v1`
           - API key file: `/run/secrets/llm-api-key`
-          - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (2× Tesla P40,
-            256K), `Inkling-2-Mini-UD-Q4_K_XL` (Tesla P40, four 64K slots:
-            the lane for parallel local agents) and `Qwen3.5-9B-UD-Q4_K_XL`
-            (Quadro P4000).
+          - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40,
+            512K; one request at a time, so parallel agents queue) and
+            `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000). `Inkling-2-Mini-UD-Q4_K_XL`
+            runs only when the operator starts it, which stops Strata.
 
           ## 6. Coding Agents & Hosted Models
 
