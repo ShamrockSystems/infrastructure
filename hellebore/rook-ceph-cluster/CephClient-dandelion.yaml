@@ -10,3 +10,8 @@ spec:
     mds: allow rw fsname=dandelion path=/volumes/dandelion
     mon: allow r fsname=dandelion
     osd: allow rw tag cephfs data=dandelion
+  security:
+    cephx:
+      keyGeneration: 2
+      keyRotationPolicy: KeyGeneration
+      keyType: aes
