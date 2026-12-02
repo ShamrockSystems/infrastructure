@@ -229,9 +229,17 @@ and each node's MACs and NVMe id are attrs in `modules/hosts.nix`.
 
 `hellebore1` (Et18 trunk from X540 port 1 `1a:4b:24:aa:a8:a7`, Et21 storage
 from port 0 `1a:4b:24:aa:a8:a6`, spare 1G `10:ff:e0:c3:a2:df` on Et2; pairing
-confirmed by LLDP from the live ISO 2026-12-01) is declared but **not yet
-installed** and **not yet a cluster member**. SVM was turned on and CSM off
-in its BIOS on 2026-12-01; Secure Boot is in setup mode.
+confirmed by LLDP from the live ISO 2026-12-01) was installed with
+nixos-anywhere on 2026-12-01 and is **not yet a cluster member**. SVM was
+turned on and CSM off in its BIOS; Secure Boot keys were generated on first
+boot and enroll from setup mode on the next reboot.
+nixos-anywhere notes from that install: with the kexec phase skipped it logs
+in as root, so the key must be in the ISO's /root/.ssh too; `--build-on
+remote` fails (the ISO rejects unsigned inputs from herdr), so build locally,
+seeding the store from a sibling (`nix copy --no-check-sigs --from
+ssh://hellebore0 <its system>`); and disko gives the ESP a new PARTUUID, so
+add a firmware entry (`efibootmgr --create ... \EFI\systemd\systemd-bootx64.efi`)
+before rebooting, or the board falls back to the ISO.
 
 `hellebore0` hardware (verified from BIOS and the NixOS live ISO):
 

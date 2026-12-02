@@ -31,6 +31,7 @@ keys:
   - &nut-rack-1500 age130uadqqhztxy7ntend7aft7zau6dc05asgup3elg2459xmuf2svqwevrp7
   - &nut-rack-2200 age1m8sfgpkafee0zpr5e6pre5zl0dyjmp99hmyspqm82v6yk8atl9qs8v7f0y
   - &hellebore0 age1tu75h3hue0vg0nlcxu4l7ln63w24ky42mm0xpreqq4cj0tg5ngfshlh50e
+  - &hellebore1 age1xcluxw87k87wj0ygyp7hzhzclzl700xmkaukjspj9lh2hpcstensm4wqnv
   - &dandelion0 age1f3h9030lspc574745s8pf6wsen3jahn76cajh8vnuhaxa046keyq5ddtm2
 
 # sops takes the first rule that matches, so the narrow ones come first.
@@ -126,4 +127,5 @@ creation_rules:
           - *nut-rack-1500
           - *nut-rack-2200
           - *hellebore0
+          - *hellebore1
           - *dandelion0
