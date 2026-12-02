@@ -445,6 +445,24 @@ in
           disruptionManagement.managePodBudgets = true;
           # See kernelKeys in the let.
           security.cephx.csi = kernelKeys;
+          # The AES keys above are deliberate, and Ceph warns about them (and
+          # about the monitors still accepting AES) for as long as they
+          # exist; left on, the cluster sits at HEALTH_WARN and Argo shows it
+          # Degraded, hiding any warning that matters. Muted as Rook's
+          # rotation guide suggests. When kernelKeys moves to aes256k, set
+          # each policy to "unmute" (removing an entry does not unmute it),
+          # so a stray AES key shows up again.
+          healthCheck.muteHealthWarning =
+            lib.genAttrs
+              [
+                "AUTH_INSECURE_ROTATING_SERVICE_KEY_TYPE"
+                "AUTH_INSECURE_CLIENT_KEY_TYPE"
+                "AUTH_INSECURE_KEYS_ALLOWED"
+                "AUTH_INSECURE_KEYS_CREATABLE"
+              ]
+              (_: {
+                policy = "mute";
+              });
           storage = {
             useAllNodes = false;
             useAllDevices = false;
