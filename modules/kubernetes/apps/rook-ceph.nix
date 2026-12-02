@@ -1,0 +1,804 @@
+# Rook/Ceph on the hellebore nodes' 18 HGST SAS disks, over the storage
+# network.
+#
+# What the cluster offers:
+#
+#   ceph-block      RBD, replicated size 3 / min_size 2. The default
+#                   StorageClass.
+#   ceph-block-ec   RBD, data on an EC 2+1 pool, image metadata on a
+#                   replicated one (RBD cannot keep its omap on EC).
+#   hellebore-fs    CephFS `hellebore`, files on its EC 2+1 data pool, for
+#                   the cluster's own ReadWriteMany volumes.
+#   (no class)      CephFS `dandelion`, the same shape, for dandelion0, which
+#                   mounts /volumes/dandelion over its 5GbE storage NIC
+#                   (modules/aspects/services/cephfs-dandelion.nix) as
+#                   client.dandelion, a key limited to that path.
+#   shamrock-bucket ObjectBucketClaims on the `shamrock` object store (RGW,
+#                   data on EC 2+1), served at https://s3.hellebore.shamrock.systems
+#                   from a fixed load-balancer address (ipam ...
+#                   loadBalancers.addresses.s3) that greennet's RPZ answers
+#                   the public name with, so it can be published later
+#                   without inside clients leaving the building.
+#
+# Every pool's failure domain is the host. With three hosts, EC 2+1 is the
+# only profile that survives losing one, and min_size (k+1 = 3) means EC I/O
+# pauses while any node is down: a reboot is a stall, not a risk. Replicated
+# pools keep going on two. Set `noout` before a planned reboot so Ceph does
+# not start rebalancing 6 OSDs' worth of data for a node that is coming back.
+# Usable space is about 21 TiB of 32.7 TiB raw if everything were EC.
+#
+# ── Networking ───────────────────────────────────────────────────────────
+#
+# Host networking, with Ceph's public and cluster networks both on
+# shamrock-storage (VLAN 50, its own X540 port, MTU 9000). Public there
+# rather than on the node network because dandelion0, which is not a
+# cluster node, mounts CephFS and has a NIC on VLAN 50 and none on 40.
+#
+# This cannot be changed once the CephCluster exists (Rook: "NOT supported
+# and will likely result in a non-functioning cluster"), and the mons are
+# the part that is easy to get wrong: a host-networked mon takes the node's
+# InternalIP (cluster40, 10.40.0.x) unless the Node carries
+# network.rook.io/mon-ip, which rook-ceph-node below sets to the node's
+# storage address through kubernetes-bootstrap. That annotation must be on
+# every node before the CephCluster is first applied; check with
+# `ceph mon dump` straight after.
+#
+# Pods that talk to Ceph from the pod network (the operator, which runs
+# `ceph` itself; the CSI provisioners; the toolbox; the cert reloader) are
+# masqueraded to the node's storage address because storage50 is one of
+# Cilium's devices (./cilium.nix).
+#
+# The host firewall takes Ceph (msgr2 3300, daemons 6800-7568) on storage50
+# only from the storage subnet: VLAN 50 is routed by the Arista, so home and
+# every other network can otherwise reach it. requireMsgr2 means there is
+# no v1 port (6789) at all; the kernel clients speak msgr2 (ms_mode).
+#
+# RGW listens on every address of its node (host networking: Rook gives
+# beast only ports). Its Services' endpoints are the node's InternalIP, so
+# 80 and 443 are open on cluster40, and 443 on internet30, where the
+# load-balancer address arrives and Cilium hands it to a local backend
+# through the host stack.
+#
+# ── TLS ──────────────────────────────────────────────────────────────────
+#
+# cert-manager (./cert-manager.nix) issues s3.hellebore.shamrock.systems and
+# its wildcard (virtual-hosted buckets) into rgw-shamrock-tls. Rook mounts
+# it, but neither Rook nor RGW's beast frontend notices a renewal: beast
+# reads the file once (checked in ceph v20.2.4's rgw_asio_frontend.cc), and
+# Rook does not roll the Deployment when the Secret changes (rook v1.21.3).
+# So a CronJob (rgw-cert-reload) compares the certificate each RGW pod
+# actually serves with the Secret's and deletes the stale ones, one at a
+# time, waiting for each replacement to be Ready. It runs on the Ceph image
+# (python3, already on every node), not a Nix-built one: a day-2 app's
+# `nix:0` image would not be in the nodes' stores.
+#
+# Rook's own admin client reaches RGW at the advertised endpoint
+# (hosting.advertiseEndpoint), the public name, so the certificate checks
+# out against the system roots; the in-cluster Service name would not.
+#
+# ── Argo CD ──────────────────────────────────────────────────────────────
+#
+# Two applications: `rook-ceph` (the operator chart and its CRDs) and
+# `rook-ceph-cluster` (everything above). The second retries until the
+# first's CRDs are served. Every object that holds data carries
+# Prune=false,Delete=false, so neither a rename here nor removing the app
+# deletes a pool. Rook would refuse most of it anyway (a pool with images
+# in it), but a CephCluster deletion is not something to leave to that.
+#
+# Disks: hellebore.osdDisks in modules/hosts.nix, by WWN. All 18 were wiped
+# blank on 2026-12-02 (modules/hosts/hellebore2/hellebore2.nix).
+#
+# Versions: Rook v1.21.3 (newest on 2026-12-02; Kubernetes 1.32-1.37), Ceph
+# v20.2.4 Tentacle (the image Rook v1.21.3's examples pin).
+{
+  config,
+  ipam,
+  lib,
+  ...
+}:
+let
+  denHosts = config.den.hosts.x86_64-linux;
+
+  rookVersion = "v1.21.3";
+  cephImage = "quay.io/ceph/ceph:v20.2.4";
+  namespace = "rook-ceph";
+
+  # Ceph's ports: msgr2 on the mons, and the range every other daemon
+  # (OSD, MGR, MDS) binds in (ms_bind_port_min/max).
+  ports = {
+    mon = 3300;
+    daemonsFrom = 6800;
+    daemonsTo = 7568;
+    rgw = 80;
+    rgwSecure = 443;
+  };
+
+  s3NameOf = cluster: "s3.${cluster.name}.shamrock.systems";
+
+  # The clusters that have an s3 address, which is where this runs.
+  s3Clusters = lib.filter (c: c.loadBalancers ? addresses && c.loadBalancers.addresses ? s3) (
+    lib.attrValues ipam.kubernetes.clusters
+  );
+
+  # Data-bearing objects: never pruned, never deleted with the app; and
+  # their kinds come from the other application's CRDs.
+  keep = {
+    "argocd.argoproj.io/sync-options" = "Prune=false,Delete=false,SkipDryRunOnMissingResource=true";
+  };
+  crdKind = {
+    "argocd.argoproj.io/sync-options" = "SkipDryRunOnMissingResource=true";
+  };
+
+  replicated = {
+    failureDomain = "host";
+    replicated = {
+      size = 3;
+      requireSafeReplicaSize = true;
+    };
+  };
+  erasureCoded = {
+    failureDomain = "host";
+    erasureCoded = {
+      dataChunks = 2;
+      codingChunks = 1;
+    };
+  };
+
+  # A replicated default data pool (CephFS keeps every file's backtrace
+  # there, and Ceph advises against EC as the default), then the EC pool the
+  # files actually go to: by StorageClass `pool` for CSI volumes, by
+  # subvolume group layout for dandelion.
+  filesystem = name: {
+    apiVersion = "ceph.rook.io/v1";
+    kind = "CephFilesystem";
+    metadata = {
+      inherit name namespace;
+      annotations = keep;
+    };
+    spec = {
+      metadataPool = replicated;
+      dataPools = [
+        (replicated // { name = "replicated"; })
+        (erasureCoded // { name = "ec"; })
+      ];
+      preserveFilesystemOnDelete = true;
+      metadataServer = {
+        activeCount = 1;
+        activeStandby = true;
+        priorityClassName = "system-cluster-critical";
+      };
+    };
+  };
+
+  blockPool = name: spec: {
+    apiVersion = "ceph.rook.io/v1";
+    kind = "CephBlockPool";
+    metadata = {
+      inherit name namespace;
+      annotations = keep;
+    };
+    inherit spec;
+  };
+
+  # The secrets Rook's CSI drivers read, per driver, as every StorageClass
+  # must name them.
+  csiSecrets =
+    driver:
+    let
+      provisioner = "rook-csi-${driver}-provisioner";
+      node = "rook-csi-${driver}-node";
+    in
+    lib.concatMapAttrs
+      (k: v: {
+        "csi.storage.k8s.io/${k}-secret-name" = v;
+        "csi.storage.k8s.io/${k}-secret-namespace" = namespace;
+      })
+      {
+        provisioner = provisioner;
+        controller-expand = provisioner;
+        controller-publish = provisioner;
+        controller-modify = provisioner;
+        node-stage = node;
+        node-publish = node;
+      };
+
+  rbdClass = parameters: {
+    provisioner = "${namespace}.rbd.csi.ceph.com";
+    parameters = {
+      clusterID = namespace;
+      imageFormat = "2";
+      # Every feature the kernel client (krbd) maps, so volumes get fast
+      # du/diff and exclusive locking.
+      imageFeatures = "layering,fast-diff,object-map,deep-flatten,exclusive-lock";
+      "csi.storage.k8s.io/fstype" = "ext4";
+    }
+    // csiSecrets "rbd"
+    // parameters;
+    reclaimPolicy = "Delete";
+    allowVolumeExpansion = true;
+  };
+
+  # Deletes RGW pods whose served certificate is not the Secret's (see the
+  # header). Stdlib only: it runs on the Ceph image.
+  certReload = ''
+    import base64, json, socket, ssl, sys, time, urllib.parse, urllib.request
+
+    NS = "${namespace}"
+    SECRET = "rgw-shamrock-tls"
+    SELECTOR = "app=rook-ceph-rgw,rook_object_store=shamrock"
+    PORT = ${toString ports.rgwSecure}
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+    socket.setdefaulttimeout(15)
+    token = open(SA + "/token").read()
+    api = ssl.create_default_context(cafile=SA + "/ca.crt")
+
+
+    def call(method, path):
+        req = urllib.request.Request(
+            "https://kubernetes.default.svc" + path,
+            method=method,
+            headers={"Authorization": "Bearer " + token},
+        )
+        with urllib.request.urlopen(req, context=api) as r:
+            return json.load(r)
+
+
+    def pods():
+        q = urllib.parse.urlencode({"labelSelector": SELECTOR})
+        return call("GET", f"/api/v1/namespaces/{NS}/pods?{q}")["items"]
+
+
+    def ready(p):
+        return any(
+            c["type"] == "Ready" and c["status"] == "True"
+            for c in p.get("status", {}).get("conditions", [])
+        )
+
+
+    def served(ip):
+        # The leaf, as DER; no verification wanted, only the bytes.
+        return ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate((ip, PORT)))
+
+
+    secret = call("GET", f"/api/v1/namespaces/{NS}/secrets/{SECRET}")
+    chain = base64.b64decode(secret["data"]["tls.crt"]).decode()
+    end = "-----END CERTIFICATE-----"
+    want = ssl.PEM_cert_to_DER_cert(chain[: chain.index(end) + len(end)])
+
+    for name in sorted(p["metadata"]["name"] for p in pods()):
+        current = {p["metadata"]["name"]: p for p in pods()}
+        p = current.get(name)
+        if p is None or not ready(p):
+            continue
+        try:
+            if served(p["status"]["podIP"]) == want:
+                continue
+        except OSError as e:
+            print(f"{name}: cannot read its certificate ({e}), leaving it", flush=True)
+            continue
+        expected = len(current)
+        print(f"{name}: serves an old certificate, restarting it", flush=True)
+        call("DELETE", f"/api/v1/namespaces/{NS}/pods/{name}")
+        deadline = time.time() + 900
+        while True:
+            time.sleep(10)
+            now = pods()
+            if (
+                name not in {q["metadata"]["name"] for q in now}
+                and len(now) >= expected
+                and all(ready(q) for q in now)
+            ):
+                break
+            if time.time() > deadline:
+                sys.exit(f"{name}: replacement not Ready after 15 minutes")
+    print("every RGW pod serves the current certificate", flush=True)
+  '';
+
+  # The Rook toolbox, cut down from deploy/examples/toolbox.yaml: it writes
+  # ceph.conf and the admin keyring once and sleeps. Restart it if the mons
+  # ever move (with host networking they move only with a node).
+  toolboxScript = ''
+    set -eu
+    mons=$(sed 's/[a-z0-9_-]\+=//g' /etc/rook/mon-endpoints)
+    printf '[global]\nmon_host = %s\n[client.admin]\nkeyring = /etc/ceph/keyring\n' "$mons" \
+      > /etc/ceph/ceph.conf
+    printf '[%s]\nkey = %s\n' "$ROOK_CEPH_USERNAME" "$(cat /var/lib/rook-ceph-mon/secret.keyring)" \
+      > /etc/ceph/keyring
+    echo "toolbox ready: mons $mons"
+    exec sleep infinity
+  '';
+in
+{
+  # ── Hosts: every hellebore node (included by ../../aspects/hellebore-node.nix)
+  den.aspects.rook-ceph-node.nixos =
+    { config, ... }:
+    let
+      cluster = config.shamrock.kubernetes.cluster;
+      ifs = cluster.interfaces;
+      storage = ipam.networks.${cluster.networks.storage};
+    in
+    {
+      # The CSI node plugins map RBD images and mount CephFS with the kernel
+      # clients. They can modprobe through /lib/modules (../node/kubernetes.nix),
+      # but loading them at boot means a mount never waits on that.
+      boot.kernelModules = [
+        "rbd"
+        "ceph"
+      ];
+
+      shamrock.kubernetes.nodeAnnotations."network.rook.io/mon-ip" =
+        (ipam.staticByName storage config.networking.hostName).ipAddress;
+
+      networking.firewall = {
+        extraInputRules = ''
+          iifname "${ifs.storage}" ip saddr ${storage.ipv4} tcp dport { ${toString ports.mon}, ${toString ports.daemonsFrom}-${toString ports.daemonsTo} } accept
+        '';
+        interfaces.${ifs.node}.allowedTCPPorts = [
+          ports.rgw
+          ports.rgwSecure
+        ];
+        interfaces.${ifs.service}.allowedTCPPorts = [ ports.rgwSecure ];
+      };
+    };
+
+  # ── greennet: the public name answered with the load balancer, inside.
+  den.aspects.rook-ceph-dns.dns.overrides = lib.listToAttrs (
+    lib.concatMap (
+      c:
+      let
+        addresses = {
+          a = [ c.loadBalancers.addresses.s3.ipv4 ];
+          aaaa = [ c.loadBalancers.addresses.s3.ipv6 ];
+        };
+      in
+      [
+        (lib.nameValuePair (s3NameOf c) addresses)
+        (lib.nameValuePair "*.${s3NameOf c}" addresses)
+      ]
+    ) s3Clusters
+  );
+
+  # ── The cluster (day-2, Argo CD).
+  den.aspects.rook-ceph.k8s =
+    { cluster, pkgs, ... }:
+    let
+      s3Name = s3NameOf cluster;
+      s3Address = cluster.loadBalancers.addresses.s3;
+      storageCidr = ipam.networks.${cluster.networks.storage}.ipv4;
+
+      retry = {
+        limit = 20;
+        backoff = {
+          duration = "30s";
+          factor = 2;
+          maxDuration = "10m";
+        };
+      };
+
+      cephCluster = {
+        apiVersion = "ceph.rook.io/v1";
+        kind = "CephCluster";
+        metadata = {
+          name = namespace;
+          inherit namespace;
+          annotations = keep;
+        };
+        spec = {
+          cephVersion.image = cephImage;
+          dataDirHostPath = "/var/lib/rook";
+          mon = {
+            count = 3;
+            allowMultiplePerNode = false;
+          };
+          mgr = {
+            count = 2;
+            allowMultiplePerNode = false;
+            modules = [
+              {
+                name = "rook";
+                enabled = true;
+              }
+            ];
+          };
+          # Reached with a port-forward; nothing exposes it.
+          dashboard = {
+            enabled = true;
+            ssl = false;
+          };
+          network = {
+            provider = "host";
+            addressRanges = {
+              public = [ storageCidr ];
+              cluster = [ storageCidr ];
+            };
+            connections.requireMsgr2 = true;
+          };
+          priorityClassNames = {
+            mon = "system-node-critical";
+            osd = "system-node-critical";
+            mgr = "system-cluster-critical";
+          };
+          disruptionManagement.managePodBudgets = true;
+          storage = {
+            useAllNodes = false;
+            useAllDevices = false;
+            nodes = map (node: {
+              name = node;
+              devices = map (disk: { name = "/dev/disk/by-id/${disk}"; }) denHosts.${node}.hellebore.osdDisks;
+            }) cluster.nodes;
+          };
+        };
+      };
+
+      objectStore = {
+        apiVersion = "ceph.rook.io/v1";
+        kind = "CephObjectStore";
+        metadata = {
+          name = "shamrock";
+          inherit namespace;
+          annotations = keep;
+        };
+        spec = {
+          metadataPool = replicated;
+          dataPool = erasureCoded;
+          preservePoolsOnDelete = true;
+          gateway = {
+            port = ports.rgw;
+            securePort = ports.rgwSecure;
+            sslCertificateRef = "rgw-shamrock-tls";
+            # Host networking binds the ports, so Rook keeps them on
+            # separate nodes itself.
+            instances = 2;
+            priorityClassName = "system-cluster-critical";
+          };
+          hosting = {
+            advertiseEndpoint = {
+              dnsName = s3Name;
+              port = ports.rgwSecure;
+              useTls = true;
+            };
+            # Virtual-hosted buckets: <bucket>.s3.hellebore.shamrock.systems.
+            dnsNames = [ s3Name ];
+          };
+        };
+      };
+
+      certificate = {
+        apiVersion = "cert-manager.io/v1";
+        kind = "Certificate";
+        metadata = {
+          name = "rgw-shamrock-tls";
+          inherit namespace;
+          annotations = crdKind;
+        };
+        spec = {
+          secretName = "rgw-shamrock-tls";
+          issuerRef = {
+            kind = "ClusterIssuer";
+            name = "letsencrypt";
+          };
+          dnsNames = [
+            s3Name
+            "*.${s3Name}"
+          ];
+          privateKey = {
+            algorithm = "ECDSA";
+            size = 256;
+            rotationPolicy = "Always";
+          };
+        };
+      };
+
+      dandelionGroup = {
+        apiVersion = "ceph.rook.io/v1";
+        kind = "CephFilesystemSubVolumeGroup";
+        metadata = {
+          name = "dandelion";
+          inherit namespace;
+          annotations = keep;
+        };
+        # /volumes/dandelion, laid out on the EC pool, so everything
+        # dandelion0 writes under it goes there.
+        spec = {
+          filesystemName = "dandelion";
+          name = "dandelion";
+          dataPoolName = "dandelion-ec";
+        };
+      };
+
+      # What `ceph fs authorize dandelion client.dandelion /volumes/dandelion rw`
+      # would grant. Rook writes the key to Secret rook-ceph-client-dandelion;
+      # the operator copies it into secrets/hosts/dandelion0.yaml.
+      dandelionClient = {
+        apiVersion = "ceph.rook.io/v1";
+        kind = "CephClient";
+        metadata = {
+          name = "dandelion";
+          inherit namespace;
+          annotations = crdKind;
+        };
+        spec.caps = {
+          mon = "allow r fsname=dandelion";
+          mds = "allow rw fsname=dandelion path=/volumes/dandelion";
+          osd = "allow rw tag cephfs data=dandelion";
+        };
+      };
+    in
+    {
+      applications.rook-ceph = {
+        inherit namespace;
+        createNamespace = true;
+        syncPolicy = {
+          # The CRDs are far larger than client-side apply's annotation allows.
+          syncOptions.serverSideApply = true;
+          inherit retry;
+        };
+        helm.releases.rook-ceph = {
+          chart = pkgs.fetchurl {
+            url = "https://charts.rook.io/release/rook-ceph-${rookVersion}.tgz";
+            hash = "sha256-XVhkUfhIhwv6tdzYgE7VnAzrYcWyz/0UJoEn3Usz6qs=";
+          };
+          values = {
+            # Only on first install may this be anything but true; turning it
+            # off later can destroy the cluster (the chart's own warning).
+            crds.enabled = true;
+            # Rook writes the ceph-csi-operator's Driver and connection
+            # objects itself. The chart templates this key without a default,
+            # which renders as null (a type error in nixidy); "true" is what
+            # deploy/examples/operator.yaml sets.
+            csi.createCsiOperatorResources = true;
+          };
+        };
+      };
+
+      applications.rook-ceph-cluster = {
+        inherit namespace;
+        syncPolicy = {
+          syncOptions.serverSideApply = true;
+          inherit retry;
+        };
+
+        # nixidy has no types for Rook's or cert-manager's kinds.
+        yamls = map builtins.toJSON [
+          cephCluster
+          (blockPool "rbd-replicated" replicated)
+          (blockPool "rbd-ec-metadata" replicated)
+          (blockPool "rbd-ec-data" erasureCoded)
+          (filesystem "hellebore")
+          (filesystem "dandelion")
+          dandelionGroup
+          dandelionClient
+          certificate
+          objectStore
+        ];
+
+        resources = {
+          storageClasses = {
+            ceph-block = rbdClass { pool = "rbd-replicated"; } // {
+              metadata.annotations."storageclass.kubernetes.io/is-default-class" = "true";
+            };
+            ceph-block-ec = rbdClass {
+              pool = "rbd-ec-metadata";
+              dataPool = "rbd-ec-data";
+            };
+            hellebore-fs = {
+              provisioner = "${namespace}.cephfs.csi.ceph.com";
+              parameters = {
+                clusterID = namespace;
+                fsName = "hellebore";
+                pool = "hellebore-ec";
+              }
+              // csiSecrets "cephfs";
+              reclaimPolicy = "Delete";
+              allowVolumeExpansion = true;
+            };
+            shamrock-bucket = {
+              provisioner = "${namespace}.ceph.rook.io/bucket";
+              reclaimPolicy = "Delete";
+              parameters = {
+                objectStoreName = "shamrock";
+                objectStoreNamespace = namespace;
+              };
+            };
+          };
+
+          # The s3 address. Rook's own Service for the store is headless
+          # under host networking; this one is what the name points at.
+          services.rgw-shamrock-lb = {
+            metadata.annotations."lbipam.cilium.io/ips" = "${s3Address.ipv4},${s3Address.ipv6}";
+            spec = {
+              type = "LoadBalancer";
+              ipFamilyPolicy = "RequireDualStack";
+              ipFamilies = [
+                "IPv4"
+                "IPv6"
+              ];
+              selector = {
+                app = "rook-ceph-rgw";
+                rook_object_store = "shamrock";
+              };
+              ports = [
+                {
+                  name = "https";
+                  port = ports.rgwSecure;
+                  targetPort = ports.rgwSecure;
+                  protocol = "TCP";
+                }
+              ];
+            };
+          };
+
+          configMaps.rook-ceph-tools.data."toolbox.sh" = toolboxScript;
+          deployments.rook-ceph-tools = {
+            metadata.labels.app = "rook-ceph-tools";
+            spec = {
+              replicas = 1;
+              selector.matchLabels.app = "rook-ceph-tools";
+              template = {
+                metadata.labels.app = "rook-ceph-tools";
+                spec = {
+                  serviceAccountName = "rook-ceph-default";
+                  containers = [
+                    {
+                      name = "rook-ceph-tools";
+                      image = cephImage;
+                      command = [
+                        "/bin/bash"
+                        "/scripts/toolbox.sh"
+                      ];
+                      securityContext = {
+                        runAsNonRoot = true;
+                        runAsUser = 2016;
+                        runAsGroup = 2016;
+                        capabilities.drop = [ "ALL" ];
+                      };
+                      env = [
+                        {
+                          name = "ROOK_CEPH_USERNAME";
+                          valueFrom.secretKeyRef = {
+                            name = "rook-ceph-mon";
+                            key = "ceph-username";
+                          };
+                        }
+                      ];
+                      volumeMounts = [
+                        {
+                          name = "ceph-config";
+                          mountPath = "/etc/ceph";
+                        }
+                        {
+                          name = "mon-endpoints";
+                          mountPath = "/etc/rook";
+                        }
+                        {
+                          name = "ceph-admin-secret";
+                          mountPath = "/var/lib/rook-ceph-mon";
+                          readOnly = true;
+                        }
+                        {
+                          name = "scripts";
+                          mountPath = "/scripts";
+                        }
+                      ];
+                    }
+                  ];
+                  volumes = [
+                    {
+                      name = "ceph-config";
+                      emptyDir = { };
+                    }
+                    {
+                      name = "mon-endpoints";
+                      configMap = {
+                        name = "rook-ceph-mon-endpoints";
+                        items = [
+                          {
+                            key = "data";
+                            path = "mon-endpoints";
+                          }
+                        ];
+                      };
+                    }
+                    {
+                      name = "ceph-admin-secret";
+                      secret = {
+                        secretName = "rook-ceph-mon";
+                        items = [
+                          {
+                            key = "ceph-secret";
+                            path = "secret.keyring";
+                          }
+                        ];
+                      };
+                    }
+                    {
+                      name = "scripts";
+                      configMap.name = "rook-ceph-tools";
+                    }
+                  ];
+                };
+              };
+            };
+          };
+
+          # ── rgw-cert-reload (see the header)
+          serviceAccounts.rgw-cert-reload = { };
+          roles.rgw-cert-reload.rules = [
+            {
+              apiGroups = [ "" ];
+              resources = [ "pods" ];
+              verbs = [
+                "list"
+                "delete"
+              ];
+            }
+            {
+              apiGroups = [ "" ];
+              resources = [ "secrets" ];
+              resourceNames = [ "rgw-shamrock-tls" ];
+              verbs = [ "get" ];
+            }
+          ];
+          roleBindings.rgw-cert-reload = {
+            roleRef = {
+              apiGroup = "rbac.authorization.k8s.io";
+              kind = "Role";
+              name = "rgw-cert-reload";
+            };
+            subjects = [
+              {
+                kind = "ServiceAccount";
+                name = "rgw-cert-reload";
+                inherit namespace;
+              }
+            ];
+          };
+          configMaps.rgw-cert-reload.data."reload.py" = certReload;
+          cronJobs.rgw-cert-reload.spec = {
+            # Hourly: a renewal is picked up within the hour, and a run that
+            # finds nothing stale is two TLS handshakes.
+            schedule = "17 * * * *";
+            concurrencyPolicy = "Forbid";
+            successfulJobsHistoryLimit = 1;
+            failedJobsHistoryLimit = 3;
+            jobTemplate.spec = {
+              backoffLimit = 0;
+              template.spec = {
+                serviceAccountName = "rgw-cert-reload";
+                restartPolicy = "Never";
+                containers = [
+                  {
+                    name = "reload";
+                    image = cephImage;
+                    command = [
+                      "python3"
+                      "/scripts/reload.py"
+                    ];
+                    securityContext = {
+                      runAsNonRoot = true;
+                      runAsUser = 65534;
+                      allowPrivilegeEscalation = false;
+                      capabilities.drop = [ "ALL" ];
+                    };
+                    volumeMounts = [
+                      {
+                        name = "scripts";
+                        mountPath = "/scripts";
+                      }
+                    ];
+                  }
+                ];
+                volumes = [
+                  {
+                    name = "scripts";
+                    configMap.name = "rgw-cert-reload";
+                  }
+                ];
+              };
+            };
+          };
+        };
+      };
+    };
+}

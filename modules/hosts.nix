@@ -51,6 +51,14 @@
         trunkMac = "1a:4b:24:aa:f6:ae";
         storageMac = "1a:4b:24:aa:f6:ad";
         nvme = "nvme-CT500P310SSD8_25184FE99A10";
+        osdDisks = [
+          "wwn-0x5000cca01bc75ac4"
+          "wwn-0x5000cca01bcb9ed8"
+          "wwn-0x5000cca01bcda460"
+          "wwn-0x5000cca01cdcb08c"
+          "wwn-0x5000cca01cdcf644"
+          "wwn-0x5000cca047005db0"
+        ];
       };
     };
 
@@ -64,6 +72,14 @@
         trunkMac = "1a:4b:24:aa:a8:a7";
         storageMac = "1a:4b:24:aa:a8:a6";
         nvme = "nvme-CT500P310SSD8_25184FE9A0B9";
+        osdDisks = [
+          "wwn-0x5000cca01bd9d3c4"
+          "wwn-0x5000cca01bdf42a0"
+          "wwn-0x5000cca01cdc3500"
+          "wwn-0x5000cca01cdca514"
+          "wwn-0x5000cca01cdca824"
+          "wwn-0x5000cca0480015a8"
+        ];
       };
     };
 
@@ -77,6 +93,14 @@
         trunkMac = "1a:4b:24:aa:f6:bc";
         storageMac = "1a:4b:24:aa:f6:bb";
         nvme = "nvme-CT500P310SSD8_25184FE99930";
+        osdDisks = [
+          "wwn-0x5000cca01bc9c270"
+          "wwn-0x5000cca01bcb66e8"
+          "wwn-0x5000cca047004fc4"
+          "wwn-0x5000cca047005514"
+          "wwn-0x5000cca0470056d0"
+          "wwn-0x5000cca04702e9f8"
+        ];
       };
     };
   };

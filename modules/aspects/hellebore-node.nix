@@ -11,6 +11,11 @@
 #   hellebore.trunkMac    X540 port carrying VLANs 30 + 40, tagged (`trunk0`)
 #   hellebore.storageMac  X540 port on VLAN 50 (`storage50`)
 #   hellebore.nvme        /dev/disk/by-id name of the boot NVMe (disko)
+#   hellebore.osdDisks    /dev/disk/by-id wwn-* names of the six HGST SAS
+#                         disks, which Rook turns into OSDs. Read at cluster
+#                         scope by ../kubernetes/apps/rook-ceph.nix, never
+#                         by sdX letter (the NanoKVM's virtual disk moves the
+#                         letters around).
 #
 # Addresses are each node's IPAM statics, the same last octet on
 # shamrock-internet, -cluster and -storage.
@@ -32,11 +37,16 @@
 # On every node seen so far, X540 port 1 (the TOP bracket position, racked)
 # is the trunk and port 0 (BOTTOM) is storage -- the reverse of port order.
 # Check each new node's pairing by LLDP from the live ISO before trusting it.
-{ ipam, ... }:
+{ den, ipam, ... }:
 let
 in
 {
   den.aspects.hellebore-node.includes = [
+    # The node side of cluster apps: Ceph's firewall, kernel modules and
+    # mon address (../kubernetes/apps/rook-ceph.nix), and cert-manager's
+    # DNS token (../kubernetes/apps/cert-manager.nix).
+    den.aspects.rook-ceph-node
+    den.aspects.cert-manager-node
     (
       { host, ... }:
       {

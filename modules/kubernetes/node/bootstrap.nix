@@ -25,17 +25,34 @@
 # until the API server answers, or while a later app's kinds are not yet
 # registered, a pass fails and the unit retries every 15 s, forever.
 #
-# Last, it gives Argo CD its credential for this (private) repository: a
-# read-only GitHub deploy key, kept in secrets/clusters/<cluster>.yaml as
-# `argocd/repo-key`, written into Argo's repository Secret straight from
-# /run/secrets so it never enters the store. Off until the key exists:
-# turning it on before would fail every build's sops validation. To enable,
-# as the operator:
+# Then it writes the cluster's sops-backed Secrets
+# (shamrock.kubernetes.bootstrapSecrets): Kubernetes Secrets built on the
+# node straight from /run/secrets files, so a credential never enters the
+# store, the rendered manifests, or the `manifests` branch. Each entry
+# creates its namespace first if nothing else has, so a day-2 app's Secret
+# can exist before Argo syncs the app. Today there are two:
+#
+#   argocd/repo-infrastructure       Argo CD's credential for this (private)
+#                                    repository, a read-only GitHub deploy key
+#                                    (`argocd/repo-key` in the cluster's
+#                                    secrets file)
+#   cert-manager/cloudflare-dns-token  cert-manager's DNS-01 token, the same
+#                                    one the API certificate uses
+#                                    (../apps/cert-manager.nix)
+#
+# Argo's key is off until it exists: turning it on before would fail every
+# build's sops validation. To enable, as the operator:
 #   ssh-keygen -t ed25519 -N "" -C argocd-<cluster> -f /tmp/argocd-<cluster>
 #   add the .pub as a read-only deploy key on the GitHub repository
 #   just secrets-edit clusters/<cluster>.yaml   (argocd: repo-key: |, the private key)
 #   shred the files, and set shamrock.kubernetes.argocd.repoKey = true
 #   (modules/aspects/hellebore-node.nix)
+#
+# Last, it annotates its own Node object (shamrock.kubernetes.nodeAnnotations):
+# facts about the node that something in the cluster reads off it, such as
+# Rook's network.rook.io/mon-ip (../apps/rook-ceph.nix). The kubelet
+# registers the Node, so on a first boot this step can fail until it has;
+# the retry covers that.
 { config, secrets, ... }:
 let
   nixidyEnvs = config.flake.nixidyEnvs.x86_64-linux;
@@ -61,21 +78,40 @@ in
             )
           );
 
-      repoKey = config.sops.secrets."argocd/repo-key".path;
+      # One sops-backed Secret: its namespace if missing, then the Secret,
+      # server-side under the bootstrap field manager like everything else.
+      # `create --dry-run` only renders the object; reading the files is
+      # kubectl's job at run time, so the values stay out of the store. The
+      # namespace is create-if-missing, not applied: an apply under this
+      # unit's field manager would strip whatever else that manager set on a
+      # Namespace a bootstrap app already declares (argocd).
+      applySecret =
+        key: secret:
+        let
+          inherit (secret) namespace name;
+          args = lib.escapeShellArgs (
+            lib.mapAttrsToList (k: v: "--from-literal=${k}=${v}") secret.literals
+            ++ lib.mapAttrsToList (k: v: "--from-file=${k}=${v}") secret.files
+          );
+          # `kubectl label` refuses to run with no labels, so the stage is
+          # left out entirely when there are none.
+          labelStage =
+            lib.optionalString (secret.labels != { })
+              "| kubectl label --local -f - ${
+                lib.escapeShellArgs (lib.mapAttrsToList (k: v: "${k}=${v}") secret.labels)
+              } -o yaml";
+        in
+        ''
+          echo "applying secret ${key}"
+          kubectl get namespace ${namespace} >/dev/null 2>&1 \
+            || kubectl create namespace ${namespace}
+          kubectl -n ${namespace} create secret generic ${name} ${args} \
+            --dry-run=client -o yaml ${labelStage} \
+            | kubectl apply --server-side --force-conflicts \
+                --field-manager=shamrock-bootstrap -f -
+        '';
 
-      # The repository Secret Argo CD looks for (label secret-type=repository),
-      # with the URL every generated Application names.
-      repoSecret = ''
-        echo "applying the Argo CD repository credential"
-        kubectl -n argocd create secret generic repo-infrastructure \
-          --from-literal=type=git \
-          --from-literal=url=${env.config.nixidy.target.repository} \
-          --from-file=sshPrivateKey=${repoKey} \
-          --dry-run=client -o yaml \
-          | kubectl label --local -f - argocd.argoproj.io/secret-type=repository -o yaml \
-          | kubectl apply --server-side --force-conflicts \
-              --field-manager=shamrock-bootstrap -f -
-      '';
+      annotations = lib.escapeShellArgs (lib.mapAttrsToList (k: v: "${k}=${v}") cfg.nodeAnnotations);
 
       apply = pkgs.writeShellApplication {
         name = "kubernetes-bootstrap";
@@ -95,7 +131,11 @@ in
               fi
             done
           '') apps}
-          ${lib.optionalString cfg.argocd.repoKey repoSecret}
+          ${lib.concatStringsSep "\n" (lib.mapAttrsToList applySecret cfg.bootstrapSecrets)}
+          ${lib.optionalString (cfg.nodeAnnotations != { }) ''
+            echo "annotating node ${config.networking.hostName}"
+            kubectl annotate node ${config.networking.hostName} --overwrite ${annotations}
+          ''}
         '';
       };
     in
@@ -106,9 +146,74 @@ in
         description = "Give Argo CD the repository deploy key from sops (`argocd/repo-key` in the cluster's secrets file). Turn on once the key is there.";
       };
 
+      options.shamrock.kubernetes.bootstrapSecrets = lib.mkOption {
+        type = lib.types.attrsOf (
+          lib.types.submodule (
+            { name, ... }:
+            let
+              parts = lib.splitString "/" name;
+            in
+            {
+              options = {
+                namespace = lib.mkOption {
+                  type = lib.types.str;
+                  default = builtins.elemAt parts 0;
+                  description = "The Secret's namespace; by default the part of the attribute name before the slash.";
+                };
+                name = lib.mkOption {
+                  type = lib.types.str;
+                  default = builtins.elemAt parts 1;
+                  description = "The Secret's name; by default the part of the attribute name after the slash.";
+                };
+                files = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.str;
+                  default = { };
+                  description = "Data keys and the runtime file (a /run/secrets path, never a store path) each is read from.";
+                };
+                literals = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.str;
+                  default = { };
+                  description = "Data keys with values that are not secret, written as given.";
+                };
+                labels = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.str;
+                  default = { };
+                  description = "Labels on the Secret.";
+                };
+              };
+            }
+          )
+        );
+        default = { };
+        description = ''
+          Kubernetes Secrets the bootstrap unit builds from sops secrets on
+          the node, keyed "<namespace>/<name>". Applied after the bootstrap
+          applications, creating the namespace if it is missing.
+        '';
+      };
+
+      options.shamrock.kubernetes.nodeAnnotations = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        description = "Annotations the bootstrap unit keeps on this node's Node object.";
+      };
+
       config.sops.secrets."argocd/repo-key" = lib.mkIf cfg.argocd.repoKey {
         sopsFile = secrets + "/clusters/${cfg.cluster.name}.yaml";
       };
+
+      # The repository Secret Argo CD looks for (label secret-type=repository),
+      # with the URL every generated Application names.
+      config.shamrock.kubernetes.bootstrapSecrets."argocd/repo-infrastructure" =
+        lib.mkIf cfg.argocd.repoKey
+          {
+            literals = {
+              type = "git";
+              url = env.config.nixidy.target.repository;
+            };
+            files.sshPrivateKey = config.sops.secrets."argocd/repo-key".path;
+            labels."argocd.argoproj.io/secret-type" = "repository";
+          };
 
       config.systemd.services.kubernetes-bootstrap = {
         description = "Apply the Kubernetes bootstrap manifests";

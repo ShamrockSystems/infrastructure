@@ -85,12 +85,19 @@ in
           lbExternalClusterIP = true;
         };
 
-        # The node network (node IP, pod-to-pod) and the service network
-        # (default route, BGP, load-balancer ingress). Storage is the hosts'
-        # business, not Cilium's.
+        # The node network (node IP, pod-to-pod), the service network
+        # (default route, BGP, load-balancer ingress), and the storage
+        # network. Ceph lives on storage (Rook host networking, ./rook-ceph.nix),
+        # and the pods that talk to it from the pod network (the Rook
+        # operator, the CSI provisioners, the toolbox) must be masqueraded
+        # to the node's storage address on the way out, which BPF masquerade
+        # only does on a device it is attached to. Left off, their packets
+        # leave with a pod source and the replies come back over the node
+        # network instead: asymmetric, and at the mercy of rp_filter.
         devices = [
           cluster.interfaces.service
           cluster.interfaces.node
+          cluster.interfaces.storage
         ];
 
         # See ipam.kubernetes.clusters.<name>.podMtu.

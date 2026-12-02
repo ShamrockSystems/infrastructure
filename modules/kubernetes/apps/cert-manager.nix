@@ -1,0 +1,114 @@
+# cert-manager: TLS certificates for what the cluster serves, from Let's
+# Encrypt by DNS-01 against Cloudflare. First consumer: the `shamrock` Ceph
+# object store at s3.hellebore.shamrock.systems (./rook-ceph.nix).
+#
+# Two aspects, because the concern touches both sides:
+#
+#   cert-manager       (k8s, day-2, Argo CD) the chart and one ClusterIssuer,
+#                      `letsencrypt`.
+#   cert-manager-node  (nixos, on every node) the Cloudflare token as the
+#                      Secret the issuer reads, written by
+#                      kubernetes-bootstrap from sops (../node/bootstrap.nix).
+#                      It is the token the API server's own certificate
+#                      already uses (acme/cloudflare-dns-token, scoped to DNS
+#                      edits in shamrock.systems; ../node/control-plane.nix),
+#                      so there is one credential to rotate, not two.
+#
+# DNS-01 propagation checks go to Cloudflare's public resolvers, never the
+# cluster's: pods resolve through greennet's bind, whose RPZ answers some
+# public names (s3.hellebore.shamrock.systems and its wildcard) with an
+# internal address, and the wildcard would answer `_acme-challenge.s3...`
+# too, so the self-check would never see the TXT record. The shamrock
+# networks may reach the internet's DNS directly; only the internet=true
+# ones have a WAN path, and the nodes sit on one.
+#
+# No ACME contact email, like the API certificate's: Let's Encrypt no longer
+# sends expiry mail, and an address here would only be another place it is
+# published.
+#
+# Version: v1.21.3 (newest stable on 2026-12-02). Its CRDs come with the
+# chart (crds.enabled); crds.keep leaves them in place if the app is ever
+# removed, so Certificates are not deleted with it.
+{
+  den.aspects.cert-manager.k8s =
+    { pkgs, ... }:
+    let
+      version = "v1.21.3";
+    in
+    {
+      applications.cert-manager = {
+        namespace = "cert-manager";
+        createNamespace = true;
+
+        # The CRDs are too large for client-side apply's last-applied
+        # annotation; and the ClusterIssuer below is a kind the same sync
+        # brings, so the first sync fails it until the CRDs are served and
+        # the retry lands it.
+        syncPolicy = {
+          syncOptions.serverSideApply = true;
+          retry = {
+            limit = 10;
+            backoff = {
+              duration = "30s";
+              factor = 2;
+              maxDuration = "10m";
+            };
+          };
+        };
+
+        helm.releases.cert-manager = {
+          chart = pkgs.fetchurl {
+            url = "https://charts.jetstack.io/charts/cert-manager-${version}.tgz";
+            hash = "sha256-nsZ5OLKYHYszOvYbP89T4mtPb13rfM2j3k6hFrs3Ohc=";
+          };
+          values = {
+            crds = {
+              enabled = true;
+              keep = true;
+            };
+            # See the header.
+            dns01RecursiveNameservers = "1.1.1.1:53,1.0.0.1:53";
+            dns01RecursiveNameserversOnly = true;
+            # A Helm post-install hook that only proves the webhook answers;
+            # Argo's health checks already say as much.
+            startupapicheck.enabled = false;
+          };
+        };
+
+        # nixidy has no types for cert-manager's kinds.
+        yamls = [
+          (builtins.toJSON {
+            apiVersion = "cert-manager.io/v1";
+            kind = "ClusterIssuer";
+            metadata = {
+              name = "letsencrypt";
+              annotations = {
+                "argocd.argoproj.io/sync-wave" = "1";
+                "argocd.argoproj.io/sync-options" = "SkipDryRunOnMissingResource=true";
+              };
+            };
+            spec.acme = {
+              server = "https://acme-v02.api.letsencrypt.org/directory";
+              privateKeySecretRef.name = "letsencrypt-account";
+              solvers = [
+                {
+                  dns01.cloudflare.apiTokenSecretRef = {
+                    name = "cloudflare-dns-token";
+                    key = "api-token";
+                  };
+                  selector.dnsZones = [ "shamrock.systems" ];
+                }
+              ];
+            };
+          })
+        ];
+      };
+    };
+
+  den.aspects.cert-manager-node.nixos =
+    { config, ... }:
+    {
+      shamrock.kubernetes.bootstrapSecrets."cert-manager/cloudflare-dns-token".files.api-token =
+        config.sops.secrets."acme/cloudflare-dns-token".path;
+    };
+}

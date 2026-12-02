@@ -1006,6 +1006,21 @@ rec {
     loadBalancers = {
       ipv4 = "10.246.0.0/24";
       ipv6 = "fd91:c924:a9ee:246::/112";
+
+      # Fixed addresses for Services that a DNS name points at, requested
+      # with Cilium's lbipam.cilium.io/ips. Everything else takes the next
+      # free address from the bottom of the pool, so fixed ones sit at .10
+      # and up, where nothing dynamic reaches while the cluster has fewer
+      # than ten load balancers. The IPv6 address reuses the IPv4 last octet
+      # as text (.10 -> ::10), as ulaStaticOf does.
+      addresses = {
+        # The `shamrock` Ceph object store (RGW), s3.hellebore.shamrock.systems
+        # (modules/kubernetes/apps/rook-ceph.nix).
+        s3 = {
+          ipv4 = "10.246.0.10";
+          ipv6 = "fd91:c924:a9ee:246::10";
+        };
+      };
     };
 
     # Pod MTU. Pods egress to the internet through the 1500-byte service
