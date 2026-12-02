@@ -166,7 +166,8 @@ changed after that with `just arista-diff` / `arista-apply`.
 - Et48: trunk to greennet. Et47: trunk to the TL-SG1024DE (native VLAN 63).
   Et17: `hellebore0` trunk (VLANs 30 + 40, both tagged). Et20: `hellebore0`
   storage (access VLAN 50). Et1: `hellebore0`'s spare 1G (access VLAN 30,
-  unconfigured on the host). Et18 / Et21 / Et2: the same for `hellebore1`.
+  unconfigured on the host). Et18 / Et21 / Et2: the same for `hellebore1`,
+  and Et19 / Et22 / Et3 for `hellebore2`.
   Et33: `dandelion0` (access VLAN 30). Et52/1 (bottom-right QSFP+ via QSA to SFP+
   10GBASE-T): `dandelion0` 5GbE storage NIC (cabled, not yet configured in EOS).
   Management1: OOB cable to greennet. See the patch panel table below for the
@@ -218,7 +219,7 @@ Hardware facts that aren't obvious from the config:
   off, like the others'; a P40 with ECC on shows 23040 MiB instead of 24576.
 - llama.cpp on `/data` (SMR): use `-lzm off -lm none`.
 
-### hellebore0, hellebore1 (and planned hellebore2): rack compute nodes
+### hellebore0, hellebore1, hellebore2: rack compute nodes
 
 3U rack nodes (`hellebore0`–`hellebore2`), allocated `.20`–`.22` across
 `shamrock-internet` (VLAN 30), `shamrock-cluster` (VLAN 40), and
@@ -240,6 +241,13 @@ seeding the store from a sibling (`nix copy --no-check-sigs --from
 ssh://hellebore0 <its system>`); and disko gives the ESP a new PARTUUID, so
 add a firmware entry (`efibootmgr --create ... \EFI\systemd\systemd-bootx64.efi`)
 before rebooting, or the board falls back to the ISO.
+
+`hellebore2` (Et19 trunk from X540 port 1 `1a:4b:24:aa:f6:bc`, Et22 storage
+from port 0 `1a:4b:24:aa:f6:bb`, spare 1G `10:ff:e0:c3:a3:76` on Et3; pairing
+confirmed by LLDP from the live ISO 2026-12-02) is declared but not yet
+installed or in the cluster. SVM was turned on and CSM off in its BIOS;
+Secure Boot is off and in setup mode, ready for lanzaboote. All six of its
+SAS disks still carry BlueStore from an old Ceph cluster (two under LVM).
 
 `hellebore0` hardware (verified from BIOS and the NixOS live ISO):
 
@@ -302,16 +310,16 @@ odd-top / even-bottom numbering as the 10GBASE-T ports: `49`/`51` top,
 |---|---|---|---|---|---|
 | 1 | `Wa-hel0` | `hellebore0` 1G NIC (`enp6s0`, `10:ff:e0:c3:a3:a4`) | `Ethernet1` | VLAN 30 `shamrock-internet` | Spare (unconfigured on the host) |
 | 2 | `Wa-hel1` | `hellebore1` 1G NIC (`enp6s0`, `10:ff:e0:c3:a2:df`) | `Ethernet2` | VLAN 30 `shamrock-internet` | Spare (unconfigured on the host) |
-| 3 | `Wa-hel2` | `hellebore2` 1G NIC | `Ethernet3` | VLAN 30 `shamrock-internet` (planned `.22`) | Internet (not yet configured in EOS) |
+| 3 | `Wa-hel2` | `hellebore2` 1G NIC (`enp6s0`, `10:ff:e0:c3:a3:76`) | `Ethernet3` | VLAN 30 `shamrock-internet` | Spare (unconfigured on the host) |
 | 4 | *(spare)* | — | `Ethernet4` | — | Unassigned |
 | 5 | *(spare)* | — | `Ethernet5` | — | Unassigned |
 | 6 | *(spare)* | — | `Ethernet6` | — | Unassigned |
 | 7 | `Cl-hel0` | `hellebore0` 10G NIC (`trunk0`) | `Ethernet17` | Trunk: tagged 30 `shamrock-internet` (`10.30.0.20`) + 40 `shamrock-cluster` (`10.40.0.20`) | Internet, BGP and LB ingress + cluster LAN |
 | 8 | `Cl-hel1` | `hellebore1` 10G NIC (`trunk0`) | `Ethernet18` | Trunk: tagged 30 `shamrock-internet` (`10.30.0.21`) + 40 `shamrock-cluster` (`10.40.0.21`) | Internet, BGP and LB ingress + cluster LAN |
-| 9 | `Cl-hel2` | `hellebore2` 10G NIC | `Ethernet19` | VLAN 40 `shamrock-cluster` (planned `.22`) | Cluster LAN (not yet configured in EOS) |
+| 9 | `Cl-hel2` | `hellebore2` 10G NIC (`trunk0`) | `Ethernet19` | Trunk: tagged 30 `shamrock-internet` (`10.30.0.22`) + 40 `shamrock-cluster` (`10.40.0.22`) | Internet, BGP and LB ingress + cluster LAN |
 | 10 | `St-hel0` | `hellebore0` 10G NIC (`storage50`) | `Ethernet20` | VLAN 50 `shamrock-storage` (`10.50.0.20`) | Storage / Ceph (no internet), MTU 9000 |
 | 11 | `St-hel1` | `hellebore1` 10G NIC (`storage50`) | `Ethernet21` | VLAN 50 `shamrock-storage` (`10.50.0.21`) | Storage / Ceph (no internet), MTU 9000 |
-| 12 | `St-hel2` | `hellebore2` 10G NIC | `Ethernet22` | VLAN 50 `shamrock-storage` (planned `.22`) | Storage / Ceph (not yet configured in EOS) |
+| 12 | `St-hel2` | `hellebore2` 10G NIC (`storage50`) | `Ethernet22` | VLAN 50 `shamrock-storage` (`10.50.0.22`) | Storage / Ceph (no internet), MTU 9000 |
 | 13 | `Co-dan0` | `dandelion0` 1G NIC (`enp8s0`, `30:9c:23:64:e9:83`) | `Ethernet33` | VLAN 30 `shamrock-internet` (`10.30.0.10`) | Internet + planned Cluster LAN (currently access VLAN 30 in EOS) |
 | 14 | *(spare)* | — | `Ethernet34` | — | Unassigned |
 | 15 | *(spare)* | — | `Ethernet35` | — | Unassigned |
@@ -555,6 +563,7 @@ hosts):
 | `ssh dandelion0` | `10.30.0.10` (via `agent-jump`) | `network`, `sockets`, `failed`, `nft`, `smart`, `gpus`, `disks` |
 | `ssh hellebore0` | `10.30.0.20` (via `agent-jump`) | `network`, `sockets`, `failed`, `disks` |
 | `ssh hellebore1` | `10.30.0.21` (via `agent-jump`) | `network`, `sockets`, `failed`, `disks` |
+| `ssh hellebore2` | `10.30.0.22` (via `agent-jump`) | `network`, `sockets`, `failed`, `disks` |
 | `ssh nut-office` | `10.62.0.10` (via `agent-jump`) | `network`, `sockets`, `failed`, `ups`, `usb` |
 | `ssh nut-rack-2200` | `10.62.0.11` (via `agent-jump`) | `network`, `sockets`, `failed`, `ups`, `usb` |
 | `ssh nut-rack-1500` | `10.62.0.12` (via `agent-jump`) | `network`, `sockets`, `failed`, `ups`, `usb` |
@@ -567,7 +576,7 @@ hosts):
 ### 2. Tier 2 — Time-bounded elevated SSH (`<host>-ops`, `shamrock` / `wheel`, `nushell`)
 
 - Aliases: `ssh greennet-ops`, `ssh dandelion0-ops`, `ssh hellebore0-ops`,
-  `ssh hellebore1-ops`, `ssh nut-office-ops`, `ssh nut-rack-2200-ops`,
+  `ssh hellebore1-ops`, `ssh hellebore2-ops`, `ssh nut-office-ops`, `ssh nut-rack-2200-ops`,
   `ssh nut-rack-1500-ops` (using `~/.ssh/certs/<host>-cert.pub`).
 - Requires the operator to mint a short-lived, single-host certificate on
   `hawthorn`: `just agent-grant <host> [ttl=30m]` (revoke early with

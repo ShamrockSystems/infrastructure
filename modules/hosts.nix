@@ -66,6 +66,20 @@
         nvme = "nvme-CT500P310SSD8_25184FE9A0B9";
       };
     };
+
+    # Rack compute node 2, installed from the 26.05 minimal ISO like the other
+    # two. Not in the hellebore cluster yet: it joins after it is up (an etcd
+    # member add, see ipam.kubernetes). Its aspect is ./aspects/hellebore2.nix.
+    # MACs confirmed by LLDP from the live ISO.
+    hellebore2 = {
+      stateVersion = "26.05";
+      users.shamrock = { };
+      hellebore = {
+        trunkMac = "1a:4b:24:aa:f6:bc";
+        storageMac = "1a:4b:24:aa:f6:bb";
+        nvme = "nvme-CT500P310SSD8_25184FE99930";
+      };
+    };
   };
 
   den.hosts.aarch64-linux.helianthus-oci-a1flex4-24-000 = {

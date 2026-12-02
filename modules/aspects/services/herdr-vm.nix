@@ -261,6 +261,7 @@ in
           | `ssh dandelion0` | Rack GPU node (`10.30.0.10`) | `network`, `sockets`, `failed`, `nft`, `smart`, `gpus`, `disks` |
           | `ssh hellebore0` | Rack compute node 0 (`10.30.0.20`) | `network`, `sockets`, `failed`, `disks` |
           | `ssh hellebore1` | Rack compute node 1 (`10.30.0.21`) | `network`, `sockets`, `failed`, `disks` |
+          | `ssh hellebore2` | Rack compute node 2 (`10.30.0.22`) | `network`, `sockets`, `failed`, `disks` |
           | `ssh nut-office` | Office UPS Pi (`10.62.0.10`) | `network`, `sockets`, `failed`, `ups`, `usb` |
           | `ssh nut-rack-2200` | Rack 2200VA UPS Pi (`10.62.0.11`) | `network`, `sockets`, `failed`, `ups`, `usb` |
           | `ssh nut-rack-1500` | Rack 1500VA UPS Pi (`10.62.0.12`) | `network`, `sockets`, `failed`, `ups`, `usb` |
@@ -274,8 +275,8 @@ in
           ## 3. Tier 2 — Time-Bounded Elevated SSH (`<host>-ops`, `shamrock` / `wheel`, `nushell`)
 
           - Aliases: `ssh greennet-ops`, `ssh dandelion0-ops`,
-            `ssh hellebore0-ops`, `ssh hellebore1-ops`, `ssh nut-office-ops`,
-            `ssh nut-rack-2200-ops`, `ssh nut-rack-1500-ops`.
+            `ssh hellebore0-ops`, `ssh hellebore1-ops`, `ssh hellebore2-ops`,
+            `ssh nut-office-ops`, `ssh nut-rack-2200-ops`, `ssh nut-rack-1500-ops`.
           - These use short-lived, single-host SSH certificates at
             `~/.ssh/certs/<host>-cert.pub`. They fail with `Permission denied`
             until the operator mints a grant from `hawthorn`:
@@ -380,7 +381,7 @@ in
 
           Fleet access quick reference (over `${wg.interface}` to `greennet` `${wg.greennet}`):
           - Tier 0 read-only SSH (POSIX bash, `systemd-journal`, `sudo agent-diag <subcommand>`):
-            `ssh greennet` | `ssh dandelion0` | `ssh hellebore0` | `ssh hellebore1` | `ssh nut-office` | `ssh nut-rack-2200` | `ssh nut-rack-1500`
+            `ssh greennet` | `ssh dandelion0` | `ssh hellebore0` | `ssh hellebore1` | `ssh hellebore2` | `ssh nut-office` | `ssh nut-rack-2200` | `ssh nut-rack-1500`
           - Tier 2 elevated SSH (`shamrock` / nushell, after operator runs `just agent-grant <host>` on hawthorn):
             `ssh <host>-ops`
           - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}` | `nanokvm-hellebore2` `${nanokvmHellebore2McpUrl}`
