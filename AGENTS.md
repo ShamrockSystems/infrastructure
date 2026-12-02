@@ -250,8 +250,10 @@ cluster like hellebore1. Its sshd host keys were generated into the target befor
 first boot (`ssh-keygen -A -f /mnt`), so the `.sops.yaml` entry could be
 added before the host ever booted. SVM was turned on and CSM off in its
 BIOS; Secure Boot is on with lanzaboote's own keys enrolled (`bootctl`:
-"enabled (user)", 2026-12-02). All six of its SAS disks still carry BlueStore from an old
-Ceph cluster (two under LVM).
+"enabled (user)", 2026-12-02). Its six SAS disks held BlueStore from an old
+Ceph cluster and were wiped blank for Rook on 2026-12-02 (method in
+`hellebore2.nix`). hellebore0's and hellebore1's SAS disks still hold old
+BlueStore (all six on each; four of hellebore1's under LVM).
 
 `hellebore0` hardware (verified from BIOS and the NixOS live ISO):
 

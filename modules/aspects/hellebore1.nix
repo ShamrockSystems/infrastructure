@@ -19,10 +19,12 @@
 #     gadget NIC (its Ethernet side is nanokvm-hellebore1 on shamrock-mgmt).
 #     Left unmanaged, as on hellebore0.
 #   - The SAS3008 HBA and its six HGST 2 TB SAS disks, for Rook/Ceph later.
-#     Two of them (sdb, sdc at the time) still hold LVM PVs of OSDs from an
-#     old Ceph cluster (VGs ceph-cf369279-..., ceph-d274efc9-...). Rook will
-#     not take a disk with a filesystem or PV on it: wipe them (`sgdisk
-#     --zap-all`, `wipefs -a`) when they are given to Rook, not before.
+#     All six still carry BlueStore from an old Ceph cluster (rechecked
+#     2026-12-02): four as LVM PVs of OSDs (VGs ceph-cf369279-...,
+#     ceph-d274efc9-..., ceph-a2260060-..., ceph-62359e84-...; only the
+#     first two were visible from the ISO), two raw. Rook will not take a
+#     disk with a filesystem or PV on it: wipe them as hellebore2's were
+#     (./hellebore2.nix) before they are given to Rook.
 #
 # Firmware, as found and as set on 2026-12-01: SVM was disabled and CSM
 # enabled; the operator turned SVM on and CSM off. Secure Boot is in setup

@@ -20,11 +20,14 @@
 #     gadget NIC (its Ethernet side is nanokvm-hellebore2 on shamrock-mgmt).
 #     Left unmanaged, as on the others.
 #   - The SAS3008 HBA and its six HGST 2 TB SAS disks, for Rook/Ceph later.
-#     All six still carry BlueStore from an old Ceph cluster: four raw (sdb,
-#     sdd, sde, sdf at the time), two as LVM PVs of OSDs (sdc, sdg; VGs
-#     ceph-5b678724-..., ceph-20c92526-...). Rook will not take a disk with
-#     a filesystem or PV on it: wipe them (`sgdisk --zap-all`, `wipefs -a`)
-#     when they are given to Rook, not before.
+#     All six carried BlueStore from an old Ceph cluster: four raw, two as
+#     LVM PVs of OSDs (VGs ceph-5b678724-..., ceph-20c92526-...). Rook will
+#     not take a disk with a filesystem or PV on it, so all six were wiped on
+#     2026-12-02 and are blank: the VGs removed, then for each disk (picked
+#     by HGST WWN, /dev/disk/by-id/scsi-35000cca*, never by sdX letter, since
+#     the NanoKVM's virtual USB disk moves the letters around) `wipefs -a`
+#     and zeros over the first and last 100 MiB. sgdisk is not installed and
+#     was not needed: none had a partition table.
 #   - A GeForce GT 1030 (display only).
 #
 # Firmware (BIOS FFf), as found and as set on 2026-12-02: SVM was disabled
