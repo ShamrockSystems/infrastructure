@@ -34,7 +34,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
 | `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
 | `modules/aspects/services/` | One file (or directory) per service, holding its NixOS config, DNS records and Cloudflare resources together. `home-assistant/` also holds the one-shot HAOS VM provisioner. |
-| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS). `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
+| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Argo CD, cert-manager, Rook/Ceph); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
 | `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. |
@@ -473,10 +473,27 @@ control plane and workloads.
   (`argocd/repo-key`), enabled by `shamrock.kubernetes.argocd.repoKey`
   (steps in `modules/kubernetes/node/bootstrap.nix`). No ingress or SSO
   yet: `kubectl -n argocd port-forward svc/argocd-server 8080:443`.
-- **Storage (planned)**: Rook with host networking, Ceph public and cluster
-  network both on `shamrock-storage` (`addressRanges`), no Multus. Cilium
-  OSS still has no multi-homing (cilium/cilium#20129); add Multus only if a
-  workload needs a second interface.
+- **Storage**: Rook v1.21 / Ceph Tentacle (`modules/kubernetes/apps/rook-ceph.nix`),
+  day-2 through Argo CD. One OSD per HGST disk, 18 in all, listed by WWN as
+  `hellebore.osdDisks` in `modules/hosts.nix`. Host networking with Ceph's public and
+  cluster networks both on `shamrock-storage` (`addressRanges`), msgr2 only,
+  no Multus (Cilium OSS still has no multi-homing, cilium/cilium#20129).
+  Each node's mons use its storage address because kubernetes-bootstrap
+  annotates the Node with `network.rook.io/mon-ip`. `storage50` is a Cilium
+  device so pod-network clients of Ceph are masqueraded onto it. Failure
+  domain is the host. StorageClasses: `ceph-block` (RBD, replicated 3,
+  default), `ceph-block-ec` (RBD on EC 2+1), `hellebore-fs` (CephFS on EC
+  2+1), `shamrock-bucket` (OBCs). CephFS `dandelion` (EC 2+1) is for
+  dandelion0, as `client.dandelion` limited to `/volumes/dandelion`. The
+  `shamrock` object store (RGW, EC 2+1 data) is
+  `https://s3.hellebore.shamrock.systems` at a fixed load-balancer address
+  (`ipam ... loadBalancers.addresses.s3`), which greennet's RPZ answers with
+  from inside. Its certificate comes from cert-manager
+  (`modules/kubernetes/apps/cert-manager.nix`, Let's Encrypt DNS-01 with the
+  API certificate's Cloudflare token), and an hourly CronJob restarts any
+  RGW pod still serving the old certificate after a renewal (RGW reads it
+  only at start). Toolbox: `kubectl -n rook-ceph exec deploy/rook-ceph-tools
+  -- ceph -s`.
 - **Adding a node**: IPAM statics on 30/40/50 and a `serverPorts` trunk +
   storage port, append it to `nodes`, add its age key to the
   `secrets/clusters/hellebore.yaml` rule and rekey. etcd membership is
@@ -502,6 +519,8 @@ control plane and workloads.
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
+| Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `https://s3.hellebore.shamrock.systems` (RPZ inside, not yet public); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix` |
+| cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | Pocket ID (passkey OIDC IdP for Cloudflare Access) | greennet (`127.0.0.1` only) | `id.shamrock.systems` via greennet's tunnel; deliberately not behind Access | `services/pocket-id.nix` |
@@ -724,6 +743,20 @@ These machines are live, and greennet is the router for the home network.
   after its deploy key is in sops. A dandelion0 build fails until
   `dandelion0.yaml` holds `herdr/kubeconfig-hellebore` (`just k8s
   agent-kubeconfig`).
+- **Ceph's network is fixed for good.** Rook does not support changing
+  `network` (provider, address ranges) once the CephCluster exists, and the
+  mons keep the address they were created with. Don't touch it, the
+  `network.rook.io/mon-ip` annotations, or the storage addresses in IPAM
+  without a plan for replacing mons one at a time.
+- **Ceph data is one delete away.** Removing a pool, filesystem, object
+  store or the CephCluster from the aspect does not delete it (Argo
+  `Prune=false,Delete=false`), but deleting the object by hand, or setting
+  a cleanupPolicy, wipes it. Ask first; disks are chosen by WWN, never sdX.
+- **A hellebore node down pauses Ceph's EC pools.** EC 2+1 across three
+  hosts has min_size 3, so the EC StorageClasses, both CephFS file pools
+  and RGW's data stall until the node is back. Replicated pools keep going
+  on two. Before a planned reboot, `ceph osd set noout` (unset after), and
+  reboot one node at a time, waiting for `HEALTH_OK` in between.
 - **Planned:** all access to the shamrock side (servers, mgmt, NUT) will move
   behind an ssh jump through greennet, and home → shamrock forwarding will be
   removed. Don't add new paths that depend on home devices reaching those

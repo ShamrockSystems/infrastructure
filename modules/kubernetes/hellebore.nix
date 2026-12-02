@@ -13,5 +13,7 @@
 
     # k8s: synced by Argo CD from the `manifests` branch (`just k8s render`).
     den.aspects.canary
+    den.aspects.cert-manager
+    den.aspects.rook-ceph
   ];
 }
