@@ -594,6 +594,9 @@ hosts):
 - `hellebore1` NanoKVM PCIe MCP endpoint (same again):
   `http://172.27.67.1:8090/hellebore1/mcp`, pre-registered as MCP server
   `nanokvm-hellebore1`.
+- `hellebore2` NanoKVM PCIe MCP endpoint (same again):
+  `http://172.27.67.1:8090/hellebore2/mcp`, pre-registered as MCP server
+  `nanokvm-hellebore2`.
 
 ### 4. Kubernetes API
 

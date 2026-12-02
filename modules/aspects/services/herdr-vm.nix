@@ -211,6 +211,7 @@ in
         nanokvmDandelion0McpUrl = "${mcpProxyUrl}/dandelion0/mcp";
         nanokvmHellebore0McpUrl = "${mcpProxyUrl}/hellebore0/mcp";
         nanokvmHellebore1McpUrl = "${mcpProxyUrl}/hellebore1/mcp";
+        nanokvmHellebore2McpUrl = "${mcpProxyUrl}/hellebore2/mcp";
 
         # MCP servers registered in agy, claude, and opencode on every boot,
         # one per nanokvm-mcp-proxy target. Passed to jq as JSON, so adding a
@@ -219,6 +220,7 @@ in
           nanokvm-dandelion0 = nanokvmDandelion0McpUrl;
           nanokvm-hellebore0 = nanokvmHellebore0McpUrl;
           nanokvm-hellebore1 = nanokvmHellebore1McpUrl;
+          nanokvm-hellebore2 = nanokvmHellebore2McpUrl;
         };
 
         # Global environment and fleet access guide seeded into every coding
@@ -309,6 +311,11 @@ in
             - Pre-registered as MCP server `nanokvm-hellebore1` in `agy`,
               `claude`, `opencode`, and `pi`, with the same tools, key injection and
               logging.
+          - `hellebore2` NanoKVM PCIe Streamable HTTP MCP endpoint:
+            `${nanokvmHellebore2McpUrl}`
+            - Pre-registered as MCP server `nanokvm-hellebore2` in `agy`,
+              `claude`, `opencode`, and `pi`, with the same tools, key injection and
+              logging.
 
           ## 5. Local LLM Gateway (`dandelion0` LiteLLM)
 
@@ -376,7 +383,7 @@ in
             `ssh greennet` | `ssh dandelion0` | `ssh hellebore0` | `ssh hellebore1` | `ssh nut-office` | `ssh nut-rack-2200` | `ssh nut-rack-1500`
           - Tier 2 elevated SSH (`shamrock` / nushell, after operator runs `just agent-grant <host>` on hawthorn):
             `ssh <host>-ops`
-          - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}`
+          - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}` | `nanokvm-hellebore2` `${nanokvmHellebore2McpUrl}`
           - Local LiteLLM gateway: `http://${mvm.gateway}:8080/v1` (key at `/run/secrets/llm-api-key`)
           - Kubernetes: `ssh -f k8s-<cluster>` then `kubectl` (kubeconfigs already in `KUBECONFIG`)
         '';

@@ -88,6 +88,14 @@ in
                 allowedTools = null;
                 deniedTools = [ ];
               };
+              hellebore2 = {
+                # Same hardware and firmware behaviour as hellebore0's.
+                upstream = "https://${nanokvmHellebore2.ipAddress}/api/mcp";
+                credential = "hellebore2";
+                tlsVerify = false;
+                allowedTools = null;
+                deniedTools = [ ];
+              };
             };
           }
         );
@@ -494,6 +502,11 @@ in
           mode = "0400";
           restartUnits = [ "nanokvm-mcp-proxy.service" ];
         };
+        sops.secrets."nanokvm/hellebore2/mcp-api-key" = {
+          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          mode = "0400";
+          restartUnits = [ "nanokvm-mcp-proxy.service" ];
+        };
 
         # Binding 172.27.67.1 before wg-herdr is up relies on
         # net.ipv4.ip_nonlocal_bind = 1, which router/ztp.nix already sets on
@@ -510,6 +523,7 @@ in
               "dandelion0:${config.sops.secrets."nanokvm/dandelion0/mcp-api-key".path}"
               "hellebore0:${config.sops.secrets."nanokvm/hellebore0/mcp-api-key".path}"
               "hellebore1:${config.sops.secrets."nanokvm/hellebore1/mcp-api-key".path}"
+              "hellebore2:${config.sops.secrets."nanokvm/hellebore2/mcp-api-key".path}"
             ];
             ExecStart = "${pkgs.python3}/bin/python3 ${proxyScript} ${proxyConfig}";
             Restart = "always";
