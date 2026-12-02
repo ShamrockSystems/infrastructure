@@ -460,9 +460,19 @@ control plane and workloads.
   Cilium, CoreDNS, Cilium BGP) renders to `.#nixidyEnvs.x86_64-linux.<cluster>-bootstrap`
   and is applied by every node's `kubernetes-bootstrap.service` in
   `bootstrapWave` order. `k8s` (day-2) renders to
-  `.#nixidyEnvs.x86_64-linux.<cluster>` for Argo CD. An app aspect must be
-  included by the cluster aspect, not a host: a class key lands in the
-  scope that includes it.
+  `.#nixidyEnvs.x86_64-linux.<cluster>`; `just k8s render` commits it to the
+  orphan `manifests` branch (`<cluster>/`), and Argo CD syncs it from there.
+  An app aspect must be included by the cluster aspect, not a host: a class
+  key lands in the scope that includes it.
+- **Argo CD** (`modules/kubernetes/apps/argocd.nix`) is itself bootstrap,
+  so it never depends on itself to exist. Its root Application (`apps`)
+  syncs `<cluster>/apps/` on the `manifests` branch, where nixidy writes one
+  Application per `k8s` app, all auto-synced with prune and self-heal. It
+  never manages the bootstrap set. The repository is private: Argo reads it
+  with a deploy key from `secrets/clusters/<cluster>.yaml`
+  (`argocd/repo-key`), enabled by `shamrock.kubernetes.argocd.repoKey`
+  (steps in `modules/kubernetes/node/bootstrap.nix`). No ingress or SSO
+  yet: `kubectl -n argocd port-forward svc/argocd-server 8080:443`.
 - **Storage (planned)**: Rook with host networking, Ceph public and cluster
   network both on `shamrock-storage` (`addressRanges`), no Multus. Cilium
   OSS still has no multi-homing (cilium/cilium#20129); add Multus only if a
@@ -490,7 +500,8 @@ control plane and workloads.
 | LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
-| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
+| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
+| Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | Pocket ID (passkey OIDC IdP for Cloudflare Access) | greennet (`127.0.0.1` only) | `id.shamrock.systems` via greennet's tunnel; deliberately not behind Access | `services/pocket-id.nix` |
@@ -520,6 +531,7 @@ it.
 | mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
 | Agent Tier 2 SSH grant | `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
 | Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
+| Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect, commit, then `just k8s render [cluster]` (`--dry-run` to see the diff) |
 | Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
 
 ### Checklists
@@ -677,13 +689,14 @@ hosts):
 These machines are live, and greennet is the router for the home network.
 
 - **Safe without asking:** reading files, `nix eval`, `nix build`,
-  `just check`, `just tofu plan <stack>`, `just arista diff`, `just easysmart diff`,
-  `just build <h>`, committing, and fast-forward pushes to `origin/main`
-  (see Conventions).
+  `just check`, `just tofu plan <stack>`, `just arista diff`,
+  `just easysmart diff`, `just k8s render --dry-run`, `just build <h>`,
+  committing, and fast-forward pushes to `origin/main` (see Conventions).
 - **Ask the operator first:** `just test` / `switch` / `offline-*` /
-  `pi-switch`, `arista apply`, `easysmart apply`, `tofu apply`, `secrets-rekey`,
-  `ha-provision`, `mtls *`, anything that runs `sudo` or `systemctl` on a host,
-  and anything that prints decrypted secrets.
+  `pi-switch`, `arista apply`, `easysmart apply`, `tofu apply`,
+  `secrets-rekey`, `ha-provision`, `mtls *`, `k8s render` (Argo deploys
+  what it pushes), anything that runs `sudo` or `systemctl` on a host, and
+  anything that prints decrypted secrets.
 - **greennet changes can cut off your own access.** A bad networkd or firewall
   change drops the path you are deploying over. Prefer `just test greennet`,
   which a reboot reverts. The Arista apply has a 5-minute commit timer for

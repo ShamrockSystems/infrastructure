@@ -15,7 +15,19 @@
 #
 # Until the API server answers, or while a later app's CRDs are not yet
 # registered, a pass fails and the unit retries every 15 s, forever.
-{ config, ... }:
+#
+# Last, it gives Argo CD its credential for this (private) repository: a
+# read-only GitHub deploy key, kept in secrets/clusters/<cluster>.yaml as
+# `argocd/repo-key`, written into Argo's repository Secret straight from
+# /run/secrets so it never enters the store. Off until the key exists:
+# turning it on before would fail every build's sops validation. To enable,
+# as the operator:
+#   ssh-keygen -t ed25519 -N "" -C argocd-<cluster> -f /tmp/argocd-<cluster>
+#   add the .pub as a read-only deploy key on the GitHub repository
+#   just secrets-edit clusters/<cluster>.yaml   (argocd: repo-key: |, the private key)
+#   shred the files, and set shamrock.kubernetes.argocd.repoKey = true
+#   (modules/aspects/hellebore-node.nix)
+{ config, secrets, ... }:
 let
   nixidyEnvs = config.flake.nixidyEnvs.x86_64-linux;
 in
@@ -40,6 +52,22 @@ in
             )
           );
 
+      repoKey = config.sops.secrets."argocd/repo-key".path;
+
+      # The repository Secret Argo CD looks for (label secret-type=repository),
+      # with the URL every generated Application names.
+      repoSecret = ''
+        echo "applying the Argo CD repository credential"
+        kubectl -n argocd create secret generic repo-infrastructure \
+          --from-literal=type=git \
+          --from-literal=url=${env.config.nixidy.target.repository} \
+          --from-file=sshPrivateKey=${repoKey} \
+          --dry-run=client -o yaml \
+          | kubectl label --local -f - argocd.argoproj.io/secret-type=repository -o yaml \
+          | kubectl apply --server-side --force-conflicts \
+              --field-manager=shamrock-bootstrap -f -
+      '';
+
       apply = pkgs.writeShellApplication {
         name = "kubernetes-bootstrap";
         runtimeInputs = [ pkgs.kubectl ];
@@ -51,11 +79,22 @@ in
             kubectl apply --server-side --force-conflicts \
               --field-manager=shamrock-bootstrap -f ${env.environmentPackage}/${app.output.path}
           '') apps}
+          ${lib.optionalString cfg.argocd.repoKey repoSecret}
         '';
       };
     in
     {
-      systemd.services.kubernetes-bootstrap = {
+      options.shamrock.kubernetes.argocd.repoKey = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Give Argo CD the repository deploy key from sops (`argocd/repo-key` in the cluster's secrets file). Turn on once the key is there.";
+      };
+
+      config.sops.secrets."argocd/repo-key" = lib.mkIf cfg.argocd.repoKey {
+        sopsFile = secrets + "/clusters/${cfg.cluster.name}.yaml";
+      };
+
+      config.systemd.services.kubernetes-bootstrap = {
         description = "Apply the Kubernetes bootstrap manifests";
         wantedBy = [ "multi-user.target" ];
         after = [ "kube-apiserver.service" ];

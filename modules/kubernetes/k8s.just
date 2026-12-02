@@ -20,3 +20,50 @@ kubeconfig name cluster="hellebore":
 # herdr. Deliver it with `just switch dandelion0`, which restarts herdr.
 agent-kubeconfig cluster="hellebore":
     nix develop -c nix run .#k8s-pki -- agent-kubeconfig {{cluster}}
+
+# Render a cluster's day-2 (`k8s`) environment into the `manifests` branch,
+# where Argo CD syncs it from: one directory per cluster, replaced whole, one
+# commit per render naming the main commit it came from. Fast-forward only.
+#
+# Renders what is committed, not the working tree, so the branch always names
+# a revision someone can check out; commit (and push) first. Pass --dry-run
+# to build and show the diff without committing or pushing.
+render cluster="hellebore" *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dry=0; [ "{{flags}}" = "--dry-run" ] && dry=1
+    rev="$(git rev-parse HEAD)"
+    if [ -n "$(git status --porcelain)" ]; then
+      echo "warning: the working tree is dirty; rendering HEAD ($rev), not it" >&2
+    fi
+    env="$(nix build --no-link --print-out-paths \
+      "git+file://$PWD?rev=$rev#nixidyEnvs.x86_64-linux.{{cluster}}.environmentPackage")"
+
+    wt="$(mktemp -d)"
+    trap 'git worktree remove --force "$wt" >/dev/null 2>&1 || true; rm -rf "$wt"' EXIT
+    git fetch --quiet origin
+    if git rev-parse --verify --quiet origin/manifests >/dev/null; then
+      git worktree add --quiet --detach "$wt" origin/manifests
+    else
+      # First render: an orphan branch, so it shares no history with main.
+      git worktree add --quiet --orphan -b manifests "$wt"
+    fi
+
+    rm -rf "${wt:?}/{{cluster}}"
+    cp -rL "$env" "$wt/{{cluster}}"
+    chmod -R u+w "$wt/{{cluster}}"
+
+    cd "$wt"
+    git add -A "{{cluster}}"
+    if git diff --cached --quiet; then
+      echo "{{cluster}}: manifests already match $rev"
+      exit 0
+    fi
+    git diff --cached --stat
+    if [ "$dry" = 1 ]; then
+      git diff --cached
+      exit 0
+    fi
+    git commit --quiet -m "Render {{cluster}} from $(git -C "$OLDPWD" log -1 --format='%h %s' "$rev")"
+    git push --quiet origin HEAD:manifests
+    echo "{{cluster}}: pushed $(git rev-parse --short HEAD) to manifests"

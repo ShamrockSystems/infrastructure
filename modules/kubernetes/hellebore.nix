@@ -9,5 +9,9 @@
     den.aspects.cilium
     den.aspects.coredns
     den.aspects.cilium-bgp
+    den.aspects.argocd
+
+    # k8s: synced by Argo CD from the `manifests` branch (`just k8s render`).
+    den.aspects.canary
   ];
 }
