@@ -236,14 +236,19 @@ all three networks.
   carrying `internet30` (VLAN 30, `10.30.0.20`, MTU 1500, the default route)
   and `cluster40` (VLAN 40, `10.40.0.20`, MTU 9000); port 0
   `1a:4b:24:aa:f6:ad` is `storage50` on Et20 (VLAN 50, `10.50.0.20`, MTU
-  9000). IPv6 is static ULA `::20` on each. The onboard 1G r8169 (`enp5s0`,
+  9000). IPv6 is static ULA `::20` on each. Physically, with the node
+  racked, the **top** X540 port is port 1 (trunk, Et17) and the **bottom**
+  is port 0 (storage, Et20); verified live 2026-12-01. The other hellebores
+  have the same hardware, so expect the same, but check their MACs. The
+  onboard 1G r8169 (`enp6s0` with the HBA in, `enp5s0` without it,
   `10:ff:e0:c3:a3:a4`, Et1) is a spare. The X540 MACs are locally
   administered but permanent. The renames matter: the HBA's riser is on the
   chipset, and reinserting it renumbers the PCI buses behind the X540.
-- **HBA:** an LSI SAS HBA with 6× 2 TB HDDs, on a riser (for Rook/Ceph).
-  Unplugged as of 2026-11-24, so absent from the PCI bus. The board's chipset
-  slots are PCIe 3.0 x2 (PCIEX2) or x1, so a PCIe 2.0 HBA gets ~1 GB/s at
-  best.
+- **HBA:** LSI SAS3008 (`mpt3sas`, `04:00.0`) with 6× 2 TB HGST
+  HUS72302CLAR2000 SAS HDDs, on a riser (for Rook/Ceph). Plugged back in
+  2026-12-01. The board's chipset slots are PCIe 3.0 x2 (PCIEX2) or x1:
+  it links at 8 GT/s x2 (of x8), about 2 GB/s, roughly what the six disks
+  can stream.
 - **GPU:** GeForce GT 1030 (display only)
 - **TPM / Secure Boot:** AMD fTPM 2.0 enabled; Secure Boot on with
   lanzaboote's own keys enrolled (`bootctl`: "enabled (user)", 2026-11-24).
@@ -278,7 +283,7 @@ odd-top / even-bottom numbering as the 10GBASE-T ports: `49`/`51` top,
 
 | Panel # | Label | Device Connection | Arista Port | VLAN / Network | Purpose & Notes |
 |---|---|---|---|---|---|
-| 1 | `Wa-hel0` | `hellebore0` 1G NIC (`enp5s0`, `10:ff:e0:c3:a3:a4`) | `Ethernet1` | VLAN 30 `shamrock-internet` | Spare (unconfigured on the host) |
+| 1 | `Wa-hel0` | `hellebore0` 1G NIC (`enp6s0`, `10:ff:e0:c3:a3:a4`) | `Ethernet1` | VLAN 30 `shamrock-internet` | Spare (unconfigured on the host) |
 | 2 | `Wa-hel1` | `hellebore1` 1G NIC | `Ethernet2` | VLAN 30 `shamrock-internet` (planned `.21`) | Internet (not yet configured in EOS) |
 | 3 | `Wa-hel2` | `hellebore2` 1G NIC | `Ethernet3` | VLAN 30 `shamrock-internet` (planned `.22`) | Internet (not yet configured in EOS) |
 | 4 | *(spare)* | — | `Ethernet4` | — | Unassigned |

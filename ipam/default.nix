@@ -705,8 +705,9 @@ rec {
     # No per-port MTU: EOS switchports already forward frames up to 9214
     # bytes. Only the routed SVIs need raising, from each network's `mtu`.
     serverPorts = [
-      # hellebore0: X540 port 1 trunks internet + cluster (patch panel #7),
-      # X540 port 0 is storage (#10). The 1G onboard (#1) is a spare.
+      # hellebore0: X540 port 1 (top) trunks internet + cluster (patch panel
+      # #7), X540 port 0 (bottom) is storage (#10). The 1G onboard (#1) is a
+      # spare.
       {
         port = "Ethernet1";
         host = "hellebore0";
