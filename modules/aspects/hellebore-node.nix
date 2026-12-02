@@ -70,6 +70,11 @@ in
           {
             imports = [ ../hosts/${host.hostName}/_hardware-configuration.nix ];
 
+            # Argo CD's read-only deploy key for this repository is in
+            # secrets/clusters/hellebore.yaml (`argocd/repo-key`, 2026-12-02);
+            # see modules/kubernetes/node/bootstrap.nix.
+            shamrock.kubernetes.argocd.repoKey = true;
+
             time.timeZone = "America/New_York";
             i18n.defaultLocale = "en_US.UTF-8";
 
