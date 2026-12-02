@@ -1,0 +1,7 @@
+apiVersion: v1
+data:
+  purpose: 'Proves the Argo CD loop: see modules/kubernetes/apps/canary.nix.'
+kind: ConfigMap
+metadata:
+  name: canary
+  namespace: canary
