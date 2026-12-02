@@ -2,7 +2,7 @@
 #
 # No credential appears here or anywhere else in the store. The provider block
 # is deliberately empty: the provider reads CLOUDFLARE_API_TOKEN from the
-# environment, and the OpenTofu wrapper in modules/aspects/terranix.nix exports
+# environment, and the OpenTofu wrapper in modules/tofu/tofu.nix exports
 # it straight out of sops at run time. A `variable` would only move the secret
 # into a place it could leak from.
 #
@@ -30,7 +30,7 @@
       source = "cloudflare/cloudflare";
       version = "~> 5.19";
     };
-    # Local backend. State is gitignored -- tf/ is the source of truth,
+    # Local backend. State is gitignored, under .tofu/cloudflare/ -- the Nix is the source of truth,
     # and losing state costs a round of `tofu import`, not any DNS.
     backend.local.path = "terraform.tfstate";
   };

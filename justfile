@@ -9,10 +9,14 @@ aarch64-builder := "helianthus-oci-a1flex4-24-000"
 #   just arista <diff|apply|confirm|abort>      the Arista 7050TX
 #   just easysmart <diff|apply>                 the TL-SG1024DE
 #   just k8s <pki-init|kubeconfig|...>          Kubernetes PKI and kubeconfigs
+#   just tofu <plan|apply|show> <stack>         OpenTofu stacks (cloudflare)
+#   just mtls <key|p12|list>                    Home Assistant client certs
 # `just --list <module>` lists one; `just --list --list-submodules` all.
 mod arista "modules/network/arista/arista.just"
 mod easysmart "modules/network/easysmart/easysmart.just"
 mod k8s "modules/kubernetes/k8s.just"
+mod tofu "modules/tofu/tofu.just"
+mod mtls "modules/tofu/cloudflare/mtls/mtls.just"
 
 default:
     @just --list --list-submodules
@@ -171,48 +175,6 @@ secrets-rekey:
         echo "rekey $f"
         sops updatekeys --yes "$f"
       done'
-
-# --- Cloudflare / OpenTofu ---------------------------------------------------
-# DNS as Nix, under tf/cloudflare. The token comes out of sops at run
-# time and never reaches the store; state is local and gitignored.
-#
-# No destroy recipe on purpose -- it would delete every record in the account.
-# If you genuinely mean it: nix run .#cloudflare.destroy
-
-# What would change at Cloudflare. Applies nothing.
-cf-plan:
-    nix run .#cloudflare.plan
-
-cf-apply:
-    nix run .#cloudflare.apply
-
-# --- Client certificates (mTLS) ----------------------------------------------
-# Issuing a certificate for a device is three steps, because only the middle
-# one belongs to Cloudflare:
-#
-#   just mtls-key pixel-10 greencappuccino.net     key + CSR, on this machine
-#   git add mtls/csr/greencappuccino.net/pixel-10.csr && just cf-apply
-#   just mtls-p12 pixel-10                         bundle for the device
-#
-# The zone is the one whose hostnames the certificate is for; Cloudflare's
-# managed CA is per zone. An optional third argument sets the Common Name the
-# dashboard and the device show:  just mtls-key pixel-10 kerria.dev "Pixel 10"
-#
-# The private key never leaves this workstation and is never committed; it
-# lives under ~/.shamrock/mtls (override with MTLS_DIR).
-
-# Generate a private key and CSR for a device, on a zone.
-mtls-key device zone cn="":
-    nix run .#mtls-client-cert -- key {{device}} {{zone}} {{quote(cn)}}
-
-# Bundle the issued certificate with its key into a .p12 for import.
-# Set MTLS_LEGACY=1 if an older device refuses the file.
-mtls-p12 device:
-    nix run .#mtls-client-cert -- p12 {{device}}
-
-# What exists, and how far along each device is.
-mtls-list:
-    nix run .#mtls-client-cert -- list
 
 # --- Coding-agent Tier 2 SSH grants ------------------------------------------
 # Mints a short-lived, single-host SSH certificate for `keys.herdrAgent` using

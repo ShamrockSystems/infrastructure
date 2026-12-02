@@ -18,14 +18,14 @@
 # reading it back through the provider would write a live credential into
 # OpenTofu state.
 {
+  cloudflare,
   den,
   ipam,
   secrets,
   ...
 }:
 let
-  zones = import ../../../tf/cloudflare/zones.nix;
-  account = import ../../../tf/cloudflare/account.nix;
+  inherit (cloudflare) zones account;
 
   sshName = "dandelion0.shamrock.systems";
   herdrSshName = "herdr.shamrock.systems";
@@ -253,7 +253,7 @@ in
         # Nothing is opened in the firewall: the tunnel dials out.
       };
 
-    terranix = {
+    cloudflare = {
       resource.cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh = {
         account_id = account;
         name = "dandelion0-ssh";
@@ -297,7 +297,7 @@ in
       # The account's first Access policy, so named for who it admits rather
       # than for this app: anything else that is operator-only can reuse it.
       # The identity comes from Pocket ID, the only provider in
-      # tf/cloudflare/idps.nix; this checks the address it vouches for.
+      # modules/tofu/cloudflare/_terranix/idps.nix; this checks the address it vouches for.
       resource.cloudflare_zero_trust_access_policy.operator = {
         account_id = account;
         name = "Operator";
@@ -311,7 +311,7 @@ in
         type = "self_hosted";
         domain = sshName;
         session_duration = "24h";
-        # Pocket ID is the only IdP (tf/cloudflare/idps.nix): skip the picker.
+        # Pocket ID is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
         allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_pocket_id.id}" ];
         auto_redirect_to_identity = true;
         policies = [

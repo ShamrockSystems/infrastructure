@@ -2,12 +2,12 @@
 #
 # Two commands around one Cloudflare-side step:
 #
-#   just mtls-key pixel-10 greencappuccino.net   private key + CSR, here
-#   just cf-apply              Cloudflare signs the CSR (tf/cloudflare/mtls.nix)
-#   just mtls-p12 pixel-10     bundle the signed certificate with the key
+#   just mtls key pixel-10 greencappuccino.net   private key + CSR, here
+#   just tofu apply cloudflare   Cloudflare signs the CSR (../_terranix/mtls.nix)
+#   just mtls p12 pixel-10       bundle the signed certificate with the key
 #
 # The zone matters because Cloudflare's managed CA is per zone: the CSR lands
-# in mtls/csr/<zone>/ and is signed there, and the certificate is only good on
+# in ./csr/<zone>/ and is signed there, and the certificate is only good on
 # that zone's hostnames. Device names stay unique across zones -- the keys sit
 # side by side in one directory -- so after `key`, the device alone finds it.
 #
@@ -35,10 +35,10 @@ pkgs.writeShellApplication {
 
     repo="$(git rev-parse --show-toplevel)"
     : "''${MTLS_DIR:=$HOME/.shamrock/mtls}"
-    csrdir="$repo/mtls/csr"
-    state="$repo/tf/cloudflare/terraform.tfstate"
+    csrdir="$repo/modules/tofu/cloudflare/mtls/csr"
+    state="$repo/.tofu/cloudflare/terraform.tfstate"
 
-    # Matches the resource key convention in tf/cloudflare/mtls.nix.
+    # Matches the resource key convention in modules/tofu/cloudflare/_terranix/mtls.nix.
     key_of() { printf '%s' "$1" | tr -c 'a-zA-Z0-9' '_'; }
 
     usage() {
@@ -51,7 +51,7 @@ pkgs.writeShellApplication {
     The device name is a file name: keep it plain (pixel-10, hawthorn). The
     Common Name is what the Cloudflare dashboard and the device show, and
     defaults to the device name; give one when that should read differently.
-    The zone must be one tf/cloudflare/mtls.nix protects, by its CSR directory.
+    The zone must be one modules/tofu/cloudflare/_terranix/mtls.nix protects, by its CSR directory.
 
     env:
       MTLS_DIR      where private material lives (default ~/.shamrock/mtls)
@@ -81,7 +81,7 @@ pkgs.writeShellApplication {
         # The directories sit beside protectedHosts in mtls.nix, so a missing
         # one is a typo or a zone that is not protected yet.
         if [ ! -d "$csrdir/$zone" ]; then
-          echo "no $csrdir/$zone -- is $zone in protectedHosts in tf/cloudflare/mtls.nix?" >&2
+          echo "no $csrdir/$zone -- is $zone in protectedHosts in modules/tofu/cloudflare/_terranix/mtls.nix?" >&2
           exit 1
         fi
 
@@ -116,7 +116,7 @@ pkgs.writeShellApplication {
         echo "key  $keyfile   (secret, never leaves this machine)"
         echo "csr  $csrfile   (public -- commit it)"
         echo
-        echo "next: git add mtls/csr/$zone/$device.csr && just cf-apply"
+        echo "next: git add modules/tofu/cloudflare/mtls/csr/$zone/$device.csr && just tofu apply cloudflare"
         ;;
 
       p12)
@@ -127,7 +127,7 @@ pkgs.writeShellApplication {
         rkey="client_cert_$(key_of "$device")"
 
         [ -f "$keyfile" ] || { echo "no private key at $keyfile -- run 'key' first" >&2; exit 1; }
-        [ -f "$state" ] || { echo "no OpenTofu state at $state -- run 'just cf-apply' first" >&2; exit 1; }
+        [ -f "$state" ] || { echo "no OpenTofu state at $state -- run 'just tofu apply cloudflare' first" >&2; exit 1; }
 
         # The issued certificate is public material, so reading it out of state
         # rather than the API keeps this offline and needs no token.
@@ -140,7 +140,7 @@ pkgs.writeShellApplication {
         if ! grep -q "BEGIN CERTIFICATE" "$certfile"; then
           rm -f "$certfile"
           echo "no issued certificate for '$device' in state." >&2
-          echo "is its CSR under mtls/csr/<zone>/ committed, and has 'just cf-apply' run since?" >&2
+          echo "is its CSR under modules/tofu/cloudflare/mtls/csr/<zone>/ committed, and has 'just tofu apply cloudflare' run since?" >&2
           exit 1
         fi
 

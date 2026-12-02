@@ -6,12 +6,12 @@
 #
 #   den.aspects.home-assistant-dns = {
 #     dns.records."ha.lan.greencappuccino.net".a = [ "10.10.2.1" ];
-#     terranix.resource.cloudflare_dns_record.ha = { ... };
+#     cloudflare.resource.cloudflare_dns_record.ha = { ... };
 #   };
 #   den.aspects.greennet.includes = [ den.aspects.home-assistant-dns ];
 #
 # One `includes` places both halves: the record on greennet, which is the
-# machine that answers, and the Cloudflare resource in the account-wide stack.
+# machine that answers, and the Cloudflare resource in the account's tofu stack.
 #
 # The class routes into `nixos` rather than being collected at flake scope, so
 # everything stays inside one host's module system. Collecting it flake-side

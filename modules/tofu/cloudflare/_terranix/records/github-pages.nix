@@ -15,7 +15,7 @@
 # None of these are proxied. GitHub Pages terminates TLS itself and an orange
 # cloud in front of it breaks certificate issuance.
 let
-  zones = import ../zones.nix;
+  zones = import ../../_zones.nix;
 in
 {
   resource.cloudflare_dns_record = {

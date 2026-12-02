@@ -37,8 +37,8 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `_bootstrap/`: the Cilium/CoreDNS/RBAC bootstrap set. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
-| `tf/cloudflare/` | terranix modules: provider, zones, account, IdPs, WAF, mTLS, and `services/` records grouped by purpose. |
-| `mtls/` | Client-cert tooling; CSRs are committed under `mtls/csr/<zone>/`. Private keys never are. |
+| `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. |
+| `.tofu/<stack>/` | Gitignored OpenTofu workdir: state, provider cache, the symlinked config. Not a source of anything. |
 
 Files and directories under `modules/` whose name starts with `_` are skipped
 by import-tree: they are plain Nix (helpers, generators, hardware scans)
@@ -69,22 +69,26 @@ imported. You don't have to register it anywhere.
 
 ### Custom classes: one aspect, several kinds of consequence
 
-Two den classes besides `nixos` let one service aspect carry everything it
-needs:
+Den classes besides `nixos` let one service aspect carry everything it needs:
 
-- **`terranix`** (`modules/aspects/terranix.nix`): Cloudflare resources. They
-  are collected at *flake* scope into a single OpenTofu stack (`.#cloudflare`),
-  so an aspect included on any host contributes its records to the one
-  account-wide config.
+- **One class per OpenTofu stack** (`modules/tofu/tofu.nix`). Declaring
+  `shamrock.tofu.stacks.<name>` registers `<name>` as a class and a
+  flake-scope policy that collects it from the whole tree into one stack,
+  `.#tofu-<name>`. Today there is one, **`cloudflare`**: an aspect included on
+  any host writes `cloudflare.resource...` and its records land in the one
+  account-wide config. A stack per account keeps credentials, state and blast
+  radius apart; adding OCI or GCP is one `stacks.<name>` declaration (provider,
+  sops keys) and then `oci.resource...` on the aspects that need it. Aspects
+  get zone and account ids from the `cloudflare` module argument.
 - **`dns`** (`modules/aspects/dns.nix`): internal DNS records. These are routed
   into `nixos` as `shamrock.dns` and rendered only on greennet
   (`router/dns.nix`). On any other host they do nothing.
 
 The pattern is `modules/aspects/services/home-assistant/home-assistant.nix`: an
 internal record, the Cloudflare tunnel, its ingress, and the public CNAME, all in one
-aspect that greennet includes. `cloudflare.nix` also picks up every file in
-`tf/cloudflare/services/`, for records that don't belong to a service in this
-repo.
+aspect that greennet includes. `modules/tofu/cloudflare/cloudflare.nix` also
+loads every file under its `_terranix/` (the `records/` there are for things
+that don't belong to a service in this repo).
 
 ### IPAM is the source of truth
 
@@ -403,7 +407,7 @@ recorded: `nanokvm-dandelion0` at `10.60.0.20`, `nanokvm-hellebore0` at
 | 63 | shamrock-swmgmt | 10.63.0.0/29 | greennet | no |
 
 Internal zones served by bind on greennet: `lan.greencappuccino.net` and
-`lan.shamrock.systems`. Public zones are in `tf/cloudflare/zones.nix`.
+`lan.shamrock.systems`. Public zones are in `modules/tofu/cloudflare/_zones.nix`.
 
 VLANs 40 and 50 are MTU 9000 (their SVIs too) and send no IPv6 router
 advertisements; hosts on the Arista's networks are addressed statically
@@ -469,7 +473,7 @@ control plane and workloads.
 | Service | Runs on | Reached by | File |
 |---|---|---|---|
 | Router: Kea, bind+RPZ, chrony, FRR, nftables, ZTP nginx | greennet | internal networks | `modules/aspects/router/*` |
-| Home Assistant OS (VM) | greennet incus | `ha.greencappuccino.net` via a tunnel (connector is an HAOS add-on), RPZ shortcut inside; mTLS client certs | `services/home-assistant/`, `incus.nix`, `tf/cloudflare/mtls.nix` |
+| Home Assistant OS (VM) | greennet incus | `ha.greencappuccino.net` via a tunnel (connector is an HAOS add-on), RPZ shortcut inside; mTLS client certs | `services/home-assistant/`, `incus.nix`, `modules/tofu/cloudflare/_terranix/mtls.nix` |
 | SLZB-MR3U coordinator tunnel | greennet `wg0` ↔ device | WireGuard; only HA may reach the radios | `services/slzb-mr3u.nix` |
 | UPS monitoring (NUT) | NUT Pis; greennet terminates the network | `shamrock-power`, tcp/3493 from HA and server VLANs | `nut-node.nix`, `services/shamrock-power.nix` |
 | LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
@@ -481,8 +485,8 @@ control plane and workloads.
 | Pocket ID (passkey OIDC IdP for Cloudflare Access) | greennet (`127.0.0.1` only) | `id.shamrock.systems` via greennet's tunnel; deliberately not behind Access | `services/pocket-id.nix` |
 | greennet Cloudflare tunnel + WARP routing (`ipam.warp`) | greennet | WARP client enrolled through the `warp` Access app; split tunnel includes only the WARP targets, `lan.*` names resolved by greennet | `services/greennet-tunnel.nix`, `router/firewall.nix` |
 | Transit Tracker API (+ Postgres, Valkey) | helianthus-oci-a1flex4-24-000 | `transit-tracker.greencappuccino.net` via a tunnel | `services/transit-tracker-api.nix` |
-| Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `tf/cloudflare/services/home-assistant-kerria.nix` |
-| Email routing, GitHub Pages, SendGrid, site verification, Minecraft records | Cloudflare | DNS only | `tf/cloudflare/services/*` |
+| Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `modules/tofu/cloudflare/_terranix/records/home-assistant-kerria.nix` |
+| Email routing, GitHub Pages, SendGrid, site verification, Minecraft records | Cloudflare | DNS only | `modules/tofu/cloudflare/_terranix/records/*` |
 
 ---
 
@@ -499,13 +503,13 @@ it.
 | NUT Pis | `just pi-image <h>` (first flash), `just pi-switch <h>` |
 | Arista | `just arista diff`, then `just arista apply` (commit timer auto-reverts if verification fails) |
 | TL-SG1024DE | `just easysmart diff`, then `just easysmart apply` |
-| Cloudflare | `just cf-plan`, then `just cf-apply`. There is deliberately no destroy recipe. |
+| OpenTofu (Cloudflare) | `just tofu plan cloudflare`, then `just tofu apply cloudflare`. There is deliberately no destroy recipe. |
 | Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
 | Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
-| mTLS client certs | `just mtls-key`, commit the CSR, `cf-apply`, `just mtls-p12` |
+| mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
 | Agent Tier 2 SSH grant | `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
 | Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
-| Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#cloudflare.config`, `nix eval .#ipam...` |
+| Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
 
 ### Checklists
 
@@ -522,7 +526,7 @@ it.
   use `common.yaml` only if every host needs it), then declare it in the
   aspect that uses it. See the header of `modules/aspects/sops.nix`.
 - **New service:** one file in `modules/aspects/services/` with its `nixos`,
-  `dns` and `terranix` parts, included from the host's aspect. Open any port
+  `dns` and `cloudflare` parts, included from the host's aspect. Open any port
   in that host's firewall, and in greennet's `router/firewall.nix` if traffic
   crosses greennet.
 - **New address or device:** IPAM first. Never hard-code an address that IPAM
@@ -537,7 +541,7 @@ it.
   measurements and dates where they matter. Keep doing this. Update comments
   when the code under them changes.
 - **One home per fact.** Addresses and ports go in IPAM, SSH keys in `keys/`,
-  age recipients in `.sops.yaml`, zone ids in `tf/cloudflare/zones.nix`.
+  age recipients in `.sops.yaml`, zone ids in `modules/tofu/cloudflare/_zones.nix`.
   Derive from these instead of copying.
 - **Secrets never enter the Nix store.** Pass the service a `/run/secrets/...`
   path; use `sops.templates` for config files that need the value inline, or
@@ -662,12 +666,12 @@ hosts):
 These machines are live, and greennet is the router for the home network.
 
 - **Safe without asking:** reading files, `nix eval`, `nix build`,
-  `just check`, `just cf-plan`, `just arista diff`, `just easysmart diff`,
+  `just check`, `just tofu plan <stack>`, `just arista diff`, `just easysmart diff`,
   `just build <h>`, committing, and fast-forward pushes to `origin/main`
   (see Conventions).
 - **Ask the operator first:** `just test` / `switch` / `offline-*` /
-  `pi-switch`, `arista apply`, `easysmart apply`, `cf-apply`, `secrets-rekey`,
-  `ha-provision`, `mtls-*`, anything that runs `sudo` or `systemctl` on a host,
+  `pi-switch`, `arista apply`, `easysmart apply`, `tofu apply`, `secrets-rekey`,
+  `ha-provision`, `mtls *`, anything that runs `sudo` or `systemctl` on a host,
   and anything that prints decrypted secrets.
 - **greennet changes can cut off your own access.** A bad networkd or firewall
   change drops the path you are deploying over. Prefer `just test greennet`,

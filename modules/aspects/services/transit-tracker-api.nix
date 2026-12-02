@@ -60,14 +60,14 @@
 #   systemctl start transit-tracker-api-resync
 #
 {
+  cloudflare,
   den,
   inputs,
   secrets,
   ...
 }:
 let
-  zones = import ../../../tf/cloudflare/zones.nix;
-  account = import ../../../tf/cloudflare/account.nix;
+  inherit (cloudflare) zones account;
 
   publicName = "transit-tracker.greencappuccino.net";
   port = 3000;
@@ -403,7 +403,7 @@ in
         # reached only through the tunnel, which dials out.
       };
 
-    terranix = {
+    cloudflare = {
       resource.cloudflare_zero_trust_tunnel_cloudflared.transit_tracker = {
         account_id = account;
         name = "transit-tracker";

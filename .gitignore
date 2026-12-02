@@ -10,8 +10,10 @@ result-*
 *.plain.*
 
 # OpenTofu: local backend state, provider cache, and the config symlinked in
-# from the nix store. The Nix under tf/ is the source of truth; none of
-# this is.
+# from the nix store, all under .tofu/<stack>/. The Nix under modules/tofu/ is
+# the source of truth; none of this is. The patterns below .tofu/ also keep a
+# pre-2026-12-02 tf/cloudflare/ state out of git until it has been moved.
+.tofu/
 *.tfstate
 *.tfstate.*
 .terraform/

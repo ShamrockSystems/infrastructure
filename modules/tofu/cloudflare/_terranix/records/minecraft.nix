@@ -6,7 +6,7 @@
 #
 # When one exists, it joins this file.
 let
-  zones = import ../zones.nix;
+  zones = import ../../_zones.nix;
 in
 {
   resource.cloudflare_dns_record = {

@@ -22,9 +22,10 @@
   imports = [
     inputs.den.flakeModule
 
-    # flake.packages has two producers -- modules/outputs.nix and the terranix
-    # instantiate policy -- so it needs an option with merge semantics rather
-    # than the default unique-value one.
+    # flake.packages has many producers -- each area defines its packages in
+    # the module beside its code, and the tofu policy adds one per stack -- so
+    # it needs an option with merge semantics rather than the default
+    # unique-value one.
     inputs.den.flakeOutputs.packages
   ];
 

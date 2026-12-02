@@ -7,7 +7,7 @@
 # All five point at u21509169.wl170.sendgrid.net -- one SendGrid subuser serving
 # both domains -- so rotating that subuser means changing every record here.
 let
-  zones = import ../zones.nix;
+  zones = import ../../_zones.nix;
 in
 {
   resource.cloudflare_dns_record = {

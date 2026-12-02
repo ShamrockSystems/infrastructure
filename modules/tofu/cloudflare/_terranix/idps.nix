@@ -27,7 +27,7 @@
 # scim_config is omitted on purpose: the provider adds attributes the API never
 # returns, so writing it out diffs on every plan. SCIM isn't used.
 let
-  account = import ./account.nix;
+  account = import ../_account.nix;
   issuer = "https://id.shamrock.systems";
 in
 {

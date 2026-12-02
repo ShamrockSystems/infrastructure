@@ -13,7 +13,7 @@
 # Tightening that to quarantine or reject is a deliberate future step, and worth
 # doing only once the aggregate reports say nothing legitimate would be caught.
 let
-  zones = import ../zones.nix;
+  zones = import ../../_zones.nix;
 in
 {
   resource.cloudflare_dns_record = {

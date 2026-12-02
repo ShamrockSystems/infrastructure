@@ -42,6 +42,7 @@
 #       anywhere:   `herdr.shamrock.systems` (rides dandelion0's existing
 #                   Cloudflare tunnel behind the `operator` Access policy)
 {
+  cloudflare,
   inputs,
   ipam,
   keys,
@@ -49,8 +50,7 @@
   ...
 }:
 let
-  zones = import ../../../tf/cloudflare/zones.nix;
-  account = import ../../../tf/cloudflare/account.nix;
+  inherit (cloudflare) zones account;
 
   mvm = ipam.microvm;
   vm = mvm.hosts.herdr;
@@ -1142,7 +1142,7 @@ in
     # Reuses dandelion0's existing `dandelion0_ssh` tunnel (the ingress rule
     # lives in modules/aspects/dandelion0.nix alongside dandelion0's own rule)
     # and the shared `operator` Access policy, so no new tunnel token is needed.
-    terranix = {
+    cloudflare = {
       resource.cloudflare_dns_record.shamrock_systems_herdr_cname = {
         zone_id = zones."shamrock.systems";
         name = sshName;
@@ -1158,7 +1158,7 @@ in
         type = "self_hosted";
         domain = sshName;
         session_duration = "24h";
-        # Pocket ID is the only IdP (tf/cloudflare/idps.nix): skip the picker.
+        # Pocket ID is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
         allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_pocket_id.id}" ];
         auto_redirect_to_identity = true;
         policies = [

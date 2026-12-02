@@ -5,7 +5,7 @@
 # but they are worth keeping visible rather than scattered, because each one is
 # a standing grant to someone: Google Search Console and Microsoft 365 here.
 let
-  zones = import ../zones.nix;
+  zones = import ../../_zones.nix;
 in
 {
   resource.cloudflare_dns_record = {

@@ -4,23 +4,23 @@
 # Steps 7 and 9 of the client-certificate guide are both here. The guide walks
 # them through the dashboard because it assumes issuance is manual; it does not
 # have to be. What stays manual is only the part that must: the private key,
-# which is generated on the workstation by `just mtls-key <device> <zone>` and
+# which is generated on the workstation by `just mtls key <device> <zone>` and
 # never goes anywhere near Cloudflare or this repository.
 #
-# A CSR is a public request and is committed under mtls/csr/<zone>/. The
+# A CSR is a public request and is committed under ../mtls/csr/<zone>/. The
 # certificate Cloudflare signs is public too, and comes back through OpenTofu
-# state, which is where `just mtls-p12 <device>` reads it from.
+# state, which is where `just mtls p12 <device>` reads it from.
 #
 # Everything is per zone, because Cloudflare's managed CA is: a certificate
 # issued on one zone is not accepted on another. So a device belongs to the
 # zone its CSR sits under, and protecting a hostname in a new zone is an entry
 # in protectedHosts plus a directory of CSRs.
 #
-# Adding a device is therefore: run mtls-key, commit the CSR, apply, run
-# mtls-p12. The certificates below are derived from the directories, so the
+# Adding a device is therefore: run `mtls key`, commit the CSR, apply, run
+# `mtls p12`. The certificates below are derived from the directories, so the
 # only edit is the CSR file appearing.
 let
-  zones = import ./zones.nix;
+  zones = import ../_zones.nix;
 
   # Zone -> the hostnames in it that require a client certificate.
   protectedHosts = {
@@ -28,7 +28,7 @@ let
     "kerria.dev" = [ "ha.kerria.dev" ];
   };
 
-  csrRoot = ./../../mtls/csr;
+  csrRoot = ../mtls/csr;
 
   csrsIn =
     zone:
@@ -49,9 +49,7 @@ let
   # deliberately not part of it: device names are already unique across zones
   # (the keys sit side by side in one directory), and leaving it out keeps the
   # certificates issued before there was a second zone at their addresses.
-  keyOf =
-    d:
-    "client_cert_" + builtins.replaceStrings [ "-" "." ] [ "_" "_" ] d;
+  keyOf = d: "client_cert_" + builtins.replaceStrings [ "-" "." ] [ "_" "_" ] d;
 
   zoneKey = zone: builtins.replaceStrings [ "." ] [ "_" ] zone;
 
@@ -150,7 +148,9 @@ in
         rules = [
           {
             description = "Require mTLS for Home Assistant";
-            expression = "(not cf.tls_client_auth.cert_verified or cf.tls_client_auth.cert_revoked) and (${hostMatch protectedHosts.${zone}})";
+            expression = "(not cf.tls_client_auth.cert_verified or cf.tls_client_auth.cert_revoked) and (${
+              hostMatch protectedHosts.${zone}
+            })";
             action = "block";
             enabled = true;
           }

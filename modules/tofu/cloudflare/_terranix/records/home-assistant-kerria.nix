@@ -3,7 +3,7 @@
 # A Pi 4B running HAOS on a network this repo knows nothing about -- no host,
 # no IPAM, no internal names. So unlike modules/aspects/services/home-assistant.nix
 # this is Cloudflare alone: the tunnel, its ingress, and the public record.
-# mTLS in front of it is in tf/cloudflare/mtls.nix with the other zones'.
+# mTLS in front of it is in ../mtls.nix with the other zones'.
 #
 #   ha.kerria.dev     -> Cloudflare edge -> tunnel -> http://homeassistant:80
 #   ha-ssh.kerria.dev -> Cloudflare edge -> Access -> tunnel
@@ -36,11 +36,11 @@
 #     User root
 #     ProxyCommand cloudflared access ssh --hostname %h
 #
-# No mTLS here: protectedHosts in tf/cloudflare/mtls.nix names ha.kerria.dev
+# No mTLS here: protectedHosts in ../mtls.nix names ha.kerria.dev
 # alone, and `cloudflared access ssh` would not present a client certificate.
 let
-  zones = import ../zones.nix;
-  account = import ../account.nix;
+  zones = import ../../_zones.nix;
+  account = import ../../_account.nix;
 
   publicName = "ha.kerria.dev";
   sshName = "ha-ssh.kerria.dev";
@@ -106,7 +106,7 @@ in
     type = "self_hosted";
     domain = sshName;
     session_duration = "24h";
-    # Pocket ID is the only IdP (tf/cloudflare/idps.nix): skip the picker.
+    # Pocket ID is the only IdP (../idps.nix): skip the picker.
     allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_pocket_id.id}" ];
     auto_redirect_to_identity = true;
     policies = [

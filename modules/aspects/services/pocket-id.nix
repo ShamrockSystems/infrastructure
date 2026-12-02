@@ -1,7 +1,7 @@
 # Pocket ID: the estate's identity provider, on greennet.
 #
-# A passkey-only OIDC provider. Cloudflare Access trusts it (tf/cloudflare/
-# idps.nix), and through Access it gates every operator-only app and WARP
+# A passkey-only OIDC provider. Cloudflare Access trusts it
+# (modules/tofu/cloudflare/_terranix/idps.nix), and through Access it gates every operator-only app and WARP
 # device enrollment. It replaces Entra and GitHub, which had stopped working,
 # and the email one-time PIN. The Cloudflare OIDC client was created in Pocket
 # ID's admin UI; its id is in idps.nix and its secret in cloudflare.yaml.

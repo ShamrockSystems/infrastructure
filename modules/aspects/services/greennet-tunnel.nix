@@ -45,13 +45,17 @@
 # resolve away from home. greennet.lan.shamrock.systems is its home address,
 # which is not routed: reach greennet as 10.20.0.0.
 #
-# The token is created out of band (dashboard, after `just cf-apply` creates
+# The token is created out of band (dashboard, after `just tofu apply cloudflare` creates
 # the tunnel) and pasted into sops, as for every other tunnel: reading it back
 # through the provider would write a live credential into OpenTofu state.
-{ ipam, secrets, ... }:
+{
+  ipam,
+  secrets,
+  cloudflare,
+  ...
+}:
 let
-  zones = import ../../../tf/cloudflare/zones.nix;
-  account = import ../../../tf/cloudflare/account.nix;
+  inherit (cloudflare) zones account;
 
   pocketIdName = "id.shamrock.systems";
 
@@ -123,7 +127,7 @@ in
         # Nothing is opened in the firewall: the tunnel dials out.
       };
 
-    terranix = {
+    cloudflare = {
       resource.cloudflare_zero_trust_tunnel_cloudflared.greennet = {
         account_id = account;
         name = "greennet";
@@ -219,7 +223,7 @@ in
         name = "Warp Login App";
         type = "warp";
         session_duration = "24h";
-        # Pocket ID is the only IdP (tf/cloudflare/idps.nix): skip the picker.
+        # Pocket ID is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
         allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_pocket_id.id}" ];
         auto_redirect_to_identity = true;
         policies = [

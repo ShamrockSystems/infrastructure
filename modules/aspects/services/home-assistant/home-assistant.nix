@@ -20,10 +20,14 @@
 # The connector itself runs as an add-on inside HAOS, not here. Its token is
 # fetched out of band and pasted in, deliberately: reading it through the
 # provider's data source would write a live credential into OpenTofu state.
-{ den, ipam, ... }:
+{
+  den,
+  ipam,
+  cloudflare,
+  ...
+}:
 let
-  zones = import ../../../../tf/cloudflare/zones.nix;
-  account = import ../../../../tf/cloudflare/account.nix;
+  inherit (cloudflare) zones account;
 
   home = ipam.networks.home;
   ha = ipam.reservationByName home "home-assistant";
@@ -57,7 +61,7 @@ in
       overrides.${publicName} = addresses;
     };
 
-    terranix = {
+    cloudflare = {
       resource.cloudflare_zero_trust_tunnel_cloudflared.home_assistant = {
         account_id = account;
         name = "home-assistant";
