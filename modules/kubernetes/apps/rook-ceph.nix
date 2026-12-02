@@ -22,7 +22,8 @@
 #
 # Every pool's failure domain is the host. With three hosts, EC 2+1 is the
 # only profile that survives losing one, and min_size (k+1 = 3) means EC I/O
-# pauses while any node is down: a reboot is a stall, not a risk. Replicated
+# pauses while any node is down: a reboot is a stall, not a risk (min_size is
+# set explicitly; Ceph would otherwise make it k). Replicated
 # pools keep going on two. Set `noout` before a planned reboot so Ceph does
 # not start rebalancing 6 OSDs' worth of data for a node that is coming back.
 # Usable space is about 21 TiB of 32.7 TiB raw if everything were EC.
@@ -142,6 +143,11 @@ let
       dataChunks = 2;
       codingChunks = 1;
     };
+    # k+1, so an EC pool stops taking writes when a host is down rather
+    # than accepting them with no redundancy left. Ceph v20.2.4 created
+    # these pools with min_size 2 (= k); Rook sets `parameters` with
+    # `ceph osd pool set` on every reconcile, so this holds.
+    parameters.min_size = "3";
   };
 
   # A replicated default data pool (CephFS keeps every file's backtrace
