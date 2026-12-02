@@ -32,6 +32,7 @@
 # in setup mode (`bootctl`: "disabled (setup)"), which is what lanzaboote's
 # key enrolment on the second boot needs (./secure-boot.nix). AMD fTPM is on.
 #
+# Installed with nixos-anywhere on 2026-12-02 (see AGENTS.md for the steps).
 # Not in the hellebore Kubernetes cluster yet. Joining it is the same as
 # hellebore1's: add it to ipam.kubernetes.clusters.hellebore.nodes and the
 # cluster's sops rule, include den.aspects.kubernetes here with

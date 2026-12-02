@@ -244,10 +244,14 @@ before rebooting, or the board falls back to the ISO.
 
 `hellebore2` (Et19 trunk from X540 port 1 `1a:4b:24:aa:f6:bc`, Et22 storage
 from port 0 `1a:4b:24:aa:f6:bb`, spare 1G `10:ff:e0:c3:a3:76` on Et3; pairing
-confirmed by LLDP from the live ISO 2026-12-02) is declared but not yet
-installed or in the cluster. SVM was turned on and CSM off in its BIOS;
-Secure Boot is off and in setup mode, ready for lanzaboote. All six of its
-SAS disks still carry BlueStore from an old Ceph cluster (two under LVM).
+confirmed by LLDP from the live ISO 2026-12-02) was installed with
+nixos-anywhere on 2026-12-02, the same way as hellebore1; it is not in the
+cluster yet. Its sshd host keys were generated into the target before the
+first boot (`ssh-keygen -A -f /mnt`), so the `.sops.yaml` entry could be
+added before the host ever booted. SVM was turned on and CSM off in its
+BIOS; lanzaboote's keys are generated and staged for enrolment (firmware in
+setup mode). All six of its SAS disks still carry BlueStore from an old
+Ceph cluster (two under LVM).
 
 `hellebore0` hardware (verified from BIOS and the NixOS live ISO):
 
