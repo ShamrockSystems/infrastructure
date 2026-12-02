@@ -556,6 +556,74 @@ in
             csi.createCsiOperatorResources = true;
           };
         };
+
+        # The CSI drivers themselves. Since v1.21 the ceph-csi-operator
+        # runs them, from an OperatorConfig and one Driver per driver, and
+        # the Helm chart ships neither: they are the tail of
+        # deploy/examples/operator.yaml. Without them the operator is up,
+        # no provisioner or node plugin exists, and every PVC stays Pending
+        # (found on the first render, 2026-12-02). Copied from v1.21.3's
+        # example, kubelet path included (ours is the default,
+        # /var/lib/kubelet). The Driver's name is the provisioner name the
+        # StorageClasses use.
+        yamls = map builtins.toJSON [
+          {
+            apiVersion = "csi.ceph.io/v1";
+            kind = "OperatorConfig";
+            metadata = {
+              name = "ceph-csi-operator-config";
+              inherit namespace;
+              annotations = crdKind;
+            };
+            spec.driverSpecDefaults = {
+              log.verbosity = 0;
+              imageSet.name = "rook-csi-operator-image-set-configmap";
+              enableMetadata = true;
+              generateOMapInfo = false;
+              fsGroupPolicy = "File";
+              deployCsiAddons = false;
+              cephFsClientType = "kernel";
+              nodePlugin = {
+                priorityClassName = "system-node-critical";
+                kubeletDirPath = "/var/lib/kubelet";
+                enableSeLinuxHostMount = false;
+              };
+              controllerPlugin = {
+                priorityClassName = "system-cluster-critical";
+                deploymentStrategy.type = "Recreate";
+              };
+            };
+          }
+          {
+            apiVersion = "csi.ceph.io/v1";
+            kind = "Driver";
+            metadata = {
+              name = "${namespace}.rbd.csi.ceph.com";
+              inherit namespace;
+              annotations = crdKind;
+            };
+            spec = {
+              fsGroupPolicy = "File";
+              nodePlugin.updateStrategy.type = "RollingUpdate";
+              controllerPlugin = { };
+            };
+          }
+          {
+            apiVersion = "csi.ceph.io/v1";
+            kind = "Driver";
+            metadata = {
+              name = "${namespace}.cephfs.csi.ceph.com";
+              inherit namespace;
+              annotations = crdKind;
+            };
+            spec = {
+              fsGroupPolicy = "File";
+              cephFsClientType = "kernel";
+              nodePlugin.updateStrategy.type = "RollingUpdate";
+              controllerPlugin = { };
+            };
+          }
+        ];
       };
 
       applications.rook-ceph-cluster = {
