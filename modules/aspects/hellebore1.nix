@@ -27,9 +27,10 @@
 #     (./hellebore2.nix).
 #
 # Firmware, as found and as set on 2026-12-01: SVM was disabled and CSM
-# enabled; the operator turned SVM on and CSM off. Secure Boot is in setup
+# enabled; the operator turned SVM on and CSM off. Secure Boot was in setup
 # mode, which is what lanzaboote's key enrolment on the second boot needs
-# (./secure-boot.nix). TPM 2.0 is present.
+# (./secure-boot.nix); after it, `bootctl` reports "enabled (user)"
+# (2026-12-01). TPM 2.0 is present.
 #
 # Joined the hellebore Kubernetes cluster (./kubernetes,
 # ipam.kubernetes.clusters.hellebore) after initial install via an etcd member

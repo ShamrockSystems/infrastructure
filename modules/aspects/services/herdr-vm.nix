@@ -301,8 +301,7 @@ in
               logs every tool call to `journald`.
             - Tools: `cube_screenshot`, `cube_click_mouse`, `cube_move_mouse`,
               `cube_press_keys`, `cube_scroll_mouse`, `cube_type_text`.
-          - `hellebore0` NanoKVM PCIe (in the node that will become
-            `hellebore0`) Streamable HTTP MCP endpoint:
+          - `hellebore0` NanoKVM PCIe Streamable HTTP MCP endpoint:
             `${nanokvmHellebore0McpUrl}`
             - Pre-registered as MCP server `nanokvm-hellebore0` in `agy`,
               `claude`, `opencode`, and `pi`, with the same tools, key injection and

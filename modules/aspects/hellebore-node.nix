@@ -3,8 +3,8 @@
 # Ryzen 9 5900XT, 64 GB, a Crucial P310 boot NVMe, a dual-port X540-AT2, an
 # LSI SAS3008 with six 2 TB SAS disks -- differing only in GPU SKU, so one
 # aspect holds the disk layout and the network, and each node's own aspect
-# (./hellebore0.nix, ./hellebore1.nix) holds what was observed on that
-# machine and what it includes.
+# (./hellebore0.nix, ./hellebore1.nix, ./hellebore2.nix) holds what was
+# observed on that machine and what it includes.
 #
 # Per-host facts are freeform attributes in ../hosts.nix, read off `host`:
 #

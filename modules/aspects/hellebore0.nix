@@ -1,4 +1,4 @@
-# hellebore0 -- rack compute node 0 (U15-U17), the first of three planned
+# hellebore0 -- rack compute node 0 (U15-U17), the first of the three
 # hellebore nodes and the first member of the hellebore Kubernetes cluster
 # (./kubernetes, ipam.kubernetes.clusters.hellebore). Replaced an old Talos
 # v1.10.1 install with plain NixOS.
