@@ -719,8 +719,11 @@ These machines are live, and greennet is the router for the home network.
   boot, so finish with `just switch` and a reboot.
 - **Kubernetes builds need their secrets.** A hellebore build fails sops
   validation until `secrets/clusters/hellebore.yaml` holds `pki/` (`just
-  k8s pki-init`), and a dandelion0 build fails until `dandelion0.yaml` holds
-  `herdr/kubeconfig-hellebore` (`just k8s agent-kubeconfig`).
+  k8s pki-init`) and, with `shamrock.kubernetes.argocd.repoKey` on (it is,
+  for hellebore), `argocd/repo-key`; a new cluster turns that option on only
+  after its deploy key is in sops. A dandelion0 build fails until
+  `dandelion0.yaml` holds `herdr/kubeconfig-hellebore` (`just k8s
+  agent-kubeconfig`).
 - **Planned:** all access to the shamrock side (servers, mgmt, NUT) will move
   behind an ssh jump through greennet, and home → shamrock forwarding will be
   removed. Don't add new paths that depend on home devices reaching those
