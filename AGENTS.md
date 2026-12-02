@@ -503,6 +503,12 @@ it.
 - **Commits:** an imperative subject that states the outcome ("Serve
   dandelion0's llama.cpp API on one port, with a key, to the LAN"), and a
   wrapped body explaining why. Match `git log`.
+- **Push** finished commits to `origin/main` without being asked. The
+  operator deploys from hawthorn, which pulls from GitHub, so an unpushed
+  commit is one that a `just switch` silently leaves out. Fast-forward only:
+  fetch and rebase onto `origin/main` first; never force-push or rewrite
+  pushed history. Push after `nix eval` or `just build` succeeds, never with
+  a secret or decrypted output in the diff.
 
 ---
 
@@ -598,7 +604,8 @@ These machines are live, and greennet is the router for the home network.
 
 - **Safe without asking:** reading files, `nix eval`, `nix build`,
   `just check`, `just cf-plan`, `just arista-diff`, `just easysmart-diff`,
-  `just build <h>`.
+  `just build <h>`, committing, and fast-forward pushes to `origin/main`
+  (see Conventions).
 - **Ask the operator first:** `just test` / `switch` / `offline-*` /
   `pi-switch`, `arista-apply`, `easysmart-apply`, `cf-apply`, `secrets-rekey`,
   `ha-provision`, `mtls-*`, anything that runs `sudo` or `systemctl` on a host,
