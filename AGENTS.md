@@ -447,7 +447,12 @@ control plane and workloads.
   `secrets/clusters/hellebore.yaml` rule and rekey. etcd membership is
   manual: `etcdctl member add <name> --peer-urls=https://<node ip>:2380`
   on a running member first, then start the new node with
-  `services.etcd.initialClusterState = "existing"`.
+  `services.etcd.initialClusterState = "existing"`. Build the node's system
+  before the member add, so the switch follows within a minute (a 3-member
+  cluster with the new member not yet started is one failure from losing
+  quorum). On the joining switch, `kubernetes-bootstrap` fails once against
+  the new API server (`informer-sync` not ready yet) and nixos-rebuild exits
+  4; it retries and succeeds within seconds (hellebore2, 2026-12-02).
 
 ### Services
 
