@@ -14,7 +14,7 @@
 # text, so we own the apply path: a systemd unit running `nft -j -f`, with an
 # `nft -c -j -f` dry run first to replace the validation that the stock
 # networking.nftables.checkRuleset module would have provided.
-{ inputs, ... }:
+{ inputs, ipam, ... }:
 {
   den.aspects.router-firewall.nixos =
     {
@@ -24,7 +24,6 @@
       ...
     }:
     let
-      ipam = import ../../../ipam;
       # The Cloudflare tunnel connector's user and the one network WARP may
       # reach through it (services/greennet-tunnel.nix). Taken from config so
       # the rule cannot name a user that does not exist -- nft would refuse

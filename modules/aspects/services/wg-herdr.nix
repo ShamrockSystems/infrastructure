@@ -11,9 +11,8 @@
 # explicit forward drops so packets from `wg-herdr` can never be routed onto
 # shamrock-mgmt, oob, power, swmgmt, transit, or home even if the firewall
 # ruleset failed to load.
-{ ... }:
+{ ipam, secrets, ... }:
 let
-  ipam = import ../../../ipam;
   wg = ipam.agentOverlay;
   prefixLen = builtins.elemAt (builtins.split "/" wg.ipv4) 2;
   peers = builtins.attrValues wg.peers;
@@ -23,13 +22,13 @@ in
     { config, pkgs, ... }:
     {
       sops.secrets."wireguard/herdr/private-key" = {
-        sopsFile = ../../../secrets/hosts/greennet.yaml;
+        sopsFile = secrets + "/hosts/greennet.yaml";
         owner = "systemd-network";
         mode = "0400";
         restartUnits = [ "systemd-networkd.service" ];
       };
       sops.secrets."wireguard/herdr/preshared-key" = {
-        sopsFile = ../../../secrets/hosts/greennet.yaml;
+        sopsFile = secrets + "/hosts/greennet.yaml";
         owner = "systemd-network";
         mode = "0400";
         restartUnits = [ "systemd-networkd.service" ];

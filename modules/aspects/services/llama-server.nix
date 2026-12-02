@@ -265,7 +265,7 @@
 #
 # (Mainline_Support holds the inkling2_loop layout mainline llama.cpp reads;
 # the repository's .gguf_file names are Unsloth's, to keep the layouts apart.)
-{ ... }:
+{ secrets, ... }:
 {
   den.aspects.llama-server = {
     nixos =
@@ -692,7 +692,7 @@
           name: server: lib.nameValuePair "llama-${name}" (mkServer (conflictsOf name server) server)
         ) servers;
 
-        sops.secrets."llama-server/api-key".sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+        sops.secrets."llama-server/api-key".sopsFile = secrets + "/hosts/dandelion0.yaml";
 
         # Each model on LiteLLM's list (llm-gateway.nix), by its alias. A
         # model whose unit is stopped stays listed; requests for it fail.

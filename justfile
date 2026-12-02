@@ -5,8 +5,17 @@ hosts := "helianthus-gcp-e2micro-000 helianthus-oci-e2-1micro-000 helianthus-oci
 pis := "nut-office nut-rack-2200 nut-rack-1500"
 aarch64-builder := "helianthus-oci-a1flex4-24-000"
 
+# Areas with their own recipes, each kept beside the code it drives:
+#   just arista <diff|apply|confirm|abort>      the Arista 7050TX
+#   just easysmart <diff|apply>                 the TL-SG1024DE
+#   just k8s <pki-init|kubeconfig|...>          Kubernetes PKI and kubeconfigs
+# `just --list <module>` lists one; `just --list --list-submodules` all.
+mod arista "modules/network/arista/arista.just"
+mod easysmart "modules/network/easysmart/easysmart.just"
+mod k8s "modules/kubernetes/k8s.just"
+
 default:
-    @just --list
+    @just --list --list-submodules
 
 check:
     nix flake check
@@ -37,40 +46,6 @@ switch host:
 
 switch-all:
     for h in {{hosts}}; do just switch "$h"; done
-
-# --- Arista 7050TX -----------------------------------------------------------
-# The generated config is the source of truth; these converge the switch to it.
-# ZTP only ever runs once, so this is how day-2 changes land.
-
-# Show what would change on the switch. Applies nothing.
-arista-diff:
-    nix run .#arista-deploy -- diff
-
-# Apply with an auto-revert timer, verify, then confirm only if checks pass.
-arista-apply:
-    nix run .#arista-deploy -- apply
-
-# Confirm a pending timed commit by hand (apply does this automatically).
-arista-confirm:
-    nix run .#arista-deploy -- confirm
-
-# Discard a pending session / revert a timed commit immediately.
-arista-abort:
-    nix run .#arista-deploy -- abort
-
-# --- TL-SG1024DE (rack edge switch) -------------------------------------------
-# VLANs and PVIDs generated from IPAM, converged over an ssh forward through
-# greennet -- the only thing that can reach the switch's management. Prefix
-# with EASYSMART_HOST=<ip> to reach it somewhere other than its IPAM address.
-
-# Show what would change on the switch. Applies nothing.
-easysmart-diff:
-    nix run .#easysmart-deploy -- diff
-
-# Converge, then re-read and fail on anything that did not take.
-# Pass --cut-uplink for the step that moves the uplink's native VLAN.
-easysmart-apply *args:
-    nix run .#easysmart-deploy -- apply {{args}}
 
 # --- Home Assistant ----------------------------------------------------------
 # The VM lives on greennet's incus. Its shape is declarative (the
@@ -196,26 +171,6 @@ secrets-rekey:
         echo "rekey $f"
         sops updatekeys --yes "$f"
       done'
-
-# --- Kubernetes ----------------------------------------------------------------
-# A cluster's CAs live in secrets/clusters/<cluster>.yaml and every node issues
-# its own certificates from them (modules/aspects/kubernetes/pki.nix). These
-# recipes are the parts that need a CA key off the cluster, so they run here,
-# with the operator age key. See kubernetes/pki-tool.nix.
-
-# Create a cluster's CAs and service-account key, once, into sops. Refuses to
-# replace existing ones.
-k8s-pki-init cluster="hellebore":
-    nix develop -c nix run .#k8s-pki -- init {{cluster}}
-
-# An admin kubeconfig for a person, to ~/.kube/<cluster>-<name>.yaml.
-k8s-kubeconfig name cluster="hellebore":
-    nix develop -c nix run .#k8s-pki -- kubeconfig {{cluster}} {{name}}
-
-# The coding agents' admin kubeconfig, into secrets/hosts/dandelion0.yaml for
-# herdr. Deliver it with `just switch dandelion0`, which restarts herdr.
-k8s-agent-kubeconfig cluster="hellebore":
-    nix develop -c nix run .#k8s-pki -- agent-kubeconfig {{cluster}}
 
 # --- Cloudflare / OpenTofu ---------------------------------------------------
 # DNS as Nix, under tf/cloudflare. The token comes out of sops at run

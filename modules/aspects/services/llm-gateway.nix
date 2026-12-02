@@ -41,9 +41,8 @@
 # network can reach the shamrock side, and Home Assistant has one rule for
 # this port on dandelion0. The name is served by greennet, from
 # llm-gateway-dns below.
-{ ... }:
+{ ipam, ... }:
 let
-  ipam = import ../../../ipam;
   port = 8080;
 in
 {

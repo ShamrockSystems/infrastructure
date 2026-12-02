@@ -32,9 +32,8 @@
 # On every node seen so far, X540 port 1 (the TOP bracket position, racked)
 # is the trunk and port 0 (BOTTOM) is storage -- the reverse of port order.
 # Check each new node's pairing by LLDP from the live ISO before trusting it.
-{ ... }:
+{ ipam, ... }:
 let
-  ipam = import ../../ipam;
 in
 {
   den.aspects.hellebore-node.includes = [
@@ -69,7 +68,7 @@ in
             };
           in
           {
-            imports = [ ../../hosts/${host.hostName}/hardware-configuration.nix ];
+            imports = [ ../hosts/${host.hostName}/_hardware-configuration.nix ];
 
             time.timeZone = "America/New_York";
             i18n.defaultLocale = "en_US.UTF-8";

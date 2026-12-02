@@ -28,10 +28,8 @@
 #      on 443).
 #      Zero L3 forwarding off `wg-herdr`, full audit trail in greennet's sshd
 #      journal, and aligned with the planned greennet-jump network tightening.
-{ ... }:
+{ ipam, keys, ... }:
 let
-  ipam = import ../../ipam;
-  keys = import ../../keys;
 
   wg = ipam.agentOverlay;
   herdrWgIp = wg.peers.herdr.ipAddress;

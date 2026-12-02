@@ -1,6 +1,6 @@
-# The fleet. Everything these hosts have in common lives in ./aspects; the only
-# per-host facts are the platform, the swap size, the stateVersion, and the
-# hardware scan.
+# The fleet roster. Everything these hosts have in common lives in ./aspects,
+# and each host's own aspect in ./hosts/<hostname>/; the facts here are the
+# system, the stateVersion, and freeform attrs aspects read off `host`.
 #
 # `swapSizeGB` and `stateVersion` are freeform host attributes -- aspects read
 # them back off `host`. stateVersion is pinned to the release each machine was
@@ -33,7 +33,7 @@
 
     # The rack's GPU node, captured from a manual 25.11 install. No
     # swapSizeGB: it swaps to a partition in its hardware-configuration.nix.
-    # Its aspect is ./aspects/dandelion0.nix.
+    # Its aspect is ./hosts/dandelion0/dandelion0.nix.
     dandelion0 = {
       stateVersion = "25.11";
       users.shamrock = { };
@@ -42,7 +42,7 @@
     # Rack compute node 0, installed fresh from the 26.05 minimal ISO over an
     # old Talos install. No swap at all (Kubernetes): it is the first node of
     # the hellebore cluster (ipam.kubernetes.clusters.hellebore). Its aspect
-    # is ./aspects/hellebore0.nix; `hellebore` is read by
+    # is ./hosts/hellebore0/hellebore0.nix; `hellebore` is read by
     # ./aspects/hellebore-node.nix.
     hellebore0 = {
       stateVersion = "26.05";
@@ -56,7 +56,7 @@
 
     # Rack compute node 1, installed from the 26.05 minimal ISO over an old
     # install, like hellebore0, and joined to the hellebore cluster. Its
-    # aspect is ./aspects/hellebore1.nix. MACs confirmed by LLDP from the live ISO.
+    # aspect is ./hosts/hellebore1/hellebore1.nix. MACs confirmed by LLDP from the live ISO.
     hellebore1 = {
       stateVersion = "26.05";
       users.shamrock = { };
@@ -69,7 +69,7 @@
 
     # Rack compute node 2, installed from the 26.05 minimal ISO like the other
     # two, and joined to the hellebore cluster. Its aspect is
-    # ./aspects/hellebore2.nix. MACs confirmed by LLDP from the live ISO.
+    # ./hosts/hellebore2/hellebore2.nix. MACs confirmed by LLDP from the live ISO.
     hellebore2 = {
       stateVersion = "26.05";
       users.shamrock = { };
@@ -90,8 +90,8 @@
   # NUT nodes: Pi Zero 2 Ws beside the UPSes (see ./aspects/nut-node.nix).
   # `ups` is freeform, like swapSizeGB: the name upsd serves it under, which
   # is also what Home Assistant shows. Each also needs a `members` or `peers`
-  # entry in ipam.networks.shamrock-power, an SD image in ./outputs.nix, and a
-  # `pis` entry in the justfile.
+  # entry in ipam.networks.shamrock-power, an SD image in ./aspects/nut-node.nix,
+  # and a `pis` entry in the justfile.
   den.hosts.aarch64-linux.nut-office = {
     stateVersion = "26.05";
     users.shamrock = { };
@@ -122,35 +122,16 @@
     };
   };
 
-  # Den creates den.aspects.<hostname> from each declaration above; these extend
-  # it with the host's own nixos-generate-config output and its platform aspect.
+  # Den creates den.aspects.<hostname> from each declaration above. A host's
+  # own aspect -- its platform, role, services and hardware scan -- lives in
+  # ./hosts/<hostname>/<hostname>.nix, beside its
+  # _hardware-configuration.nix. The platform aspect is selected per host
+  # rather than applied fleet-wide, so greennet never sees the cloud images'
+  # GRUB/qemu-guest/swapfile settings.
   #
-  # The platform aspect is selected per host rather than applied fleet-wide, so
-  # greennet never sees the cloud images' GRUB/qemu-guest/swapfile settings.
-  den.aspects.helianthus-gcp-e2micro-000 = {
-    includes = [ den.aspects.cloud-vm ];
-    nixos.imports = [ ../hosts/helianthus-gcp-e2micro-000/hardware-configuration.nix ];
-  };
-  den.aspects.helianthus-oci-e2-1micro-000 = {
-    includes = [ den.aspects.cloud-vm ];
-    nixos.imports = [ ../hosts/helianthus-oci-e2-1micro-000/hardware-configuration.nix ];
-  };
-  den.aspects.helianthus-oci-e2-1micro-001 = {
-    includes = [ den.aspects.cloud-vm ];
-    nixos.imports = [ ../hosts/helianthus-oci-e2-1micro-001/hardware-configuration.nix ];
-  };
-  den.aspects.helianthus-oci-a1flex4-24-000 = {
-    includes = [
-      den.aspects.cloud-vm
-      den.aspects.transit-tracker-api
-    ];
-    nixos.imports = [ ../hosts/helianthus-oci-a1flex4-24-000/hardware-configuration.nix ];
-  };
-
+  # The NUT nodes have no hardware scan (nut-node.nix carries the Pi's), so
+  # their whole aspect is the role, here.
   den.aspects.nut-office.includes = [ den.aspects.nut-node ];
   den.aspects.nut-rack-2200.includes = [ den.aspects.nut-node ];
   den.aspects.nut-rack-1500.includes = [ den.aspects.nut-node ];
-
-  # greennet's aspect (platform include + hardware import) lives in
-  # ./aspects/greennet.nix, since it carries real host config beyond wiring.
 }

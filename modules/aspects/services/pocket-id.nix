@@ -29,9 +29,8 @@
 # Cloudflare OIDC client (new client id + secret into cloudflare.yaml).
 # ENCRYPTION_KEY encrypts the signing keys inside that database; it lives in
 # sops so a restored database stays readable.
-{ ... }:
+{ ipam, secrets, ... }:
 let
-  ipam = import ../../../ipam;
   port = ipam.greennetLoopback.pocketId.port;
 in
 {
@@ -40,7 +39,7 @@ in
       { config, ... }:
       {
         sops.secrets."pocket-id/encryption-key" = {
-          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          sopsFile = secrets + "/hosts/greennet.yaml";
           restartUnits = [ "pocket-id.service" ];
         };
 

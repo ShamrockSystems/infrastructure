@@ -34,9 +34,13 @@
 # run in others, which forces a set of DNAT rules inside that add-on and a race
 # at boot between it and OTBR. greennet is already the router and already holds
 # the policy, so none of that applies.
-{ den, ... }:
+{
+  den,
+  ipam,
+  secrets,
+  ...
+}:
 let
-  ipam = import ../../../ipam;
 
   home = ipam.networks.home;
   coordinator = ipam.reservationByName home "slzb-mr3u";
@@ -86,13 +90,13 @@ in
         # networkd that must restart when they change, and the keys still never
         # land in the world-readable netdev file -- only their paths do.
         sops.secrets."wireguard/slzb-mr3u/private-key" = {
-          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          sopsFile = secrets + "/hosts/greennet.yaml";
           owner = "systemd-network";
           mode = "0400";
           restartUnits = [ "systemd-networkd.service" ];
         };
         sops.secrets."wireguard/slzb-mr3u/preshared-key" = {
-          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          sopsFile = secrets + "/hosts/greennet.yaml";
           owner = "systemd-network";
           mode = "0400";
           restartUnits = [ "systemd-networkd.service" ];

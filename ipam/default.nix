@@ -131,7 +131,7 @@ let
       gatewayOn = "arista";
       # Jumbo frames only where every member and the gateway agree on them.
       # Networks that meet greennet's trunk stay at 1500: raising one end
-      # alone blackholes large packets (see arista/startup-config.nix).
+      # alone blackholes large packets (see modules/network/arista/_startup-config.nix).
       mtu = 1500;
     }
     // attrs;
@@ -645,7 +645,7 @@ rec {
 
       # NUT nodes on VLAN 62, numbered on from the peers. Static addresses,
       # so no DHCP scope and no MACs to collect. `switchPort` is the
-      # TL-SG1024DE port (switches.easysmart) that easysmart/config.nix puts
+      # TL-SG1024DE port (switches.easysmart) that modules/network/easysmart/_config.nix puts
       # in this VLAN.
       members = [
         # Pi Zero 2 W in the server rack, USB to a Tripp Lite SMART2200RM2U.
@@ -889,7 +889,7 @@ rec {
 
   # The rack's gigabit edge switch: everything that cannot link at 1G/10G on
   # the Arista -- the 10/100 management kit, and the NUT Pis -- hangs off it.
-  # A TP-Link Easy Smart switch, configured by easysmart/deploy.nix from
+  # A TP-Link Easy Smart switch, configured by modules/network/easysmart/_deploy.nix from
   # what is here; see shamrock-swmgmt above for why its management is fenced
   # off.
   switches.easysmart = {

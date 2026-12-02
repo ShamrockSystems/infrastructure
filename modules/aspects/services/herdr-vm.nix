@@ -41,9 +41,14 @@
 #       home LAN:   `herdr-lan` (ProxyJump dandelion0 -> 10.200.0.10)
 #       anywhere:   `herdr.shamrock.systems` (rides dandelion0's existing
 #                   Cloudflare tunnel behind the `operator` Access policy)
-{ inputs, ... }:
+{
+  inputs,
+  ipam,
+  keys,
+  secrets,
+  ...
+}:
 let
-  ipam = import ../../../ipam;
   zones = import ../../../tf/cloudflare/zones.nix;
   account = import ../../../tf/cloudflare/account.nix;
 
@@ -54,7 +59,7 @@ let
   internetHosts = ipam.networks.shamrock-internet.statics;
   nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
   # Kubernetes clusters the agents get an admin kubeconfig for, created on
-  # hawthorn with `just k8s-agent-kubeconfig <cluster>` into dandelion0's
+  # hawthorn with `just k8s agent-kubeconfig <cluster>` into dandelion0's
   # sops file. Reached through an ssh forward via greennet's agent-jump
   # (agent-access.nix allows exactly these targets).
   k8sClusters = builtins.attrValues ipam.kubernetes.clusters;
@@ -525,7 +530,7 @@ in
               map (c: {
                 name = "herdr/kubeconfig-${c.name}";
                 value = {
-                  sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+                  sopsFile = secrets + "/hosts/dandelion0.yaml";
                   restartUnits = [ "herdr-vm-secrets.service" ];
                 };
               }) k8sClusters
@@ -648,15 +653,15 @@ in
 
         sops.secrets."llama-server/api-key".restartUnits = [ "herdr-vm-secrets.service" ];
         sops.secrets."herdr/ssh-agent-key" = {
-          sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+          sopsFile = secrets + "/hosts/dandelion0.yaml";
           restartUnits = [ "herdr-vm-secrets.service" ];
         };
         sops.secrets."wireguard/herdr/private-key" = {
-          sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+          sopsFile = secrets + "/hosts/dandelion0.yaml";
           restartUnits = [ "herdr-vm-secrets.service" ];
         };
         sops.secrets."wireguard/herdr/preshared-key" = {
-          sopsFile = ../../../secrets/hosts/dandelion0.yaml;
+          sopsFile = secrets + "/hosts/dandelion0.yaml";
           restartUnits = [ "herdr-vm-secrets.service" ];
         };
 
@@ -884,7 +889,7 @@ in
                 group = "users";
                 extraGroups = [ "wheel" ];
                 linger = true;
-                openssh.authorizedKeys.keys = [ (import ../../../keys).shamrock ];
+                openssh.authorizedKeys.keys = [ keys.shamrock ];
               };
 
               security.sudo.wheelNeedsPassword = false;

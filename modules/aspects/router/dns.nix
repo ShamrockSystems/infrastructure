@@ -22,6 +22,7 @@
 #
 #   Recursion leaves over IPv4. The firewall drops ULA-sourced traffic headed
 #   for the WAN, so a v6 forwarder would time out rather than fail loudly.
+{ ipam, ... }:
 {
   den.aspects.router-dns.nixos =
     {
@@ -31,7 +32,6 @@
       ...
     }:
     let
-      ipam = import ../../../ipam;
       home = ipam.networks.home;
       mgmt = ipam.networks.shamrock-mgmt;
       oob = ipam.networks.shamrock-oob;

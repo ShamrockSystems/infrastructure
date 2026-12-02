@@ -8,15 +8,15 @@
 # X-Arista-Serial, X-Arista-SKU, X-Arista-HardwareVersion -- so the access log
 # is evidence that the *switch* fetched the config, rather than us assuming a
 # 200 in the log was the right client.
+{ ipam, keys, ... }:
 {
   den.aspects.router-ztp.nixos =
     { pkgs, lib, ... }:
     let
-      ipam = import ../../../ipam;
       oob = ipam.networks.shamrock-oob;
 
       startupConfig = pkgs.writeText "arista-startup-config" (
-        import ../../../arista/startup-config.nix { inherit lib; }
+        import ../../network/arista/_startup-config.nix { inherit lib ipam keys; }
       );
     in
     {

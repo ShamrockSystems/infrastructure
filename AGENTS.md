@@ -16,29 +16,34 @@ the way they are; read it before changing the file.
 
 ## Layout
 
+The root holds only the flake, the data every part of it derives from, and
+`modules/`. Everything that *does* something lives under `modules/`, grouped by
+what it acts on, with its helpers and its just recipes beside it.
+
 | Path | What it holds |
 |---|---|
 | `flake.nix` | Inputs, and a bare `lib.evalModules` over `import-tree ./modules`. No flake-parts. |
-| `modules/den.nix` | den entrypoint: imports den, sets up what every host gets. |
-| `modules/hosts.nix` | **The fleet.** Every host, its platform, `stateVersion`, and freeform attrs (`swapSizeGB`, `ups`). |
-| `modules/outputs.nix` | Non-host flake outputs: `ipam`, switch deploy tools, SD images, the HA VM provisioner, the devShell (sops toolchain). |
-| `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `greennet`, `dandelion0`, `nut-node` are host roles; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`. |
-| `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
-| `modules/aspects/services/` | One file per service, holding its NixOS config, DNS records and Cloudflare resources together. |
-| `modules/aspects/kubernetes/` | Kubernetes nodes: containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, and the bootstrap applier. |
-| `kubernetes/` | Plain-Nix helpers the aspect and recipes use: the source-build overlay, per-node facts, Kustomization builder, the Cilium/CoreDNS/RBAC bootstrap set, and the operator PKI tool. |
-| `hosts/<name>/hardware-configuration.nix` | `nixos-generate-config` output, trimmed. Hardware only. |
 | `ipam/default.nix` | **The address plan.** Networks, VLANs, leases, statics, switch port roles, ASNs. Plain Nix, no `lib`. |
 | `keys/default.nix` | Public SSH keys shared by the hosts and the Arista. |
-| `arista/` | Arista 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. |
-| `easysmart/` | TL-SG1024DE VLAN/PVID generator (from IPAM) and its deploy tool (Node, over an ssh forward through greennet). |
-| `incus/home-assistant.nix` | One-shot script that imports the HAOS image and creates the VM on greennet. |
-| `tf/cloudflare/` | terranix modules: provider, zones, account, IdPs, WAF, mTLS, and `services/` records grouped by purpose. |
 | `secrets/` + `.sops.yaml` | sops-encrypted YAML (`common.yaml`, `hosts/<host>.yaml`, `clusters/<cluster>.yaml` shared by a cluster's nodes, operator-only `cloudflare.yaml`, `easysmart.yaml`). `.sops.yaml` decides who can decrypt what. |
-| `mtls/` | Client-cert tooling; CSRs are committed under `mtls/csr/<zone>/`. Private keys never are. |
-| `wrappers/nushell.nix` | The `shamrock` user's configured nushell (nix-wrapper-modules). |
 | `reference/` | Hand-loaded ESPHome configs and vendored firmware sources for devices this repo doesn't deploy. Reference only. |
-| `justfile` | Every operational workflow. `just` lists them. |
+| `justfile` | Host workflows (build, switch, secrets, Pis, HA, grants), and `mod` lines for the areas below that have their own recipes. `just` lists them all. |
+| `modules/den.nix` | den entrypoint: imports den, sets up what every host gets, and passes every module `ipam`, `keys` and `secrets` (a path) as arguments. |
+| `modules/hosts.nix` | **The fleet roster.** Every host, its system, `stateVersion`, and freeform attrs (`swapSizeGB`, `ups`, `hellebore`). |
+| `modules/hosts/<name>/` | A host's own aspect (`<name>.nix`: platform, role, services) beside its `_hardware-configuration.nix` (`nixos-generate-config` output, trimmed, hardware only). |
+| `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
+| `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
+| `modules/aspects/services/` | One file (or directory) per service, holding its NixOS config, DNS records and Cloudflare resources together. `home-assistant/` also holds the one-shot HAOS VM provisioner. |
+| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `_bootstrap/`: the Cilium/CoreDNS/RBAC bootstrap set. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
+| `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
+| `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
+| `tf/cloudflare/` | terranix modules: provider, zones, account, IdPs, WAF, mTLS, and `services/` records grouped by purpose. |
+| `mtls/` | Client-cert tooling; CSRs are committed under `mtls/csr/<zone>/`. Private keys never are. |
+
+Files and directories under `modules/` whose name starts with `_` are skipped
+by import-tree: they are plain Nix (helpers, generators, hardware scans)
+imported by the module beside them. Every flake package is defined in the
+module next to the code it builds; there is no central outputs file.
 
 ---
 
@@ -51,9 +56,11 @@ loaded automatically by import-tree. If you add a file under `modules/`, it is
 imported. You don't have to register it anywhere.
 
 - A host is declared in `modules/hosts.nix` under `den.hosts.<system>.<name>`.
-  den creates `den.aspects.<name>` for it, and the host's own aspect adds its
-  `includes`: its platform (`cloud-vm` or `bare-metal`), its role, and its
-  services.
+  den creates `den.aspects.<name>` for it, and the host's own aspect
+  (`modules/hosts/<name>/<name>.nix`) adds its `includes`: its platform
+  (`cloud-vm` or `bare-metal`), its role, and its services.
+- Take the repo's data as module arguments (`{ ipam, keys, secrets, ... }:`,
+  set in `den.nix`), never by `import ../../../ipam`.
 - Fleet-wide config goes on `den.schema.host.includes` (see `base.nix`,
   `sops.nix`, `dns.nix`). Platform config is opt-in per host so that, for
   example, greennet never gets the cloud images' GRUB settings.
@@ -73,8 +80,8 @@ needs:
   into `nixos` as `shamrock.dns` and rendered only on greennet
   (`router/dns.nix`). On any other host they do nothing.
 
-The pattern is `modules/aspects/services/home-assistant.nix`: an internal
-record, the Cloudflare tunnel, its ingress, and the public CNAME, all in one
+The pattern is `modules/aspects/services/home-assistant/home-assistant.nix`: an
+internal record, the Cloudflare tunnel, its ingress, and the public CNAME, all in one
 aspect that greennet includes. `cloudflare.nix` also picks up every file in
 `tf/cloudflare/services/`, for records that don't belong to a service in this
 repo.
@@ -160,8 +167,8 @@ It runs incus with a single VM (Home Assistant OS) bridged onto `br-home`.
 
 48× 10GBASE-T (Et1–48) and 4× QSFP+ (Et49/1–Et52/1, arranged in a 2×2 grid:
 49/51 top, 50/52 bottom). EOS 4.28.11M, an EOL image, kept offline on purpose.
-Config is generated by `arista/startup-config.nix`, delivered once by ZTP, and
-changed after that with `just arista-diff` / `arista-apply`.
+Config is generated by `modules/network/arista/_startup-config.nix`, delivered
+once by ZTP, and changed after that with `just arista diff` / `arista apply`.
 
 - Et48: trunk to greennet. Et47: trunk to the TL-SG1024DE (native VLAN 63).
   Et17: `hellebore0` trunk (VLANs 30 + 40, both tagged). Et20: `hellebore0`
@@ -181,7 +188,7 @@ changed after that with `just arista-diff` / `arista-apply`.
 
 This is for gear that can't link on the Arista's 10GBASE-T ports (10/100
 management equipment, the NUT Pis). Port roles come from IPAM
-`switches.easysmart` and `easysmart/config.nix`:
+`switches.easysmart` and `modules/network/easysmart/_config.nix`:
 
 - port 1: uplink trunk to the Arista
 - ports 2 and 3: NUT Pis (VLAN 62)
@@ -189,7 +196,7 @@ management equipment, the NUT Pis). Port roles come from IPAM
 - every other port: `shamrock-mgmt` (VLAN 60)
 
 Its web UI and management live on the `shamrock-swmgmt` /29 and are reachable
-only from greennet. `easysmart-deploy` reaches it through an ssh forward.
+only from greennet. `just easysmart apply` reaches it through an ssh forward.
 
 ### dandelion0: rack GPU node
 
@@ -406,7 +413,7 @@ NAT66'd on greennet.
 ### Kubernetes: the `hellebore` cluster
 
 Declared in `ipam.kubernetes.clusters.hellebore`, built by
-`modules/aspects/kubernetes/` and `kubernetes/`. Every node runs etcd, the
+`modules/kubernetes/`. Every node runs etcd, the
 control plane and workloads.
 
 | What | IPv4 | IPv6 | Leaves the cluster? |
@@ -415,7 +422,7 @@ control plane and workloads.
 | Services | `10.245.0.0/16` | `fd91:c924:a9ee:245::/108` | Only `10.245.0.1` (the API) |
 | Load balancers | `10.246.0.0/24` | `fd91:c924:a9ee:246::/112` | Yes, /32 and /128 over BGP |
 
-- **Kubernetes 1.36** built from source by Nix (`kubernetes/overlay.nix`),
+- **Kubernetes 1.36** built from source by Nix (`modules/kubernetes/node/_overlay.nix`),
   run as systemd units, not kubeadm static pods. kubeadm only issues
   certificates. No in-tree cloud code exists upstream any more.
 - **containerd 2.x + nix-snapshotter**: Pods can use `nix:0/nix/store/...`
@@ -431,13 +438,13 @@ control plane and workloads.
   certificate otherwise. IPv4 only: the apiserver gives that Service one
   family.
 - **PKI**: cluster CAs in `secrets/clusters/hellebore.yaml` (`pki/`), created
-  once with `just k8s-pki-init`. Each node issues its own leaves
+  once with `just k8s pki-init`. Each node issues its own leaves
   (`kubernetes-pki.service`) and renews them daily within 30 days of expiry.
 - **Admin access** is RBAC, never `system:masters`: group
-  `shamrock:cluster-admins` (people, `just k8s-kubeconfig <name>`) and
-  `shamrock:agents` (herdr, `just k8s-agent-kubeconfig`). On a node,
+  `shamrock:cluster-admins` (people, `just k8s kubeconfig <name>`) and
+  `shamrock:agents` (herdr, `just k8s agent-kubeconfig`). On a node,
   `sudo kubectl` uses kubeadm's admin.conf.
-- **Manifests** are Kustomizations (`kubernetes/kustomize.nix`); Helm charts
+- **Manifests** are Kustomizations (`modules/kubernetes/_bootstrap/kustomize.nix`); Helm charts
   are rendered by Nix, remote manifests fetched with pinned hashes. The
   bootstrap set (RBAC, Cilium, CoreDNS, Cilium BGP) is applied by
   `kubernetes-bootstrap.service`. Argo is planned for the rest.
@@ -462,13 +469,13 @@ control plane and workloads.
 | Service | Runs on | Reached by | File |
 |---|---|---|---|
 | Router: Kea, bind+RPZ, chrony, FRR, nftables, ZTP nginx | greennet | internal networks | `modules/aspects/router/*` |
-| Home Assistant OS (VM) | greennet incus | `ha.greencappuccino.net` via a tunnel (connector is an HAOS add-on), RPZ shortcut inside; mTLS client certs | `services/home-assistant.nix`, `incus.nix`, `tf/cloudflare/mtls.nix` |
+| Home Assistant OS (VM) | greennet incus | `ha.greencappuccino.net` via a tunnel (connector is an HAOS add-on), RPZ shortcut inside; mTLS client certs | `services/home-assistant/`, `incus.nix`, `tf/cloudflare/mtls.nix` |
 | SLZB-MR3U coordinator tunnel | greennet `wg0` ↔ device | WireGuard; only HA may reach the radios | `services/slzb-mr3u.nix` |
 | UPS monitoring (NUT) | NUT Pis; greennet terminates the network | `shamrock-power`, tcp/3493 from HA and server VLANs | `nut-node.nix`, `services/shamrock-power.nix` |
 | LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
-| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/aspects/kubernetes/`, `kubernetes/` |
+| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | Pocket ID (passkey OIDC IdP for Cloudflare Access) | greennet (`127.0.0.1` only) | `id.shamrock.systems` via greennet's tunnel; deliberately not behind Access | `services/pocket-id.nix` |
@@ -490,27 +497,27 @@ it.
 | Build / try / deploy a host (builds on the target) | `just build <h>`, `just test <h>` (a reboot reverts it), `just switch <h>` |
 | Deploy to a host with no internet | `just offline-test <h>`, `just offline-switch <h>` |
 | NUT Pis | `just pi-image <h>` (first flash), `just pi-switch <h>` |
-| Arista | `just arista-diff`, then `just arista-apply` (commit timer auto-reverts if verification fails) |
-| TL-SG1024DE | `just easysmart-diff`, then `just easysmart-apply` |
+| Arista | `just arista diff`, then `just arista apply` (commit timer auto-reverts if verification fails) |
+| TL-SG1024DE | `just easysmart diff`, then `just easysmart apply` |
 | Cloudflare | `just cf-plan`, then `just cf-apply`. There is deliberately no destroy recipe. |
 | Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
 | Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
 | mTLS client certs | `just mtls-key`, commit the CSR, `cf-apply`, `just mtls-p12` |
 | Agent Tier 2 SSH grant | `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
-| Kubernetes PKI and kubeconfigs | `just k8s-pki-init [cluster]` (once), `just k8s-kubeconfig <name>`, `just k8s-agent-kubeconfig` |
+| Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
 | Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#cloudflare.config`, `nix eval .#ipam...` |
 
 ### Checklists
 
 - **New host:** add it to `modules/hosts.nix` (pick a platform aspect; set
-  `stateVersion` to the installer's release), add
-  `hosts/<h>/hardware-configuration.nix`, add it to `hosts` (or `pis`) in the
-  `justfile`, then `just secrets-host-keys`, paste the key into `.sops.yaml`,
+  `stateVersion` to the installer's release), add its aspect
+  `modules/hosts/<h>/<h>.nix` and its `_hardware-configuration.nix` beside it,
+  add it to `hosts` (or `pis`) in the `justfile`, then `just secrets-host-keys`, paste the key into `.sops.yaml`,
   add a `secrets/hosts/<h>.yaml` creation rule, and run `just secrets-rekey`.
 - **New NUT node:** all of the above, plus a `ups` attr in `hosts.nix`, a
   `members` or `peers` entry in `ipam.networks.shamrock-power`, an SD image
-  output in `modules/outputs.nix`, and a `pis` entry in the `justfile`. See
-  `nut-node.nix`.
+  output and a `pis` entry in the `justfile`. See `nut-node.nix`, which also
+  holds the SD image outputs.
 - **New secret:** `just secrets-edit hosts/<h>.yaml` (per-host is the default;
   use `common.yaml` only if every host needs it), then declare it in the
   aspect that uses it. See the header of `modules/aspects/sops.nix`.
@@ -655,11 +662,11 @@ hosts):
 These machines are live, and greennet is the router for the home network.
 
 - **Safe without asking:** reading files, `nix eval`, `nix build`,
-  `just check`, `just cf-plan`, `just arista-diff`, `just easysmart-diff`,
+  `just check`, `just cf-plan`, `just arista diff`, `just easysmart diff`,
   `just build <h>`, committing, and fast-forward pushes to `origin/main`
   (see Conventions).
 - **Ask the operator first:** `just test` / `switch` / `offline-*` /
-  `pi-switch`, `arista-apply`, `easysmart-apply`, `cf-apply`, `secrets-rekey`,
+  `pi-switch`, `arista apply`, `easysmart apply`, `cf-apply`, `secrets-rekey`,
   `ha-provision`, `mtls-*`, anything that runs `sudo` or `systemctl` on a host,
   and anything that prints decrypted secrets.
 - **greennet changes can cut off your own access.** A bad networkd or firewall
@@ -684,8 +691,8 @@ These machines are live, and greennet is the router for the home network.
   boot, so finish with `just switch` and a reboot.
 - **Kubernetes builds need their secrets.** A hellebore build fails sops
   validation until `secrets/clusters/hellebore.yaml` holds `pki/` (`just
-  k8s-pki-init`), and a dandelion0 build fails until `dandelion0.yaml` holds
-  `herdr/kubeconfig-hellebore` (`just k8s-agent-kubeconfig`).
+  k8s pki-init`), and a dandelion0 build fails until `dandelion0.yaml` holds
+  `herdr/kubeconfig-hellebore` (`just k8s agent-kubeconfig`).
 - **Planned:** all access to the shamrock side (servers, mgmt, NUT) will move
   behind an ssh jump through greennet, and home → shamrock forwarding will be
   removed. Don't add new paths that depend on home devices reaching those

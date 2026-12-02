@@ -10,12 +10,12 @@
 # Instances themselves are not declarative -- preseed covers pools, networks,
 # profiles and projects, but not instances. The shape of the VM therefore lives
 # in the `home-assistant` profile below, and creating it from that profile is
-# `just ha-provision` (see ../../incus/home-assistant.nix).
+# `just ha-provision` (see ./services/home-assistant/_incus-provision.nix).
+{ ipam, ... }:
 {
   den.aspects.incus.nixos =
     { ... }:
     let
-      ipam = import ../../ipam;
       home = ipam.networks.home;
 
       # The same entry Kea reserves a lease from, so the MAC that IPAM promises

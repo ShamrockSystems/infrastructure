@@ -7,9 +7,13 @@
 #
 # Nodes come straight from IPAM, so a new NUT node is one entry there -- this
 # file does not change.
-{ den, ... }:
+{
+  den,
+  ipam,
+  secrets,
+  ...
+}:
 let
-  ipam = import ../../../ipam;
 
   power = ipam.networks.shamrock-power;
 
@@ -59,7 +63,7 @@ in
         # that fails to decrypt must take down this tunnel, not networkd and
         # with it the whole router.
         sops.secrets."wireguard/shamrock-power/private-key" = {
-          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          sopsFile = secrets + "/hosts/greennet.yaml";
           owner = "systemd-network";
           mode = "0400";
           restartUnits = [ "systemd-networkd.service" ];

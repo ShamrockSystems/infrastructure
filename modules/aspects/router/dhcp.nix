@@ -8,11 +8,11 @@
 # Two scopes: `home`, and the out-of-band management network -- the latter
 # carries DHCP option 67 so the Arista can Zero-Touch Provision from it. The
 # remaining shamrock networks sit behind the switch and are not served here.
+{ ipam, ... }:
 {
   den.aspects.router-dhcp.nixos =
     { lib, pkgs, ... }:
     let
-      ipam = import ../../../ipam;
       home = ipam.networks.home;
       mgmt = ipam.networks.shamrock-mgmt;
       oob = ipam.networks.shamrock-oob;

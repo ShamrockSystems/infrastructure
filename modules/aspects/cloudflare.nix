@@ -12,7 +12,12 @@
 # A record whose home is a single service owned elsewhere lives with that
 # service instead: Home Assistant's tunnel CNAME is in
 # modules/aspects/services/home-assistant.nix, beside the tunnel it points at.
-{ den, lib, ... }:
+{
+  den,
+  inputs,
+  lib,
+  ...
+}:
 let
   servicesDir = ../../tf/cloudflare/services;
 
@@ -23,7 +28,8 @@ let
   );
 in
 {
-  den.aspects.cloudflare.terranix.imports = [
+  den.aspects.cloudflare.terranix.imports =
+  [
     ../../tf/cloudflare/provider.nix
   ]
   ++ serviceFiles
@@ -32,8 +38,14 @@ in
   ++ lib.optional (builtins.pathExists ../../tf/cloudflare/mtls.nix) ../../tf/cloudflare/mtls.nix
   # One-shot adoption of pre-existing records. Present only until the first
   # apply has pulled them into state, then deleted.
-  ++ lib.optional (builtins.pathExists ../../tf/cloudflare/imports.nix)
-    ../../tf/cloudflare/imports.nix;
+  ++ lib.optional (builtins.pathExists ../../tf/cloudflare/imports.nix) ../../tf/cloudflare/imports.nix;
 
   den.schema.flake.includes = [ den.aspects.cloudflare ];
+
+  # Client certificates for the mTLS in front of Home Assistant. The private
+  # key stays on the workstation; only the CSR and the signed certificate are
+  # ever shared.  just mtls-key / just mtls-p12
+  flake.packages.x86_64-linux.mtls-client-cert = import ../../mtls/client-cert.nix {
+    pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
+  };
 }

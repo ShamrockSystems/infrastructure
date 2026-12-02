@@ -48,9 +48,8 @@
 # The token is created out of band (dashboard, after `just cf-apply` creates
 # the tunnel) and pasted into sops, as for every other tunnel: reading it back
 # through the provider would write a live credential into OpenTofu state.
-{ ... }:
+{ ipam, secrets, ... }:
 let
-  ipam = import ../../../ipam;
   zones = import ../../../tf/cloudflare/zones.nix;
   account = import ../../../tf/cloudflare/account.nix;
 
@@ -72,7 +71,7 @@ in
         users.groups.cloudflared = { };
 
         sops.secrets."cloudflared/token" = {
-          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          sopsFile = secrets + "/hosts/greennet.yaml";
           restartUnits = [ "cloudflared-greennet.service" ];
         };
 

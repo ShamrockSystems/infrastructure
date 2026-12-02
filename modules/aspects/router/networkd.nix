@@ -6,11 +6,11 @@
 # Only `gatewayOn = "greennet"` networks become interfaces. The shamrock VLANs
 # are the Arista's job -- greennet reaches them as BGP routes over the transit
 # /31, and has no address in them at all.
+{ ipam, ... }:
 {
   den.aspects.router-networkd.nixos =
     { lib, ... }:
     let
-      ipam = import ../../../ipam;
       home = ipam.networks.home;
       mgmt = ipam.networks.shamrock-mgmt;
       oob = ipam.networks.shamrock-oob;

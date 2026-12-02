@@ -30,7 +30,7 @@
 # `just secrets-host-keys` and `just secrets-rekey`:
 #   - reinstalling it, which gives sshd a new host key
 #   - deleting /etc/ssh/ssh_host_ed25519_key by hand
-{ inputs, ... }:
+{ inputs, secrets, ... }:
 {
   den.schema.host.includes = [
     {
@@ -39,7 +39,7 @@
 
         sops = {
           # Where a secret comes from when it does not name a sopsFile itself.
-          defaultSopsFile = ../../secrets/common.yaml;
+          defaultSopsFile = secrets + "/common.yaml";
 
           # The host's own sshd key, converted to an age identity at activation.
           # Named explicitly rather than inherited from services.openssh.hostKeys

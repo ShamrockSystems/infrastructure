@@ -17,9 +17,8 @@
 #   POST /<target>/mcp      -> upstream NanoKVM `/api/mcp` (JSON or SSE)
 #   GET  /<target>/mcp      -> upstream SSE notification stream
 #   DELETE /<target>/mcp    -> upstream MCP session teardown
-{ ... }:
+{ ipam, secrets, ... }:
 let
-  ipam = import ../../../ipam;
   wg = ipam.agentOverlay;
   mgmt = ipam.networks.shamrock-mgmt;
   nanokvmDandelion0 = ipam.reservationByName mgmt "nanokvm-dandelion0";
@@ -488,22 +487,22 @@ in
       in
       {
         sops.secrets."nanokvm/dandelion0/mcp-api-key" = {
-          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          sopsFile = secrets + "/hosts/greennet.yaml";
           mode = "0400";
           restartUnits = [ "nanokvm-mcp-proxy.service" ];
         };
         sops.secrets."nanokvm/hellebore0/mcp-api-key" = {
-          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          sopsFile = secrets + "/hosts/greennet.yaml";
           mode = "0400";
           restartUnits = [ "nanokvm-mcp-proxy.service" ];
         };
         sops.secrets."nanokvm/hellebore1/mcp-api-key" = {
-          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          sopsFile = secrets + "/hosts/greennet.yaml";
           mode = "0400";
           restartUnits = [ "nanokvm-mcp-proxy.service" ];
         };
         sops.secrets."nanokvm/hellebore2/mcp-api-key" = {
-          sopsFile = ../../../secrets/hosts/greennet.yaml;
+          sopsFile = secrets + "/hosts/greennet.yaml";
           mode = "0400";
           restartUnits = [ "nanokvm-mcp-proxy.service" ];
         };

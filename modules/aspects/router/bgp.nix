@@ -11,11 +11,11 @@
 # cannot drift.
 #
 # Inert until the Arista is cabled -- enp1s0f0 has no carrier yet.
+{ ipam, ... }:
 {
   den.aspects.router-bgp.nixos =
     { lib, ... }:
     let
-      ipam = import ../../../ipam;
       t = ipam.transit;
 
       # Only the prefixes IPAM says live behind the switch are accepted. If the

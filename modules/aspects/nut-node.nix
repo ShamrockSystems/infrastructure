@@ -15,7 +15,13 @@
 # under `members` for a node cabled to the Arista on VLAN 62, under `peers`
 # for one that dials in over WireGuard from the home network -- and a freeform
 # `ups` attribute on the host (modules/hosts.nix) naming the UPS it watches.
-{ den, ... }:
+{
+  den,
+  inputs,
+  ipam,
+  secrets,
+  ...
+}:
 {
   den.aspects.nut-node.includes = [
     den.aspects.agent-ro
@@ -31,7 +37,6 @@
             ...
           }:
           let
-            ipam = import ../../ipam;
             home = ipam.networks.home;
             power = ipam.networks.shamrock-power;
             self = ipam.nodeByName power host.hostName;
@@ -43,7 +48,7 @@
 
             prefixLen = builtins.elemAt (builtins.split "/" power.ipv4) 2;
 
-            hostSecrets = ../../secrets/hosts + "/${host.hostName}.yaml";
+            hostSecrets = secrets + "/hosts/${host.hostName}.yaml";
             secret = {
               sopsFile = hostSecrets;
               mode = "0400";
@@ -290,4 +295,13 @@
       }
     )
   ];
+
+  # First-flash SD images. aarch64, and far too much to build under
+  # emulation: built on the fleet's aarch64 machine by `just pi-image`. After
+  # the first boot a node is updated in place with `just pi-switch`.
+  flake.packages.aarch64-linux = {
+    nut-office-sd-image = inputs.self.nixosConfigurations.nut-office.config.system.build.sdImage;
+    nut-rack-2200-sd-image = inputs.self.nixosConfigurations.nut-rack-2200.config.system.build.sdImage;
+    nut-rack-1500-sd-image = inputs.self.nixosConfigurations.nut-rack-1500.config.system.build.sdImage;
+  };
 }

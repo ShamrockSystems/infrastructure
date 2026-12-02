@@ -59,7 +59,12 @@
 #
 #   systemctl start transit-tracker-api-resync
 #
-{ den, inputs, ... }:
+{
+  den,
+  inputs,
+  secrets,
+  ...
+}:
 let
   zones = import ../../../tf/cloudflare/zones.nix;
   account = import ../../../tf/cloudflare/account.nix;
@@ -190,15 +195,15 @@ in
 
         sops.secrets = {
           "transit-tracker/njt-username" = {
-            sopsFile = ../../../secrets/hosts/helianthus-oci-a1flex4-24-000.yaml;
+            sopsFile = secrets + "/hosts/helianthus-oci-a1flex4-24-000.yaml";
             restartUnits = [ "transit-tracker-api.service" ];
           };
           "transit-tracker/njt-password" = {
-            sopsFile = ../../../secrets/hosts/helianthus-oci-a1flex4-24-000.yaml;
+            sopsFile = secrets + "/hosts/helianthus-oci-a1flex4-24-000.yaml";
             restartUnits = [ "transit-tracker-api.service" ];
           };
           "transit-tracker/cloudflared-token" = {
-            sopsFile = ../../../secrets/hosts/helianthus-oci-a1flex4-24-000.yaml;
+            sopsFile = secrets + "/hosts/helianthus-oci-a1flex4-24-000.yaml";
             restartUnits = [ "cloudflared-transit-tracker.service" ];
           };
         };

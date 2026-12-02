@@ -7,11 +7,11 @@
 #
 # chrony rather than systemd-timesyncd because timesyncd is a client only --
 # it cannot serve. chrony syncs upstream over the WAN and serves inward.
+{ ipam, ... }:
 {
   den.aspects.router-ntp.nixos =
     { lib, ... }:
     let
-      ipam = import ../../../ipam;
 
       # Serve every internal network, v4 and ULA. Generated from IPAM so a new
       # network is automatically allowed rather than silently unable to sync.

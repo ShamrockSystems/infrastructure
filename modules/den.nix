@@ -1,7 +1,24 @@
-# Den entrypoint: wires the framework in and applies the two NixOS modules that
-# every host in this fleet needs.
+# Den entrypoint: wires the framework in, applies the two NixOS modules that
+# every host in this fleet needs, and hands every module the repo's data.
 { inputs, den, ... }:
 {
+  # The repo's sources of truth, as module arguments, so any file under
+  # modules/ can take `{ ipam, keys, secrets, ... }:` instead of counting
+  # `../` back to the root. A nested nixos module closes over the file's
+  # argument; nothing here enters the NixOS module system itself.
+  #   ipam     the address plan (../ipam)
+  #   keys     public SSH keys (../keys)
+  #   secrets  the sops tree, as a path: `sopsFile = secrets + "/hosts/<h>.yaml"`
+  _module.args = {
+    ipam = import ../ipam;
+    keys = import ../keys;
+    secrets = ../secrets;
+  };
+
+  # The address plan, as a flake output, so it is consumable outside this repo:
+  #   nix eval .#ipam.networks.shamrock-cluster.ipv4
+  flake.ipam = import ../ipam;
+
   imports = [
     inputs.den.flakeModule
 
