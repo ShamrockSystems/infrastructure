@@ -249,8 +249,8 @@ nixos-anywhere on 2026-12-02, the same way as hellebore1; it is not in the
 cluster yet. Its sshd host keys were generated into the target before the
 first boot (`ssh-keygen -A -f /mnt`), so the `.sops.yaml` entry could be
 added before the host ever booted. SVM was turned on and CSM off in its
-BIOS; lanzaboote's keys are generated and staged for enrolment (firmware in
-setup mode). All six of its SAS disks still carry BlueStore from an old
+BIOS; Secure Boot is on with lanzaboote's own keys enrolled (`bootctl`:
+"enabled (user)", 2026-12-02). All six of its SAS disks still carry BlueStore from an old
 Ceph cluster (two under LVM).
 
 `hellebore0` hardware (verified from BIOS and the NixOS live ISO):

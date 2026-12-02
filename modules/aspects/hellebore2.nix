@@ -28,9 +28,10 @@
 #   - A GeForce GT 1030 (display only).
 #
 # Firmware (BIOS FFf), as found and as set on 2026-12-02: SVM was disabled
-# and CSM enabled; both were changed (SVM on, CSM off). Secure Boot is off and
-# in setup mode (`bootctl`: "disabled (setup)"), which is what lanzaboote's
-# key enrolment on the second boot needs (./secure-boot.nix). AMD fTPM is on.
+# and CSM enabled; both were changed (SVM on, CSM off). Secure Boot was off
+# and in setup mode, which lanzaboote's key enrolment on the second boot
+# needs (./secure-boot.nix); after it, `bootctl` reports "enabled (user)"
+# (2026-12-02). AMD fTPM is on.
 #
 # Installed with nixos-anywhere on 2026-12-02 (see AGENTS.md for the steps).
 # Not in the hellebore Kubernetes cluster yet. Joining it is the same as
