@@ -38,11 +38,20 @@ cache-push cluster="hellebore":
 #
 # Renders what is committed, not the working tree, so the branch always names
 # a revision someone can check out; commit (and push) first. Pass --dry-run
-# to build and show the diff without committing or pushing.
+# to build and show the diff without committing or pushing. Pass --no-push
+# to skip the cache push, only when the cache itself is what the render
+# fixes; then run `just k8s cache-push` once Argo has synced.
 render cluster="hellebore" *flags:
     #!/usr/bin/env bash
     set -euo pipefail
-    dry=0; [ "{{flags}}" = "--dry-run" ] && dry=1
+    dry=0; push=1
+    for flag in {{flags}}; do
+      case "$flag" in
+        --dry-run) dry=1 ;;
+        --no-push) push=0 ;;
+        *) echo "error: unknown flag $flag" >&2; exit 2 ;;
+      esac
+    done
     rev="$(git rev-parse HEAD)"
     if [ -n "$(git status --porcelain)" ]; then
       echo "warning: the working tree is dirty; rendering HEAD ($rev), not it" >&2
@@ -53,7 +62,7 @@ render cluster="hellebore" *flags:
     # Every store path the manifests name (day-2 Nix images) goes to the
     # cluster's cache before Argo can see them: a pod whose image is not
     # there sits in ImagePullBackOff. Needs kubectl access to the cluster.
-    if [ "$dry" = 0 ]; then
+    if [ "$dry" = 0 ] && [ "$push" = 1 ]; then
       nix run "git+file://$PWD?rev=$rev#nix-cache-push" -- {{cluster}} "$env"
     fi
 
