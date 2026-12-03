@@ -42,6 +42,15 @@
 # Gateway's Service (./cloudflared.nix); canary.shamrock.systems is the
 # standing check (./canary.nix).
 #
+# The Gateway trusts one proxy hop (gatewayTopology.numTrustedProxies = 1):
+# cloudflared. With none, Envoy replaced Cloudflare's X-Forwarded-Proto:
+# https with its own `http` and took cloudflared's pod as the client, so
+# Keycloak (./keycloak.nix) believed every request was plain HTTP and set
+# its login cookies without Secure (2026-12-03). The cost: a client that
+# reaches the load balancer directly (LAN, WARP) can choose the client
+# address and scheme the apps see. They grant nothing; they only show up in
+# logs.
+#
 # What Istio needs from Cilium (istio.io ambient platform prerequisites, and
 # Cilium's Istio integration docs, 2026-12-02), all set in ./cilium.nix:
 #   - cni.exclusive = false, or Cilium deletes istio-cni's chained plugin.
@@ -217,7 +226,8 @@ in
 
         # istiod makes the Gateway's Deployment and Service (dual-stack:
         # its template asks for PreferDualStack) and copies these
-        # annotations onto the Service, where Cilium's LB IPAM reads them.
+        # annotations onto both: Cilium's LB IPAM reads its own off the
+        # Service, the proxy its config off the pod (see the header).
         yamls = [
           (builtins.toJSON {
             apiVersion = "gateway.networking.k8s.io/v1";
@@ -228,7 +238,10 @@ in
             };
             spec = {
               gatewayClassName = "istio";
-              infrastructure.annotations."lbipam.cilium.io/ips" = "${address.ipv4},${address.ipv6}";
+              infrastructure.annotations = {
+                "lbipam.cilium.io/ips" = "${address.ipv4},${address.ipv6}";
+                "proxy.istio.io/config" = builtins.toJSON { gatewayTopology.numTrustedProxies = 1; };
+              };
               listeners = [
                 {
                   name = "http";
