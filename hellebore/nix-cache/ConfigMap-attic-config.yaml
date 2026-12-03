@@ -18,11 +18,14 @@ data:
     type = "s3"
     region = "us-east-1"
     bucket = "nix-cache"
-    # `<svc>.<ns>.svc`, not the full cluster.local name: RGW answers
-    # NoSuchBucket for a Host it does not know as one of its own names
-    # (tested by Host, 2026-12-03: .svc and the s3 name 200, the
-    # .svc.cluster.local name 404). Pods resolve it by search domain.
-    endpoint = "http://rook-ceph-rgw-shamrock.rook-ceph.svc"
+    # The object store's public name (./rook-ceph.nix), not its Service:
+    # attic answers a single-chunk NAR with a 307 to a presigned URL on
+    # this endpoint, so the nodes must resolve and reach it too, and a
+    # cluster name does not resolve on a node (2026-12-03). greennet's
+    # RPZ answers it with the s3 load balancer, from nodes and pods
+    # alike, and RGW knows it as one of its own names; the full
+    # cluster.local Service name got NoSuchBucket.
+    endpoint = "https://s3.hellebore.shamrock.systems"
 
     # attic's template values; changing them later costs deduplication.
     [chunking]
