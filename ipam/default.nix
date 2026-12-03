@@ -1045,6 +1045,12 @@ rec {
           ipv4 = "10.246.0.10";
           ipv6 = "fd91:c924:a9ee:246::10";
         };
+        # The Istio ingress Gateway (modules/kubernetes/apps/istio.nix). No
+        # DNS name yet; one comes with the first route.
+        ingress = {
+          ipv4 = "10.246.0.11";
+          ipv6 = "fd91:c924:a9ee:246::11";
+        };
       };
     };
 

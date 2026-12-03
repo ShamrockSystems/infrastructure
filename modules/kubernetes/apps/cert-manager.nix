@@ -39,6 +39,8 @@
       applications.cert-manager = {
         namespace = "cert-manager";
         createNamespace = true;
+        # In the Istio ambient mesh (./istio.nix).
+        resources.namespaces.cert-manager.metadata.labels."istio.io/dataplane-mode" = "ambient";
 
         # The CRDs are too large for client-side apply's last-applied
         # annotation; and the ClusterIssuer below is a kind the same sync

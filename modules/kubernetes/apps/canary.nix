@@ -8,6 +8,9 @@
   den.aspects.canary.k8s.applications.canary = {
     namespace = "canary";
     createNamespace = true;
+    # In the Istio ambient mesh (./istio.nix), so the mesh has a workload to
+    # show from the first sync.
+    resources.namespaces.canary.metadata.labels."istio.io/dataplane-mode" = "ambient";
     resources.configMaps.canary.data.purpose =
       "Proves the Argo CD loop: see modules/kubernetes/apps/canary.nix.";
   };

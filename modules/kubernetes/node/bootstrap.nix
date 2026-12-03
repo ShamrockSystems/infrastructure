@@ -1,7 +1,8 @@
 # Applies the cluster's bootstrap environment: every application in
 # flake.nixidyEnvs.<system>.<cluster>-bootstrap, the k8s-bootstrap class of
-# the cluster's aspect (../clusters.nix). Today that is RBAC, Cilium, CoreDNS,
-# then Cilium's BGP resources, in their `bootstrapWave` order.
+# the cluster's aspect (../clusters.nix). Today that is RBAC, the Gateway API
+# CRDs, Cilium, CoreDNS, Istio, Cilium's BGP resources, then Argo CD, in
+# their `bootstrapWave` order.
 #
 # Runs on every control-plane node, at boot and whenever the set changes, the
 # way k3s applies its auto-deploy manifests. Server-side apply under one

@@ -13,7 +13,7 @@
 #                        and the API name's ACME certificate
 #   ./kubelet.nix        the kubelet
 #   ./bootstrap.nix      applies the cluster's bootstrap environment (RBAC,
-#                        Cilium, CoreDNS, BGP: ../apps/, collected by
+#                        Cilium, CoreDNS, BGP, Istio: ../apps/, collected by
 #                        ../clusters.nix)
 #
 # Why systemd units built by Nix, not kubeadm: kubeadm runs the control plane
@@ -179,6 +179,7 @@ in
             pkgs.kubectl
             pkgs.cri-tools
             pkgs.cilium-cli
+            pkgs.istioctl # the overlay's, the version the mesh runs
           ];
 
           environment.etc."crictl.yaml".text = ''

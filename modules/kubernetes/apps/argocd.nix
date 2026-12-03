@@ -8,7 +8,7 @@
 # `<cluster>/apps/`. The root Application here (`apps`) syncs that directory,
 # so adding an app to the cluster's aspect and rendering is the whole deploy.
 #
-# The floor (RBAC, Cilium, CoreDNS, BGP, Argo) is never an Argo Application:
+# The floor (RBAC, Cilium, CoreDNS, BGP, Istio, Argo) is never an Argo Application:
 # the two would fight over fields, and a broken Argo could then take the
 # network down with it.
 #
@@ -36,7 +36,8 @@ in
         applications.argocd-namespace = {
           namespace = "argocd";
           bootstrapWave = 35;
-          resources.namespaces.argocd = { };
+          # In the Istio ambient mesh (./istio.nix).
+          resources.namespaces.argocd.metadata.labels."istio.io/dataplane-mode" = "ambient";
         };
 
         applications.argocd = {

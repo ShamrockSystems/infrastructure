@@ -1,4 +1,7 @@
 # Cilium, the cluster's only CNI, kube-proxy replacement and BGP speaker.
+# The service mesh above it is Istio in ambient mode (./istio.nix): Cilium's
+# own Envoy and L7 proxy are off, and the settings marked "Istio" below are
+# what ambient needs from the CNI underneath it.
 #
 # Two bootstrap applications (k8s-bootstrap), applied in this order by every
 # node's kubernetes-bootstrap unit:
@@ -15,9 +18,10 @@
 #   - Native routing, no tunnel. Every node sits on the node network's L2
 #     segment, so autoDirectNodeRoutes installs pod routes to each peer node
 #     directly. Pod ranges are never announced outside the cluster.
-#   - Dual-stack, IPv4 primary. Pods leaving the cluster are masqueraded (BPF)
+#   - Dual-stack, IPv4 primary. Pods leaving the cluster are masqueraded
+#     (iptables, not BPF: Istio ambient's probes break under BPF masquerade)
 #     to their node's address on the device the route picks: the service
-#     network for anything off the rack.
+#     network for anything off the rack, the storage network for Ceph.
 #   - kube-proxy replacement. Agents reach the API server as
 #     k8s-api.localhost: every node runs one, and hostNetwork pods get the
 #     node's /etc/hosts, so no DNS, VIP or BGP is needed to bootstrap.
@@ -78,22 +82,28 @@ in
         ipv6NativeRoutingCIDR = cluster.pods.ipv6;
         autoDirectNodeRoutes = true;
 
+        # Istio: iptables masquerade, not BPF. istio.io's ambient
+        # prerequisites: bpf.masquerade=true "is not currently supported, and
+        # results in non-functional pod health checks in Istio ambient".
+        # iptables MASQUERADE takes the address of whichever interface the
+        # packet leaves by, so pods talking to Ceph (the Rook operator, the
+        # CSI provisioners, the toolbox) still leave as the node's storage
+        # address, and the replies come back the same way. Without BPF
+        # masquerade, Cilium also falls back to legacy host routing: pod
+        # traffic crosses the host's netfilter, whose forward chain NixOS
+        # leaves unfiltered (../node/kubernetes.nix).
         enableIPv4Masquerade = true;
         enableIPv6Masquerade = true;
         bpf = {
-          masquerade = true;
+          masquerade = false;
           lbExternalClusterIP = true;
         };
 
         # The node network (node IP, pod-to-pod), the service network
         # (default route, BGP, load-balancer ingress), and the storage
-        # network. Ceph lives on storage (Rook host networking, ./rook-ceph.nix),
-        # and the pods that talk to it from the pod network (the Rook
-        # operator, the CSI provisioners, the toolbox) must be masqueraded
-        # to the node's storage address on the way out, which BPF masquerade
-        # only does on a device it is attached to. Left off, their packets
-        # leave with a pod source and the replies come back over the node
-        # network instead: asymmetric, and at the mercy of rp_filter.
+        # network (Ceph, on Rook host networking, ./rook-ceph.nix). Cilium
+        # attaches its NodePort, load-balancer and host-firewall programs to
+        # these.
         devices = [
           cluster.interfaces.service
           cluster.interfaces.node
@@ -104,6 +114,20 @@ in
         MTU = cluster.podMtu;
 
         bgpControlPlane.enabled = true;
+
+        # Istio: leave istio-cni's plugin in the conflist Cilium writes,
+        # instead of removing every CNI config but its own.
+        cni.exclusive = false;
+        # Istio: translate Services for pods at tc, not in connect(), so
+        # ztunnel sees the Service address a pod dialled (Cilium's Istio
+        # integration docs, for kube-proxy replacement). The host namespace
+        # (hostNetwork pods, the nodes themselves) keeps socket LB.
+        socketLB.hostNamespaceOnly = true;
+        # Istio is the mesh: no Cilium Envoy DaemonSet, no Cilium L7 policy
+        # (and so no toFQDNs policies; Istio's AuthorizationPolicy and
+        # ServiceEntry cover that ground).
+        l7Proxy = false;
+        envoy.enabled = false;
 
         # One until there are nodes to spread across; the operator does not sit
         # in the datapath.

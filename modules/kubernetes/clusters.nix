@@ -10,8 +10,8 @@
 # nixidy environment (github:arnarg/nixidy):
 #
 #   k8s-bootstrap  the floor a fresh control plane needs before anything
-#                  else can run: RBAC, Cilium, CoreDNS, Cilium's BGP, and
-#                  whatever deploys the rest. Rendered to the store and
+#                  else can run: RBAC, Cilium, CoreDNS, Cilium's BGP, the
+#                  Istio mesh, and whatever deploys the rest. Rendered to the store and
 #                  applied on every node by kubernetes-bootstrap.service
 #                  (./node/bootstrap.nix), never by Argo, so a broken Argo
 #                  cannot take networking down with it, and the two never

@@ -34,7 +34,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
 | `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
 | `modules/aspects/services/` | One file (or directory) per service, holding its NixOS config, DNS records and Cloudflare resources together. `home-assistant/` also holds the one-shot HAOS VM provisioner. |
-| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Argo CD, cert-manager, Rook/Ceph); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
+| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, Rook/Ceph); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
 | `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. |
@@ -436,10 +436,28 @@ control plane and workloads.
   certificates. No in-tree cloud code exists upstream any more.
 - **containerd 2.x + nix-snapshotter**: Pods can use `nix:0/nix/store/...`
   images; CoreDNS runs from one. A nix-snapshotter fault stops all pulls.
-- **Cilium 1.20**: kube-proxy replacement, native routing on `cluster40`,
-  dual-stack, BGP (AS 65010) from every node to the Arista over
-  `internet30`. Agents reach the API as `k8s-api.localhost` (an /etc/hosts
-  entry on every node).
+- **Cilium 1.20**: the CNI only. Kube-proxy replacement, native routing on
+  `cluster40`, dual-stack, BGP (AS 65010) from every node to the Arista over
+  `internet30`, load-balancer addresses. Agents reach the API as
+  `k8s-api.localhost` (an /etc/hosts entry on every node). Configured to sit
+  under Istio ambient: `cni.exclusive=false`, `socketLB.hostNamespaceOnly`,
+  iptables masquerade (ambient breaks under BPF masquerade), and no Cilium
+  Envoy or L7 policy.
+- **Istio 1.32 ambient** (`modules/kubernetes/apps/istio.nix`): the service
+  mesh. istiod, istio-cni and ztunnel, rendered by `istioctl manifest
+  generate` from an IstioOperator (no Helm). The istioctl pinned in
+  `node/_overlay.nix` sets the version, both charts and images. Bootstrap,
+  like Cilium, with the Gateway API CRDs (v1.6.1, experimental channel).
+  A namespace joins with the label `istio.io/dataplane-mode=ambient`:
+  argocd, cert-manager, canary and istio-ingress have it. rook-ceph doesn't
+  (host networking isn't captured). Ingress is the Gateway API `Gateway`
+  `istio-ingress/ingress` at `10.246.0.11` / `::11` (`ipam ...
+  loadBalancers.addresses.ingress`), HTTP on :80, with no routes yet. The
+  `allow-ambient-hostprobes` CiliumClusterwideNetworkPolicy lets kubelet
+  probes (SNATed from 169.254.7.127) through any future default-deny. Istio
+  documents its dual-stack settings (set here) for sidecars only, so
+  check IPv6 before relying on it in the mesh. Debug with `istioctl
+  ztunnel-config workloads` (istioctl is on the nodes).
 - **API off-cluster**: `api.hellebore.lan.shamrock.systems` → `10.245.0.1`,
   the `kubernetes` Service's ClusterIP, announced by Cilium. Presents a
   Let's Encrypt certificate (DNS-01, Cloudflare token in
@@ -459,7 +477,7 @@ control plane and workloads.
   aspects (`modules/kubernetes/apps/`) whose `k8s-bootstrap` or `k8s` key is
   a nixidy module (typed resources, Helm releases from pinned charts, or
   `yamls` for CRD kinds nixidy has no types for). `k8s-bootstrap` (RBAC,
-  Cilium, CoreDNS, Cilium BGP) renders to `.#nixidyEnvs.x86_64-linux.<cluster>-bootstrap`
+  Cilium, CoreDNS, Gateway API CRDs, Istio, Cilium BGP, Argo CD) renders to `.#nixidyEnvs.x86_64-linux.<cluster>-bootstrap`
   and is applied by every node's `kubernetes-bootstrap.service` in
   `bootstrapWave` order. `k8s` (day-2) renders to
   `.#nixidyEnvs.x86_64-linux.<cluster>`; `just k8s render` commits it to the
@@ -481,8 +499,8 @@ control plane and workloads.
   cluster networks both on `shamrock-storage` (`addressRanges`), msgr2 only,
   no Multus (Cilium OSS still has no multi-homing, cilium/cilium#20129).
   Each node's mons use its storage address because kubernetes-bootstrap
-  annotates the Node with `network.rook.io/mon-ip`. `storage50` is a Cilium
-  device so pod-network clients of Ceph are masqueraded onto it. Failure
+  annotates the Node with `network.rook.io/mon-ip`. Pod-network clients of
+  Ceph are masqueraded (iptables) to the node's `storage50` address. Failure
   domain is the host. StorageClasses: `ceph-block` (RBD, replicated 3,
   default), `ceph-block-ec` (RBD on EC 2+1), `hellebore-fs` (CephFS on EC
   2+1), `shamrock-bucket` (OBCs). CephFS `dandelion` (EC 2+1) is for
@@ -526,7 +544,7 @@ control plane and workloads.
 | LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
-| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
+| Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, Istio ambient, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.hellebore.shamrock.systems` (RPZ inside, not yet public); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
