@@ -8,6 +8,7 @@ spec:
   infrastructure:
     annotations:
       lbipam.cilium.io/ips: 10.246.0.11,fd91:c924:a9ee:246::11
+      proxy.istio.io/config: '{"gatewayTopology":{"numTrustedProxies":1}}'
   listeners:
     - allowedRoutes:
         namespaces:
