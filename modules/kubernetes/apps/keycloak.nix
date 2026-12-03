@@ -42,10 +42,9 @@
 #
 #   wave 0  the official keycloak-operator (CRDs and Deployment, from
 #           keycloak/keycloak-k8s-resources), the edp-keycloak-operator
-#           chart, the `keycloak-db` CNPG Cluster and its policy, the
-#           HTTPRoute.
-#   wave 1  the Keycloak CR: the server itself.
-#   wave 2  a KeycloakRealmImport that creates the `shamrock` realm with its
+#           chart, the `keycloak-db` CNPG Cluster and its policy.
+#   wave 1  the Keycloak CR: the server itself, and its Service.
+#   wave 2  the HTTPRoute to that Service, and a KeycloakRealmImport that creates the `shamrock` realm with its
 #           passkey policy. It runs once; it never updates a realm that
 #           exists. It is there only for what edp cannot express (the
 #           WebAuthn passwordless policy has no field in its KeycloakRealm).
@@ -643,9 +642,13 @@ in
             (builtins.toJSON {
               apiVersion = "gateway.networking.k8s.io/v1";
               kind = "HTTPRoute";
+              # After the Keycloak CR: its Service is the operator's, and Argo
+              # counts a route whose backend is missing as failed, which
+              # stopped the first sync at wave 0 (2026-12-03).
               metadata = {
                 name = "keycloak";
                 inherit namespace;
+                annotations = wave 2;
               };
               spec = {
                 parentRefs = [
