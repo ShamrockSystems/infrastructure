@@ -221,14 +221,6 @@ rec {
     };
   };
 
-  # Services on greennet that listen on loopback only and are published through
-  # its Cloudflare tunnel (modules/aspects/services/greennet-tunnel.nix). Ports,
-  # not addresses: nothing here is reachable from a LAN interface, so it stays
-  # out of `networks` and every view derived from it.
-  greennetLoopback = {
-    pocketId.port = 1411; # Pocket ID's upstream default
-  };
-
   networks = {
     home = mkNetwork "home" {
       vlan = 10;

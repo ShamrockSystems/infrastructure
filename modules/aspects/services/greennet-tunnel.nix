@@ -11,9 +11,9 @@
 #   WARP     enrolled device -> Cloudflare -> tunnel -> ipam.warp.targets
 #
 # It also published Pocket ID, the IdP, as id.shamrock.systems, until
-# Keycloak in the cluster took that name over (2026-12-03,
-# modules/kubernetes/apps/keycloak.nix); that record now points at the
-# hellebore tunnel, so the ingress here serves nothing but its 404.
+# Keycloak in the cluster replaced it (2026-12-03,
+# modules/kubernetes/apps/keycloak.nix), so the ingress here serves nothing
+# but its 404.
 #
 # Private-network routing needs no switch on the tunnel any more (provider v5
 # has no warp_routing attribute): a cloudflared_route pointing a CIDR at the
@@ -88,7 +88,7 @@ in
         };
 
         systemd.services.cloudflared-greennet = {
-          description = "Cloudflare tunnel for greennet (Pocket ID, WARP routing)";
+          description = "Cloudflare tunnel for greennet (WARP routing)";
           wantedBy = [ "multi-user.target" ];
           after = [
             "network-online.target"

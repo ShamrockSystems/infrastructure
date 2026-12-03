@@ -33,7 +33,6 @@
       den.aspects.agent-jump
       den.aspects.nanokvm-mcp-proxy
       den.aspects.greennet-tunnel
-      den.aspects.pocket-id
     ];
 
     nixos = {

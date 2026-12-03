@@ -8,8 +8,9 @@
 #
 # Why connectors in the cluster and not greennet's (decided 2026-12-03):
 # greennet's tunnel (../../aspects/services/greennet-tunnel.nix) is the way
-# back in when everything else is down. It carries Pocket ID, the IdP behind
-# every Access login, and the WARP routes deploys go over from away. App
+# back in when everything else is down: it carried Pocket ID, then the IdP
+# behind every Access login, and carries the WARP routes deploys go over from
+# away. App
 # traffic, and whatever abuse a public name attracts, would share that one
 # process on one host, so a busy or attacked app could take the operator's
 # own access with it. Pointing greennet's connector at the Gateway's

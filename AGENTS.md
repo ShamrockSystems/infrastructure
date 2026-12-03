@@ -503,7 +503,7 @@ control plane and workloads.
   does only the push. An L4 AuthorizationPolicy lets only atticd, the
   instances and the CNPG operator reach the database. No time-based
   retention.
-- **Identity: Keycloak** (`modules/kubernetes/apps/keycloak.nix`), replacing
+- **Identity: Keycloak** (`modules/kubernetes/apps/keycloak.nix`), which replaced
   Pocket ID on greennet as `id.shamrock.systems` (realm `shamrock`). The
   official keycloak-operator runs it (2 instances, CNPG `keycloak-db`), and
   edp-keycloak-operator configures it from CRs: the Access client, the
@@ -518,8 +518,8 @@ control plane and workloads.
   for the official operator's kinds (`argocd.nix`). Secrets: sops
   `keycloak/*` behind `shamrock.kubernetes.keycloak.secrets`. Being the only
   Access IdP, a cluster outage stops new Access sessions (operator's call,
-  2026-12-03). Pocket ID still runs on greennet, unreachable, until
-  Keycloak logins are confirmed and it is removed.
+  2026-12-03). Pocket ID, the IdP before it, ran on greennet until
+  2026-12-03.
 - **PKI**: cluster CAs in `secrets/clusters/hellebore.yaml` (`pki/`), created
   once with `just k8s pki-init`. Each node issues its own leaves
   (`kubernetes-pki.service`) and renews them daily within 30 days of expiry.
@@ -617,7 +617,6 @@ control plane and workloads.
 | metrics-server (`metrics.k8s.io`, TLS verified both ways: kubelets against the cluster CA, the APIService through cert-manager's cainjector) | hellebore cluster, namespace `kube-system` | `kubectl top`, HPAs (istiod's) | `modules/kubernetes/apps/metrics-server.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
-| Pocket ID (the previous IdP, kept for rollback until Keycloak is confirmed) | greennet (`127.0.0.1` only) | nothing: `id.shamrock.systems` moved to Keycloak | `services/pocket-id.nix` |
 | greennet Cloudflare tunnel + WARP routing (`ipam.warp`) | greennet | WARP client enrolled through the `warp` Access app; split tunnel includes only the WARP targets, `lan.*` names resolved by greennet | `services/greennet-tunnel.nix`, `router/firewall.nix` |
 | Transit Tracker API (+ Postgres, Valkey) | helianthus-oci-a1flex4-24-000 | `transit-tracker.greencappuccino.net` via a tunnel | `services/transit-tracker-api.nix` |
 | Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `modules/tofu/cloudflare/_terranix/records/home-assistant-kerria.nix` |

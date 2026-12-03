@@ -37,10 +37,8 @@
       # The provider reads its credential straight from the environment, so no
       # `variable` block is needed for it.
       CLOUDFLARE_API_TOKEN = "api_token";
-      # Pocket ID's OIDC client secret for the Access identity provider.
+      # Keycloak's OIDC client secret for the Access identity provider.
       # Feeds a `variable` block -- see ./_terranix/idps.nix.
-      TF_VAR_pocket_id_client_secret = "pocket_id_client_secret";
-      # Keycloak's, for the identity provider replacing it (same file).
       TF_VAR_keycloak_client_secret = "keycloak_client_secret";
     };
   };

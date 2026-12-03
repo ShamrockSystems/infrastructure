@@ -418,8 +418,8 @@
             # cloudflared (services/greennet-tunnel.nix) carries WARP traffic
             # from outside and opens its connections from greennet itself, so
             # none of the forward-chain segmentation applies to it. Its sockets
-            # get their own allowlist instead: loopback (Pocket ID, the resolved
-            # stub), the Cloudflare edge over the WAN, and the WARP targets in
+            # get their own allowlist instead: loopback (the resolved stub), the
+            # Cloudflare edge over the WAN, and the WARP targets in
             # ipam.warp with their ports. Everything else it tries is dropped,
             # so a compromised or misrouted tunnel cannot reach mgmt, oob,
             # power, swmgmt, the switches, or anything at home but HA.
