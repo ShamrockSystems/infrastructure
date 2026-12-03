@@ -123,11 +123,11 @@ in
               pilot = {
                 env.ISTIO_DUAL_STACK = "true";
                 ipFamilyPolicy = "RequireDualStack";
-                # No metrics-server yet, so the chart's HPA could only sit
-                # at its minimum; a fixed count instead, spread like
-                # Cilium's operator. Turn it back on with metrics-server.
-                autoscaleEnabled = false;
-                replicaCount = if builtins.length cluster.nodes > 1 then 2 else 1;
+                # The chart's HPA (on CPU, from ./metrics-server.nix), with
+                # a floor of two where there are nodes to spread across,
+                # like Cilium's operator. The Deployment then carries no
+                # replica count, so a bootstrap pass never fights the HPA.
+                autoscaleMin = if builtins.length cluster.nodes > 1 then 2 else 1;
               };
 
               # Where containerd looks (../node/containerd.nix), and where

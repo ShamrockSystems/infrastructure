@@ -17,5 +17,6 @@
     den.aspects.cert-manager
     den.aspects.rook-ceph
     den.aspects.istio-ingress
+    den.aspects.metrics-server
   ];
 }
