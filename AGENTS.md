@@ -450,7 +450,9 @@ control plane and workloads.
   like Cilium, with the Gateway API CRDs (v1.6.1, experimental channel).
   A namespace joins with the label `istio.io/dataplane-mode=ambient`:
   argocd, cert-manager, canary and istio-ingress have it. rook-ceph doesn't
-  (host networking isn't captured). Ingress is the Gateway API `Gateway`
+  (host networking isn't captured). A namespace with NetworkPolicies must
+  allow TCP 15008 (HBONE) in first, or meshed traffic is dropped (argocd's
+  `allow-hbone`). Ingress is the Gateway API `Gateway`
   `istio-ingress/ingress` at `10.246.0.11` / `::11` (`ipam ...
   loadBalancers.addresses.ingress`), HTTP on :80, with no routes yet. The
   `allow-ambient-hostprobes` CiliumClusterwideNetworkPolicy lets kubelet

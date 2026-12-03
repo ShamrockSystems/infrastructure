@@ -68,6 +68,31 @@ in
                 obj
             );
           };
+
+          # The namespace is in the Istio ambient mesh (./istio.nix), where
+          # every meshed connection arrives on ztunnel's HBONE port, 15008,
+          # not the app's own port. The chart's NetworkPolicies allow only
+          # the app ports, so Cilium dropped all of Argo's internal traffic
+          # until this (2026-12-03: "transport: authentication handshake
+          # failed ... connection reset by peer" to the repo-server). Policies
+          # are additive; this one opens 15008 to every pod in the namespace,
+          # and ztunnel accepts only mTLS from mesh identities there. Their
+          # per-port, per-peer rules no longer bind meshed traffic, which is
+          # Istio AuthorizationPolicy's job from here on.
+          resources.networkPolicies.allow-hbone.spec = {
+            podSelector = { };
+            policyTypes = [ "Ingress" ];
+            ingress = [
+              {
+                ports = [
+                  {
+                    protocol = "TCP";
+                    port = 15008;
+                  }
+                ];
+              }
+            ];
+          };
         };
 
         # The root of the app-of-apps: the directory of Application objects

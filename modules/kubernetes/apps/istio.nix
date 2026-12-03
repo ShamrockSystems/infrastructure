@@ -58,6 +58,10 @@
 # the gateways and waypoints Envoy runs. Whether ambient carries IPv6 end to
 # end is checked on the cluster, not assumed.
 #
+# A namespace with NetworkPolicies must allow TCP 15008 (HBONE) in before
+# it joins: meshed traffic arrives there, not on the app's port, and is
+# dropped otherwise (Argo CD's chart policies, 2026-12-03; ./argocd.nix).
+#
 # Enrolled: argocd, cert-manager, canary, istio-ingress. Not rook-ceph: its
 # daemons run on host networking, which ambient never captures. Not
 # kube-system: istio-cni excludes it.
