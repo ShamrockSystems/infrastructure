@@ -22,6 +22,7 @@
       den.aspects.llm-gateway-dns
       den.aspects.kubernetes-dns
       den.aspects.rook-ceph-dns
+      den.aspects.rook-ceph-public
       den.aspects.cloudflared-tunnel
       den.aspects.canary-public
       den.aspects.slzb-mr3u

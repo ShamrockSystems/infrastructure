@@ -549,9 +549,15 @@ control plane and workloads.
   hangs, check that NIC first: it has wedged once, and that file's header
   has the recovery (a USB port power cycle). The
   `shamrock` object store (RGW, EC 2+1 data) is
-  `https://s3.hellebore.shamrock.systems` at a fixed load-balancer address
-  (`ipam ... loadBalancers.addresses.s3`), which greennet's RPZ answers with
-  from inside. Its certificate comes from cert-manager
+  `https://s3.shamrock.systems` (`ipam ... loadBalancers.addresses.s3.name`)
+  at a fixed load-balancer address, which greennet's RPZ answers with from
+  inside; from outside it is the `hellebore` tunnel through the Istio
+  Gateway (HTTPRoute `rgw-shamrock`), with Cloudflare set never to cache it
+  and to block RGW's `/admin` API (`rook-ceph-public` in `rook-ceph.nix`).
+  Path-style only from outside, and request bodies are capped at 100 MB
+  (Cloudflare Free), so keep multipart parts under that. Renamed from
+  `s3.hellebore.shamrock.systems`, which still answers until the
+  TODO(rename) in `rook-ceph.nix` is done. Its certificate comes from cert-manager
   (`modules/kubernetes/apps/cert-manager.nix`, Let's Encrypt DNS-01 with the
   API certificate's Cloudflare token), and an hourly CronJob restarts any
   RGW pod still serving the old certificate after a renewal (RGW reads it
@@ -587,7 +593,7 @@ control plane and workloads.
 | PostgreSQL operator (CloudNativePG) | hellebore cluster, namespace `cnpg-system` | CNPG `Cluster` objects in each app's namespace | `modules/kubernetes/apps/cnpg.nix` |
 | Nix binary cache (attic) for day-2 Nix images | hellebore cluster, namespace `nix-cache` | nodes: `http://10.246.0.12/hellebore`; pushed by `just k8s render` / `just k8s cache-push` | `modules/kubernetes/apps/nix-cache.nix` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
-| Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.hellebore.shamrock.systems` (RPZ inside, not yet public); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
+| Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.shamrock.systems` (RPZ to the load balancer inside; the `hellebore` tunnel outside, path-style only, no cache, `/admin` blocked); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
 | metrics-server (`metrics.k8s.io`, TLS verified both ways: kubelets against the cluster CA, the APIService through cert-manager's cainjector) | hellebore cluster, namespace `kube-system` | `kubectl top`, HPAs (istiod's) | `modules/kubernetes/apps/metrics-server.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |

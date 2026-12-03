@@ -142,7 +142,7 @@ in
         # RPZ answers it with the s3 load balancer, from nodes and pods
         # alike, and RGW knows it as one of its own names; the full
         # cluster.local Service name got NoSuchBucket.
-        endpoint = "https://s3.${cluster.name}.shamrock.systems"
+        endpoint = "https://${cluster.loadBalancers.addresses.s3.name}"
 
         # attic's template values; changing them later costs deduplication.
         [chunking]

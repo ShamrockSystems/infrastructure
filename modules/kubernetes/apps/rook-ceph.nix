@@ -102,6 +102,7 @@
   config,
   ipam,
   lib,
+  cloudflare,
   ...
 }:
 let
@@ -397,6 +398,77 @@ in
     ) s3Clusters
   );
 
+  # ── Cloudflare: the public name, on the cluster's tunnel (included by
+  # greennet, like rook-ceph-dns). Outside, s3.shamrock.systems is the
+  # tunnel; inside, the RPZ above answers it with the load balancer, so the
+  # same name (and the same presigned URLs) works from both.
+  #
+  #   cache   Cloudflare caches GETs for static-looking extensions by
+  #           default; a private object fetched with a presigned URL could
+  #           be cached and served to the next request. Never cache here.
+  #   admin   block RGW's admin API on Cloudflare's normalized path
+  #           (percent-decoding, merged slashes), lower-cased.
+  # The Free plan caps a request body at 100 MB: multipart parts must stay
+  # under it (aws-cli uses 8 MB), and a single larger PUT fails. Only
+  # path-style requests work from outside: <bucket>.s3.shamrock.systems is
+  # two labels deep, which Universal SSL does not cover.
+  #
+  # Each ruleset is shamrock.systems' single entrypoint for its phase; the
+  # firewall one has the name mtls.nix would give it, so a client-cert host
+  # added there later merges into it rather than colliding.
+  den.aspects.rook-ceph-public.cloudflare =
+    let
+      names = map s3NameOf s3Clusters;
+      zone = cloudflare.zones."shamrock.systems";
+      hostIn = lib.concatMapStringsSep " " (n: "\"${n}\"") names;
+    in
+    {
+      resource.cloudflare_dns_record = lib.listToAttrs (
+        map (c: {
+          name = "shamrock_systems_s3_${c.name}_cname";
+          value = {
+            zone_id = zone;
+            name = s3NameOf c;
+            type = "CNAME";
+            content = "\${cloudflare_zero_trust_tunnel_cloudflared.${c.name}.id}.cfargotunnel.com";
+            proxied = true;
+            ttl = 1;
+          };
+        }) s3Clusters
+      );
+
+      resource.cloudflare_ruleset.shamrock_systems_cache = {
+        zone_id = zone;
+        name = "cache settings";
+        kind = "zone";
+        phase = "http_request_cache_settings";
+        rules = [
+          {
+            description = "Never cache the object store";
+            expression = "(http.host in {${hostIn}})";
+            action = "set_cache_settings";
+            action_parameters.cache = false;
+            enabled = true;
+          }
+        ];
+      };
+
+      resource.cloudflare_ruleset.shamrock_systems_firewall = {
+        zone_id = zone;
+        name = "custom firewall";
+        kind = "zone";
+        phase = "http_request_firewall_custom";
+        rules = [
+          {
+            description = "No RGW admin API from outside";
+            expression = "(http.host in {${hostIn}} and (lower(http.request.uri.path) eq \"/admin\" or starts_with(lower(http.request.uri.path), \"/admin/\")))";
+            action = "block";
+            enabled = true;
+          }
+        ];
+      };
+    };
+
   # ── The cluster (day-2, Argo CD).
   den.aspects.rook-ceph.k8s =
     { cluster, pkgs, ... }:
@@ -512,9 +584,7 @@ in
           };
           hosting = {
             advertiseEndpoint = {
-              # TODO(rename): s3Name, once RGW serves a certificate for it;
-              # Rook's admin client checks this name against it.
-              dnsName = legacyS3NameOf cluster;
+              dnsName = s3Name;
               port = ports.rgwSecure;
               useTls = true;
             };
@@ -522,6 +592,83 @@ in
             # takes as its own: for any other Host it answers NoSuchBucket.
             dnsNames = s3NamesOf cluster;
           };
+        };
+      };
+
+      # ── Public: the store through the cluster's tunnel (./cloudflared.nix)
+      # and the Istio ingress Gateway. Cloudflare terminates TLS; the
+      # Gateway hands RGW plain HTTP on :80 with the Host it already knows.
+      # Cloudflare's side (record, cache bypass, admin block) is
+      # rook-ceph-public below.
+      publicRoute = {
+        apiVersion = "gateway.networking.k8s.io/v1";
+        kind = "HTTPRoute";
+        metadata = {
+          name = "rgw-shamrock";
+          inherit namespace;
+          annotations = crdKind;
+        };
+        spec = {
+          parentRefs = [
+            {
+              name = "ingress";
+              namespace = "istio-ingress";
+            }
+          ];
+          hostnames = [ s3Name ];
+          rules = [
+            {
+              backendRefs = [
+                {
+                  name = "rook-ceph-rgw-shamrock";
+                  port = ports.rgw;
+                }
+              ];
+            }
+          ];
+        };
+      };
+
+      # RGW serves its admin API (/admin) on the same endpoint. It needs the
+      # admin user's keys, but nothing outside should reach it at all.
+      # Cloudflare blocks it first, on its normalized path; this is the
+      # Gateway's own refusal (403), for whatever reaches the Gateway
+      # without passing Cloudflare.
+      publicAdminDeny = {
+        apiVersion = "security.istio.io/v1";
+        kind = "AuthorizationPolicy";
+        metadata = {
+          name = "rgw-shamrock-no-admin";
+          namespace = "istio-ingress";
+          annotations = crdKind;
+        };
+        spec = {
+          targetRefs = [
+            {
+              group = "gateway.networking.k8s.io";
+              kind = "Gateway";
+              name = "ingress";
+            }
+          ];
+          action = "DENY";
+          rules = [
+            {
+              to = [
+                {
+                  operation = {
+                    hosts = [
+                      s3Name
+                      "${s3Name}:*"
+                    ];
+                    paths = [
+                      "/admin"
+                      "/admin/*"
+                    ];
+                  };
+                }
+              ];
+            }
+          ];
         };
       };
 
@@ -680,6 +827,8 @@ in
           dandelionClient
           certificate
           objectStore
+          publicRoute
+          publicAdminDeny
         ];
 
         resources = {

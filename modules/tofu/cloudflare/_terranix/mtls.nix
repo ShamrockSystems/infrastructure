@@ -136,7 +136,9 @@ in
   #
   # This is each zone's single http_request_firewall_custom entrypoint: further
   # rules for a zone append to its list below rather than declaring another
-  # resource. The Free plan allows five.
+  # resource. The Free plan allows five. shamrock.systems' entrypoint is
+  # declared by rook-ceph-public (modules/kubernetes/apps/rook-ceph.nix)
+  # under the same attribute name, so adding the zone here merges the rules.
   resource.cloudflare_ruleset = builtins.listToAttrs (
     map (zone: {
       name = "${zoneKey zone}_firewall";
