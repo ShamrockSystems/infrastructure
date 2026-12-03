@@ -91,11 +91,22 @@
       # absolute "ha.greencappuccino.net." would be out-of-zone data and get
       # dropped with a warning. Relative, it becomes
       # ha.greencappuccino.net.rpz.local, which is what bind matches against.
+      #
+      # A wildcard override also matches `_acme-challenge.<name>`, the TXT
+      # record a DNS-01 challenge for <name> and its wildcard is published
+      # at, and answers it with the override's A/AAAA instead. cert-manager
+      # checks propagation through 1.1.1.1, but in the ambient mesh ztunnel
+      # captures every port-53 query and resolves it through CoreDNS and
+      # this bind, so it never saw its own record and the s3.shamrock.systems
+      # certificate hung (2026-12-03). Each wildcard therefore gets a
+      # passthru for that one label: the more specific name wins over the
+      # wildcard in RPZ, and passthru means "resolve it the ordinary way".
       rpzRrsFor =
         name: r:
         lib.optional (r.cname != null) "${name} ${toString r.ttl} IN CNAME ${r.cname}."
         ++ map (v: "${name} ${toString r.ttl} IN A ${v}") r.a
-        ++ map (v: "${name} ${toString r.ttl} IN AAAA ${v}") r.aaaa;
+        ++ map (v: "${name} ${toString r.ttl} IN AAAA ${v}") r.aaaa
+        ++ lib.optional (lib.hasPrefix "*." name) "_acme-challenge.${lib.removePrefix "*." name} ${toString r.ttl} IN CNAME rpz-passthru.";
 
       # The RPZ. Names here are answered from the policy zone before the
       # recursive lookup happens; everything else falls through untouched.

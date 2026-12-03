@@ -18,9 +18,12 @@
 # cluster's: pods resolve through greennet's bind, whose RPZ answers some
 # public names (s3.shamrock.systems and its wildcard) with an
 # internal address, and the wildcard would answer `_acme-challenge.s3...`
-# too, so the self-check would never see the TXT record. The shamrock
-# networks may reach the internet's DNS directly; only the internet=true
-# ones have a WAN path, and the nodes sit on one.
+# too, so the self-check would never see the TXT record. That holds only
+# outside the mesh: cert-manager's namespace is ambient, and ztunnel
+# captures every port-53 query, whatever its address, and resolves it
+# through CoreDNS and greennet anyway (2026-12-03). So greennet's RPZ
+# exempts `_acme-challenge.` under every wildcard override
+# (../../aspects/router/dns.nix), which keeps the check working either way.
 #
 # No ACME contact email, like the API certificate's: Let's Encrypt no longer
 # sends expiry mail, and an address here would only be another place it is
