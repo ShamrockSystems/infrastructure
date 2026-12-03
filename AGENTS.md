@@ -451,7 +451,8 @@ control plane and workloads.
   `node/_overlay.nix` sets the version, both charts and images. Bootstrap,
   like Cilium, with the Gateway API CRDs (v1.6.1, experimental channel).
   A namespace joins with the label `istio.io/dataplane-mode=ambient`:
-  argocd, cert-manager, canary, istio-ingress and cloudflared have it. rook-ceph doesn't
+  argocd, cert-manager, canary, istio-ingress, cloudflared and cnpg-system
+  have it. rook-ceph doesn't
   (host networking isn't captured). A namespace with NetworkPolicies must
   allow TCP 15008 (HBONE) in first, or meshed traffic is dropped (argocd's
   `allow-hbone`). Ingress is the Gateway API `Gateway`
@@ -482,6 +483,11 @@ control plane and workloads.
   `secrets/clusters/hellebore.yaml`, enabled by
   `shamrock.kubernetes.cloudflared.tunnelToken`. Standing check:
   `https://canary.shamrock.systems`.
+- **PostgreSQL** (`modules/kubernetes/apps/cnpg.nix`): the CloudNativePG
+  operator (chart 0.29.2, operator 1.30.2) in `cnpg-system`, two replicas.
+  A database is a CNPG `Cluster` in its app's namespace, on `ceph-block`;
+  its app reads the `<cluster>-app` Secret. The admission webhooks fail
+  closed, so with no operator running, no Cluster can be changed.
 - **PKI**: cluster CAs in `secrets/clusters/hellebore.yaml` (`pki/`), created
   once with `just k8s pki-init`. Each node issues its own leaves
   (`kubernetes-pki.service`) and renews them daily within 30 days of expiry.
@@ -564,6 +570,7 @@ control plane and workloads.
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, Istio ambient, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
 | Public ingress for `hellebore` (cloudflared connectors → Istio Gateway) | hellebore cluster, namespace `cloudflared` | `<app>.shamrock.systems` via the `hellebore` tunnel; check with `canary.shamrock.systems` | `modules/kubernetes/apps/cloudflared.nix`, `canary.nix` |
+| PostgreSQL operator (CloudNativePG) | hellebore cluster, namespace `cnpg-system` | CNPG `Cluster` objects in each app's namespace | `modules/kubernetes/apps/cnpg.nix` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.hellebore.shamrock.systems` (RPZ inside, not yet public); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |

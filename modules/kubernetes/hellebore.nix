@@ -19,5 +19,6 @@
     den.aspects.istio-ingress
     den.aspects.metrics-server
     den.aspects.cloudflared # public ingress: the cluster's tunnel connectors
+    den.aspects.cnpg # PostgreSQL operator
   ];
 }

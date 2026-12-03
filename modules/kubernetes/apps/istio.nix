@@ -65,9 +65,9 @@
 # it joins: meshed traffic arrives there, not on the app's port, and is
 # dropped otherwise (Argo CD's chart policies, 2026-12-03; ./argocd.nix).
 #
-# Enrolled: argocd, cert-manager, canary, istio-ingress, cloudflared. Not
-# rook-ceph: its daemons run on host networking, which ambient never
-# captures. Not kube-system: istio-cni excludes it.
+# Enrolled: argocd, cert-manager, canary, istio-ingress, cloudflared,
+# cnpg-system. Not rook-ceph: its daemons run on host networking, which
+# ambient never captures. Not kube-system: istio-cni excludes it.
 #
 # Version: Istio 1.32.1 (released 2026-12-02; 1.32 supports Kubernetes
 # 1.33-1.37), Gateway API v1.6.1 (what Istio 1.32 is tested with).
