@@ -78,8 +78,15 @@
 #     `shamrock` realm and static resources, so /admin and /realms/master
 #     are not reachable from outside. Use
 #       kubectl -n keycloak port-forward svc/keycloak-service 8080
-#     and http://localhost:8080/admin (hostname.admin). The first login is
-#     the operator-generated `temp-admin`:
+#     and http://localhost:8080/admin (hostname.admin). hostname.admin alone
+#     only serves the console there: its login still went to the master
+#     realm at the public hostname, which the HTTPRoute blocks, and the
+#     console hung on "Timeout when waiting for 3rd party check iframe
+#     message" (2026-12-03). So the master realm's frontendUrl is the same
+#     address (edp sets it), and master's issuer is http://localhost:8080.
+#     edp is unaffected: it gets and checks its tokens against master on
+#     the internal Service, where that frontend URL is what Keycloak uses.
+#     The first login is the operator-generated `temp-admin`:
 #       kubectl -n keycloak get secret keycloak-initial-admin \
 #         -o jsonpath='{.data.password}' | base64 -d
 #     Create a permanent master admin with a passkey, then delete temp-admin.
@@ -142,6 +149,8 @@ let
   accessCallback = "https://shamrock.cloudflareaccess.com/cdn-cgi/access/callback";
 
   edpAdminClientId = "edp-keycloak-operator";
+  # Where the admin console is reached: a port-forward (see the header).
+  adminUrl = "http://localhost:8080";
   serviceHost = "keycloak-service.${namespace}.svc.cluster.local";
 
   wave = n: { "argocd.argoproj.io/sync-wave" = toString n; };
@@ -456,7 +465,7 @@ in
                   http.httpEnabled = true;
                   hostname = {
                     hostname = "https://${publicName}";
-                    admin = "http://localhost:8080";
+                    admin = adminUrl;
                     # Not backchannelDynamic: see the header (Proxying).
                   };
                   proxy.headers = "xforwarded";
@@ -579,6 +588,29 @@ in
                     adminEventsEnabled = true;
                     adminEventsDetailsEnabled = false;
                   };
+                };
+              }
+              # The master realm's own frontend URL: the admin console's, so
+              # admin logins stay on the port-forward (see the header). Only
+              # this field is set, and edp leaves unset ones alone (and never
+              # deletes `master`).
+              {
+                apiVersion = "v1.edp.epam.com/v1";
+                kind = "KeycloakRealm";
+                metadata = {
+                  name = "master";
+                  inherit namespace;
+                  annotations = crKind 3 // {
+                    "edp.epam.com/preserve-resources-on-deletion" = "true";
+                  };
+                };
+                spec = {
+                  realmName = "master";
+                  keycloakRef = {
+                    name = "keycloak-api";
+                    kind = "Keycloak";
+                  };
+                  frontendUrl = adminUrl;
                 };
               }
               # Cloudflare Access's OIDC client. Its secret is in sops twice:
