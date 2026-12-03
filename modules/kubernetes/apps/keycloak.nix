@@ -97,10 +97,15 @@
 # shamrock.systems, so app subdomains cannot ask for assertions.
 #
 # Proxying: Cloudflare ends TLS; Keycloak listens on HTTP and the hop from the
-# Gateway rides the mesh. hostname is the full public URL, so every
-# front-channel URL and `iss` comes from it whatever the request said;
-# backchannelDynamic lets workloads and edp use the internal Service.
-# X-Forwarded-* are trusted from pod addresses only (the Gateway).
+# Gateway rides the mesh. hostname is the full public URL, so every URL and
+# `iss` comes from it whatever the request said, and workloads and edp
+# reach the internal Service all the same. hostname.backchannelDynamic was
+# on at first and is off on purpose: it builds the discovery document's
+# backchannel URLs (token, JWKS) from the request, and the Istio Gateway
+# overwrites X-Forwarded-Proto with its own `http`, so the public document
+# advertised http:// endpoints (2026-12-03). Keycloak honours the header
+# when called directly; the Gateway's overwrite is left alone, as it is
+# shared. X-Forwarded-* are trusted from pod addresses only.
 #
 # The operator's NetworkPolicy (on by default) admits only Keycloak's own
 # ports; in the ambient mesh every connection arrives on 15008 (HBONE), so
@@ -452,7 +457,7 @@ in
                   hostname = {
                     hostname = "https://${publicName}";
                     admin = "http://localhost:8080";
-                    backchannelDynamic = true;
+                    # Not backchannelDynamic: see the header (Proxying).
                   };
                   proxy.headers = "xforwarded";
                   additionalOptions = [

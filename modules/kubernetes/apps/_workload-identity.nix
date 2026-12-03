@@ -25,7 +25,7 @@ let
   publicName = "id.shamrock.systems";
   namespace = "keycloak";
   # The Keycloak CR's Service (<CR name>-service), in-cluster and in the mesh.
-  # `iss` stays the public URL (hostname.backchannelDynamic in ./keycloak.nix).
+  # `iss` stays the public URL: Keycloak's hostname is fixed (./keycloak.nix).
   serviceUrl = "http://keycloak-service.${namespace}.svc.cluster.local:8080";
   tokenDir = "/var/run/secrets/keycloak";
 in
