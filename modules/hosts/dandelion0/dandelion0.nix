@@ -298,8 +298,9 @@ in
 
       # The account's first Access policy, so named for who it admits rather
       # than for this app: anything else that is operator-only can reuse it.
-      # The identity comes from Pocket ID, the only provider in
-      # modules/tofu/cloudflare/_terranix/idps.nix; this checks the address it vouches for.
+      # The identity comes from Keycloak, the only provider in
+      # modules/tofu/cloudflare/_terranix/idps.nix; this checks the address it
+      # vouches for, so the Keycloak user's email must be this address.
       resource.cloudflare_zero_trust_access_policy.operator = {
         account_id = account;
         name = "Operator";
@@ -313,8 +314,8 @@ in
         type = "self_hosted";
         domain = sshName;
         session_duration = "24h";
-        # Pocket ID is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
-        allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_pocket_id.id}" ];
+        # Keycloak is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
+        allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_keycloak.id}" ];
         auto_redirect_to_identity = true;
         policies = [
           {

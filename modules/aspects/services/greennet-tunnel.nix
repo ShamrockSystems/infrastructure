@@ -1,5 +1,5 @@
-# greennet's Cloudflare tunnel: public names for greennet's own services, and
-# WARP private-network routing into shamrock-internet.
+# greennet's Cloudflare tunnel: WARP private-network routing into
+# shamrock-internet and the other ipam.warp targets.
 #
 # Why a tunnel on greennet at all: until this existed, every way in from
 # outside went through dandelion0 -- its SSH tunnel, the herdr MicroVM, and so
@@ -8,11 +8,12 @@
 # greennet is the WAN, so a path through it fails only when nothing at home
 # could work anyway.
 #
-# Two jobs, one connector:
-#
-#   outside  id.shamrock.systems -> Cloudflare edge -> tunnel
-#                                -> http://127.0.0.1:<pocket-id>
 #   WARP     enrolled device -> Cloudflare -> tunnel -> ipam.warp.targets
+#
+# It also published Pocket ID, the IdP, as id.shamrock.systems, until
+# Keycloak in the cluster took that name over (2026-12-03,
+# modules/kubernetes/apps/keycloak.nix); that record now points at the
+# hellebore tunnel, so the ingress here serves nothing but its 404.
 #
 # Private-network routing needs no switch on the tunnel any more (provider v5
 # has no warp_routing attribute): a cloudflared_route pointing a CIDR at the
@@ -55,9 +56,7 @@
   ...
 }:
 let
-  inherit (cloudflare) zones account;
-
-  pocketIdName = "id.shamrock.systems";
+  inherit (cloudflare) account;
 
   tunnel = "cloudflare_zero_trust_tunnel_cloudflared.greennet";
 in
@@ -139,25 +138,9 @@ in
       resource.cloudflare_zero_trust_tunnel_cloudflared_config.greennet = {
         account_id = account;
         tunnel_id = "\${${tunnel}.id}";
-        config.ingress = [
-          {
-            hostname = pocketIdName;
-            service = "http://127.0.0.1:${toString ipam.greennetLoopback.pocketId.port}";
-          }
-          # Required terminating rule; anything unmatched is not ours.
-          { service = "http_status:404"; }
-        ];
-      };
-
-      # A proxied tunnel CNAME -- unproxied, .cfargotunnel.com resolves to
-      # nothing a client can reach.
-      resource.cloudflare_dns_record.shamrock_systems_id_cname = {
-        zone_id = zones."shamrock.systems";
-        name = pocketIdName;
-        type = "CNAME";
-        content = "\${${tunnel}.id}.cfargotunnel.com";
-        proxied = true;
-        ttl = 1;
+        # No public names any more: WARP routing needs no ingress rule,
+        # but the config requires the terminating one.
+        config.ingress = [ { service = "http_status:404"; } ];
       };
 
       # ---- WARP -------------------------------------------------------------
@@ -223,8 +206,8 @@ in
         name = "Warp Login App";
         type = "warp";
         session_duration = "24h";
-        # Pocket ID is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
-        allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_pocket_id.id}" ];
+        # Keycloak is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
+        allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_keycloak.id}" ];
         auto_redirect_to_identity = true;
         policies = [
           {

@@ -1204,8 +1204,8 @@ in
         type = "self_hosted";
         domain = sshName;
         session_duration = "24h";
-        # Pocket ID is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
-        allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_pocket_id.id}" ];
+        # Keycloak is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
+        allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_keycloak.id}" ];
         auto_redirect_to_identity = true;
         policies = [
           {

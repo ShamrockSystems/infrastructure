@@ -138,12 +138,13 @@ credential into OpenTofu state. The Kubernetes cluster has its own tunnel,
 with connectors in the cluster, in front of its ingress Gateway (see the
 Kubernetes section). Operator-only apps sit behind the
 `cloudflare_zero_trust_access_policy.operator` Access policy
-(`dandelion0.nix`). From inside the home network, bind's RPZ resolves public
-names such as `ha.greencappuccino.net` straight to the internal address.
+(`dandelion0.nix`), and the only Access identity provider is Keycloak at
+`id.shamrock.systems`, in the cluster (Kubernetes section). From inside the
+home network, bind's RPZ resolves public names such as
+`ha.greencappuccino.net` straight to the internal address.
 
 greennet runs its own tunnel connector (`services/greennet-tunnel.nix`). It
-publishes Pocket ID, the Access identity provider, at `id.shamrock.systems`,
-and carries **WARP private-network routing** for `ipam.warp.targets`:
+carries **WARP private-network routing** for `ipam.warp.targets`:
 `shamrock-internet`, greennet itself at `10.20.0.0` (ssh and DNS), Home
 Assistant's web UI, and each Kubernetes cluster's API ClusterIP and load
 balancers. So every deploy recipe works from away without depending on
@@ -517,8 +518,8 @@ control plane and workloads.
   for the official operator's kinds (`argocd.nix`). Secrets: sops
   `keycloak/*` behind `shamrock.kubernetes.keycloak.secrets`. Being the only
   Access IdP, a cluster outage stops new Access sessions (operator's call,
-  2026-12-03). Until the cutover, `id.shamrock.systems` still points at
-  Pocket ID and Access still uses it.
+  2026-12-03). Pocket ID still runs on greennet, unreachable, until
+  Keycloak logins are confirmed and it is removed.
 - **PKI**: cluster CAs in `secrets/clusters/hellebore.yaml` (`pki/`), created
   once with `just k8s pki-init`. Each node issues its own leaves
   (`kubernetes-pki.service`) and renews them daily within 30 days of expiry.
@@ -609,14 +610,14 @@ control plane and workloads.
 | Public ingress for `hellebore` (cloudflared connectors → Istio Gateway) | hellebore cluster, namespace `cloudflared` | `<app>.shamrock.systems` via the `hellebore` tunnel; check with `canary.shamrock.systems` | `modules/kubernetes/apps/cloudflared.nix`, `canary.nix` |
 | PostgreSQL operator (CloudNativePG) | hellebore cluster, namespace `cnpg-system` | CNPG `Cluster` objects in each app's namespace | `modules/kubernetes/apps/cnpg.nix` |
 | Nix binary cache (attic) for day-2 Nix images | hellebore cluster, namespace `nix-cache` | nodes: `http://10.246.0.12/hellebore`; pushed by `just k8s render` / `just k8s cache-push` | `modules/kubernetes/apps/nix-cache.nix` |
-| Keycloak (IdP: passkey logins behind Access, Kubernetes workload identity) | hellebore cluster, namespace `keycloak` | `id.shamrock.systems` via the `hellebore` tunnel, realm `shamrock` only (cutover pending; Pocket ID answers until then); workloads use the in-cluster Service | `modules/kubernetes/apps/keycloak.nix`, `_workload-identity.nix` |
+| Keycloak (IdP: passkey logins behind Access, Kubernetes workload identity) | hellebore cluster, namespace `keycloak` | `id.shamrock.systems` via the `hellebore` tunnel, realm `shamrock` only; workloads use the in-cluster Service | `modules/kubernetes/apps/keycloak.nix`, `_workload-identity.nix` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.shamrock.systems` (RPZ to the load balancer inside; the `hellebore` tunnel outside, path-style only, no cache, `/admin` blocked); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
 | metrics-server (`metrics.k8s.io`, TLS verified both ways: kubelets against the cluster CA, the APIService through cert-manager's cainjector) | hellebore cluster, namespace `kube-system` | `kubectl top`, HPAs (istiod's) | `modules/kubernetes/apps/metrics-server.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
-| Pocket ID (passkey OIDC IdP for Cloudflare Access) | greennet (`127.0.0.1` only) | `id.shamrock.systems` via greennet's tunnel; deliberately not behind Access | `services/pocket-id.nix` |
+| Pocket ID (the previous IdP, kept for rollback until Keycloak is confirmed) | greennet (`127.0.0.1` only) | nothing: `id.shamrock.systems` moved to Keycloak | `services/pocket-id.nix` |
 | greennet Cloudflare tunnel + WARP routing (`ipam.warp`) | greennet | WARP client enrolled through the `warp` Access app; split tunnel includes only the WARP targets, `lan.*` names resolved by greennet | `services/greennet-tunnel.nix`, `router/firewall.nix` |
 | Transit Tracker API (+ Postgres, Valkey) | helianthus-oci-a1flex4-24-000 | `transit-tracker.greencappuccino.net` via a tunnel | `services/transit-tracker-api.nix` |
 | Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `modules/tofu/cloudflare/_terranix/records/home-assistant-kerria.nix` |
