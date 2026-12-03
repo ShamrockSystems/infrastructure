@@ -22,6 +22,7 @@
 #   node (nix-snapshotter) --HTTP--> 10.246.0.12 (LB, ipam ... addresses.cache)
 #     -> atticd-api x2 / atticd --> attic-db (CNPG, 3 instances, ceph-block)
 #                                \-> RGW bucket `nix-cache` (NAR chunks)
+#   node --307 from atticd--> https://s3.<cluster>.shamrock.systems (NARs)
 #
 # Parts:
 #   attic-db        CNPG Cluster: 3 instances, 5Gi each on ceph-block, PG 18.
@@ -29,9 +30,10 @@
 #                   `attic-db-app` Secret.
 #   attic-storage   ObjectBucketClaim for the private bucket `nix-cache` on
 #                   the `shamrock` object store; atticd reads the claim's
-#                   Secret as AWS_* and talks to RGW's ClusterIP over plain
-#                   HTTP (attic forces path-style when an endpoint is set),
-#                   as rook-ceph-rgw-shamrock.rook-ceph.svc (see [storage]).
+#                   Secret as AWS_* and talks to RGW by its public name,
+#                   https://s3.<cluster>.shamrock.systems (path-style, which
+#                   attic forces when an endpoint is set). Nodes follow
+#                   attic's redirects there to fetch NARs (see [storage]).
 #   atticd          --mode monolithic, 1 replica, Recreate: migrations, GC,
 #                   and the API.
 #   atticd-api      --mode api-server, 2 replicas spread over nodes: the API
@@ -133,11 +135,14 @@ in
         type = "s3"
         region = "us-east-1"
         bucket = "${bucket}"
-        # `<svc>.<ns>.svc`, not the full cluster.local name: RGW answers
-        # NoSuchBucket for a Host it does not know as one of its own names
-        # (tested by Host, 2026-12-03: .svc and the s3 name 200, the
-        # .svc.cluster.local name 404). Pods resolve it by search domain.
-        endpoint = "http://rook-ceph-rgw-shamrock.rook-ceph.svc"
+        # The object store's public name (./rook-ceph.nix), not its Service:
+        # attic answers a single-chunk NAR with a 307 to a presigned URL on
+        # this endpoint, so the nodes must resolve and reach it too, and a
+        # cluster name does not resolve on a node (2026-12-03). greennet's
+        # RPZ answers it with the s3 load balancer, from nodes and pods
+        # alike, and RGW knows it as one of its own names; the full
+        # cluster.local Service name got NoSuchBucket.
+        endpoint = "https://s3.${cluster.name}.shamrock.systems"
 
         # attic's template values; changing them later costs deduplication.
         [chunking]
