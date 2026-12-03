@@ -104,7 +104,9 @@
 #
 # The operator's NetworkPolicy (on by default) admits only Keycloak's own
 # ports; in the ambient mesh every connection arrives on 15008 (HBONE), so
-# allow-hbone opens that, as for Argo CD (./argocd.nix).
+# allow-hbone opens that on the same pods, as for Argo CD (./argocd.nix).
+# Unlike Argo's, it must not select the whole namespace: nothing else here
+# is isolated, and a policy selecting a pod is what isolates it.
 #
 # No database backups yet: losing keycloak-db means recreating users and
 # passkeys and re-issuing the Access client secret. Follow-up: CNPG backups
@@ -297,9 +299,11 @@ in
         # issuer's discovery document and JWKS with it.
         resources.serviceAccounts.keycloak = { };
 
-        # See the header (mesh).
+        # See the header (mesh). Only the pods the operator's policy
+        # isolates: an empty selector would isolate every pod here, and cut
+        # the API server off from edp's webhook (2026-12-03).
         resources.networkPolicies.allow-hbone.spec = {
-          podSelector = { };
+          podSelector.matchLabels = keycloakLabels;
           policyTypes = [ "Ingress" ];
           ingress = [
             {
