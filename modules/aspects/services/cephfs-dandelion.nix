@@ -21,6 +21,18 @@
 # side's MSS follows its own MTU, so the hellebores never send dandelion0 a
 # frame bigger than 1500.
 #
+# The Arista sees Et52/1 as 10G; the SFP+ rate-adapts to 5G and throttles
+# the switch with PAUSE, so the port has `flowcontrol receive on` (ipam
+# serverPorts). Before that, the first sustained write (2026-12-02) wedged
+# the RTL8157 for good: no receive, then a NETDEV WATCHDOG transmit
+# timeout. A link bounce and USB deauthorize did not revive it; disabling
+# and re-enabling its USB port did (echo 1, then 0, to
+# /sys/bus/usb/devices/4-0:1.0/usb4-port1/disable; the kernel's own power
+# cycle finished the job). By then the cluster had blocklisted the client,
+# so /ceph answered EACCES until `umount -l /ceph` let the automount mount
+# it again as a new client. Measured afterwards: 189 MB/s write (1 GiB,
+# fsync), 555 MB/s reading four files at once, 138 TCP retransmits.
+#
 # RequiredForOnline=no: the mount must never hold up boot, and the NIC is a
 # USB device that may come up late or not at all.
 #
