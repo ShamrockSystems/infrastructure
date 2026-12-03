@@ -99,6 +99,10 @@ let
           else
             throw "arista: ${p.port} has unknown mode '${p.mode}'"
         )
+        # Honour PAUSE from a host that cannot take 10G: dandelion0's 5GbE
+        # NIC behind a rate-adapting 10GBASE-T SFP+ sends pause frames when
+        # its buffers fill, and EOS ignores them by default (see ipam).
+        ++ lib.optional (p.flowcontrolReceive or false) "   flowcontrol receive on"
         ++ [ "   spanning-tree portfast" ]
       )
     ) sw.serverPorts

@@ -853,14 +853,21 @@ rec {
       }
       # dandelion0's 5GbE USB NIC, on shamrock-storage for its CephFS mount.
       # The bottom-right QSFP+ (patch panel #21), through a QSA and a
-      # 10GBASE-T SFP+. The NIC tops out at 5G, so the link depends on the
-      # SFP+ rate-adapting its copper side down from 10G.
+      # 10GBASE-T SFP+. EOS sees only a 10G port; the SFP+ rate-adapts its
+      # copper side down to the NIC's 5G and buffers the difference, which
+      # needs the switch to honour PAUSE. Without flowcontrol receive, the
+      # first sustained CephFS write (2026-12-02) got 94 pause frames
+      # ignored (EOS logs FLOWCONTROL-4-PAUSE_FRAME_RECEIVED), heavy loss,
+      # and then nothing at all reaching dandelion0 while the switch kept
+      # sending. If honouring PAUSE is not enough, egress `shape rate` on
+      # the port (~4.5G) is the fallback.
       {
         port = "Ethernet52/1";
         host = "dandelion0";
         description = "dandelion0 :: shamrock-storage (5GbE USB)";
         mode = "access";
         vlan = 50;
+        flowcontrolReceive = true;
       }
     ];
 

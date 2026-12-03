@@ -183,7 +183,9 @@ once by ZTP, and changed after that with `just arista diff` / `arista apply`.
   unconfigured on the host). Et18 / Et21 / Et2: the same for `hellebore1`,
   and Et19 / Et22 / Et3 for `hellebore2`.
   Et33: `dandelion0` (access VLAN 30). Et52/1 (bottom-right QSFP+ via QSA to SFP+
-  10GBASE-T): `dandelion0` 5GbE storage NIC (access VLAN 50).
+  10GBASE-T): `dandelion0` 5GbE storage NIC (access VLAN 50, `flowcontrol
+  receive on`: the SFP+ rate-adapts 10G down to 5G and needs the switch to
+  honour its PAUSE frames).
   Management1: OOB cable to greennet. See the patch panel table below for the
   full 24-port map.
 - **Fans:** the stock fans were replaced with lower-RPM ones that ignore PWM.
