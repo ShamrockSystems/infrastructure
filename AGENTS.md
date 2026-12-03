@@ -183,7 +183,7 @@ once by ZTP, and changed after that with `just arista diff` / `arista apply`.
   unconfigured on the host). Et18 / Et21 / Et2: the same for `hellebore1`,
   and Et19 / Et22 / Et3 for `hellebore2`.
   Et33: `dandelion0` (access VLAN 30). Et52/1 (bottom-right QSFP+ via QSA to SFP+
-  10GBASE-T): `dandelion0` 5GbE storage NIC (cabled, not yet configured in EOS).
+  10GBASE-T): `dandelion0` 5GbE storage NIC (access VLAN 50).
   Management1: OOB cable to greennet. See the patch panel table below for the
   full 24-port map.
 - **Fans:** the stock fans were replaced with lower-RPM ones that ignore PWM.
@@ -349,7 +349,7 @@ odd-top / even-bottom numbering as the 10GBASE-T ports: `49`/`51` top,
 | 18 | *(spare)* | — | `Ethernet44` | — | Unassigned |
 | 19 | *(spare)* | — | `Ethernet45` | — | Unassigned |
 | 20 | *(spare)* | — | `Ethernet46` | — | Unassigned |
-| 21 | `St-dan0` | `dandelion0` 5GbE USB NIC (`enp3s0u1c2`, `f4:4d:ad:07:98:6b`) | `Ethernet52/1` *(QSFP+ #52, bottom-right, via QSA to 10G SFP+)* | VLAN 50 `shamrock-storage` (planned `.10`) | Storage / Ceph (NIC currently unmanaged on `dandelion0` and unconfigured in EOS; verify exact EOS interface name with `show interfaces status` when enabling) |
+| 21 | `St-dan0` | `dandelion0` 5GbE USB NIC (`enp3s0u1c2`, `f4:4d:ad:07:98:6b`) | `Ethernet52/1` *(QSFP+ #52, bottom-right, via QSA to 10G SFP+)* | VLAN 50 `shamrock-storage` (`10.50.0.10`) | Storage / Ceph (NIC still unmanaged on `dandelion0`) |
 | 22 | `10/100` | TP-Link `TL-SG1024DE` port 1 (U19 rear) | `Ethernet47` | Trunk: native 63 (`shamrock-swmgmt`), tagged 60 (`shamrock-mgmt`), 62 (`shamrock-power`) | Edge switch uplink for 10/100 mgmt kit & NUT Pis |
 | 23 | `WAN` | `greennet` 10G NIC (`enp1s0f0`) | `Ethernet48` | Trunk: native 20 (`transit`, `10.20.0.0/31`), tagged 60, 62, 63 | Upstream eBGP transit & mgmt trunk to border router |
 | 24 | `Arista` | `greennet` 1G NIC (`enp4s0f0`) | `Management1` | `shamrock-oob` (`10.61.0.0/29`, switch at `10.61.0.2`) | Dedicated out-of-band link (CPU-attached, ZTP & `arista-deploy`) |

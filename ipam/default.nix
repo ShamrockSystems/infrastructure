@@ -500,6 +500,13 @@ rec {
 
       # Fixed host addresses matching each node's shamrock-internet octet.
       statics = [
+        # The rack's GPU node, its 5GbE USB NIC on Arista Et52/1 (patch panel
+        # #21). A CephFS client only (modules/aspects/services/cephfs-dandelion.nix),
+        # at MTU 1500: the NIC's driver caps it there.
+        {
+          hostname = "dandelion0";
+          ipAddress = "10.50.0.10";
+        }
         # Rack compute node 0, 10G NIC on Arista Et20 (patch panel #10).
         {
           hostname = "hellebore0";
@@ -843,6 +850,17 @@ rec {
         host = "dandelion0";
         mode = "access";
         vlan = 30;
+      }
+      # dandelion0's 5GbE USB NIC, on shamrock-storage for its CephFS mount.
+      # The bottom-right QSFP+ (patch panel #21), through a QSA and a
+      # 10GBASE-T SFP+. The NIC tops out at 5G, so the link depends on the
+      # SFP+ rate-adapting its copper side down from 10G.
+      {
+        port = "Ethernet52/1";
+        host = "dandelion0";
+        description = "dandelion0 :: shamrock-storage (5GbE USB)";
+        mode = "access";
+        vlan = 50;
       }
     ];
 
