@@ -31,7 +31,7 @@
 # node straight from /run/secrets files, so a credential never enters the
 # store, the rendered manifests, or the `manifests` branch. Each entry
 # creates its namespace first if nothing else has, so a day-2 app's Secret
-# can exist before Argo syncs the app. Today there are three:
+# can exist before Argo syncs the app. Today there are these:
 #
 #   argocd/repo-infrastructure       Argo CD's credential for this (private)
 #                                    repository, a read-only GitHub deploy key
@@ -43,6 +43,14 @@
 #   cloudflared/tunnel-token         the cluster's public-ingress tunnel token
 #                                    (../apps/cloudflared.nix), off until it
 #                                    is in sops, like Argo's key
+#   nix-cache/attic-token-key        the key attic signs its tokens with
+#                                    (../apps/nix-cache.nix)
+#   keycloak/keycloak-edp-admin      Keycloak's bootstrap service-account
+#                                    client, which edp-keycloak-operator
+#                                    authenticates as
+#   keycloak/keycloak-cloudflare-access  the Access OIDC client's secret
+#                                    (both ../apps/keycloak.nix, off until
+#                                    they are in sops)
 #
 # Argo's key is off until it exists: turning it on before would fail every
 # build's sops validation. To enable, as the operator:

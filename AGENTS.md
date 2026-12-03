@@ -502,6 +502,23 @@ control plane and workloads.
   does only the push. An L4 AuthorizationPolicy lets only atticd, the
   instances and the CNPG operator reach the database. No time-based
   retention.
+- **Identity: Keycloak** (`modules/kubernetes/apps/keycloak.nix`), replacing
+  Pocket ID on greennet as `id.shamrock.systems` (realm `shamrock`). The
+  official keycloak-operator runs it (2 instances, CNPG `keycloak-db`), and
+  edp-keycloak-operator configures it from CRs: the Access client, the
+  `kubernetes` IdP and one `federated-jwt` client per workload
+  (`shamrock.keycloak.workloads.<client>`; how a pod uses it:
+  `apps/_workload-identity.nix`, check: canary's `workload-identity-probe`).
+  People log in with passkeys (no SMTP: an admin issues a temporary password,
+  the user registers a passkey, the admin deletes the password). Only the
+  realm and `/resources` are public; the admin console is
+  `kubectl -n keycloak port-forward svc/keycloak-service 8080`, then
+  http://localhost:8080/admin. Its sync waves depend on Argo health checks
+  for the official operator's kinds (`argocd.nix`). Secrets: sops
+  `keycloak/*` behind `shamrock.kubernetes.keycloak.secrets`. Being the only
+  Access IdP, a cluster outage stops new Access sessions (operator's call,
+  2026-12-03). Until the cutover, `id.shamrock.systems` still points at
+  Pocket ID and Access still uses it.
 - **PKI**: cluster CAs in `secrets/clusters/hellebore.yaml` (`pki/`), created
   once with `just k8s pki-init`. Each node issues its own leaves
   (`kubernetes-pki.service`) and renews them daily within 30 days of expiry.
@@ -592,6 +609,7 @@ control plane and workloads.
 | Public ingress for `hellebore` (cloudflared connectors → Istio Gateway) | hellebore cluster, namespace `cloudflared` | `<app>.shamrock.systems` via the `hellebore` tunnel; check with `canary.shamrock.systems` | `modules/kubernetes/apps/cloudflared.nix`, `canary.nix` |
 | PostgreSQL operator (CloudNativePG) | hellebore cluster, namespace `cnpg-system` | CNPG `Cluster` objects in each app's namespace | `modules/kubernetes/apps/cnpg.nix` |
 | Nix binary cache (attic) for day-2 Nix images | hellebore cluster, namespace `nix-cache` | nodes: `http://10.246.0.12/hellebore`; pushed by `just k8s render` / `just k8s cache-push` | `modules/kubernetes/apps/nix-cache.nix` |
+| Keycloak (IdP: passkey logins behind Access, Kubernetes workload identity) | hellebore cluster, namespace `keycloak` | `id.shamrock.systems` via the `hellebore` tunnel, realm `shamrock` only (cutover pending; Pocket ID answers until then); workloads use the in-cluster Service | `modules/kubernetes/apps/keycloak.nix`, `_workload-identity.nix` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.shamrock.systems` (RPZ to the load balancer inside; the `hellebore` tunnel outside, path-style only, no cache, `/admin` blocked); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |

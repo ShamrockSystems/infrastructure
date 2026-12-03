@@ -52,6 +52,44 @@ in
               # No SSO until there is an IdP for the cluster to trust.
               dex.enabled = false;
               notifications.enabled = false;
+
+              # Health for the official Keycloak operator's kinds, which Argo
+              # has no built-in check for (./keycloak.nix). Its sync waves
+              # depend on them: without a check a CR is healthy the moment it
+              # exists, so edp would create the `shamrock` realm before the
+              # KeycloakRealmImport that seeds its passkey policy had run.
+              configs.cm = {
+                "resource.customizations.health.k8s.keycloak.org_Keycloak" = ''
+                  hs = { status = "Progressing", message = "Waiting for Keycloak" }
+                  if obj.status ~= nil and obj.status.conditions ~= nil then
+                    for _, c in ipairs(obj.status.conditions) do
+                      if c.type == "HasErrors" and c.status == "True" then
+                        return { status = "Degraded", message = c.message }
+                      end
+                      if c.type == "Ready" and c.status == "True" then
+                        hs.status = "Healthy"
+                        hs.message = c.message
+                      end
+                    end
+                  end
+                  return hs
+                '';
+                "resource.customizations.health.k8s.keycloak.org_KeycloakRealmImport" = ''
+                  hs = { status = "Progressing", message = "Waiting for the import" }
+                  if obj.status ~= nil and obj.status.conditions ~= nil then
+                    for _, c in ipairs(obj.status.conditions) do
+                      if c.type == "HasErrors" and c.status == "True" then
+                        return { status = "Degraded", message = c.message }
+                      end
+                      if c.type == "Done" and c.status == "True" then
+                        hs.status = "Healthy"
+                        hs.message = c.message
+                      end
+                    end
+                  end
+                  return hs
+                '';
+              };
             };
             # The chart's redis-secret-init Job is a Helm hook, which Helm
             # deletes and recreates on every upgrade. Applied with kubectl it

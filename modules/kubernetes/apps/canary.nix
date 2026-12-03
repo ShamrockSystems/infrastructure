@@ -1,5 +1,5 @@
 # A do-nothing day-2 app, synced by Argo CD from the rendered `manifests`
-# branch. It proves two paths end to end:
+# branch. It proves three paths end to end:
 #
 #   - the Argo loop (aspect -> nixidy -> `just k8s render` -> Argo): the
 #     first thing to look at when a real app does not appear. If `canary` is
@@ -10,6 +10,14 @@
 #     goes Cloudflare -> the cluster's tunnel -> cloudflared -> the Istio
 #     ingress Gateway -> this HTTPRoute -> a static page. If it answers, a
 #     real app's public name failing is that app's route, not the path.
+#   - workload identity (./keycloak.nix): the ServiceAccount
+#     `workload-identity-probe` is bound to the Keycloak client
+#     `canary-probe`, so a pod running as it can trade its projected token
+#     for an access token (./_workload-identity.nix). Nothing runs as it
+#     standing; start a pod by hand to check:
+#       kubectl -n canary run wi-probe --rm -it --restart=Never \
+#         --image=docker.io/curlimages/curl --overrides '<serviceAccountName,
+#         plus the volume and mount from ./_workload-identity.nix>' -- sh
 #
 # The page is static-web-server (a Nix image) serving one file from the
 # ConfigMap. It is public on purpose, with nothing behind it worth
@@ -34,9 +42,15 @@ in
       labels.app = "canary";
     in
     {
+      shamrock.keycloak.workloads.canary-probe = {
+        inherit namespace;
+        serviceAccount = "workload-identity-probe";
+      };
+
       applications.canary = {
         inherit namespace;
         createNamespace = true;
+        resources.serviceAccounts.workload-identity-probe.automountServiceAccountToken = false;
         # In the Istio ambient mesh (./istio.nix), so the mesh has a workload to
         # show from the first sync.
         resources.namespaces.${namespace}.metadata.labels."istio.io/dataplane-mode" = "ambient";
