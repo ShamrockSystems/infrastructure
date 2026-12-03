@@ -103,6 +103,11 @@ in
             # The cache exists and its key is in keys/default.nix.
             shamrock.kubernetes.nixCache.substitute = true;
 
+            # Keycloak's edp admin client and Access client secrets are there
+            # too (`keycloak/*`, 2026-12-03); see
+            # modules/kubernetes/apps/keycloak.nix.
+            shamrock.kubernetes.keycloak.secrets = true;
+
             time.timeZone = "America/New_York";
             i18n.defaultLocale = "en_US.UTF-8";
 
