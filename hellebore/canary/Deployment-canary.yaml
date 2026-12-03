@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: canary
+  namespace: canary
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: canary
+  template:
+    metadata:
+      labels:
+        app: canary
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - args:
+            - --port
+            - "8080"
+            - --root
+            - /www
+            - --health
+            - "true"
+          image: nix:0/nix/store/7nb2f8fc2iqd2fijhgrw7w2mfmzxnx3r-nix-image-static-web-server.tar
+          imagePullPolicy: IfNotPresent
+          name: static-web-server
+          ports:
+            - containerPort: 8080
+              name: http
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 5m
+              memory: 16Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /www
+              name: www
+              readOnly: true
+      securityContext:
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - configMap:
+            items:
+              - key: index.html
+                path: index.html
+            name: canary
+          name: www

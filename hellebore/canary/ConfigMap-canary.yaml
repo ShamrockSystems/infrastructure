@@ -1,6 +1,10 @@
 apiVersion: v1
 data:
-  purpose: 'Proves the Argo CD loop: see modules/kubernetes/apps/canary.nix.'
+  index.html: |
+    <!doctype html>
+    <title>canary</title>
+    <p>hellebore: public ingress works.</p>
+  purpose: 'Proves the Argo CD loop and public ingress: see modules/kubernetes/apps/canary.nix.'
 kind: ConfigMap
 metadata:
   name: canary
