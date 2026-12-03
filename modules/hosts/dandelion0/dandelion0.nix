@@ -41,6 +41,7 @@ in
       den.aspects.llm-gateway
       den.aspects.herdr-vm
       den.aspects.agent-ro
+      den.aspects.cephfs-dandelion
     ];
 
     nixos =
@@ -177,8 +178,9 @@ in
         # name is up to udev and the kernel, and a match that misses leaves
         # the link silent. The NanoKVM's USB gadget NICs are left unmanaged --
         # the KVM hands out its own DHCP there, and a second default route
-        # through it is not wanted. So is the 5GbE USB NIC (f4:4d:ad:07:98:6b),
-        # until there is a storage network for it.
+        # through it is not wanted. The 5GbE USB NIC (f4:4d:ad:07:98:6b) is on
+        # shamrock-storage, configured with the CephFS mount it exists for
+        # (../../aspects/services/cephfs-dandelion.nix).
         #
         # Static, from IPAM: shamrock-internet has no DHCP. DNS and NTP are
         # greennet's transit address, the one it serves the Arista's networks

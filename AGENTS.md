@@ -349,7 +349,7 @@ odd-top / even-bottom numbering as the 10GBASE-T ports: `49`/`51` top,
 | 18 | *(spare)* | — | `Ethernet44` | — | Unassigned |
 | 19 | *(spare)* | — | `Ethernet45` | — | Unassigned |
 | 20 | *(spare)* | — | `Ethernet46` | — | Unassigned |
-| 21 | `St-dan0` | `dandelion0` 5GbE USB NIC (`enp3s0u1c2`, `f4:4d:ad:07:98:6b`) | `Ethernet52/1` *(QSFP+ #52, bottom-right, via QSA to 10G SFP+)* | VLAN 50 `shamrock-storage` (`10.50.0.10`) | Storage / Ceph (NIC still unmanaged on `dandelion0`) |
+| 21 | `St-dan0` | `dandelion0` 5GbE USB NIC (`enp3s0u1c2`, `f4:4d:ad:07:98:6b`) | `Ethernet52/1` *(QSFP+ #52, bottom-right, via QSA to 10G SFP+)* | VLAN 50 `shamrock-storage` (`10.50.0.10`) | CephFS `dandelion` mount at `/ceph`. RTL8157 on `cdc_ncm`, so MTU 1500 on a 9000 network (fine for Ceph's TCP) |
 | 22 | `10/100` | TP-Link `TL-SG1024DE` port 1 (U19 rear) | `Ethernet47` | Trunk: native 63 (`shamrock-swmgmt`), tagged 60 (`shamrock-mgmt`), 62 (`shamrock-power`) | Edge switch uplink for 10/100 mgmt kit & NUT Pis |
 | 23 | `WAN` | `greennet` 10G NIC (`enp1s0f0`) | `Ethernet48` | Trunk: native 20 (`transit`, `10.20.0.0/31`), tagged 60, 62, 63 | Upstream eBGP transit & mgmt trunk to border router |
 | 24 | `Arista` | `greennet` 1G NIC (`enp4s0f0`) | `Management1` | `shamrock-oob` (`10.61.0.0/29`, switch at `10.61.0.2`) | Dedicated out-of-band link (CPU-attached, ZTP & `arista-deploy`) |
@@ -484,7 +484,10 @@ control plane and workloads.
   domain is the host. StorageClasses: `ceph-block` (RBD, replicated 3,
   default), `ceph-block-ec` (RBD on EC 2+1), `hellebore-fs` (CephFS on EC
   2+1), `shamrock-bucket` (OBCs). CephFS `dandelion` (EC 2+1) is for
-  dandelion0, as `client.dandelion` limited to `/volumes/dandelion`. The
+  dandelion0, as `client.dandelion` limited to `/volumes/dandelion`, which it
+  automounts at `/ceph` over its USB NIC on `shamrock-storage`
+  (`modules/aspects/services/cephfs-dandelion.nix`; the key is
+  `ceph/dandelion-key` in `secrets/hosts/dandelion0.yaml`). The
   `shamrock` object store (RGW, EC 2+1 data) is
   `https://s3.hellebore.shamrock.systems` at a fixed load-balancer address
   (`ipam ... loadBalancers.addresses.s3`), which greennet's RPZ answers with
@@ -521,7 +524,7 @@ control plane and workloads.
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
-| Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `https://s3.hellebore.shamrock.systems` (RPZ inside, not yet public); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix` |
+| Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.hellebore.shamrock.systems` (RPZ inside, not yet public); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
