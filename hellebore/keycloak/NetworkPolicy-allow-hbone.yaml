@@ -8,6 +8,9 @@ spec:
     - ports:
         - port: 15008
           protocol: TCP
-  podSelector: {}
+  podSelector:
+    matchLabels:
+      app: keycloak
+      app.kubernetes.io/instance: keycloak
   policyTypes:
     - Ingress
