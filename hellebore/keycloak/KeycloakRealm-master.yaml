@@ -1,0 +1,15 @@
+apiVersion: v1.edp.epam.com/v1
+kind: KeycloakRealm
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+    edp.epam.com/preserve-resources-on-deletion: "true"
+  name: master
+  namespace: keycloak
+spec:
+  frontendUrl: http://localhost:8080
+  keycloakRef:
+    kind: Keycloak
+    name: keycloak-api
+  realmName: master
