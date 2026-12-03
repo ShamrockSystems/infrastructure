@@ -15,6 +15,8 @@ spec:
     type: RollingUpdate
   template:
     metadata:
+      annotations:
+        checksum/config: ccf146b943f4e427a3ff5d3cdbac890d5c66a8d0dc6c16d812649739a9fb13c1
       labels:
         app.kubernetes.io/component: api-server
         app.kubernetes.io/name: atticd

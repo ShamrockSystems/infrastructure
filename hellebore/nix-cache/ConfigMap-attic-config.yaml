@@ -4,7 +4,11 @@ data:
     listen = "[::]:8080"
     # The nodes' Host, and the push port-forward's.
     allowed-hosts = ["10.246.0.12", "localhost:18080"]
-    api-endpoint = "http://10.246.0.12/"
+    # Clients switch to the API endpoint the server advertises, and the
+    # only API client is nix-cache-push through its port-forward; Nix
+    # gets the substituter endpoint instead.
+    api-endpoint = "http://localhost:18080/"
+    substituter-endpoint = "http://10.246.0.12/"
 
     # url from ATTIC_SERVER_DATABASE_URL.
     [database]
@@ -14,7 +18,11 @@ data:
     type = "s3"
     region = "us-east-1"
     bucket = "nix-cache"
-    endpoint = "http://rook-ceph-rgw-shamrock.rook-ceph.svc.cluster.local"
+    # `<svc>.<ns>.svc`, not the full cluster.local name: RGW answers
+    # NoSuchBucket for a Host it does not know as one of its own names
+    # (tested by Host, 2026-12-03: .svc and the s3 name 200, the
+    # .svc.cluster.local name 404). Pods resolve it by search domain.
+    endpoint = "http://rook-ceph-rgw-shamrock.rook-ceph.svc"
 
     # attic's template values; changing them later costs deduplication.
     [chunking]
