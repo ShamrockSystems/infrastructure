@@ -11,6 +11,9 @@
 # which allows 5 custom rules per zone, no regex matching, and none of the
 # Cloudflare Managed or OWASP rulesets (Pro and above). The token now carries
 # Zone > Zone WAF > Edit, so the API side is ready whenever a rule is.
+# Cache Rules (the http_request_cache_settings phase) are a separate
+# permission, Zone > Cache Rules > Edit: without it the API answers 403
+# "request is not authorized" (2026-12-03, rook-ceph-public's cache rule).
 #
 # A custom rule, when one is wanted:
 #

@@ -413,6 +413,9 @@ in
   # path-style requests work from outside: <bucket>.s3.shamrock.systems is
   # two labels deep, which Universal SSL does not cover.
   #
+  # The cache rule needs the token's Zone > Cache Rules > Edit permission,
+  # separate from Zone WAF (../../tofu/cloudflare/_terranix/waf.nix).
+  #
   # Each ruleset is shamrock.systems' single entrypoint for its phase; the
   # firewall one has the name mtls.nix would give it, so a client-cert host
   # added there later merges into it rather than colliding.
