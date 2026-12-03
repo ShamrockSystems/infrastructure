@@ -1,0 +1,12 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  labels:
+    app.kubernetes.io/instance: edp-keycloak-operator
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: keycloak-operator
+    app.kubernetes.io/version: 1.36.0
+    helm.sh/chart: keycloak-operator-1.36.0
+  name: edp-keycloak-operator-selfsigned-issuer
+spec:
+  selfSigned: {}

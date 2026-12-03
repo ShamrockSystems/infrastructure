@@ -1,0 +1,91 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  annotations:
+    cert-manager.io/inject-ca-from: keycloak/edp-keycloak-operator-serving-cert
+  labels:
+    app.kubernetes.io/instance: edp-keycloak-operator
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: keycloak-operator
+    app.kubernetes.io/version: 1.36.0
+    helm.sh/chart: keycloak-operator-1.36.0
+  name: edp-keycloak-operator-validating-webhook-configuration-keycloak
+webhooks:
+  - admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        name: edp-keycloak-operator-webhook-service
+        namespace: keycloak
+        path: /validate-v1-edp-epam-com-v1-keycloakclient
+    failurePolicy: Ignore
+    name: vkeycloakclient-v1.kb.io
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - keycloak
+    rules:
+      - apiGroups:
+          - v1.edp.epam.com
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - keycloakclients
+    sideEffects: None
+  - admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        name: edp-keycloak-operator-webhook-service
+        namespace: keycloak
+        path: /validate-v1-edp-epam-com-v1-keycloakrealm
+    failurePolicy: Fail
+    name: vkeycloakrealm-v1.kb.io
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - keycloak
+    rules:
+      - apiGroups:
+          - v1.edp.epam.com
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - keycloakrealms
+    sideEffects: None
+  - admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        name: edp-keycloak-operator-webhook-service
+        namespace: keycloak
+        path: /validate-v1-edp-epam-com-v1-keycloakrealmgroup
+    failurePolicy: Fail
+    name: vkeycloakrealmgroup-v1.kb.io
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - keycloak
+    rules:
+      - apiGroups:
+          - v1.edp.epam.com
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - keycloakrealmgroups
+    sideEffects: None

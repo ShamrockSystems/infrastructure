@@ -1,0 +1,18 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  labels:
+    app.kubernetes.io/instance: edp-keycloak-operator
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: keycloak-operator
+    app.kubernetes.io/version: 1.36.0
+    helm.sh/chart: keycloak-operator-1.36.0
+  name: edp-keycloak-operator-serving-cert
+spec:
+  dnsNames:
+    - edp-keycloak-operator-webhook-service.keycloak.svc
+    - edp-keycloak-operator-webhook-service.keycloak.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: edp-keycloak-operator-selfsigned-issuer
+  secretName: webhook-server-cert

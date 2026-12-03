@@ -1,0 +1,34 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: keycloak
+  namespace: keycloak
+spec:
+  hostnames:
+    - id.shamrock.systems
+  parentRefs:
+    - name: ingress
+      namespace: istio-ingress
+  rules:
+    - backendRefs:
+        - name: keycloak-service
+          port: 8080
+      matches:
+        - path:
+            type: PathPrefix
+            value: /realms/shamrock
+        - path:
+            type: PathPrefix
+            value: /resources
+    - filters:
+        - requestRedirect:
+            path:
+              replaceFullPath: /realms/shamrock/account/
+              type: ReplaceFullPath
+            scheme: https
+            statusCode: 302
+          type: RequestRedirect
+      matches:
+        - path:
+            type: Exact
+            value: /

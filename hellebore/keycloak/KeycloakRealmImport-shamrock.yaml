@@ -1,0 +1,19 @@
+apiVersion: k8s.keycloak.org/v2beta1
+kind: KeycloakRealmImport
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "2"
+  name: shamrock
+  namespace: keycloak
+spec:
+  keycloakCRName: keycloak
+  realm:
+    displayName: Shamrock
+    enabled: true
+    realm: shamrock
+    webAuthnPolicyPasswordlessPasskeysEnabled: true
+    webAuthnPolicyPasswordlessResidentKey: required
+    webAuthnPolicyPasswordlessRpEntityName: Shamrock
+    webAuthnPolicyPasswordlessRpId: id.shamrock.systems
+    webAuthnPolicyPasswordlessUserVerificationRequirement: required

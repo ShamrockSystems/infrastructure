@@ -1,0 +1,17 @@
+apiVersion: v1.edp.epam.com/v1
+kind: Keycloak
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+  name: keycloak-api
+  namespace: keycloak
+spec:
+  auth:
+    clientCredentials:
+      clientId:
+        value: edp-keycloak-operator
+      clientSecretRef:
+        key: client-secret
+        name: keycloak-edp-admin
+  url: http://keycloak-service.keycloak.svc.cluster.local:8080

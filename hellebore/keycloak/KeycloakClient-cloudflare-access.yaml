@@ -1,0 +1,25 @@
+apiVersion: v1.edp.epam.com/v1
+kind: KeycloakClient
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+  name: cloudflare-access
+  namespace: keycloak
+spec:
+  attributes:
+    pkce.code.challenge.method: S256
+    post.logout.redirect.uris: +
+  clientId: cloudflare-access
+  directAccess: false
+  implicitFlowEnabled: false
+  name: Cloudflare Access
+  public: false
+  realmRef:
+    kind: KeycloakRealm
+    name: shamrock
+  redirectUris:
+    - https://shamrock.cloudflareaccess.com/cdn-cgi/access/callback
+  secret: $keycloak-cloudflare-access:client-secret
+  standardFlowEnabled: true
+  webOrigins: []

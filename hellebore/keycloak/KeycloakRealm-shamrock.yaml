@@ -1,0 +1,39 @@
+apiVersion: v1.edp.epam.com/v1
+kind: KeycloakRealm
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+  name: shamrock
+  namespace: keycloak
+spec:
+  bruteForceDetection:
+    bruteForceProtected: true
+    failureFactor: 10
+    maxDeltaTimeSeconds: 43200
+    maxFailureWaitSeconds: 900
+    minimumQuickLoginWaitSeconds: 60
+    permanentLockout: false
+    quickLoginCheckMilliSeconds: 1000
+    waitIncrementSeconds: 60
+  displayName: Shamrock
+  keycloakRef:
+    kind: Keycloak
+    name: keycloak-api
+  login:
+    duplicateEmails: false
+    editUsername: false
+    emailAsUsername: false
+    forgotPassword: false
+    loginWithEmail: true
+    rememberMe: true
+    userRegistration: false
+    verifyEmail: false
+  realmEventConfig:
+    adminEventsDetailsEnabled: false
+    adminEventsEnabled: true
+    eventsEnabled: true
+    eventsExpiration: 2592000
+    eventsListeners:
+      - jboss-logging
+  realmName: shamrock

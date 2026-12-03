@@ -1,0 +1,13 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-hbone
+  namespace: keycloak
+spec:
+  ingress:
+    - ports:
+        - port: 15008
+          protocol: TCP
+  podSelector: {}
+  policyTypes:
+    - Ingress

@@ -1,0 +1,29 @@
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: keycloak-db
+  namespace: keycloak
+spec:
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/keycloak/sa/keycloak
+              - cluster.local/ns/keycloak/sa/keycloak-db
+      to:
+        - operation:
+            ports:
+              - "5432"
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/cnpg-system/sa/cnpg
+              - cluster.local/ns/keycloak/sa/keycloak-db
+      to:
+        - operation:
+            ports:
+              - "8000"
+  selector:
+    matchLabels:
+      cnpg.io/cluster: keycloak-db

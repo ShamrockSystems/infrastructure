@@ -1,0 +1,19 @@
+apiVersion: v1.edp.epam.com/v1
+kind: KeycloakRealmIdentityProvider
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+  name: kubernetes
+  namespace: keycloak
+spec:
+  alias: kubernetes
+  config:
+    issuer: https://kubernetes.default.svc.cluster.local
+  displayName: Kubernetes (hellebore)
+  enabled: true
+  hideOnLogin: true
+  providerId: kubernetes
+  realmRef:
+    kind: KeycloakRealm
+    name: shamrock

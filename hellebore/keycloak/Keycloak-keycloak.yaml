@@ -1,0 +1,64 @@
+apiVersion: k8s.keycloak.org/v2beta1
+kind: Keycloak
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "1"
+  name: keycloak
+  namespace: keycloak
+spec:
+  additionalOptions:
+    - name: proxy-trusted-addresses
+      value: 10.244.0.0/16,fd91:c924:a9ee:244::/64
+  bootstrapAdmin:
+    service:
+      secret: keycloak-edp-admin
+  db:
+    database: keycloak
+    host: keycloak-db-rw
+    passwordSecret:
+      key: password
+      name: keycloak-db-app
+    usernameSecret:
+      key: username
+      name: keycloak-db-app
+    vendor: postgres
+  features:
+    enabled:
+      - passkeys
+      - client-auth-federated
+      - kubernetes-service-accounts
+  hostname:
+    admin: http://localhost:8080
+    backchannelDynamic: true
+    hostname: https://id.shamrock.systems
+  http:
+    httpEnabled: true
+  image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+  ingress:
+    enabled: false
+  instances: 2
+  proxy:
+    headers: xforwarded
+  resources:
+    limits:
+      memory: 2Gi
+    requests:
+      cpu: 250m
+      memory: 1Gi
+  scheduling:
+    topologySpreadConstraints:
+      - labelSelector:
+          matchLabels:
+            app: keycloak
+            app.kubernetes.io/instance: keycloak
+        maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+  serviceMonitor:
+    enabled: false
+  startOptimized: false
+  unsupported:
+    podTemplate:
+      spec:
+        serviceAccountName: keycloak

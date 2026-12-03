@@ -1,0 +1,91 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/instance: edp-keycloak-operator
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: keycloak-operator
+    app.kubernetes.io/version: 1.36.0
+    helm.sh/chart: keycloak-operator-1.36.0
+  name: edp-edp-keycloak-operator-role
+  namespace: keycloak
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  - apiGroups:
+      - v1
+    resources:
+      - configmap
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - v1.edp.epam.com
+    resources:
+      - keycloakauthflows
+      - keycloakclients
+      - keycloakclientscopes
+      - keycloakorganizations
+      - keycloakrealmcomponents
+      - keycloakrealmgroups
+      - keycloakrealmidentityproviders
+      - keycloakrealmrolebatches
+      - keycloakrealmroles
+      - keycloakrealms
+      - keycloakrealmusers
+      - keycloaks
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  - apiGroups:
+      - v1.edp.epam.com
+    resources:
+      - keycloakauthflows/finalizers
+      - keycloakclients/finalizers
+      - keycloakclientscopes/finalizers
+      - keycloakorganizations/finalizers
+      - keycloakrealmcomponents/finalizers
+      - keycloakrealmgroups/finalizers
+      - keycloakrealmidentityproviders/finalizers
+      - keycloakrealmrolebatches/finalizers
+      - keycloakrealmroles/finalizers
+      - keycloakrealms/finalizers
+      - keycloakrealmusers/finalizers
+      - keycloaks/finalizers
+    verbs:
+      - update
+  - apiGroups:
+      - v1.edp.epam.com
+    resources:
+      - keycloakauthflows/status
+      - keycloakclients/status
+      - keycloakclientscopes/status
+      - keycloakorganizations/status
+      - keycloakrealmcomponents/status
+      - keycloakrealmgroups/status
+      - keycloakrealmidentityproviders/status
+      - keycloakrealmrolebatches/status
+      - keycloakrealmroles/status
+      - keycloakrealms/status
+      - keycloakrealmusers/status
+      - keycloaks/status
+    verbs:
+      - get
+      - patch
+      - update

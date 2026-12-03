@@ -1,0 +1,18 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/instance: edp-keycloak-operator
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: keycloak-operator
+    app.kubernetes.io/version: 1.36.0
+    helm.sh/chart: keycloak-operator-1.36.0
+  name: edp-keycloak-webhook-clusterrolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: edp-keycloak-webhook-clusterrole
+subjects:
+  - kind: ServiceAccount
+    name: edp-keycloak-operator
+    namespace: keycloak
