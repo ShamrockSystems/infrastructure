@@ -26,7 +26,6 @@ spec:
       useTls: true
     dnsNames:
       - s3.shamrock.systems
-      - s3.hellebore.shamrock.systems
   metadataPool:
     failureDomain: host
     replicated:
