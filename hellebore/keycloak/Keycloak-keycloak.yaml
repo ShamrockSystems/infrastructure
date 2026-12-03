@@ -30,7 +30,6 @@ spec:
       - kubernetes-service-accounts
   hostname:
     admin: http://localhost:8080
-    backchannelDynamic: true
     hostname: https://id.shamrock.systems
   http:
     httpEnabled: true
