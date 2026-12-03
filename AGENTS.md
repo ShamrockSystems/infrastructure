@@ -489,7 +489,9 @@ control plane and workloads.
   dandelion0, as `client.dandelion` limited to `/volumes/dandelion`, which it
   automounts at `/ceph` over its USB NIC on `shamrock-storage`
   (`modules/aspects/services/cephfs-dandelion.nix`; the key is
-  `ceph/dandelion-key` in `secrets/hosts/dandelion0.yaml`). The
+  `ceph/dandelion-key` in `secrets/hosts/dandelion0.yaml`). If `/ceph`
+  hangs, check that NIC first: it has wedged once, and that file's header
+  has the recovery (a USB port power cycle). The
   `shamrock` object store (RGW, EC 2+1 data) is
   `https://s3.hellebore.shamrock.systems` at a fixed load-balancer address
   (`ipam ... loadBalancers.addresses.s3`), which greennet's RPZ answers with
@@ -710,6 +712,33 @@ hosts):
 - `hc` is one-way (`hawthorn → herdr`); agents inside `herdr` cannot initiate
   `hc` connections back to `hawthorn`.
 
+### 7. Deploying hosts from `herdr`
+
+With the operator's OK (see the safety rules) and a live Tier 2 grant:
+
+- **Not `just build/test/switch <h>`:** they target the plain alias, which
+  from herdr is `agent-ro` (no sudo, not a trusted Nix user). Run the
+  recipe's command against the `-ops` alias instead:
+  `nixos-rebuild <build|test|switch> --flake .#<h> --target-host <h>-ops
+  --build-host <h>-ops --sudo --no-reexec`.
+- **NUT Pis can't be deployed from herdr:** `just pi-switch` builds on
+  `helianthus-oci-a1flex4-24-000`, which herdr has no alias or grant for.
+- **Before activating dandelion0, check whether it restarts herdr.**
+  Compare what HEAD would run with what is running:
+  `nix eval --raw .#nixosConfigurations.dandelion0.config.microvm.vms.herdr.config.config.microvm.declaredRunner.outPath`
+  against `ssh dandelion0 readlink -f /var/lib/microvms/herdr/current`.
+  If they differ, an earlier undeployed commit may be the cause, not the
+  change at hand; a switch then restarts herdr and ends this session either
+  way.
+- **A detached dandelion0 switch** (when herdr must restart): realise the
+  system on dandelion0, then
+  `sudo systemd-run --unit=<name> --on-active=2min
+  --setenv=PATH=/run/current-system/sw/bin:/run/wrappers/bin bash -c
+  "nix-env -p /nix/var/nix/profiles/system --set <out> &&
+  <out>/bin/switch-to-configuration switch"`. Without the explicit `PATH`
+  the transient unit fails with `nix-env: command not found` (2026-12-02).
+  Check its result afterwards with `journalctl -u <name>`.
+
 ---
 
 ## Safety rules for agents
@@ -738,8 +767,9 @@ These machines are live, and greennet is the router for the home network.
   terminal inside it, including the `nixos-rebuild` driving the deploy if it
   runs there. From inside `herdr`, deploy the rest first, then build the
   VM change on the host and hand activation to a delayed, detached unit
-  (`sudo systemd-run --on-active=2min … switch-to-configuration switch`)
-  after committing and reporting. Or deploy it from hawthorn.
+  after committing and reporting (recipe, and how to tell whether a switch
+  restarts the VM, under "Deploying hosts from `herdr`"). Or deploy it from
+  hawthorn.
 - **hellebore0's network change needs the Arista first.** Its internet and
   cluster VLANs moved onto the X540 trunk (Et17). Apply the Arista config
   (Et17 becomes a trunk) before `just test hellebore0`; until then the host
