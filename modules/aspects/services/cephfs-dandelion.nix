@@ -30,7 +30,7 @@
 # /sys/bus/usb/devices/4-0:1.0/usb4-port1/disable; the kernel's own power
 # cycle finished the job). By then the cluster had blocklisted the client,
 # so /ceph answered EACCES until `umount -l /ceph` let the automount mount
-# it again as a new client. Measured afterwards: 189 MB/s write (1 GiB,
+# it again as a new client (recover_session=clean, below, now does that). Measured afterwards: 189 MB/s write (1 GiB,
 # fsync), 555 MB/s reading four files at once, 138 TCP retransmits.
 #
 # RequiredForOnline=no: the mount must never hold up boot, and the NIC is a
@@ -50,6 +50,14 @@
 #
 # x-systemd.automount and nofail: /ceph mounts on first access, so a down
 # cluster or a missing NIC costs a timeout on that access, not a failed boot.
+#
+# recover_session=clean: when the NIC is gone long enough for the MDS to
+# evict this client, the cluster blocklists it, and without this the mount
+# answers EACCES until someone runs `umount -l /ceph`. With it, the kernel
+# reconnects as soon as it notices the blocklist. The price: writes that
+# were still unflushed when the link died are dropped, and open files
+# return errors, instead of everything waiting for a human. Those writes
+# could not have reached the cluster anyway once it had evicted the client.
 #
 # The key is `ceph/dandelion-key` in secrets/hosts/dandelion0.yaml: the bare
 # base64 key Rook wrote to Secret rook-ceph-client-dandelion, which the
@@ -110,6 +118,7 @@ in
         options = [
           "secretfile=${config.sops.secrets."ceph/dandelion-key".path}"
           "ms_mode=prefer-crc"
+          "recover_session=clean"
           "_netdev"
           "nofail"
           "x-systemd.automount"
