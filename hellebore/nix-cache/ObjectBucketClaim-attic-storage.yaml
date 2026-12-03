@@ -1,0 +1,8 @@
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata:
+  name: attic-storage
+  namespace: nix-cache
+spec:
+  bucketName: nix-cache
+  storageClassName: shamrock-bucket

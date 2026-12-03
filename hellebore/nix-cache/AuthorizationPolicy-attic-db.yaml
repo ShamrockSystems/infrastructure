@@ -1,0 +1,29 @@
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: attic-db
+  namespace: nix-cache
+spec:
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/nix-cache/sa/atticd
+              - cluster.local/ns/nix-cache/sa/attic-db
+      to:
+        - operation:
+            ports:
+              - "5432"
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/cnpg-system/sa/cnpg
+              - cluster.local/ns/nix-cache/sa/attic-db
+      to:
+        - operation:
+            ports:
+              - "8000"
+  selector:
+    matchLabels:
+      cnpg.io/cluster: attic-db
