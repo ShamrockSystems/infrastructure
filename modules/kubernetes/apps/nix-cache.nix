@@ -66,6 +66,14 @@
 # plaintext; atticd to RGW (host networking, unmeshed) likewise. No policy
 # on atticd: it is a public-read cache, pushes need a token, and its clients
 # have no mesh identity.
+# Tested on 2026-12-03, and kept: three instances with two streaming
+# replicas; kubelet probes pass under the policy; atticd and the operator
+# reach the database over HBONE as their own identities; a probe from a
+# meshed namespace (canary) and from an unmeshed one (default) are both
+# refused ("policy rejection: allow policies exist, but none allowed"),
+# while the same probe as atticd's account gets Postgres's reply; nodes
+# reach atticd through its LB; deleting the primary failed over to a
+# replica with atticd still up and node pulls answering throughout.
 #
 # No time-based retention (default-retention-period 0, which attic's GC
 # skips): a push skips paths the cache already has without touching them, so
@@ -320,6 +328,10 @@ in
             spec = {
               instances = 3;
               imageName = postgresImage;
+              # A planned stop (node drain, pod delete) first waits for
+              # clients to leave, 180 s by default, and atticd never does:
+              # pushes stalled 3 min before the failover (2026-12-03 test).
+              smartShutdownTimeout = 15;
               bootstrap.initdb = {
                 database = "attic";
                 owner = "attic";
