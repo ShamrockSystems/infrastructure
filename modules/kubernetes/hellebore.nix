@@ -20,5 +20,6 @@
     den.aspects.metrics-server
     den.aspects.cloudflared # public ingress: the cluster's tunnel connectors
     den.aspects.cnpg # PostgreSQL operator
+    den.aspects.nix-cache # attic: where nodes get day-2 Nix images
   ];
 }

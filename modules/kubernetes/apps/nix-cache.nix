@@ -1,0 +1,498 @@
+# The cluster's Nix binary cache: attic, on CloudNativePG Postgres
+# (./cnpg.nix) and an RGW bucket, serving the store paths of day-2 Nix images.
+#
+# Why it exists: nix-snapshotter starts a `nix:0/nix/store/...` image by
+# realising that path on the node, so the path must be in the node's store or
+# in a substituter it trusts. Bootstrap images are in every node's system
+# closure (the bootstrap environment is), so CoreDNS never needed this. A
+# day-2 image exists only where `just k8s render` built it, so cloudflared's
+# and the canary's pods sat in ImagePullBackOff ("no substituter that can
+# build it", 2026-12-03). Render now pushes the rendered environment's
+# closure here before committing it, and the nodes substitute from here.
+#
+# Why attic, on Postgres (decided with the operator, 2026-12-03): pushers get
+# short-lived tokens while the server holds the cache's signing key; it
+# deduplicates and garbage-collects; and with Postgres instead of SQLite its
+# API servers are stateless, so they run as replicas and survive node
+# reboots (attic's config template: "For production use it's recommended to
+# use PostgreSQL"). A bare RGW bucket with `nix copy` was the smaller
+# alternative. attic calls itself "an early prototype" with no releases;
+# accepted.
+#
+#   node (nix-snapshotter) --HTTP--> 10.246.0.12 (LB, ipam ... addresses.cache)
+#     -> atticd-api x2 / atticd --> attic-db (CNPG, 3 instances, ceph-block)
+#                                \-> RGW bucket `nix-cache` (NAR chunks)
+#
+# Parts:
+#   attic-db        CNPG Cluster: 3 instances, 5Gi each on ceph-block, PG 18.
+#                   attic reads ATTIC_SERVER_DATABASE_URL from its
+#                   `attic-db-app` Secret.
+#   attic-storage   ObjectBucketClaim for the private bucket `nix-cache` on
+#                   the `shamrock` object store; atticd reads the claim's
+#                   Secret as AWS_* and talks to RGW's ClusterIP over plain
+#                   HTTP (attic forces path-style when an endpoint is set).
+#   atticd          --mode monolithic, 1 replica, Recreate: migrations, GC,
+#                   and the API.
+#   atticd-api      --mode api-server, 2 replicas spread over nodes: the API
+#                   when the monolith is restarting. attic's own NixOS module
+#                   describes this split ("one monolithic and any number of
+#                   api-server").
+#   atticd (Service) LoadBalancer at a fixed IPAM address. Nodes use the
+#                   address, not a name, so greennet needs no record. Plain
+#                   HTTP: Nix checks the cache's signature on every path.
+#
+# Config is a ConfigMap with no secrets. The database URL and the RS256 key
+# attic signs tokens with come from the environment; the key from sops
+# (`attic/token-rs256-secret-base64` in the cluster's secrets file) through
+# bootstrapSecrets, behind shamrock.kubernetes.nixCache.tokenKey.
+#
+# Pushing (`nix-cache-push`, run by `just k8s render` and `just k8s
+# cache-push`): mint a one-hour token inside the atticd pod with atticadm,
+# port-forward to the Service through the API server (works from herdr and
+# hawthorn alike, with no new network path), push the environment's
+# closure. attic skips what cache.nixos.org already has, so only our own
+# builds go up. No standing push token exists; push rights are cluster-admin
+# rights, which already mean root on the nodes.
+#
+# Nodes trust the cache (shamrock.kubernetes.nixCache.substitute) with its
+# public key from keys/default.nix, read once from `attic cache info` after
+# the cache is created, since the server generates it.
+#
+# In the ambient mesh, as is cnpg-system (operator's call, 2026-12-03: enroll,
+# test, keep it if it holds). The point is an L4 AuthorizationPolicy on the
+# database: 5432 only from atticd and the instances themselves, the instance
+# manager (8000) only from the CNPG operator and the instances. Nodes
+# pulling from atticd are outside the mesh and pass through ztunnel
+# plaintext; atticd to RGW (host networking, unmeshed) likewise. No policy
+# on atticd: it is a public-read cache, pushes need a token, and its clients
+# have no mesh identity.
+#
+# No time-based retention (default-retention-period 0, which attic's GC
+# skips): a push skips paths the cache already has without touching them, so
+# an expiry could collect an image a running app still needs. GC still
+# removes what nothing references.
+#
+# Versions: attic 12cbeca (the revision nixpkgs' attic-client is built
+# from, so client and server match; its image is ghcr's `latest` too,
+# 2026-12-03), PostgreSQL 18.7 (CNPG 1.30.2's default image).
+{
+  inputs,
+  keys,
+  secrets,
+  ...
+}:
+let
+  namespace = "nix-cache";
+  bucket = "nix-cache";
+  pushPort = 18080;
+
+  attic = "12cbeca141f46e1ade76728bce8adc447f2166c6";
+  atticImage = "ghcr.io/zhaofengli/attic:${attic}@sha256:18574aba70fc89d2b695273fbe2e7b2f8ad7e8e786b4cc535124fbe14bada1d0";
+  postgresImage = "ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f";
+
+  # What the nodes substitute from: one cache per cluster, named after it.
+  cacheAddressOf = c: c.loadBalancers.addresses.cache;
+  substituterOf = c: "http://${(cacheAddressOf c).ipv4}/${c.name}";
+in
+{
+  # ── The cluster (day-2, Argo CD).
+  den.aspects.nix-cache.k8s =
+    { cluster, lib, ... }:
+    let
+      address = cacheAddressOf cluster;
+      atticLabels = component: {
+        "app.kubernetes.io/name" = "atticd";
+        "app.kubernetes.io/component" = component;
+      };
+      serveLabels."app.kubernetes.io/name" = "atticd";
+
+      serverToml = ''
+        listen = "[::]:8080"
+        # The nodes' Host, and the push port-forward's.
+        allowed-hosts = ["${address.ipv4}", "localhost:${toString pushPort}"]
+        api-endpoint = "http://${address.ipv4}/"
+
+        # url from ATTIC_SERVER_DATABASE_URL.
+        [database]
+        heartbeat = true
+
+        [storage]
+        type = "s3"
+        region = "us-east-1"
+        bucket = "${bucket}"
+        endpoint = "http://rook-ceph-rgw-shamrock.rook-ceph.svc.${cluster.domain}"
+
+        # attic's template values; changing them later costs deduplication.
+        [chunking]
+        nar-size-threshold = 65536
+        min-size = 16384
+        avg-size = 65536
+        max-size = 262144
+
+        [compression]
+        type = "zstd"
+
+        [garbage-collection]
+        interval = "12 hours"
+        default-retention-period = "0s"
+      '';
+
+      atticContainer = mode: {
+        name = "atticd";
+        image = atticImage;
+        imagePullPolicy = "IfNotPresent";
+        args = [
+          "-f"
+          "/etc/attic/server.toml"
+          "--mode"
+          mode
+        ];
+        env = [
+          {
+            name = "ATTIC_SERVER_DATABASE_URL";
+            valueFrom.secretKeyRef = {
+              name = "attic-db-app";
+              key = "uri";
+            };
+          }
+          {
+            name = "ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64";
+            valueFrom.secretKeyRef = {
+              name = "attic-token-key";
+              key = "token-rs256-secret-base64";
+            };
+          }
+          {
+            name = "HOME";
+            value = "/tmp";
+          }
+        ];
+        envFrom = [ { secretRef.name = "attic-storage"; } ];
+        ports = [
+          {
+            name = "http";
+            containerPort = 8080;
+            protocol = "TCP";
+          }
+        ];
+        readinessProbe.tcpSocket.port = "http";
+        livenessProbe = {
+          tcpSocket.port = "http";
+          initialDelaySeconds = 30;
+          periodSeconds = 20;
+        };
+        resources = {
+          requests = {
+            cpu = "50m";
+            memory = "128Mi";
+          };
+          limits.memory = "1Gi";
+        };
+        securityContext = {
+          allowPrivilegeEscalation = false;
+          capabilities.drop = [ "ALL" ];
+          readOnlyRootFilesystem = true;
+        };
+        volumeMounts = [
+          {
+            name = "config";
+            mountPath = "/etc/attic";
+            readOnly = true;
+          }
+          {
+            name = "tmp";
+            mountPath = "/tmp";
+          }
+        ];
+      };
+
+      atticPod = component: mode: {
+        metadata.labels = atticLabels component;
+        spec = {
+          serviceAccountName = "atticd";
+          automountServiceAccountToken = false;
+          securityContext = {
+            runAsNonRoot = true;
+            runAsUser = 65532;
+            runAsGroup = 65532;
+            seccompProfile.type = "RuntimeDefault";
+          };
+          topologySpreadConstraints = [
+            {
+              maxSkew = 1;
+              topologyKey = "kubernetes.io/hostname";
+              whenUnsatisfiable = "ScheduleAnyway";
+              labelSelector.matchLabels = serveLabels;
+            }
+          ];
+          containers = [ (atticContainer mode) ];
+          volumes = [
+            {
+              name = "config";
+              configMap.name = "attic-config";
+            }
+            {
+              name = "tmp";
+              emptyDir = { };
+            }
+          ];
+        };
+      };
+
+      principal = ns: sa: "cluster.local/ns/${ns}/sa/${sa}";
+    in
+    {
+      applications.nix-cache = {
+        inherit namespace;
+        createNamespace = true;
+        resources.namespaces.${namespace}.metadata.labels."istio.io/dataplane-mode" = "ambient";
+        # The Cluster's kind exists once the cnpg app has synced.
+        syncPolicy.retry = {
+          limit = 10;
+          backoff = {
+            duration = "30s";
+            factor = 2;
+            maxDuration = "10m";
+          };
+        };
+
+        resources.serviceAccounts.atticd = { };
+        resources.configMaps.attic-config.data."server.toml" = serverToml;
+
+        resources.deployments.atticd.spec = {
+          replicas = 1;
+          # Never two monoliths: both would run migrations and GC.
+          strategy.type = "Recreate";
+          selector.matchLabels = atticLabels "monolithic";
+          template = atticPod "monolithic" "monolithic";
+        };
+
+        resources.deployments.atticd-api.spec = {
+          replicas = 2;
+          strategy = {
+            type = "RollingUpdate";
+            rollingUpdate.maxUnavailable = 1;
+          };
+          selector.matchLabels = atticLabels "api-server";
+          template = atticPod "api-server" "api-server";
+        };
+
+        resources.podDisruptionBudgets.atticd-api.spec = {
+          minAvailable = 1;
+          selector.matchLabels = atticLabels "api-server";
+        };
+
+        resources.services.atticd = {
+          metadata.annotations."lbipam.cilium.io/ips" = "${address.ipv4},${address.ipv6}";
+          spec = {
+            type = "LoadBalancer";
+            ipFamilyPolicy = "RequireDualStack";
+            ipFamilies = [
+              "IPv4"
+              "IPv6"
+            ];
+            selector = serveLabels;
+            ports = [
+              {
+                name = "http";
+                port = 80;
+                targetPort = "http";
+                protocol = "TCP";
+              }
+            ];
+          };
+        };
+
+        yamls = map builtins.toJSON [
+          {
+            apiVersion = "postgresql.cnpg.io/v1";
+            kind = "Cluster";
+            metadata = {
+              name = "attic-db";
+              inherit namespace;
+            };
+            spec = {
+              instances = 3;
+              imageName = postgresImage;
+              bootstrap.initdb = {
+                database = "attic";
+                owner = "attic";
+              };
+              storage = {
+                size = "5Gi";
+                storageClass = "ceph-block";
+              };
+              resources = {
+                requests = {
+                  cpu = "100m";
+                  memory = "256Mi";
+                };
+                limits.memory = "1Gi";
+              };
+            };
+          }
+          {
+            apiVersion = "objectbucket.io/v1alpha1";
+            kind = "ObjectBucketClaim";
+            metadata = {
+              name = "attic-storage";
+              inherit namespace;
+            };
+            spec = {
+              bucketName = bucket;
+              storageClassName = "shamrock-bucket";
+            };
+          }
+          {
+            apiVersion = "security.istio.io/v1";
+            kind = "AuthorizationPolicy";
+            metadata = {
+              name = "attic-db";
+              inherit namespace;
+            };
+            spec = {
+              selector.matchLabels."cnpg.io/cluster" = "attic-db";
+              action = "ALLOW";
+              rules = [
+                {
+                  from = [
+                    {
+                      source.principals = [
+                        (principal namespace "atticd")
+                        (principal namespace "attic-db")
+                      ];
+                    }
+                  ];
+                  to = [ { operation.ports = [ "5432" ]; } ];
+                }
+                {
+                  from = [
+                    {
+                      source.principals = [
+                        (principal "cnpg-system" "cnpg")
+                        (principal namespace "attic-db")
+                      ];
+                    }
+                  ];
+                  to = [ { operation.ports = [ "8000" ]; } ];
+                }
+              ];
+            };
+          }
+        ];
+      };
+    };
+
+  # ── Hosts: every node (included by ../../aspects/hellebore-node.nix).
+  den.aspects.nix-cache-node.nixos =
+    { config, lib, ... }:
+    let
+      cfg = config.shamrock.kubernetes;
+      inherit (cfg) cluster;
+    in
+    {
+      options.shamrock.kubernetes.nixCache = {
+        tokenKey = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Give attic the RS256 key it signs tokens with, from sops (`attic/token-rs256-secret-base64` in the cluster's secrets file). Turn on once the key is there.";
+        };
+        substitute = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Substitute from the cluster's attic cache, trusting keys.nixCache.<cluster>. Turn on once the cache exists and its public key is in keys/default.nix.";
+        };
+      };
+
+      config = lib.mkMerge [
+        (lib.mkIf cfg.nixCache.tokenKey {
+          sops.secrets."attic/token-rs256-secret-base64" = {
+            sopsFile = secrets + "/clusters/${cluster.name}.yaml";
+          };
+          shamrock.kubernetes.bootstrapSecrets."${namespace}/attic-token-key".files.token-rs256-secret-base64 =
+            config.sops.secrets."attic/token-rs256-secret-base64".path;
+        })
+        (lib.mkIf cfg.nixCache.substitute {
+          nix.settings = {
+            # extra-, so the cache.nixos.org defaults stay.
+            extra-substituters = [ (substituterOf cluster) ];
+            extra-trusted-public-keys = [ keys.nixCache.${cluster.name} ];
+            # A pull retried before its push lands would otherwise cache
+            # "missing" for an hour.
+            narinfo-cache-negative-ttl = 0;
+            # Builds with the cluster down fall through to cache.nixos.org
+            # quickly.
+            connect-timeout = 5;
+          };
+        })
+      ];
+    };
+
+  # ── The push tool (`just k8s render`, `just k8s cache-push`):
+  #   nix-cache-push <cluster> <store path>
+  # Pushes the path's closure to the cluster's cache with a token minted for
+  # this run. Skips with a warning only while attic has never been deployed;
+  # once it exists, any failure is an error, so a render never commits
+  # manifests whose images are not in the cache.
+  flake.packages.x86_64-linux.nix-cache-push =
+    let
+      pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
+    in
+    pkgs.writeShellApplication {
+      name = "nix-cache-push";
+      runtimeInputs = with pkgs; [
+        kubectl
+        attic-client
+        coreutils
+        gnugrep
+      ];
+      text = ''
+        cluster="''${1:?usage: nix-cache-push <cluster> <store path>}"
+        path="''${2:?usage: nix-cache-push <cluster> <store path>}"
+        ns=${namespace}
+        port=${toString pushPort}
+
+        if ! kubectl -n "$ns" get deployment atticd >/dev/null 2>&1; then
+          echo "warning: attic is not deployed in $ns yet; not pushing $path" >&2
+          exit 0
+        fi
+        kubectl -n "$ns" rollout status deployment/atticd --timeout=120s >/dev/null
+
+        work="$(mktemp -d -p "''${XDG_RUNTIME_DIR:-/tmp}" nix-cache-push.XXXXXX)"
+        pf=""
+        cleanup() {
+          [ -n "$pf" ] && kill "$pf" 2>/dev/null || true
+          rm -rf "$work"
+        }
+        trap cleanup EXIT
+
+        # A token for this run only, signed inside the pod with the key
+        # atticd already holds.
+        token="$(kubectl -n "$ns" exec deployment/atticd -- \
+          /bin/atticadm -f /etc/attic/server.toml make-token \
+            --sub "push@$(uname -n)" --validity 1h \
+            --pull "$cluster" --push "$cluster" --create-cache "$cluster")"
+
+        kubectl -n "$ns" port-forward service/atticd "$port:80" >"$work/pf.log" 2>&1 &
+        pf=$!
+        for _ in $(seq 1 50); do
+          grep -q "Forwarding from" "$work/pf.log" && break
+          kill -0 "$pf" 2>/dev/null || { cat "$work/pf.log" >&2; exit 1; }
+          sleep 0.2
+        done
+
+        # The token goes in a private config file, not on a command line.
+        export XDG_CONFIG_HOME="$work"
+        mkdir -p "$work/attic"
+        (
+          umask 077
+          printf 'default-server = "push"\n[servers.push]\nendpoint = "http://localhost:%s/"\ntoken = "%s"\n' \
+            "$port" "$token" >"$work/attic/config.toml"
+        )
+
+        attic cache info "push:$cluster" >/dev/null 2>&1 \
+          || attic cache create "push:$cluster" --public
+        attic push "push:$cluster" "$path"
+      '';
+    };
+}

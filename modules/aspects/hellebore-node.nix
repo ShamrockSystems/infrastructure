@@ -45,10 +45,12 @@ in
     # The node side of cluster apps: Ceph's firewall, kernel modules and
     # mon address (../kubernetes/apps/rook-ceph.nix), cert-manager's DNS
     # token (../kubernetes/apps/cert-manager.nix), and the public-ingress
-    # tunnel token (../kubernetes/apps/cloudflared.nix).
+    # tunnel token (../kubernetes/apps/cloudflared.nix), and attic's token
+    # key and the nodes' substituter (../kubernetes/apps/nix-cache.nix).
     den.aspects.rook-ceph-node
     den.aspects.cert-manager-node
     den.aspects.cloudflared-node
+    den.aspects.nix-cache-node
     (
       { host, ... }:
       {

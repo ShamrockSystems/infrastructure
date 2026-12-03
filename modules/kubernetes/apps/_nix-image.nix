@@ -4,6 +4,12 @@
 #
 #   buildNixImage { name = "coredns"; config.entrypoint = [ ... ]; }
 #
+# Where a node gets the image's store paths: a bootstrap image is in every
+# node's system closure, because the bootstrap environment is. A day-2 image
+# is not; `just k8s render` pushes it to the cluster's attic cache, which the
+# nodes substitute from (./nix-cache.nix). Until a node trusts that cache, a
+# day-2 Nix image sits in ImagePullBackOff.
+#
 # It always sets resolvedByNix, and works around nix-snapshotter#183: a
 # container fails to create, with "open /nix/store/...: not a directory",
 # whenever the lexicographically last path in the image's closure

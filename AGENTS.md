@@ -451,8 +451,8 @@ control plane and workloads.
   `node/_overlay.nix` sets the version, both charts and images. Bootstrap,
   like Cilium, with the Gateway API CRDs (v1.6.1, experimental channel).
   A namespace joins with the label `istio.io/dataplane-mode=ambient`:
-  argocd, cert-manager, canary, istio-ingress, cloudflared and cnpg-system
-  have it. rook-ceph doesn't
+  argocd, cert-manager, canary, istio-ingress, cloudflared, cnpg-system and
+  nix-cache have it. rook-ceph doesn't
   (host networking isn't captured). A namespace with NetworkPolicies must
   allow TCP 15008 (HBONE) in first, or meshed traffic is dropped (argocd's
   `allow-hbone`). Ingress is the Gateway API `Gateway`
@@ -488,6 +488,20 @@ control plane and workloads.
   A database is a CNPG `Cluster` in its app's namespace, on `ceph-block`;
   its app reads the `<cluster>-app` Secret. The admission webhooks fail
   closed, so with no operator running, no Cluster can be changed.
+- **Nix binary cache** (`modules/kubernetes/apps/nix-cache.nix`): attic in
+  namespace `nix-cache`, so nodes can start day-2 Nix images (bootstrap
+  images are in the node closure; day-2 ones are not). Metadata in a CNPG
+  Cluster `attic-db` (3 instances), NAR chunks in the RGW bucket
+  `nix-cache`; `atticd` (monolithic: migrations, GC) plus `atticd-api` ×2
+  behind the LoadBalancer `http://10.246.0.12/hellebore` (`ipam ...
+  addresses.cache`), which nodes substitute from once
+  `shamrock.kubernetes.nixCache.substitute` is on (public key in
+  `keys/default.nix`). `just k8s render` pushes the rendered environment
+  before committing it, with a one-hour token minted in the atticd pod and a
+  `kubectl port-forward`, so it works from herdr; `just k8s cache-push`
+  does only the push. An L4 AuthorizationPolicy lets only atticd, the
+  instances and the CNPG operator reach the database. No time-based
+  retention.
 - **PKI**: cluster CAs in `secrets/clusters/hellebore.yaml` (`pki/`), created
   once with `just k8s pki-init`. Each node issues its own leaves
   (`kubernetes-pki.service`) and renews them daily within 30 days of expiry.
@@ -571,6 +585,7 @@ control plane and workloads.
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, Istio ambient, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
 | Public ingress for `hellebore` (cloudflared connectors → Istio Gateway) | hellebore cluster, namespace `cloudflared` | `<app>.shamrock.systems` via the `hellebore` tunnel; check with `canary.shamrock.systems` | `modules/kubernetes/apps/cloudflared.nix`, `canary.nix` |
 | PostgreSQL operator (CloudNativePG) | hellebore cluster, namespace `cnpg-system` | CNPG `Cluster` objects in each app's namespace | `modules/kubernetes/apps/cnpg.nix` |
+| Nix binary cache (attic) for day-2 Nix images | hellebore cluster, namespace `nix-cache` | nodes: `http://10.246.0.12/hellebore`; pushed by `just k8s render` / `just k8s cache-push` | `modules/kubernetes/apps/nix-cache.nix` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.hellebore.shamrock.systems` (RPZ inside, not yet public); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
@@ -604,7 +619,8 @@ it.
 | mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
 | Agent Tier 2 SSH grant | `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
 | Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
-| Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect, commit, then `just k8s render [cluster]` (`--dry-run` to see the diff) |
+| Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect, commit, then `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
+| Push day-2 Nix images to the cluster's cache | `just k8s cache-push [cluster]` |
 | Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
 
 ### Checklists

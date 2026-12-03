@@ -66,7 +66,7 @@
 # dropped otherwise (Argo CD's chart policies, 2026-12-03; ./argocd.nix).
 #
 # Enrolled: argocd, cert-manager, canary, istio-ingress, cloudflared,
-# cnpg-system. Not rook-ceph: its daemons run on host networking, which
+# cnpg-system, nix-cache. Not rook-ceph: its daemons run on host networking, which
 # ambient never captures. Not kube-system: istio-cni excludes it.
 #
 # Version: Istio 1.32.1 (released 2026-12-02; 1.32 supports Kubernetes

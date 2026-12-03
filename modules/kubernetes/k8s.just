@@ -21,6 +21,17 @@ kubeconfig name cluster="hellebore":
 agent-kubeconfig cluster="hellebore":
     nix develop -c nix run .#k8s-pki -- agent-kubeconfig {{cluster}}
 
+# Push a cluster's rendered day-2 environment (HEAD) to its attic cache
+# (./apps/nix-cache.nix), as `render` does before committing. For after the
+# cache was down, or before a render once the cache first exists.
+cache-push cluster="hellebore":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rev="$(git rev-parse HEAD)"
+    env="$(nix build --no-link --print-out-paths \
+      "git+file://$PWD?rev=$rev#nixidyEnvs.x86_64-linux.{{cluster}}.environmentPackage")"
+    nix run "git+file://$PWD?rev=$rev#nix-cache-push" -- {{cluster}} "$env"
+
 # Render a cluster's day-2 (`k8s`) environment into the `manifests` branch,
 # where Argo CD syncs it from: one directory per cluster, replaced whole, one
 # commit per render naming the main commit it came from. Fast-forward only.
@@ -38,6 +49,13 @@ render cluster="hellebore" *flags:
     fi
     env="$(nix build --no-link --print-out-paths \
       "git+file://$PWD?rev=$rev#nixidyEnvs.x86_64-linux.{{cluster}}.environmentPackage")"
+
+    # Every store path the manifests name (day-2 Nix images) goes to the
+    # cluster's cache before Argo can see them: a pod whose image is not
+    # there sits in ImagePullBackOff. Needs kubectl access to the cluster.
+    if [ "$dry" = 0 ]; then
+      nix run "git+file://$PWD?rev=$rev#nix-cache-push" -- {{cluster}} "$env"
+    fi
 
     wt="$(mktemp -d)"
     trap 'git worktree remove --force "$wt" >/dev/null 2>&1 || true; rm -rf "$wt"' EXIT

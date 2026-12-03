@@ -1053,6 +1053,13 @@ rec {
           ipv4 = "10.246.0.11";
           ipv6 = "fd91:c924:a9ee:246::11";
         };
+        # The attic binary cache the nodes substitute day-2 Nix images from
+        # (modules/kubernetes/apps/nix-cache.nix). By address, not name, so
+        # greennet needs no record.
+        cache = {
+          ipv4 = "10.246.0.12";
+          ipv6 = "fd91:c924:a9ee:246::12";
+        };
       };
     };
 
