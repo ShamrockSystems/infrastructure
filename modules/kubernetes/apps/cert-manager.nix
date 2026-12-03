@@ -1,6 +1,6 @@
 # cert-manager: TLS certificates for what the cluster serves, from Let's
 # Encrypt by DNS-01 against Cloudflare. First consumer: the `shamrock` Ceph
-# object store at s3.hellebore.shamrock.systems (./rook-ceph.nix).
+# object store at s3.shamrock.systems (./rook-ceph.nix).
 #
 # Two aspects, because the concern touches both sides:
 #
@@ -16,7 +16,7 @@
 #
 # DNS-01 propagation checks go to Cloudflare's public resolvers, never the
 # cluster's: pods resolve through greennet's bind, whose RPZ answers some
-# public names (s3.hellebore.shamrock.systems and its wildcard) with an
+# public names (s3.shamrock.systems and its wildcard) with an
 # internal address, and the wildcard would answer `_acme-challenge.s3...`
 # too, so the self-check would never see the TXT record. The shamrock
 # networks may reach the internet's DNS directly; only the internet=true

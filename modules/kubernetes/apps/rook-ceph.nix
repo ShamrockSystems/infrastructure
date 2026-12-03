@@ -14,11 +14,14 @@
 #                   (modules/aspects/services/cephfs-dandelion.nix) as
 #                   client.dandelion, a key limited to that path.
 #   shamrock-bucket ObjectBucketClaims on the `shamrock` object store (RGW,
-#                   data on EC 2+1), served at https://s3.hellebore.shamrock.systems
-#                   from a fixed load-balancer address (ipam ...
-#                   loadBalancers.addresses.s3) that greennet's RPZ answers
-#                   the public name with, so it can be published later
-#                   without inside clients leaving the building.
+#                   data on EC 2+1), served at https://s3.shamrock.systems
+#                   (ipam ... loadBalancers.addresses.s3.name) from a fixed
+#                   load-balancer address that greennet's RPZ answers the
+#                   name with, so inside clients never leave the building.
+#                   Renamed from s3.hellebore.shamrock.systems (2026-12-03)
+#                   to a name Cloudflare's free certificate covers; RGW,
+#                   its certificate and the RPZ answer both until clients
+#                   have moved (TODO(rename) below).
 #
 # Every pool's failure domain is the host. With three hosts, EC 2+1 is the
 # only profile that survives losing one. Its min_size is k = 2: with a node
@@ -66,7 +69,7 @@
 #
 # ── TLS ──────────────────────────────────────────────────────────────────
 #
-# cert-manager (./cert-manager.nix) issues s3.hellebore.shamrock.systems and
+# cert-manager (./cert-manager.nix) issues each of the store's names and
 # its wildcard (virtual-hosted buckets) into rgw-shamrock-tls. Rook mounts
 # it, but neither Rook nor RGW's beast frontend notices a renewal: beast
 # reads the file once (checked in ceph v20.2.4's rgw_asio_frontend.cc), and
@@ -118,7 +121,15 @@ let
     rgwSecure = 443;
   };
 
-  s3NameOf = cluster: "s3.${cluster.name}.shamrock.systems";
+  s3NameOf = cluster: cluster.loadBalancers.addresses.s3.name;
+  # The name before s3.shamrock.systems (2026-12-03), still answered while
+  # clients move off it. TODO(rename): drop it, and every use of
+  # s3NamesOf below becomes [ (s3NameOf c) ], once nothing uses it.
+  legacyS3NameOf = cluster: "s3.${cluster.name}.shamrock.systems";
+  s3NamesOf = cluster: [
+    (s3NameOf cluster)
+    (legacyS3NameOf cluster)
+  ];
 
   # The clusters that have an s3 address, which is where this runs.
   s3Clusters = lib.filter (c: c.loadBalancers ? addresses && c.loadBalancers.addresses ? s3) (
@@ -379,10 +390,10 @@ in
           aaaa = [ c.loadBalancers.addresses.s3.ipv6 ];
         };
       in
-      [
-        (lib.nameValuePair (s3NameOf c) addresses)
-        (lib.nameValuePair "*.${s3NameOf c}" addresses)
-      ]
+      lib.concatMap (name: [
+        (lib.nameValuePair name addresses)
+        (lib.nameValuePair "*.${name}" addresses)
+      ]) (s3NamesOf c)
     ) s3Clusters
   );
 
@@ -501,12 +512,15 @@ in
           };
           hosting = {
             advertiseEndpoint = {
-              dnsName = s3Name;
+              # TODO(rename): s3Name, once RGW serves a certificate for it;
+              # Rook's admin client checks this name against it.
+              dnsName = legacyS3NameOf cluster;
               port = ports.rgwSecure;
               useTls = true;
             };
-            # Virtual-hosted buckets: <bucket>.s3.hellebore.shamrock.systems.
-            dnsNames = [ s3Name ];
+            # Virtual-hosted buckets (<bucket>.<name>), and the names RGW
+            # takes as its own: for any other Host it answers NoSuchBucket.
+            dnsNames = s3NamesOf cluster;
           };
         };
       };
@@ -525,10 +539,10 @@ in
             kind = "ClusterIssuer";
             name = "letsencrypt";
           };
-          dnsNames = [
-            s3Name
-            "*.${s3Name}"
-          ];
+          dnsNames = lib.concatMap (name: [
+            name
+            "*.${name}"
+          ]) (s3NamesOf cluster);
           privateKey = {
             algorithm = "ECDSA";
             size = 256;

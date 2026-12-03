@@ -1039,9 +1039,14 @@ rec {
       # than ten load balancers. The IPv6 address reuses the IPv4 last octet
       # as text (.10 -> ::10), as ulaStaticOf does.
       addresses = {
-        # The `shamrock` Ceph object store (RGW), s3.hellebore.shamrock.systems
+        # The `shamrock` Ceph object store (RGW), at `name` from inside and
+        # out: greennet's RPZ answers it with this address, and publicly it is
+        # the cluster's Cloudflare tunnel. One label under the zone, which is
+        # what Cloudflare's Universal SSL covers. A second cluster with an
+        # object store needs a different name.
         # (modules/kubernetes/apps/rook-ceph.nix).
         s3 = {
+          name = "s3.shamrock.systems";
           ipv4 = "10.246.0.10";
           ipv6 = "fd91:c924:a9ee:246::10";
         };
