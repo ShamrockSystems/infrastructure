@@ -30,7 +30,8 @@
 #   attic-storage   ObjectBucketClaim for the private bucket `nix-cache` on
 #                   the `shamrock` object store; atticd reads the claim's
 #                   Secret as AWS_* and talks to RGW's ClusterIP over plain
-#                   HTTP (attic forces path-style when an endpoint is set).
+#                   HTTP (attic forces path-style when an endpoint is set),
+#                   as rook-ceph-rgw-shamrock.rook-ceph.svc (see [storage]).
 #   atticd          --mode monolithic, 1 replica, Recreate: migrations, GC,
 #                   and the API.
 #   atticd-api      --mode api-server, 2 replicas spread over nodes: the API
@@ -132,7 +133,11 @@ in
         type = "s3"
         region = "us-east-1"
         bucket = "${bucket}"
-        endpoint = "http://rook-ceph-rgw-shamrock.rook-ceph.svc.${cluster.domain}"
+        # `<svc>.<ns>.svc`, not the full cluster.local name: RGW answers
+        # NoSuchBucket for a Host it does not know as one of its own names
+        # (tested by Host, 2026-12-03: .svc and the s3 name 200, the
+        # .svc.cluster.local name 404). Pods resolve it by search domain.
+        endpoint = "http://rook-ceph-rgw-shamrock.rook-ceph.svc"
 
         # attic's template values; changing them later costs deduplication.
         [chunking]
