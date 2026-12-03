@@ -21,7 +21,7 @@ spec:
     sslCertificateRef: rgw-shamrock-tls
   hosting:
     advertiseEndpoint:
-      dnsName: s3.hellebore.shamrock.systems
+      dnsName: s3.shamrock.systems
       port: 443
       useTls: true
     dnsNames:

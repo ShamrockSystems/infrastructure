@@ -1,0 +1,22 @@
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  name: rgw-shamrock-no-admin
+  namespace: istio-ingress
+spec:
+  action: DENY
+  rules:
+    - to:
+        - operation:
+            hosts:
+              - s3.shamrock.systems
+              - s3.shamrock.systems:*
+            paths:
+              - /admin
+              - /admin/*
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: ingress
