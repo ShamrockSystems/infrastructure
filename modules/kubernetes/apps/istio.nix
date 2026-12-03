@@ -36,8 +36,11 @@
 #
 # Day-2 (Argo CD): istio-ingress, a Gateway at a fixed load-balancer address
 # (ipam ... loadBalancers.addresses.ingress), announced over BGP like any
-# other Service. No routes yet; an app adds an HTTPRoute with this Gateway
-# as its parent.
+# other Service. An app adds an HTTPRoute with this Gateway as its parent.
+# From the internet, requests arrive through the cluster's own Cloudflare
+# tunnel, whose connectors run in the cluster and hand everything to this
+# Gateway's Service (./cloudflared.nix); canary.shamrock.systems is the
+# standing check (./canary.nix).
 #
 # What Istio needs from Cilium (istio.io ambient platform prerequisites, and
 # Cilium's Istio integration docs, 2026-12-02), all set in ./cilium.nix:
@@ -62,9 +65,9 @@
 # it joins: meshed traffic arrives there, not on the app's port, and is
 # dropped otherwise (Argo CD's chart policies, 2026-12-03; ./argocd.nix).
 #
-# Enrolled: argocd, cert-manager, canary, istio-ingress. Not rook-ceph: its
-# daemons run on host networking, which ambient never captures. Not
-# kube-system: istio-cni excludes it.
+# Enrolled: argocd, cert-manager, canary, istio-ingress, cloudflared. Not
+# rook-ceph: its daemons run on host networking, which ambient never
+# captures. Not kube-system: istio-cni excludes it.
 #
 # Version: Istio 1.32.1 (released 2026-12-02; 1.32 supports Kubernetes
 # 1.33-1.37), Gateway API v1.6.1 (what Istio 1.32 is tested with).

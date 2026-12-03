@@ -43,10 +43,12 @@ in
 {
   den.aspects.hellebore-node.includes = [
     # The node side of cluster apps: Ceph's firewall, kernel modules and
-    # mon address (../kubernetes/apps/rook-ceph.nix), and cert-manager's
-    # DNS token (../kubernetes/apps/cert-manager.nix).
+    # mon address (../kubernetes/apps/rook-ceph.nix), cert-manager's DNS
+    # token (../kubernetes/apps/cert-manager.nix), and the public-ingress
+    # tunnel token (../kubernetes/apps/cloudflared.nix).
     den.aspects.rook-ceph-node
     den.aspects.cert-manager-node
+    den.aspects.cloudflared-node
     (
       { host, ... }:
       {

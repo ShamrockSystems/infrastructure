@@ -134,7 +134,9 @@ Things reachable from outside go through **remotely configured Cloudflare
 tunnels**: the ingress is declared in terranix, and the connector needs only a
 token. Tunnel tokens are created out of band and pasted into sops. They are
 never read back through the provider, because that would write a live
-credential into OpenTofu state. Operator-only apps sit behind the
+credential into OpenTofu state. The Kubernetes cluster has its own tunnel,
+with connectors in the cluster, in front of its ingress Gateway (see the
+Kubernetes section). Operator-only apps sit behind the
 `cloudflare_zero_trust_access_policy.operator` Access policy
 (`dandelion0.nix`). From inside the home network, bind's RPZ resolves public
 names such as `ha.greencappuccino.net` straight to the internal address.
@@ -449,12 +451,14 @@ control plane and workloads.
   `node/_overlay.nix` sets the version, both charts and images. Bootstrap,
   like Cilium, with the Gateway API CRDs (v1.6.1, experimental channel).
   A namespace joins with the label `istio.io/dataplane-mode=ambient`:
-  argocd, cert-manager, canary and istio-ingress have it. rook-ceph doesn't
+  argocd, cert-manager, canary, istio-ingress and cloudflared have it. rook-ceph doesn't
   (host networking isn't captured). A namespace with NetworkPolicies must
   allow TCP 15008 (HBONE) in first, or meshed traffic is dropped (argocd's
   `allow-hbone`). Ingress is the Gateway API `Gateway`
   `istio-ingress/ingress` at `10.246.0.11` / `::11` (`ipam ...
-  loadBalancers.addresses.ingress`), HTTP on :80, with no routes yet. The
+  loadBalancers.addresses.ingress`), HTTP on :80; apps attach HTTPRoutes.
+  Public names reach it through the cluster's own tunnel (`hellebore`), whose
+  connectors are pods in the cluster (below). The
   `allow-ambient-hostprobes` CiliumClusterwideNetworkPolicy lets kubelet
   probes (SNATed from 169.254.7.127) through any future default-deny. Istio
   documents its dual-stack settings (set here) for sidecars only, so
@@ -466,6 +470,18 @@ control plane and workloads.
   `secrets/clusters/hellebore.yaml`) for that name, the cluster CA's
   certificate otherwise. IPv4 only: the apiserver gives that Service one
   family.
+- **Public ingress** (`modules/kubernetes/apps/cloudflared.nix`): the
+  `hellebore` Cloudflare tunnel, one catch-all ingress rule to the Gateway's
+  Service, connectors as a cloudflared Deployment (one per node, PDB, Nix
+  image) in namespace `cloudflared`. Not greennet's connector: that one is
+  the IdP and WARP path, kept apart from app traffic. Publishing an app is an
+  HTTPRoute plus a proxied CNAME to the tunnel on an aspect greennet includes
+  (`canary-public` in `canary.nix`), and an Access app if it is private.
+  One label under the zone (`<app>.shamrock.systems`, what Universal SSL
+  covers), never a wildcard. The token is `cloudflared/tunnel-token` in
+  `secrets/clusters/hellebore.yaml`, enabled by
+  `shamrock.kubernetes.cloudflared.tunnelToken`. Standing check:
+  `https://canary.shamrock.systems`.
 - **PKI**: cluster CAs in `secrets/clusters/hellebore.yaml` (`pki/`), created
   once with `just k8s pki-init`. Each node issues its own leaves
   (`kubernetes-pki.service`) and renews them daily within 30 days of expiry.
@@ -547,6 +563,7 @@ control plane and workloads.
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`) | `herdr-lan` (`ProxyJump dandelion0`) or `herdr.shamrock.systems` via Cloudflare Access; `herdr-desktop` connects over SSH | `services/herdr-vm.nix` |
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, Istio ambient, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
+| Public ingress for `hellebore` (cloudflared connectors → Istio Gateway) | hellebore cluster, namespace `cloudflared` | `<app>.shamrock.systems` via the `hellebore` tunnel; check with `canary.shamrock.systems` | `modules/kubernetes/apps/cloudflared.nix`, `canary.nix` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.hellebore.shamrock.systems` (RPZ inside, not yet public); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
