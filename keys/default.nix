@@ -18,4 +18,10 @@
   # (`just agent-grant <host> [ttl]`). The private CA key lives only on the
   # operator workstation (~/.shamrock/ssh-ca/agent-ca).
   agentCa = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEl3cD7GcG3cZcPT1aMeXYh3/uxtxUMZb/i5YJ3vkQ8Y shamrock-agent-ca";
+
+  # Each cluster's attic cache signing key (modules/kubernetes/apps/nix-cache.nix).
+  # attic generates it when the cache is created and keeps the private half
+  # in its database; this is what `attic cache info` printed (2026-12-03).
+  # Recreating the cache means a new key here and a node switch.
+  nixCache.hellebore = "hellebore:uiLxtgeJ5w2oyNCxJ4A+nPhfeayntTNMSYgULXiBOqA=";
 }

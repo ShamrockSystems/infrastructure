@@ -98,6 +98,8 @@ in
             # (`attic/token-rs256-secret-base64`, 2026-12-03); see
             # modules/kubernetes/apps/nix-cache.nix.
             shamrock.kubernetes.nixCache.tokenKey = true;
+            # The cache exists and its key is in keys/default.nix.
+            shamrock.kubernetes.nixCache.substitute = true;
 
             time.timeZone = "America/New_York";
             i18n.defaultLocale = "en_US.UTF-8";

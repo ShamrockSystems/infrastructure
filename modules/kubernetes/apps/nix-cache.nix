@@ -110,7 +110,11 @@ in
         listen = "[::]:8080"
         # The nodes' Host, and the push port-forward's.
         allowed-hosts = ["${address.ipv4}", "localhost:${toString pushPort}"]
-        api-endpoint = "http://${address.ipv4}/"
+        # Clients switch to the API endpoint the server advertises, and the
+        # only API client is nix-cache-push through its port-forward; Nix
+        # gets the substituter endpoint instead.
+        api-endpoint = "http://localhost:${toString pushPort}/"
+        substituter-endpoint = "http://${address.ipv4}/"
 
         # url from ATTIC_SERVER_DATABASE_URL.
         [database]
@@ -208,6 +212,8 @@ in
 
       atticPod = component: mode: {
         metadata.labels = atticLabels component;
+        # atticd reads its config once, at start.
+        metadata.annotations."checksum/config" = builtins.hashString "sha256" serverToml;
         spec = {
           serviceAccountName = "atticd";
           automountServiceAccountToken = false;
