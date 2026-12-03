@@ -555,9 +555,9 @@ control plane and workloads.
   Gateway (HTTPRoute `rgw-shamrock`), with Cloudflare set never to cache it
   and to block RGW's `/admin` API (`rook-ceph-public` in `rook-ceph.nix`).
   Path-style only from outside, and request bodies are capped at 100 MB
-  (Cloudflare Free), so keep multipart parts under that. Renamed from
-  `s3.hellebore.shamrock.systems`, which still answers until the
-  TODO(rename) in `rook-ceph.nix` is done. Its certificate comes from cert-manager
+  (Cloudflare Free), so keep multipart parts under that. It was
+  `s3.hellebore.shamrock.systems` until 2026-12-03; that name no longer
+  answers. Its certificate comes from cert-manager
   (`modules/kubernetes/apps/cert-manager.nix`, Let's Encrypt DNS-01 with the
   API certificate's Cloudflare token), and an hourly CronJob restarts any
   RGW pod still serving the old certificate after a renewal (RGW reads it

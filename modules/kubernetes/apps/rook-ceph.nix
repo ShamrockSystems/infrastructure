@@ -18,10 +18,10 @@
 #                   (ipam ... loadBalancers.addresses.s3.name) from a fixed
 #                   load-balancer address that greennet's RPZ answers the
 #                   name with, so inside clients never leave the building.
-#                   Renamed from s3.hellebore.shamrock.systems (2026-12-03)
-#                   to a name Cloudflare's free certificate covers; RGW,
-#                   its certificate and the RPZ answer both until clients
-#                   have moved (TODO(rename) below).
+#                   Renamed from s3.hellebore.shamrock.systems (2026-12-03),
+#                   two labels deep, to a name Cloudflare's free certificate
+#                   covers; the old name answered alongside it until clients
+#                   had moved, then was dropped the same day.
 #
 # Every pool's failure domain is the host. With three hosts, EC 2+1 is the
 # only profile that survives losing one. Its min_size is k = 2: with a node
@@ -123,14 +123,6 @@ let
   };
 
   s3NameOf = cluster: cluster.loadBalancers.addresses.s3.name;
-  # The name before s3.shamrock.systems (2026-12-03), still answered while
-  # clients move off it. TODO(rename): drop it, and every use of
-  # s3NamesOf below becomes [ (s3NameOf c) ], once nothing uses it.
-  legacyS3NameOf = cluster: "s3.${cluster.name}.shamrock.systems";
-  s3NamesOf = cluster: [
-    (s3NameOf cluster)
-    (legacyS3NameOf cluster)
-  ];
 
   # The clusters that have an s3 address, which is where this runs.
   s3Clusters = lib.filter (c: c.loadBalancers ? addresses && c.loadBalancers.addresses ? s3) (
@@ -391,10 +383,10 @@ in
           aaaa = [ c.loadBalancers.addresses.s3.ipv6 ];
         };
       in
-      lib.concatMap (name: [
-        (lib.nameValuePair name addresses)
-        (lib.nameValuePair "*.${name}" addresses)
-      ]) (s3NamesOf c)
+      [
+        (lib.nameValuePair (s3NameOf c) addresses)
+        (lib.nameValuePair "*.${s3NameOf c}" addresses)
+      ]
     ) s3Clusters
   );
 
@@ -591,9 +583,9 @@ in
               port = ports.rgwSecure;
               useTls = true;
             };
-            # Virtual-hosted buckets (<bucket>.<name>), and the names RGW
+            # Virtual-hosted buckets (<bucket>.<name>), and the name RGW
             # takes as its own: for any other Host it answers NoSuchBucket.
-            dnsNames = s3NamesOf cluster;
+            dnsNames = [ s3Name ];
           };
         };
       };
@@ -689,10 +681,10 @@ in
             kind = "ClusterIssuer";
             name = "letsencrypt";
           };
-          dnsNames = lib.concatMap (name: [
-            name
-            "*.${name}"
-          ]) (s3NamesOf cluster);
+          dnsNames = [
+            s3Name
+            "*.${s3Name}"
+          ];
           privateKey = {
             algorithm = "ECDSA";
             size = 256;
