@@ -1,0 +1,286 @@
+# KubeVirt: virtual machines as Kubernetes objects, scheduled onto the
+# hellebores' KVM (SVM is on and kvm-amd loaded on every node; all three are
+# the same Ryzen 9 5900XT, so VMs migrate between them with no CPU-model
+# compromise). Two day-2 applications:
+#
+#   kubevirt  virt-operator from the release's kubevirt-operator.yaml, the
+#             KubeVirt object it installs everything else from (virt-api,
+#             virt-controller, the virt-handler DaemonSet), and the
+#             admission policy that gives VMs Keycloak workload identity.
+#   cdi       the Containerized Data Importer, the same way: cdi-operator
+#             and its CDI object. It fills VM disks (DataVolumes) from
+#             HTTP, registries, uploads (`virtctl image-upload`) and clones.
+#
+# Upstream ships no Helm chart: the operator manifests are taken as
+# published, and everything else is the operators' own work, which Argo does
+# not track (their CRDs too: virt-operator installs VirtualMachine and the
+# rest itself). The KubeVirt and CDI objects, their CRDs and namespaces carry
+# Prune=false,Delete=false: deleting the KubeVirt object is an uninstall,
+# and both are set to refuse one while any VM or DataVolume exists.
+#
+# ── Decisions ────────────────────────────────────────────────────────────
+#
+# Networking: the pod network only, through Cilium, with masquerade binding
+# (the VM is NATed to its pod's address), which can live-migrate; bridge on
+# the pod network cannot and is refused. VMs are reached through Services
+# (a load-balancer address announced over BGP, or an HTTPRoute on the
+# ingress Gateway). No Multus, so no secondary networks and no dedicated
+# migration network: migrations run pod to pod over cluster40 (10G), which
+# beats anything the spare 1G ports could offer (2026-12-04).
+#
+# Not in the Istio ambient mesh, neither these namespaces nor VM ones (yet):
+# ambient captures traffic a pod originates, and a VM's arrives forwarded
+# from its tap device through KubeVirt's NAT, a case ambient documents
+# nowhere; migrations already run over KubeVirt's own mutual TLS.
+#
+# Storage: ceph-block for VM disks (RBD in Block mode, ReadWriteMany, which
+# live migration needs; CDI knows Rook's provisioner and fills the
+# StorageProfile itself), snapshots and clones through the default
+# VolumeSnapshotClasses (./snapshot-controller.nix). Persistent EFI/TPM
+# state goes to hellebore-fs: it must be ReadWriteMany *filesystem* to
+# migrate, which RBD is not.
+#
+# Maintenance: evictionStrategy LiveMigrate, so draining a node for a
+# reboot moves its VMs; a VM that cannot migrate (a ReadWriteOnce disk)
+# blocks the drain rather than being shut down behind your back. KubeVirt
+# upgrades move running VMs onto the new virt-launcher by live migration
+# too. vmRolloutStrategy LiveUpdate: CPU and memory changes hotplug where
+# the guest allows. Memory: the hellebores' Allocatable is honest
+# (systemReserved, OSD requests; ./rook-ceph.nix, ../node/kubelet.nix), and
+# a VM requests what it is given; keep a node's worth free cluster-wide so
+# any one node can be drained.
+#
+# Feature gates: in 1.10 every Beta gate is on unless disabled, which
+# includes ImageVolume (containerDisks as Kubernetes image volumes, through
+# nix-snapshotter's image service; ../node/containerd.nix) and
+# ContainerPathVolumes, which identity below needs; listed explicitly so a
+# change of default cannot drop it.
+#
+# ── Workload identity ────────────────────────────────────────────────────
+#
+# A VM gets the same Keycloak token a pod does (./_workload-identity.nix),
+# at the same path inside the guest. KubeVirt's own serviceAccount volume is
+# no use: it carries the API server's audience, which Keycloak rejects.
+# Instead:
+#
+#   1. The VM names its ServiceAccount (spec.template.spec.serviceAccountName,
+#      which sets the virt-launcher pod's without exposing the API token)
+#      and carries the label in `identityLabel` on its template.
+#   2. The MutatingAdmissionPolicy below (in-tree, GA in 1.36: no webhook to
+#      run) adds wi.volume, the projected token with Keycloak's audience,
+#      to that virt-launcher pod, mounted in its `compute` container at
+#      wi.volumeMount's path.
+#   3. The VM shares that path into the guest with a containerPath volume
+#      and a virtiofs filesystem; the guest mounts it at the same path.
+#      The kubelet rotates the token and virtiofs shows the new file;
+#      ContainerPath volumes live-migrate (the target pod gets its own).
+#
+# No escalation: whoever can create a VM in a namespace can already create
+# pods there that mount any of its ServiceAccounts' tokens.
+#
+# Versions: KubeVirt v1.10.0 (2026-11-18, built against Kubernetes 1.36),
+# CDI v1.67.0 (2026-12-03). virtctl follows the server (../virtctl.nix).
+{
+  den.aspects.kubevirt.k8s =
+    {
+      lib,
+      pkgs,
+      ...
+    }:
+    let
+      kubevirtVersion = "v1.10.0";
+      cdiVersion = "v1.67.0";
+      wi = import ./_workload-identity.nix;
+
+      # The label a VM's template carries to get a Keycloak token.
+      identityLabel = "shamrock.systems/keycloak-token";
+
+      keep = {
+        "argocd.argoproj.io/sync-options" = "Prune=false,Delete=false,SkipDryRunOnMissingResource=true";
+      };
+      keepObject = object: lib.recursiveUpdate object { metadata.annotations = keep; };
+
+      # The operators' CRDs and namespaces are kept; their RBAC and
+      # Deployments are ordinary.
+      kept = [
+        "CustomResourceDefinition"
+        "Namespace"
+      ];
+
+      objectsOf =
+        name: file:
+        map (o: if lib.elem o.kind kept then keepObject o else o) (
+          lib.importJSON (
+            pkgs.runCommand "${name}.json" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
+              yq eval-all --output-format=json '[select(. != null)]' ${file} > $out
+            ''
+          )
+        );
+
+      kubevirtOperator = objectsOf "kubevirt-operator-${kubevirtVersion}" (
+        pkgs.fetchurl {
+          url = "https://github.com/kubevirt/kubevirt/releases/download/${kubevirtVersion}/kubevirt-operator.yaml";
+          hash = "sha256-rTbr+KqyBsU44XRumsKVy3rEc0idwnuZpiJaF5Fem/I=";
+        }
+      );
+
+      cdiOperator = objectsOf "cdi-operator-${cdiVersion}" (
+        pkgs.fetchurl {
+          url = "https://github.com/kubevirt/containerized-data-importer/releases/download/${cdiVersion}/cdi-operator.yaml";
+          hash = "sha256-nyGqGm/Kn6T0qlf0Hlx2LwOb1lZFIG+8IPaR/yOuhwM=";
+        }
+      );
+
+      kubevirt = {
+        apiVersion = "kubevirt.io/v1";
+        kind = "KubeVirt";
+        metadata = {
+          name = "kubevirt";
+          namespace = "kubevirt";
+          annotations = keep;
+        };
+        spec = {
+          uninstallStrategy = "BlockUninstallIfWorkloadsExist";
+          imagePullPolicy = "IfNotPresent";
+          certificateRotateStrategy = { };
+          workloadUpdateStrategy.workloadUpdateMethods = [ "LiveMigrate" ];
+          configuration = {
+            developerConfiguration.featureGates = [ "ContainerPathVolumes" ];
+            evictionStrategy = "LiveMigrate";
+            vmRolloutStrategy = "LiveUpdate";
+            vmStateStorageClass = "hellebore-fs";
+            network = {
+              defaultNetworkInterface = "masquerade";
+              permitBridgeInterfaceOnPodNetwork = false;
+            };
+          };
+        };
+      };
+
+      cdi = {
+        apiVersion = "cdi.kubevirt.io/v1beta1";
+        kind = "CDI";
+        metadata = {
+          name = "cdi";
+          annotations = keep;
+        };
+        spec = {
+          uninstallStrategy = "BlockUninstallIfWorkloadsExist";
+          imagePullPolicy = "IfNotPresent";
+          # Imports convert through scratch space; RBD is the fast one.
+          config.scratchSpaceStorageClass = "ceph-block";
+        };
+      };
+
+      # CEL for the identity mutation, built from ./_workload-identity.nix
+      # so a VM's token is exactly a pod's.
+      token = (lib.head wi.volume.projected.sources).serviceAccountToken;
+      celString = builtins.toJSON;
+      identityMutation = ''
+        Object{
+          spec: Object.spec{
+            volumes: [Object.spec.volumes{
+              name: ${celString wi.volume.name},
+              projected: Object.spec.volumes.projected{
+                sources: [Object.spec.volumes.projected.sources{
+                  serviceAccountToken: Object.spec.volumes.projected.sources.serviceAccountToken{
+                    audience: ${celString token.audience},
+                    expirationSeconds: ${toString token.expirationSeconds},
+                    path: ${celString token.path}
+                  }
+                }]
+              }
+            }],
+            containers: [Object.spec.containers{
+              name: "compute",
+              volumeMounts: [Object.spec.containers.volumeMounts{
+                name: ${celString wi.volumeMount.name},
+                mountPath: ${celString wi.volumeMount.mountPath},
+                readOnly: true
+              }]
+            }]
+          }
+        }
+      '';
+
+      identityPolicy = {
+        apiVersion = "admissionregistration.k8s.io/v1";
+        kind = "MutatingAdmissionPolicy";
+        metadata.name = "kubevirt-keycloak-token";
+        spec = {
+          matchConstraints = {
+            resourceRules = [
+              {
+                apiGroups = [ "" ];
+                apiVersions = [ "v1" ];
+                operations = [ "CREATE" ];
+                resources = [ "pods" ];
+              }
+            ];
+            objectSelector.matchLabels = {
+              "kubevirt.io" = "virt-launcher";
+              ${identityLabel} = "true";
+            };
+          };
+          matchConditions = [
+            {
+              name = "not-yet-mounted";
+              expression = "!has(object.spec.volumes) || !object.spec.volumes.exists(v, v.name == ${celString wi.volume.name})";
+            }
+          ];
+          # A VM that asked for an identity does not start without one.
+          failurePolicy = "Fail";
+          # KubeVirt's own pod webhook wires containerPath volumes to the
+          # mounts it finds; let either run again after the other.
+          reinvocationPolicy = "IfNeeded";
+          mutations = [
+            {
+              patchType = "ApplyConfiguration";
+              applyConfiguration.expression = identityMutation;
+            }
+          ];
+        };
+      };
+
+      identityBinding = {
+        apiVersion = "admissionregistration.k8s.io/v1";
+        kind = "MutatingAdmissionPolicyBinding";
+        metadata.name = "kubevirt-keycloak-token";
+        spec.policyName = "kubevirt-keycloak-token";
+      };
+
+      # Each object is a kind its own application's CRD brings; the first
+      # sync fails it until the CRD is served, and the retry lands it.
+      syncPolicy = {
+        syncOptions.serverSideApply = true;
+        retry = {
+          limit = 10;
+          backoff = {
+            duration = "30s";
+            factor = 2;
+            maxDuration = "10m";
+          };
+        };
+      };
+    in
+    {
+      applications.kubevirt = {
+        namespace = "kubevirt";
+        inherit syncPolicy;
+        yamls = map builtins.toJSON (
+          kubevirtOperator
+          ++ [
+            kubevirt
+            identityPolicy
+            identityBinding
+          ]
+        );
+      };
+
+      applications.cdi = {
+        namespace = "cdi";
+        inherit syncPolicy;
+        yamls = map builtins.toJSON (cdiOperator ++ [ cdi ]);
+      };
+    };
+}

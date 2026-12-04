@@ -14,6 +14,9 @@
       age
       ssh-to-age
       just
+      # VM consoles, image uploads and migrations on the clusters
+      # (./kubernetes/virtctl.nix)
+      inputs.self.packages.x86_64-linux.virtctl
     ];
   };
 }

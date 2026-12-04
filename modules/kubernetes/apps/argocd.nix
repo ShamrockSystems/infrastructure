@@ -58,38 +58,81 @@ in
               # depend on them: without a check a CR is healthy the moment it
               # exists, so edp would create the `shamrock` realm before the
               # KeycloakRealmImport that seeds its passkey policy had run.
-              configs.cm = {
-                "resource.customizations.health.k8s.keycloak.org_Keycloak" = ''
-                  hs = { status = "Progressing", message = "Waiting for Keycloak" }
-                  if obj.status ~= nil and obj.status.conditions ~= nil then
-                    for _, c in ipairs(obj.status.conditions) do
-                      if c.type == "HasErrors" and c.status == "True" then
-                        return { status = "Degraded", message = c.message }
-                      end
-                      if c.type == "Ready" and c.status == "True" then
-                        hs.status = "Healthy"
-                        hs.message = c.message
+              #
+              # And for the KubeVirt and CDI operators' install objects
+              # (./kubevirt.nix), which report the same phases and
+              # conditions. Without a check they read Healthy while the
+              # operator is still deploying, or has failed to.
+              configs.cm =
+                let
+                  operatorHealth = ''
+                    hs = { status = "Progressing", message = "Waiting for the operator" }
+                    if obj.status == nil then
+                      return hs
+                    end
+                    local available, progressing, degraded = false, false, nil
+                    if obj.status.conditions ~= nil then
+                      for _, c in ipairs(obj.status.conditions) do
+                        if c.type == "Available" and c.status == "True" then
+                          available = true
+                        end
+                        if c.type == "Progressing" and c.status == "True" then
+                          progressing = true
+                        end
+                        if c.type == "Degraded" and c.status == "True" then
+                          degraded = c.message
+                        end
                       end
                     end
-                  end
-                  return hs
-                '';
-                "resource.customizations.health.k8s.keycloak.org_KeycloakRealmImport" = ''
-                  hs = { status = "Progressing", message = "Waiting for the import" }
-                  if obj.status ~= nil and obj.status.conditions ~= nil then
-                    for _, c in ipairs(obj.status.conditions) do
-                      if c.type == "HasErrors" and c.status == "True" then
-                        return { status = "Degraded", message = c.message }
-                      end
-                      if c.type == "Done" and c.status == "True" then
-                        hs.status = "Healthy"
-                        hs.message = c.message
+                    if obj.status.phase == "Error" or obj.status.phase == "Failed" then
+                      return { status = "Degraded", message = degraded or obj.status.phase }
+                    end
+                    if degraded ~= nil and not progressing then
+                      return { status = "Degraded", message = degraded }
+                    end
+                    if obj.status.phase == "Deployed" and available and not progressing then
+                      return { status = "Healthy", message = "Deployed" }
+                    end
+                    if obj.status.phase ~= nil then
+                      hs.message = obj.status.phase
+                    end
+                    return hs
+                  '';
+                in
+                {
+                  "resource.customizations.health.kubevirt.io_KubeVirt" = operatorHealth;
+                  "resource.customizations.health.cdi.kubevirt.io_CDI" = operatorHealth;
+                  "resource.customizations.health.k8s.keycloak.org_Keycloak" = ''
+                    hs = { status = "Progressing", message = "Waiting for Keycloak" }
+                    if obj.status ~= nil and obj.status.conditions ~= nil then
+                      for _, c in ipairs(obj.status.conditions) do
+                        if c.type == "HasErrors" and c.status == "True" then
+                          return { status = "Degraded", message = c.message }
+                        end
+                        if c.type == "Ready" and c.status == "True" then
+                          hs.status = "Healthy"
+                          hs.message = c.message
+                        end
                       end
                     end
-                  end
-                  return hs
-                '';
-              };
+                    return hs
+                  '';
+                  "resource.customizations.health.k8s.keycloak.org_KeycloakRealmImport" = ''
+                    hs = { status = "Progressing", message = "Waiting for the import" }
+                    if obj.status ~= nil and obj.status.conditions ~= nil then
+                      for _, c in ipairs(obj.status.conditions) do
+                        if c.type == "HasErrors" and c.status == "True" then
+                          return { status = "Degraded", message = c.message }
+                        end
+                        if c.type == "Done" and c.status == "True" then
+                          hs.status = "Healthy"
+                          hs.message = c.message
+                        end
+                      end
+                    end
+                    return hs
+                  '';
+                };
             };
             # The chart's redis-secret-init Job is a Helm hook, which Helm
             # deletes and recreates on every upgrade. Applied with kubectl it

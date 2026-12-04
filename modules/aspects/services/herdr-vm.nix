@@ -1027,6 +1027,9 @@ in
                 kubectl
                 kubernetes-helm
                 cilium-cli
+                # KubeVirt's client, at the cluster's version
+                # (modules/kubernetes/virtctl.nix)
+                inputs.self.packages.x86_64-linux.virtctl
               ];
 
               # ── Seed Pi model config, SSH aliases, MCP & agent docs ─────

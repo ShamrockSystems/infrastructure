@@ -23,5 +23,6 @@
     den.aspects.cnpg # PostgreSQL operator
     den.aspects.nix-cache # attic: where nodes get day-2 Nix images
     den.aspects.keycloak # the IdP: people (passkeys) and workload identity
+    den.aspects.kubevirt # VMs (KubeVirt) and their disks (CDI)
   ];
 }
