@@ -186,6 +186,14 @@
           imagePullPolicy = "IfNotPresent";
           certificateRotateStrategy = { };
           workloadUpdateStrategy.workloadUpdateMethods = [ "LiveMigrate" ];
+          # Any (Linux) node for virt-api, virt-controller and the
+          # install-strategy job. With no infra placement, virt-operator
+          # gives them the same control-plane requirement as its own
+          # Deployment (see `fixup`; placement.go,
+          # RequireControlPlanePreferNonWorker), and the strategy job sat
+          # Pending, so nothing was installed (2026-12-04). Any placement
+          # given here replaces that default whole.
+          infra.nodePlacement.nodeSelector."kubernetes.io/os" = "linux";
           configuration = {
             developerConfiguration.featureGates = [ "ContainerPathVolumes" ];
             evictionStrategy = "LiveMigrate";
