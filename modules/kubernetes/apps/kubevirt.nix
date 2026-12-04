@@ -226,10 +226,17 @@
       # so a VM's token is exactly a pod's.
       token = (lib.head wi.volume.projected.sources).serviceAccountToken;
       celString = builtins.toJSON;
-      identityMutation = ''
-        Object{
-          spec: Object.spec{
-            volumes: [Object.spec.volumes{
+      # Two mutations: a projected volume's `sources` is an atomic list,
+      # which an ApplyConfiguration may not write ("may not mutate atomic
+      # arrays, maps or structs: .spec.volumes[0].projected.sources",
+      # 2026-12-04), so the volume goes in whole by JSON patch; the mount
+      # merges into the `compute` container by name.
+      volumeExpression = ''
+        [
+          JSONPatch{
+            op: "add",
+            path: "/spec/volumes/-",
+            value: Object.spec.volumes{
               name: ${celString wi.volume.name},
               projected: Object.spec.volumes.projected{
                 sources: [Object.spec.volumes.projected.sources{
@@ -240,7 +247,13 @@
                   }
                 }]
               }
-            }],
+            }
+          }
+        ]
+      '';
+      mountExpression = ''
+        Object{
+          spec: Object.spec{
             containers: [Object.spec.containers{
               name: "compute",
               volumeMounts: [Object.spec.containers.volumeMounts{
@@ -275,7 +288,8 @@
           matchConditions = [
             {
               name = "not-yet-mounted";
-              expression = "!has(object.spec.volumes) || !object.spec.volumes.exists(v, v.name == ${celString wi.volume.name})";
+              # A virt-launcher pod always has volumes, so "-" can append.
+              expression = "has(object.spec.volumes) && !object.spec.volumes.exists(v, v.name == ${celString wi.volume.name})";
             }
           ];
           # A VM that asked for an identity does not start without one.
@@ -285,8 +299,12 @@
           reinvocationPolicy = "IfNeeded";
           mutations = [
             {
+              patchType = "JSONPatch";
+              jsonPatch.expression = volumeExpression;
+            }
+            {
               patchType = "ApplyConfiguration";
-              applyConfiguration.expression = identityMutation;
+              applyConfiguration.expression = mountExpression;
             }
           ];
         };
