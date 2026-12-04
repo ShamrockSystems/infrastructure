@@ -107,9 +107,51 @@
         "Namespace"
       ];
 
+      # Two corrections to the published manifests, each so Argo and an
+      # operator agree on an object instead of undoing each other's work:
+      #
+      #   - virt-operator requires a node labelled
+      #     node-role.kubernetes.io/control-plane (or master). Every
+      #     hellebore runs the control plane, as systemd units, and none
+      #     carries a role label (the kubelet may not set node-role.* on
+      #     itself), so both replicas stayed Pending (2026-12-04). The
+      #     requirement is dropped; the preferences stay.
+      #   - cdi-operator removes v1alpha1 from its own CRD once no object is
+      #     stored at it (its log: "Old version not in CDI CRD
+      #     status.storedVersion, removing also from CRD spec"), which left
+      #     the app OutOfSync for good. The CRD is rendered as the operator
+      #     leaves it: v1beta1, identical to the published one.
+      fixup =
+        o:
+        if o.kind == "Deployment" && o.metadata.name == "virt-operator" then
+          lib.updateManyAttrsByPath [
+            {
+              path = [
+                "spec"
+                "template"
+                "spec"
+                "affinity"
+                "nodeAffinity"
+              ];
+              update = a: removeAttrs a [ "requiredDuringSchedulingIgnoredDuringExecution" ];
+            }
+          ] o
+        else if o.kind == "CustomResourceDefinition" && o.metadata.name == "cdis.cdi.kubevirt.io" then
+          lib.updateManyAttrsByPath [
+            {
+              path = [
+                "spec"
+                "versions"
+              ];
+              update = lib.filter (v: v.name != "v1alpha1");
+            }
+          ] o
+        else
+          o;
+
       objectsOf =
         name: file:
-        map (o: if lib.elem o.kind kept then keepObject o else o) (
+        map (o: fixup (if lib.elem o.kind kept then keepObject o else o)) (
           lib.importJSON (
             pkgs.runCommand "${name}.json" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
               yq eval-all --output-format=json '[select(. != null)]' ${file} > $out
