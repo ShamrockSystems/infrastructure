@@ -1,0 +1,24 @@
+apiVersion: kubevirt.io/v1
+kind: KubeVirt
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: kubevirt
+  namespace: kubevirt
+spec:
+  certificateRotateStrategy: {}
+  configuration:
+    developerConfiguration:
+      featureGates:
+        - ContainerPathVolumes
+    evictionStrategy: LiveMigrate
+    network:
+      defaultNetworkInterface: masquerade
+      permitBridgeInterfaceOnPodNetwork: false
+    vmRolloutStrategy: LiveUpdate
+    vmStateStorageClass: hellebore-fs
+  imagePullPolicy: IfNotPresent
+  uninstallStrategy: BlockUninstallIfWorkloadsExist
+  workloadUpdateStrategy:
+    workloadUpdateMethods:
+      - LiveMigrate

@@ -1,0 +1,52 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: kubevirt-keycloak-token
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - expression: '!has(object.spec.volumes) || !object.spec.volumes.exists(v, v.name == "keycloak-token")'
+      name: not-yet-mounted
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        kubevirt.io: virt-launcher
+        shamrock.systems/keycloak-token: "true"
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+        resources:
+          - pods
+  mutations:
+    - applyConfiguration:
+        expression: |
+          Object{
+            spec: Object.spec{
+              volumes: [Object.spec.volumes{
+                name: "keycloak-token",
+                projected: Object.spec.volumes.projected{
+                  sources: [Object.spec.volumes.projected.sources{
+                    serviceAccountToken: Object.spec.volumes.projected.sources.serviceAccountToken{
+                      audience: "https://id.shamrock.systems/realms/shamrock",
+                      expirationSeconds: 600,
+                      path: "token"
+                    }
+                  }]
+                }
+              }],
+              containers: [Object.spec.containers{
+                name: "compute",
+                volumeMounts: [Object.spec.containers.volumeMounts{
+                  name: "keycloak-token",
+                  mountPath: "/var/run/secrets/keycloak",
+                  readOnly: true
+                }]
+              }]
+            }
+          }
+      patchType: ApplyConfiguration
+  reinvocationPolicy: IfNeeded

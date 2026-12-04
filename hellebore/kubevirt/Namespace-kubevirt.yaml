@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  labels:
+    kubevirt.io: ""
+    pod-security.kubernetes.io/enforce: privileged
+  name: kubevirt

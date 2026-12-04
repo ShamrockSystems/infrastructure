@@ -1,0 +1,11 @@
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: CDI
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: cdi
+spec:
+  config:
+    scratchSpaceStorageClass: ceph-block
+  imagePullPolicy: IfNotPresent
+  uninstallStrategy: BlockUninstallIfWorkloadsExist
