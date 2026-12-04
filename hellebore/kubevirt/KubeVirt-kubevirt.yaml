@@ -18,6 +18,10 @@ spec:
     vmRolloutStrategy: LiveUpdate
     vmStateStorageClass: hellebore-fs
   imagePullPolicy: IfNotPresent
+  infra:
+    nodePlacement:
+      nodeSelector:
+        kubernetes.io/os: linux
   uninstallStrategy: BlockUninstallIfWorkloadsExist
   workloadUpdateStrategy:
     workloadUpdateMethods:
