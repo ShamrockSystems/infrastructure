@@ -16,6 +16,7 @@
     den.aspects.canary # and the public-ingress canary page
     den.aspects.cert-manager
     den.aspects.rook-ceph
+    den.aspects.snapshot-controller # VolumeSnapshot CRDs and controller
     den.aspects.istio-ingress
     den.aspects.metrics-server
     den.aspects.cloudflared # public ingress: the cluster's tunnel connectors

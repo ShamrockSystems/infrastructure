@@ -12,6 +12,20 @@
 # - DNS for pods is CoreDNS at the fixed kube-dns addresses; the kubelet's
 #   own resolv.conf for `dnsPolicy: Default` pods is systemd-resolved's
 #   upstream list, not the 127.0.0.53 stub, which means nothing inside a pod.
+# - systemReserved takes what runs outside pods out of the node's
+#   Allocatable: etcd, the control plane, containerd, nix-snapshotter, the
+#   kubelet itself (all systemd units here, not static pods) and the rest of
+#   system.slice. Measured 2026-12-04 on the hellebores: system.slice
+#   5.8-6.3 GiB with page cache, of which etcd ~0.45, kube-apiserver
+#   1.2-1.5, and containerd's 2.8-3.5 mostly cache. 4 GiB covers the
+#   anonymous part with room for etcd and the API server to grow; the page
+#   cache gives way under pressure anyway. Reservation only: without
+#   enforceNodeAllocatable for system-reserved there is no cgroup limit on
+#   system.slice, so nothing outside pods can be squeezed by it. Before it
+#   the scheduler saw the whole 62.6 GiB as free for pods, which KubeVirt
+#   VMs (whose memory is all touched) would have taken literally. The
+#   eviction threshold is raised from the default 100Mi so pods are evicted
+#   before the kernel OOM killer has to choose.
 {
   den.aspects.kubernetes-kubelet.nixos =
     {
@@ -49,6 +63,19 @@
         serverTLSBootstrap = false;
         readOnlyPort = 0;
         failSwapOn = true;
+        systemReserved = {
+          cpu = "2";
+          memory = "4Gi";
+        };
+        evictionHard = {
+          "memory.available" = "500Mi";
+          # The kubelet's defaults for the rest: setting evictionHard
+          # replaces the whole map, it does not merge.
+          "nodefs.available" = "10%";
+          "nodefs.inodesFree" = "5%";
+          "imagefs.available" = "15%";
+          "imagefs.inodesFree" = "5%";
+        };
         # No static pods: the control plane runs as systemd units.
         staticPodPath = "";
       };

@@ -34,7 +34,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
 | `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
 | `modules/aspects/services/` | One file (or directory) per service, holding its NixOS config, DNS records and Cloudflare resources together. `home-assistant/` also holds the one-shot HAOS VM provisioner. |
-| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, Rook/Ceph); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
+| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, Rook/Ceph, the CSI snapshot controller); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
 | `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. |
@@ -559,7 +559,13 @@ control plane and workloads.
   Ceph are masqueraded (iptables) to the node's `storage50` address. Failure
   domain is the host. StorageClasses: `ceph-block` (RBD, replicated 3,
   default), `ceph-block-ec` (RBD on EC 2+1), `hellebore-fs` (CephFS on EC
-  2+1), `shamrock-bucket` (OBCs). CephFS `dandelion` (EC 2+1) is for
+  2+1), `shamrock-bucket` (OBCs). VolumeSnapshotClasses `ceph-rbd` and
+  `ceph-cephfs`, each its driver's default, served by the CSI snapshot
+  controller (`modules/kubernetes/apps/snapshot-controller.nix`, whose
+  CRDs Argo never prunes). OSD pods request 2 GiB, which is also their
+  `osd_memory_target` (Ceph takes it from the request), and the kubelets
+  set `systemReserved` (4 GiB, 2 CPUs) for the control plane and
+  containerd, so Allocatable is what pods can really have. CephFS `dandelion` (EC 2+1) is for
   dandelion0, as `client.dandelion` limited to `/volumes/dandelion`, which it
   automounts at `/ceph` over its USB NIC on `shamrock-storage`
   (`modules/aspects/services/cephfs-dandelion.nix`; the key is

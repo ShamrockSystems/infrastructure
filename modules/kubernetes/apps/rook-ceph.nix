@@ -22,6 +22,8 @@
 #                   two labels deep, to a name Cloudflare's free certificate
 #                   covers; the old name answered alongside it until clients
 #                   had moved, then was dropped the same day.
+#   ceph-rbd,       VolumeSnapshotClasses, the default for each driver
+#   ceph-cephfs     (snapshot controller: ./snapshot-controller.nix).
 #
 # Every pool's failure domain is the host. With three hosts, EC 2+1 is the
 # only profile that survives losing one. Its min_size is k = 2: with a node
@@ -232,6 +234,29 @@ let
         node-stage = node;
         node-publish = node;
       };
+
+  # One VolumeSnapshotClass per driver, each the default for its driver, so
+  # a VolumeSnapshot (or CDI, or KubeVirt) can leave the class out. A
+  # snapshot lives in the pool of the volume it is taken of, so one class
+  # serves every StorageClass of the driver. The kind is the snapshot
+  # controller's CRD (another application), hence crdKind.
+  snapshotClass = driver: {
+    apiVersion = "snapshot.storage.k8s.io/v1";
+    kind = "VolumeSnapshotClass";
+    metadata = {
+      name = "ceph-${driver}";
+      annotations = crdKind // {
+        "snapshot.storage.kubernetes.io/is-default-class" = "true";
+      };
+    };
+    driver = "${namespace}.${driver}.csi.ceph.com";
+    deletionPolicy = "Delete";
+    parameters = {
+      clusterID = namespace;
+      "csi.storage.k8s.io/snapshotter-secret-name" = "rook-csi-${driver}-provisioner";
+      "csi.storage.k8s.io/snapshotter-secret-namespace" = namespace;
+    };
+  };
 
   rbdClass = parameters: {
     provisioner = "${namespace}.rbd.csi.ceph.com";
@@ -524,6 +549,20 @@ in
             osd = "system-node-critical";
             mgr = "system-cluster-critical";
           };
+          # OSD memory, which the scheduler otherwise does not see: with no
+          # request, six OSDs at Ceph's default 4 GiB osd_memory_target are
+          # 24 GiB a node that the nodes' Allocatable still offers to pods,
+          # and to KubeVirt VMs, whose memory is all used. 2 GiB is both the
+          # request and the target: Ceph takes osd_memory_target from
+          # POD_MEMORY_REQUEST, which Rook sets from this (ceph v20.2.4,
+          # src/common/config.cc), so what is reserved is what the OSD aims
+          # to use. Less BlueStore cache than the default, on HDDs; the OSDs
+          # used 0.3-0.7 GiB each on 2026-12-04, with 21 GiB stored. The
+          # target is not a ceiling (recovery can overshoot it), and there
+          # is deliberately no limit: an OSD the OOM killer takes is worse
+          # than a node a little over its requests. Changing it restarts
+          # the OSDs, one failure domain at a time.
+          resources.osd.requests.memory = "2Gi";
           disruptionManagement.managePodBudgets = true;
           # See kernelKeys in the let.
           security.cephx.csi = kernelKeys;
@@ -782,19 +821,21 @@ in
                 controllerPlugin.priorityClassName = "system-cluster-critical";
               };
             };
-            # No snapshot sidecars: the cluster has no VolumeSnapshot CRDs
-            # or snapshot controller yet. The chart defaults CephFS to
-            # volumeSnapshot, so both are set.
+            # Snapshot sidecars on both, for the snapshot controller and its
+            # CRDs (./snapshot-controller.nix). The chart's own
+            # VolumeSnapshotClasses are not used: it renders them only when
+            # `helm template` is told the snapshot API exists, so they are
+            # written below, beside the StorageClasses.
             drivers = {
               rbd = {
                 enabled = true;
                 name = "${namespace}.rbd.csi.ceph.com";
-                snapshotPolicy = "none";
+                snapshotPolicy = "volumeSnapshot";
               };
               cephfs = {
                 enabled = true;
                 name = "${namespace}.cephfs.csi.ceph.com";
-                snapshotPolicy = "none";
+                snapshotPolicy = "volumeSnapshot";
               };
               nfs.enabled = false;
               nvmeof.enabled = false;
@@ -824,6 +865,8 @@ in
           objectStore
           publicRoute
           publicAdminDeny
+          (snapshotClass "rbd")
+          (snapshotClass "cephfs")
         ];
 
         resources = {
