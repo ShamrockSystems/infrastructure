@@ -69,6 +69,15 @@
                   options.SystemdCgroup = true;
                 };
               };
+              # Raw block volumes (volumeMode: Block) are handed to the
+              # container owned by its runAsUser/runAsGroup rather than
+              # root. KubeVirt (QEMU as uid 107) and CDI's importer run as
+              # non-root and open their disks' block devices directly; without
+              # this every import into ceph-block failed with "blockdev:
+              # cannot open /dev/cdi-block-volume: Permission denied"
+              # (2026-12-04). Kubernetes' own recommendation for runtimes
+              # where block devices are used by non-root containers.
+              device_ownership_from_security_context = true;
               # Cilium's agent installs its CNI binary and config into these
               # on start. loopback is the one plugin containerd itself needs.
               cni = {
