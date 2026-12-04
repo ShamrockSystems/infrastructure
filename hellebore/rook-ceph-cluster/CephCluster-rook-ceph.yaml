@@ -46,6 +46,10 @@ spec:
     mgr: system-cluster-critical
     mon: system-node-critical
     osd: system-node-critical
+  resources:
+    osd:
+      requests:
+        memory: 2Gi
   security:
     cephx:
       csi:
