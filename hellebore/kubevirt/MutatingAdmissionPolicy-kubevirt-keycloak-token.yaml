@@ -5,7 +5,7 @@ metadata:
 spec:
   failurePolicy: Fail
   matchConditions:
-    - expression: '!has(object.spec.volumes) || !object.spec.volumes.exists(v, v.name == "keycloak-token")'
+    - expression: has(object.spec.volumes) && !object.spec.volumes.exists(v, v.name == "keycloak-token")
       name: not-yet-mounted
   matchConstraints:
     objectSelector:
@@ -22,11 +22,13 @@ spec:
         resources:
           - pods
   mutations:
-    - applyConfiguration:
+    - jsonPatch:
         expression: |
-          Object{
-            spec: Object.spec{
-              volumes: [Object.spec.volumes{
+          [
+            JSONPatch{
+              op: "add",
+              path: "/spec/volumes/-",
+              value: Object.spec.volumes{
                 name: "keycloak-token",
                 projected: Object.spec.volumes.projected{
                   sources: [Object.spec.volumes.projected.sources{
@@ -37,7 +39,14 @@ spec:
                     }
                   }]
                 }
-              }],
+              }
+            }
+          ]
+      patchType: JSONPatch
+    - applyConfiguration:
+        expression: |
+          Object{
+            spec: Object.spec{
               containers: [Object.spec.containers{
                 name: "compute",
                 volumeMounts: [Object.spec.containers.volumeMounts{
