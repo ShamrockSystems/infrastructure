@@ -18,16 +18,95 @@
 # VM out of hosts.nix therefore leaves it running; delete it by hand when
 # that is what is meant.
 #
-# Nothing is published: a VM is reached through the API server
-# (`virtctl port-forward`), which is all vm-switch needs. A VM that serves
-# something gets a Service next to it, like any app.
-{ config, lib, ... }:
+# By default nothing is published: a VM is reached through the API server
+# (`virtctl port-forward`), which is all vm-switch needs. Three optional
+# parts of the `kubevirt` attr add what a longer-lived VM needs (first used
+# by herdr, tried on vm-canary first, 2026-12-05):
+#
+#   dataDisks.<disk> = { size; mountPoint; };
+#       A blank DataVolume `<vm>-<disk>` on ceph-block (RBD Block RWX, so
+#       it live-migrates like the root disk), attached with serial <disk>.
+#       The guest (../../aspects/kubevirt-guest.nix) finds it as
+#       /dev/disk/by-id/virtio-<disk>, formats it ext4 the first time
+#       (systemd-makefs) and grows it when the PVC grows. Data that
+#       outlives a re-imaged root disk goes here. virtio-blk serials are
+#       at most 20 bytes, so disk names are short. Adding a disk to a
+#       running VM needs a restart (`virtctl restart`), then a vm-switch to
+#       mount it; removing one from the attr leaves the DataVolume.
+#
+#   services.<name> = { tcp = [ ports ]; udp = [ ]; address = null; };
+#       A dual-stack LoadBalancer Service `<vm>-<name>` selecting the VM's
+#       pod. Masquerade forwards every port to the guest, so the Service
+#       is what decides which are published. `address` names an entry in
+#       ipam ... loadBalancers.addresses for a fixed address (Cilium LB
+#       IPAM); null takes the next free one. Load balancers are announced
+#       over BGP, and home and WARP reach them.
+#
+#   network = { internet; egress; ingress; };
+#       A CiliumNetworkPolicy on the VM's pod, which is where the guest's
+#       traffic appears: the masquerade NAT runs inside the pod's network
+#       namespace, so Cilium sees the pod, not the guest. Without it a VM
+#       can reach anything a pod can, which (pods being masqueraded to
+#       their node) includes the rack. With it, egress is denied except:
+#         - the cluster's DNS, always;
+#         - `internet = true`: public IPv4 and IPv6, every private, CGNAT,
+#           link-local and ULA range excepted;
+#         - `egress`, a list of `{ cidr; tcp ? [ ]; udp ? [ ]; }` (outside
+#           the cluster) or `{ namespace; tcp ? [ ]; udp ? [ ]; }` (pods in
+#           the cluster, also when reached through their Service or load
+#           balancer address: Cilium applies policy after translating the
+#           service address to a pod, so a CIDR rule for a load balancer
+#           would never match). Empty port lists mean every port.
+#       `ingress = { tcp = [ ]; udp = [ ]; }` admits only those ports, from
+#       anywhere; leaving it out leaves ingress open. virtctl port-forward
+#       and console reach the guest from inside the pod, so the policy
+#       never cuts off vm-switch.
+{
+  config,
+  lib,
+  ...
+}:
 let
   denHosts = config.den.hosts.x86_64-linux;
   identityLabel = "shamrock.systems/keycloak-token";
   # The guest mounts this virtiofs tag (../../aspects/kubevirt-guest.nix).
   identityTag = "keycloak-token";
   wi = import ./_workload-identity.nix;
+
+  # Not the internet: RFC 1918, CGNAT, loopback, link-local, and the
+  # multicast and reserved space; ULA, link-local and multicast for IPv6.
+  privateV4 = [
+    "0.0.0.0/8"
+    "10.0.0.0/8"
+    "100.64.0.0/10"
+    "127.0.0.0/8"
+    "169.254.0.0/16"
+    "172.16.0.0/12"
+    "192.168.0.0/16"
+    "224.0.0.0/3"
+  ];
+  privateV6 = [
+    "fc00::/7"
+    "fe80::/10"
+    "ff00::/8"
+  ];
+
+  toPorts =
+    r:
+    let
+      ports =
+        map (p: {
+          port = toString p;
+          protocol = "TCP";
+        }) (r.tcp or [ ])
+        ++ map (p: {
+          port = toString p;
+          protocol = "UDP";
+        }) (r.udp or [ ]);
+    in
+    lib.optionalAttrs (ports != [ ]) { toPorts = [ { inherit ports; } ]; };
+
+  vmSelector = name: { matchLabels."kubevirt.io/vm" = name; };
 in
 {
   den.aspects.kubevirt-vms.k8s =
@@ -42,6 +121,12 @@ in
         let
           kv = vm.kubevirt;
           identity = identityOf vm;
+          dataDisks = lib.mapAttrs (
+            disk: d:
+            lib.throwIf (
+              lib.stringLength disk > 20
+            ) "${name}: data disk name '${disk}' is longer than a virtio-blk serial (20 bytes)" d
+          ) (kv.dataDisks or { });
         in
         {
           apiVersion = "kubevirt.io/v1";
@@ -66,7 +151,17 @@ in
                   };
                 };
               }
-            ];
+            ]
+            ++ lib.mapAttrsToList (disk: d: {
+              metadata.name = "${name}-${disk}";
+              spec = {
+                source.blank = { };
+                storage = {
+                  storageClassName = "ceph-block";
+                  resources.requests.storage = d.size;
+                };
+              };
+            }) dataDisks;
             template = {
               metadata.labels = {
                 "kubevirt.io/vm" = name;
@@ -82,7 +177,12 @@ in
                         name = "root";
                         disk.bus = "virtio";
                       }
-                    ];
+                    ]
+                    ++ lib.mapAttrsToList (disk: _: {
+                      name = disk;
+                      serial = disk;
+                      disk.bus = "virtio";
+                    }) dataDisks;
                     interfaces = [
                       {
                         name = "default";
@@ -107,6 +207,10 @@ in
                     dataVolume.name = "${name}-root";
                   }
                 ]
+                ++ lib.mapAttrsToList (disk: _: {
+                  name = disk;
+                  dataVolume.name = "${name}-${disk}";
+                }) dataDisks
                 ++ lib.optional identity {
                   name = identityTag;
                   containerPath.path = wi.volumeMount.mountPath;
@@ -116,6 +220,117 @@ in
             };
           };
         };
+
+      service =
+        vmName: vm: svc: s:
+        let
+          address = if s.address or null == null then null else cluster.loadBalancers.addresses.${s.address};
+          ports =
+            map (p: {
+              name = "tcp-${toString p}";
+              port = p;
+              protocol = "TCP";
+            }) (s.tcp or [ ])
+            ++ map (p: {
+              name = "udp-${toString p}";
+              port = p;
+              protocol = "UDP";
+            }) (s.udp or [ ]);
+        in
+        {
+          apiVersion = "v1";
+          kind = "Service";
+          metadata = {
+            name = "${vmName}-${svc}";
+            inherit (vm.kubevirt) namespace;
+          }
+          // lib.optionalAttrs (address != null) {
+            annotations."lbipam.cilium.io/ips" = "${address.ipv4},${address.ipv6}";
+          };
+          spec = {
+            type = "LoadBalancer";
+            ipFamilyPolicy = "RequireDualStack";
+            ipFamilies = [
+              "IPv4"
+              "IPv6"
+            ];
+            selector."kubevirt.io/vm" = vmName;
+            inherit ports;
+          };
+        };
+
+      policy =
+        vmName: vm:
+        let
+          net = vm.kubevirt.network;
+          dns = {
+            toEndpoints = [
+              {
+                matchLabels = {
+                  "k8s:io.kubernetes.pod.namespace" = "kube-system";
+                  "k8s-app" = "kube-dns";
+                };
+              }
+            ];
+            toPorts = [
+              {
+                ports = [
+                  {
+                    port = "53";
+                    protocol = "ANY";
+                  }
+                ];
+              }
+            ];
+          };
+          internet = {
+            toCIDRSet = [
+              {
+                cidr = "0.0.0.0/0";
+                except = privateV4;
+              }
+              {
+                cidr = "::/0";
+                except = privateV6;
+              }
+            ];
+          };
+          rule =
+            r:
+            (
+              if r ? cidr then
+                { toCIDR = [ r.cidr ]; }
+              else
+                {
+                  toEndpoints = [ { matchLabels."k8s:io.kubernetes.pod.namespace" = r.namespace; } ];
+                }
+            )
+            // toPorts r;
+          ingress = net.ingress or null;
+        in
+        {
+          apiVersion = "cilium.io/v2";
+          kind = "CiliumNetworkPolicy";
+          metadata = {
+            name = "${vmName}-network";
+            inherit (vm.kubevirt) namespace;
+          };
+          spec = {
+            description = "What the ${vmName} VM may reach (modules/kubernetes/apps/kubevirt-vms.nix)";
+            endpointSelector = vmSelector vmName;
+            egress = [ dns ] ++ lib.optional (net.internet or false) internet ++ map rule (net.egress or [ ]);
+          }
+          // lib.optionalAttrs (ingress != null) {
+            ingress = [ ({ fromEntities = [ "all" ]; } // toPorts ingress) ];
+          };
+        };
+
+      services = lib.concatLists (
+        lib.mapAttrsToList (
+          vmName: vm: lib.mapAttrsToList (service vmName vm) (vm.kubevirt.services or { })
+        ) vms
+      );
+      policies = lib.mapAttrsToList policy (lib.filterAttrs (_: vm: vm.kubevirt ? network) vms);
     in
     {
       shamrock.keycloak.workloads = lib.mapAttrs (_: vm: {
@@ -132,7 +347,7 @@ in
             metadata.namespace = vm.kubevirt.namespace;
           }) (lib.filterAttrs (_: identityOf) vms);
         };
-        yamls = lib.mapAttrsToList (name: vm: builtins.toJSON (virtualMachine name vm)) vms;
+        yamls = map builtins.toJSON (lib.mapAttrsToList virtualMachine vms ++ services ++ policies);
       };
     };
 }
