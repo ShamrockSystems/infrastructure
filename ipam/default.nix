@@ -1057,6 +1057,14 @@ rec {
           ipv4 = "10.246.0.12";
           ipv6 = "fd91:c924:a9ee:246::12";
         };
+        # herdr, the coding-agent VM (modules/hosts/herdr/): its ssh, which
+        # herdr-desktop and `hc` connect to. Named herdr.lan.shamrock.systems
+        # by greennet; reached from home and over WARP.
+        herdr = {
+          name = "herdr.lan.shamrock.systems";
+          ipv4 = "10.246.0.13";
+          ipv6 = "fd91:c924:a9ee:246::13";
+        };
       };
     };
 

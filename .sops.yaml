@@ -38,6 +38,10 @@ keys:
   # ssh, so `just secrets-host-keys` skips them; read with
   # `just k8s vm-host-key <vm>`.
   - &vm-canary age17waqd0779hap7hvr3fp8dxq8p270my9tylx03nnpp93l9fqfkvgswust2g
+  # herdr's sshd key from the MicroVM, which the KubeVirt VM is given at
+  # cutover (modules/hosts/herdr/herdr.nix), so this recipient predates the
+  # VM.
+  - &herdr age1vza9vvxrmrqt9mps304yu4xuk50nnt54d4efgq3rr96tnryd4gmspun099
 
 # sops takes the first rule that matches, so the narrow ones come first.
 creation_rules:
@@ -105,6 +109,11 @@ creation_rules:
       - age:
           - *admin
           - *dandelion0
+  - path_regex: ^secrets/hosts/herdr.yaml$
+    key_groups:
+      - age:
+          - *admin
+          - *herdr
 
   # The hellebore Kubernetes cluster: its certificate authorities, the
   # service-account signing key, and the ACME DNS-01 token. Every control-plane
@@ -137,3 +146,4 @@ creation_rules:
           - *hellebore2
           - *dandelion0
           - *vm-canary
+          - *herdr
