@@ -358,6 +358,9 @@ in
             `opencode-go/gemini-4-argon`.
           - Never paste secrets or decrypted `sops` output into a prompt for
             any hosted model.
+          - Changes to the operator's repositories go through pull requests:
+            push a topic branch and open a PR (`gh pr create`); never push
+            to `main`, merge, or approve. The operator reviews and merges.
 
           ## 7. Kubernetes (admin kubeconfig per cluster)
 
