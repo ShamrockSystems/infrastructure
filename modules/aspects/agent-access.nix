@@ -39,7 +39,7 @@ let
   internetHosts = ipam.networks.shamrock-internet.statics;
   nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
   # Plus each Kubernetes cluster's API, for the admin kubeconfig herdr holds
-  # (services/herdr-vm.nix): the `kubernetes` Service's ClusterIP, which the
+  # (services/herdr/): the `kubernetes` Service's ClusterIP, which the
   # cluster announces over BGP once Cilium is up, and each node's own API
   # server on its service-network address, for before that and for when it
   # is not.

@@ -24,4 +24,22 @@
   # in its database; this is what `attic cache info` printed (2026-12-03).
   # Recreating the cache means a new key here and a node switch.
   nixCache.hellebore = "hellebore:uiLxtgeJ5w2oyNCxJ4A+nPhfeayntTNMSYgULXiBOqA=";
+
+  # Hosts' sshd ed25519 keys, which SSH clients pin (herdr's known_hosts,
+  # modules/aspects/services/herdr/_guest.nix). Each was checked on
+  # 2026-12-05 against the host's age recipient in /.sops.yaml, which
+  # sops-nix derives from the same key (`ssh-to-age`), so a key here is the
+  # one the host decrypts its secrets with, not just what answered first. A
+  # reinstalled host needs its new key here as well as in .sops.yaml.
+  hostKeys = {
+    greennet = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE1rI0pDE0sbNKqoE+p2PtAcNYPKKlojSFFpi172ZVzG";
+    dandelion0 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKtZ3KHBZVbJUA8lbIS+GoLRfvgjdu5B33PMX9zfGzNG";
+    hellebore0 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOlHydrLIzBmIz8XvASidPj8FbEdCPpSNf9DYzqVTNCS";
+    hellebore1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPm1S7DafBmWjhJQxMxL7Xz1aJLvmW3ZsC6s+DFHuHXy";
+    hellebore2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOsDaW9bGJ18cDapsRaorqQkw42diPnW703+M4FbHu/0";
+    nut-office = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHKQWx9xDCeyYWrYITw9ztB1GNcS7PBQo+nI6LpgKoTu";
+    nut-rack-2200 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICbzAEZqmzQh/g0U4VGazavpjp2Hvc3+23wfzQxuwknc";
+    nut-rack-1500 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAXnsIYXf9ibGkXi7ygwPSDPGWUQ8lpuHXMOsDP+g4Ur";
+    vm-canary = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIcOGG+gx+m0E8hK5LeFBswrv7zM2RyPi0T1/PRkd25j";
+  };
 }

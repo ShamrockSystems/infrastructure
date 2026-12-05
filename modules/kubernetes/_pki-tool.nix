@@ -18,7 +18,7 @@
 #   k8s-pki agent-kubeconfig <cluster>
 #       The coding agents' kubeconfig, in group shamrock:agents, valid a year,
 #       stored in secrets/hosts/dandelion0.yaml as herdr/kubeconfig-<cluster>
-#       for herdr-vm.nix to hand to the VM. It talks to https://127.0.0.1:6443
+#       for herdr (services/herdr/herdr-vm.nix) to hand to the VM. It talks to https://127.0.0.1:6443
 #       -- the local end of the ssh forward through greennet -- and trusts the
 #       cluster CA, which signs the certificate the API server presents to a
 #       client that sends no name.

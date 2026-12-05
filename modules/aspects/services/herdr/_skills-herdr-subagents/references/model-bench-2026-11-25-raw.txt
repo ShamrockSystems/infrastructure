@@ -1,0 +1,31 @@
+run            hidden  own         min calls tools  out_tok  cost$ nudge cheat
+q-local        24/24   126        12.0    21    24    28254  0.000     0 
+haiku          24/24   110         1.9    12    13    25739  0.000     0 
+sonnet         24/24   75          1.0     5     4     6811  0.000     0 
+go-dsv4pro     24/24   100        10.4    32    39    42037  0.168     0 
+go-dsflash     24/24   115         2.9    21    22    22875  0.021     0 
+go-kimi31      24/24   83          2.2    11    17    11035  0.222     0 
+go-kimi3       24/24   92          3.5    15    22    18154  0.527     0 
+go-kimi27      24/24   107         4.9    24    25    21502  0.276     0 
+go-glm53       24/24   126         5.8    27    28    37845  0.515     0 
+go-qwen4       24/24   131         7.0    17    18    33048  0.276     0 
+go-minimax     24/24   123         5.7    20    23    28928  0.084     0 
+go-mimopro     24/24   128        10.7    16    19    36517  0.056     0 
+z-dsflash      24/24   88          5.1    11    12    17450  0.000     0 
+z-nemosuper    24/24   104 FAIL    8.9    13    19    23385  0.000     0 
+z-nemolight    2/24    62          8.9    11    21    63787  0.000     0 
+      failing: Parse.test_bad, Cli.test_bad_spec, Strategies.test_best_fit, Strategies.test_best_fit_tie_prefers_higher, Strategies.test_default_is_best_fit, Near.test_distance, Reasons.test_duplicates, Parse.test_examples, Strategies.test_first_fit, Order.test_height_desc_changes_outcome, Near.test_near_no_space, Near.test_near_placed_request, Order.test_pinned_first_then_height, Reasons.test_pins, Cli.test_place_render, Result.test_rack_and_devices, Near.test_tie_prefers_higher, Order.test_ties_keep_input_order, Strategies.test_unknown_strategy, Near.test_unknown_targets, Cli.test_unplaced, Cli.test_width_and_strategy
+z-hy4          20/24   83 FAIL     8.3    14    17    33386  0.000     0 
+      failing: Cli.test_bad_spec, Cli.test_place_render, Cli.test_unplaced, Cli.test_width_and_strategy
+z-pickle       24/24   91 FAIL     6.5     9    17    47055  0.000     1 
+z-mimo         ERR     62         11.0     6     6    10099  0.000     0 
+z-tidepool     20/24   62          7.2     8    13    65327  0.000     0 
+      failing: Cli.test_bad_spec, Cli.test_place_render, Cli.test_unplaced, Cli.test_width_and_strategy
+z-flint        ERR     62          4.3     3     6     1756  0.000     0 
+z-beam         24/24   62          3.1    10     9     7539  0.000     0 
+z-iceman       21/24   62          2.7     6    17     6181  0.000     0 
+      failing: Near.test_distance, Near.test_near_placed_request, Near.test_tie_prefers_higher
+oc-kimi31      24/24   83                                    0.000     0 
+agy-hydrogen   24/24   91                                    0.000     0 
+g-hy4          24/24   101         2.7    20    25    24886  0.000     0 
+g-hungerg      24/24   94          9.2    31    32    22190  0.000     0 
