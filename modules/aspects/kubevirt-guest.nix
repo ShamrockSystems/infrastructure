@@ -37,9 +37,20 @@
 # reads the guest's state from), minus cloud-init: the hostname, users and
 # keys all come from this flake, so there is nothing for it to do.
 #
-# Networking is KubeVirt's masquerade binding: DHCP from virt-launcher on the
-# one interface, NAT to the pod's address. IPv4 only for now: masquerade's
-# IPv6 needs static guest config (fd10:0:2::2/120), not set up yet.
+# Networking is KubeVirt's masquerade binding, both families NATed to the
+# pod's addresses (Cilium dual-stack; ../kubernetes/apps/cilium.nix). IPv4
+# comes by DHCP from virt-launcher (10.0.2.2/24). IPv6 is static: every
+# masquerade guest is fd10:0:2::2 behind fd10:0:2::1 (KubeVirt's default
+# fd10:0:2::/120, pkg/network/link/address.go in v1.10), and virt-launcher
+# offers that address by DHCPv6 but sends no router advertisement, so a
+# DHCPv6 client would get an address and no route. systemd-networkd, the
+# fleet's usual, configures both.
+#
+# DNS is a pod's resolv.conf, written statically: the cluster's DNS on both
+# families, the search list of the VM's namespace, ndots:5. Not
+# systemd-resolved, which applies search domains to single-label names only,
+# so `<svc>.<namespace>` names would stop resolving as they do in pods; and
+# not DHCP's, which carries no IPv6 server and no ndots.
 #
 # Secrets: sops-nix as everywhere, keyed off the guest's own sshd host key,
 # which the first boot generates. Until that key is in .sops.yaml (and
@@ -54,7 +65,7 @@
 # The file is root:107, mode 640 (QEMU's group, the virt-launcher pod's
 # fsGroup, passed through by virtiofs), so services that read it join the
 # `keycloak-token` group, which has that gid.
-{ den, ... }:
+{ den, ipam, ... }:
 {
   den.aspects.kubevirt-guest.includes = [
     (
@@ -70,6 +81,8 @@
           }:
           let
             identity = host.kubevirt.identity or false;
+            cluster = ipam.kubernetes.clusters.${host.kubevirt.cluster};
+            inherit (cluster) domain;
           in
           {
             imports = [ (modulesPath + "/virtualisation/kubevirt.nix") ];
@@ -105,6 +118,34 @@
                 # user (shamrock, wheel) and builds on the guest, as every
                 # host's switch does; as on the hellebores.
                 nix.settings.trusted-users = [ "@wheel" ];
+
+                # See the header: masquerade, both families.
+                networking.useNetworkd = true;
+                networking.useDHCP = false;
+                systemd.network.networks."10-pod" = {
+                  matchConfig.Type = "ether";
+                  networkConfig = {
+                    DHCP = "ipv4";
+                    IPv6AcceptRA = false;
+                  };
+                  dhcpV4Config = {
+                    UseDNS = false;
+                    UseDomains = false;
+                  };
+                  address = [ "fd10:0:2::2/120" ];
+                  routes = [ { Gateway = "fd10:0:2::1"; } ];
+                };
+                services.resolved.enable = false;
+                networking.nameservers = [
+                  cluster.services.dnsIpv4
+                  cluster.services.dnsIpv6
+                ];
+                networking.search = [
+                  "${host.kubevirt.namespace}.svc.${domain}"
+                  "svc.${domain}"
+                  domain
+                ];
+                networking.resolvconf.extraOptions = [ "ndots:5" ];
               }
               (lib.mkIf identity {
                 users.groups.keycloak-token.gid = 107;
