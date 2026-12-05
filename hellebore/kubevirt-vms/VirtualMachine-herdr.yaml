@@ -1,0 +1,70 @@
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: herdr
+  namespace: agents
+spec:
+  dataVolumeTemplates:
+    - metadata:
+        name: herdr-root
+      spec:
+        source:
+          upload: {}
+        storage:
+          resources:
+            requests:
+              storage: 200Gi
+          storageClassName: ceph-block
+    - metadata:
+        name: herdr-home
+      spec:
+        source:
+          blank: {}
+        storage:
+          resources:
+            requests:
+              storage: 100Gi
+          storageClassName: ceph-block
+  runStrategy: Always
+  template:
+    metadata:
+      labels:
+        kubevirt.io/vm: herdr
+        shamrock.systems/keycloak-token: "true"
+    spec:
+      domain:
+        cpu:
+          cores: 8
+        devices:
+          disks:
+            - disk:
+                bus: virtio
+              name: root
+            - disk:
+                bus: virtio
+              name: home
+              serial: home
+          filesystems:
+            - name: keycloak-token
+              virtiofs: {}
+          interfaces:
+            - masquerade: {}
+              name: default
+        memory:
+          guest: 16Gi
+      networks:
+        - name: default
+          pod: {}
+      serviceAccountName: herdr
+      volumes:
+        - dataVolume:
+            name: herdr-root
+          name: root
+        - dataVolume:
+            name: herdr-home
+          name: home
+        - containerPath:
+            path: /var/run/secrets/keycloak
+          name: keycloak-token

@@ -1,0 +1,54 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: herdr-network
+  namespace: agents
+spec:
+  description: What the herdr VM may reach (modules/kubernetes/apps/kubevirt-vms.nix)
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s-app: kube-dns
+            k8s:io.kubernetes.pod.namespace: kube-system
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+    - toCIDRSet:
+        - cidr: 0.0.0.0/0
+          except:
+            - 0.0.0.0/8
+            - 10.0.0.0/8
+            - 100.64.0.0/10
+            - 127.0.0.0/8
+            - 169.254.0.0/16
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+            - 224.0.0.0/3
+        - cidr: ::/0
+          except:
+            - fc00::/7
+            - fe80::/10
+            - ff00::/8
+    - toCIDR:
+        - 10.20.0.0/32
+      toPorts:
+        - ports:
+            - port: "51822"
+              protocol: UDP
+    - toCIDR:
+        - 10.30.0.10/32
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+  endpointSelector:
+    matchLabels:
+      kubevirt.io/vm: herdr
+  ingress:
+    - fromEntities:
+        - all
+      toPorts:
+        - ports:
+            - port: "22"
+              protocol: TCP

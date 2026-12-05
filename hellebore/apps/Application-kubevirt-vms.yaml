@@ -5,7 +5,7 @@ metadata:
   namespace: argocd
 spec:
   destination:
-    namespace: vms
+    namespace: agents
     server: https://kubernetes.default.svc
   project: default
   source:
