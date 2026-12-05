@@ -1,7 +1,9 @@
 {
   inputs = {
-    determinate.url = "https://flakehub.com/f/DeterminateSystems/determinate/*";
-    nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
+    # Upstream sources only (2026-12-04): FlakeHub and Determinate Nix were
+    # dropped for GitHub and nixpkgs' own Nix. The release channel branch,
+    # which Hydra has tested and cache.nixos.org has built.
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     # Latest coding agents (claude-code, pi-coding-agent, opencode,
     # antigravity-cli) and herdr-core, used by dandelion0's agent MicroVM.
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -11,7 +13,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     disko = {
-      url = "https://flakehub.com/f/nix-community/disko/1.12";
+      url = "github:nix-community/disko/v1.13.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # Secure Boot for bare-metal hosts: signs its own UKIs with keys enrolled
@@ -28,10 +30,10 @@
     };
     # Secret provisioning. See ./modules/aspects/sops.nix and /.sops.yaml.
     sops-nix = {
-      url = "https://flakehub.com/f/Mic92/sops-nix/0.1";
+      url = "github:Mic92/sops-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # Terraform/OpenTofu configuration as Nix modules. Not on FlakeHub.
+    # Terraform/OpenTofu configuration as Nix modules.
     terranix = {
       url = "github:terranix/terranix";
       inputs.nixpkgs.follows = "nixpkgs";

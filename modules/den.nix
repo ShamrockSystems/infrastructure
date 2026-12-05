@@ -38,7 +38,6 @@
     {
       nixos.imports = [
         inputs.disko.nixosModules.disko
-        inputs.determinate.nixosModules.default
       ];
     }
   ];
