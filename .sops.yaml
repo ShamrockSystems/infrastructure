@@ -34,6 +34,10 @@ keys:
   - &hellebore1 age1xcluxw87k87wj0ygyp7hzhzclzl700xmkaukjspj9lh2hpcstensm4wqnv
   - &hellebore2 age1hfcrdwdffyqkx83k3npaef0maqjk4jn0l4wqa8058ggmwx0ygccs55zrmv
   - &dandelion0 age1f3h9030lspc574745s8pf6wsen3jahn76cajh8vnuhaxa046keyq5ddtm2
+  # KubeVirt VMs (modules/aspects/kubevirt-guest.nix): not reachable by plain
+  # ssh, so `just secrets-host-keys` skips them; read with
+  # `just k8s vm-host-key <vm>`.
+  - &vm-canary age17waqd0779hap7hvr3fp8dxq8p270my9tylx03nnpp93l9fqfkvgswust2g
 
 # sops takes the first rule that matches, so the narrow ones come first.
 creation_rules:
@@ -132,3 +136,4 @@ creation_rules:
           - *hellebore1
           - *hellebore2
           - *dandelion0
+          - *vm-canary
