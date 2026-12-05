@@ -94,3 +94,66 @@ render cluster="hellebore" *flags:
     git commit --quiet -m "Render {{cluster}} from $(git -C "$OLDPWD" log -1 --format='%h %s' "$rev")"
     git push --quiet origin HEAD:manifests
     echo "{{cluster}}: pushed $(git rev-parse --short HEAD) to manifests"
+
+# --- NixOS VMs on KubeVirt (../aspects/kubevirt-guest.nix) -------------------
+# A VM is a host in hosts.nix with a `kubevirt` attr; its VirtualMachine comes
+# from `render` (./apps/kubevirt-vms.nix). Each recipe finds the VM's
+# namespace on the cluster and reaches the VM through the API server, so they
+# work from anywhere kubectl does (hawthorn, herdr).
+
+# First install: build the VM's own disk image and upload it into its root
+# DataVolume, which waits for it (UploadReady). Refuses a DataVolume that
+# already holds a disk; to reinstall, delete the VM's DataVolume first (the VM
+# makes a new, empty one).
+vm-install vm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ns="$(kubectl get vm -A --field-selector metadata.name={{vm}} -o jsonpath='{.items[0].metadata.namespace}')"
+    [ -n "$ns" ] || { echo "no VirtualMachine {{vm}} (render first?)" >&2; exit 1; }
+    phase="$(kubectl -n "$ns" get dv {{vm}}-root -o jsonpath='{.status.phase}')"
+    [ "$phase" = UploadReady ] || { echo "{{vm}}-root is $phase, not UploadReady: not overwriting" >&2; exit 1; }
+    img="$(nix build --no-link --print-out-paths .#nixosConfigurations.{{vm}}.config.system.build.image)"
+    qcow="$(find "$img" -name '*.qcow2' | head -1)"
+    virtctl="$(nix build --no-link --print-out-paths .#virtctl)/bin/virtctl"
+    # CDI's upload proxy is not exposed; reach it through the API server. Its
+    # certificate names the Service, not localhost, hence --insecure: the hop
+    # that matters is the port-forward, which is the API server's TLS.
+    kubectl -n cdi port-forward svc/cdi-uploadproxy 18443:443 >/dev/null &
+    pf=$!
+    trap 'kill $pf' EXIT
+    sleep 3
+    "$virtctl" image-upload dv {{vm}}-root -n "$ns" --no-create \
+      --image-path="$qcow" --uploadproxy-url=https://127.0.0.1:18443 --insecure --wait-secs=300
+    echo "uploaded; {{vm}} boots once the DataVolume succeeds. Then: just k8s vm-host-key {{vm}}"
+
+# nixos-rebuild against a VM, built on the VM like every host's switch, over
+# ssh through `virtctl port-forward`. Logs in as shamrock with whatever key or
+# certificate ssh would use; from herdr, with a Tier 2 grant for the VM:
+#   VM_SSH_OPTS="-o CertificateFile=$HOME/.ssh/certs/<vm>-cert.pub -i /run/secrets/ssh-agent-key"
+vm-switch vm action="switch":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ns="$(kubectl get vm -A --field-selector metadata.name={{vm}} -o jsonpath='{.items[0].metadata.namespace}')"
+    virtctl="$(nix build --no-link --print-out-paths .#virtctl)/bin/virtctl"
+    export NIX_SSHOPTS="-o ProxyCommand=\"$virtctl port-forward -n $ns --stdio=true vmi/{{vm}} 22\" -o HostKeyAlias={{vm}} -o StrictHostKeyChecking=accept-new ${VM_SSH_OPTS:-}"
+    nixos-rebuild {{action}} --flake .#{{vm}} \
+      --target-host shamrock@{{vm}} --build-host shamrock@{{vm}} --sudo --no-reexec
+
+# A VM's sshd host key as an age recipient, for .sops.yaml (then
+# `just secrets-rekey`). Read from the ssh handshake through the
+# port-forward, so it needs no login: the attempt fails, having recorded the
+# key in a throwaway known_hosts.
+vm-host-key vm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ns="$(kubectl get vm -A --field-selector metadata.name={{vm}} -o jsonpath='{.items[0].metadata.namespace}')"
+    virtctl="$(nix build --no-link --print-out-paths .#virtctl)/bin/virtctl"
+    kh="$(mktemp)"
+    trap 'rm -f "$kh"' EXIT
+    ssh -o ProxyCommand="$virtctl port-forward -n $ns --stdio=true vmi/{{vm}} 22" \
+      -o HostKeyAlias={{vm}} -o HostKeyAlgorithms=ssh-ed25519 -o HashKnownHosts=no \
+      -o UserKnownHostsFile="$kh" -o StrictHostKeyChecking=accept-new \
+      -o BatchMode=yes -o PreferredAuthentications=none nobody@{{vm}} true 2>/dev/null || true
+    pub="$(cut -d' ' -f2- "$kh")"
+    [ -n "$pub" ] || { echo "no host key from {{vm}}" >&2; exit 1; }
+    printf '  - &%s %s\n' {{vm}} "$(printf '%s' "$pub" | nix develop -c ssh-to-age)"

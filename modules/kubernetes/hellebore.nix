@@ -24,5 +24,6 @@
     den.aspects.nix-cache # attic: where nodes get day-2 Nix images
     den.aspects.keycloak # the IdP: people (passkeys) and workload identity
     den.aspects.kubevirt # VMs (KubeVirt) and their disks (CDI)
+    den.aspects.kubevirt-vms # the NixOS VMs declared in hosts.nix
   ];
 }

@@ -31,7 +31,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/den.nix` | den entrypoint: imports den, sets up what every host gets, and passes every module `ipam`, `keys` and `secrets` (a path) as arguments. |
 | `modules/hosts.nix` | **The fleet roster.** Every host, its system, `stateVersion`, and freeform attrs (`swapSizeGB`, `ups`, `hellebore`). |
 | `modules/hosts/<name>/` | A host's own aspect (`<name>.nix`: platform, role, services) beside its `_hardware-configuration.nix` (`nixos-generate-config` output, trimmed, hardware only). |
-| `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
+| `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal`, `kubevirt-guest` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
 | `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
 | `modules/aspects/services/` | One file (or directory) per service, holding its NixOS config, DNS records and Cloudflare resources together. `home-assistant/` also holds the one-shot HAOS VM provisioner. |
 | `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, Rook/Ceph, the CSI snapshot controller, KubeVirt and CDI); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
@@ -605,7 +605,8 @@ control plane and workloads.
   guest; the file's header has the details). `virtctl` (1.10, a flake
   package: herdr and the devshell) reaches VMs through the API server:
   `virtctl -n <ns> port-forward --stdio=true vmi/<name> 22` as an ssh
-  ProxyCommand (the `vmi/<name>.<ns>` form no longer parses). Raw block
+  ProxyCommand; NixOS VMs are hosts in `hosts.nix` (`kubevirt-guest`,
+  checklist below; first one `vm-canary`) (the `vmi/<name>.<ns>` form no longer parses). Raw block
   volumes need containerd's `device_ownership_from_security_context`
   (`node/containerd.nix`), which QEMU and CDI's importer (non-root) rely
   on.
@@ -681,6 +682,15 @@ it.
   `modules/hosts/<h>/<h>.nix` and its `_hardware-configuration.nix` beside it,
   add it to `hosts` (or `pis`) in the `justfile`, then `just secrets-host-keys`, paste the key into `.sops.yaml`,
   add a `secrets/hosts/<h>.yaml` creation rule, and run `just secrets-rekey`.
+- **New KubeVirt VM** (`modules/aspects/kubevirt-guest.nix`): a host in
+  `modules/hosts.nix` with a `kubevirt` attr (cluster, namespace, cores,
+  memory, disk, optional `identity`) and an aspect including
+  `den.aspects.kubevirt-guest` (and `agent-ro`); commit, `just k8s render`
+  (its VirtualMachine waits for an upload), `just k8s vm-install <vm>`,
+  then `just k8s vm-host-key <vm>` into `.sops.yaml` and
+  `just secrets-rekey`. Changes after that: `just k8s vm-switch <vm>`.
+  Removing it from hosts.nix leaves the VM (and its disk) running: delete
+  it by hand.
 - **New NUT node:** all of the above, plus a `ups` attr in `hosts.nix`, a
   `members` or `peers` entry in `ipam.networks.shamrock-power`, an SD image
   output and a `pis` entry in the `justfile`. See `nut-node.nix`, which also

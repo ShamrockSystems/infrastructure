@@ -1,0 +1,113 @@
+# The KubeVirt guest platform: a NixOS host that is a VirtualMachine on a
+# Kubernetes cluster (../kubernetes/apps/kubevirt.nix), declared in
+# ../hosts.nix like any other host, with a `kubevirt` attr:
+#
+#   kubevirt = {
+#     cluster = "hellebore";   # which cluster runs it
+#     namespace = "vms";       # where its VirtualMachine lives
+#     cores = 2;
+#     memory = "2Gi";          # guest RAM, requested in full
+#     disk = "20Gi";           # root disk, ceph-block (RBD Block RWX)
+#     identity = true;         # Keycloak workload identity, optional
+#   };
+#
+# The cluster's `kubevirt-vms` aspect (../kubernetes/apps/kubevirt-vms.nix)
+# turns that into the VirtualMachine, its ServiceAccount and Keycloak client.
+# This aspect is the guest side.
+#
+# Lifecycle, like a microvm.nix guest in that the flake is the whole
+# definition, but run like an ordinary host:
+#
+#   just k8s vm-install <vm>   build this host's disk image
+#                              (system.build.image) and upload it into the
+#                              VM's root DataVolume, which waits for exactly
+#                              that; the first boot is already this config.
+#   just k8s vm-switch <vm>    nixos-rebuild over ssh, reached through the API
+#                              server (virtctl port-forward), no addresses.
+#
+# The root disk is persistent: changes are switched in place, no reboot, and
+# node maintenance live-migrates the VM. Not microvm.nix's shared read-only
+# store: KubeVirt cannot share a node's /nix/store into a guest, and an
+# image rebuilt per change would mean a restart per change (rejected
+# 2026-12-04).
+#
+# The platform is nixpkgs' own virtualisation/kubevirt.nix (BIOS GRUB on
+# /dev/vda, which KubeVirt boots by default; an ext4 root labelled `nixos`
+# that grows to the disk; serial console; qemu-guest-agent, which KubeVirt
+# reads the guest's state from), minus cloud-init: the hostname, users and
+# keys all come from this flake, so there is nothing for it to do.
+#
+# Networking is KubeVirt's masquerade binding: DHCP from virt-launcher on the
+# one interface, NAT to the pod's address. IPv4 only for now: masquerade's
+# IPv6 needs static guest config (fd10:0:2::2/120), not set up yet.
+#
+# Secrets: sops-nix as everywhere, keyed off the guest's own sshd host key,
+# which the first boot generates. Until that key is in .sops.yaml (and
+# rekeyed) activation logs a decrypt failure for common.yaml's placeholder
+# and carries on; read the key with `just k8s vm-host-key <vm>`.
+#
+# Identity: with `identity = true` the VM's pod carries the Keycloak token,
+# shared in by virtiofs (tag `keycloak-token`), mounted here at
+# /run/keycloak; read `config.shamrock.kubevirt.keycloakTokenPath`. Not at
+# the pods' /var/run/secrets/keycloak: sops-nix owns /run/secrets as a
+# symlink it swaps on every activation, which would hide a mount beneath it.
+# The file is root:107, mode 640 (QEMU's group, the virt-launcher pod's
+# fsGroup, passed through by virtiofs), so services that read it join the
+# `keycloak-token` group, which has that gid.
+{ den, ... }:
+{
+  den.aspects.kubevirt-guest.includes = [
+    (
+      { host, ... }:
+      {
+        nixos =
+          {
+            config,
+            lib,
+            modulesPath,
+            ...
+          }:
+          let
+            identity = host.kubevirt.identity or false;
+          in
+          {
+            imports = [ (modulesPath + "/virtualisation/kubevirt.nix") ];
+
+            options.shamrock.kubevirt.keycloakTokenPath = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              readOnly = true;
+              default = if identity then "/run/keycloak/token" else null;
+              description = "The guest's Keycloak workload-identity token, re-read on every use (it rotates).";
+            };
+
+            config = lib.mkMerge [
+              {
+                services.cloud-init.enable = lib.mkForce false;
+                image.baseName = host.hostName;
+                # No hardware to load firmware into. ../base.nix's
+                # not-detected.nix turns it on for every host; here it was
+                # 825 MiB of a 2.3 GiB closure, and the image would not build
+                # in herdr's 5.9 GB build tmpfs (2026-12-04).
+                hardware.enableRedistributableFirmware = false;
+                # vm-switch copies unsigned derivations in as the deploying
+                # user (shamrock, wheel) and builds on the guest, as every
+                # host's switch does; as on the hellebores.
+                nix.settings.trusted-users = [ "@wheel" ];
+              }
+              (lib.mkIf identity {
+                users.groups.keycloak-token.gid = 107;
+                fileSystems."/run/keycloak" = {
+                  device = "keycloak-token";
+                  fsType = "virtiofs";
+                  options = [
+                    "ro"
+                    "nofail"
+                  ];
+                };
+              })
+            ];
+          };
+      }
+    )
+  ];
+}

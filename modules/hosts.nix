@@ -111,6 +111,26 @@
     users.shamrock = { };
   };
 
+  # KubeVirt VMs (./aspects/kubevirt-guest.nix): NixOS hosts that run as
+  # VirtualMachines on a cluster, described by their `kubevirt` attr, which
+  # the cluster's kubevirt-vms aspect turns into the VM. No swapSizeGB and no
+  # hardware scan: the platform carries the disk layout.
+  #
+  # vm-canary: the first, and the standing check that the pattern works
+  # (install, switch, live migration, Keycloak identity in the guest).
+  den.hosts.x86_64-linux.vm-canary = {
+    stateVersion = "26.05";
+    users.shamrock = { };
+    kubevirt = {
+      cluster = "hellebore";
+      namespace = "vms";
+      cores = 1;
+      memory = "1Gi";
+      disk = "10Gi";
+      identity = true;
+    };
+  };
+
   # NUT nodes: Pi Zero 2 Ws beside the UPSes (see ./aspects/nut-node.nix).
   # `ups` is freeform, like swapSizeGB: the name upsd serves it under, which
   # is also what Home Assistant shows. Each also needs a `members` or `peers`
