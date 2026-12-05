@@ -593,7 +593,9 @@ control plane and workloads.
   (`modules/kubernetes/apps/kubevirt.nix`), day-2, each its upstream
   operator plus the KubeVirt/CDI object Argo keeps (both refuse to
   uninstall while VMs or DataVolumes exist). Pod network only, masquerade
-  binding (no Multus, so no secondary or migration networks; migrations
+  binding, dual-stack (the guest is `10.0.2.2` and `fd10:0:2::2`, NATed
+  to its pod's addresses; NixOS guests set IPv6 statically, as
+  virt-launcher sends no router advertisements) (no Multus, so no secondary or migration networks; migrations
   run pod to pod over `cluster40`). Disks on `ceph-block` (RBD Block RWX,
   live-migratable), persistent EFI/TPM state on `hellebore-fs`. Drains and
   KubeVirt upgrades live-migrate VMs (`evictionStrategy: LiveMigrate`: a VM

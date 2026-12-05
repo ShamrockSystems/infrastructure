@@ -21,7 +21,9 @@
 # ── Decisions ────────────────────────────────────────────────────────────
 #
 # Networking: the pod network only, through Cilium, with masquerade binding
-# (the VM is NATed to its pod's address), which can live-migrate; bridge on
+# (the VM is NATed to its pod's addresses, both families: the guest is
+# 10.0.2.2 and fd10:0:2::2; IPv6 set statically in the guest, see
+# ../../aspects/kubevirt-guest.nix), which can live-migrate; bridge on
 # the pod network cannot and is refused. VMs are reached through Services
 # (a load-balancer address announced over BGP, or an HTTPRoute on the
 # ingress Gateway). No Multus, so no secondary networks and no dedicated
