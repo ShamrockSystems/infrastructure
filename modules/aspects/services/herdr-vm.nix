@@ -37,12 +37,10 @@
 #   - Memory budget: Strata holds ~85 GiB of dandelion0's 125 GiB RAM. The VM
 #     gets 12 GiB max with `balloon = true` (which enables virtio free-page
 #     reporting on cloud-hypervisor so idle pages return to the host).
-#   - Remote reachability:
-#       home LAN:   `herdr-lan` (ProxyJump dandelion0 -> 10.200.0.10)
-#       anywhere:   `herdr.shamrock.systems` (rides dandelion0's existing
-#                   Cloudflare tunnel behind the `operator` Access policy)
+#   - Remote reachability: `herdr-lan` (ProxyJump dandelion0 -> 10.200.0.10),
+#     from home or over WARP. The `herdr.shamrock.systems` Access hostname on
+#     dandelion0's tunnel was removed on 2026-12-04, unused.
 {
-  cloudflare,
   inputs,
   ipam,
   keys,
@@ -50,8 +48,6 @@
   ...
 }:
 let
-  inherit (cloudflare) zones account;
-
   mvm = ipam.microvm;
   vm = mvm.hosts.herdr;
   wg = ipam.agentOverlay;
@@ -67,8 +63,6 @@ let
   # with that server), so only one cluster can be kubectl's default: the
   # first by name, held open by the `k8s-api-forward` user unit in the VM.
   k8sDefaultCluster = builtins.head k8sClusters;
-  sshName = "herdr.shamrock.systems";
-  tunnel = "cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh";
   herdrStoreOverlayImage = "/data/agents/herdr-nix-store-overlay.img";
 in
 {
@@ -1208,38 +1202,5 @@ in
             };
         };
       };
-
-    # ── Cloudflare DNS + Access for away-from-home SSH ────────────────────
-    #
-    # Reuses dandelion0's existing `dandelion0_ssh` tunnel (the ingress rule
-    # lives in modules/aspects/dandelion0.nix alongside dandelion0's own rule)
-    # and the shared `operator` Access policy, so no new tunnel token is needed.
-    cloudflare = {
-      resource.cloudflare_dns_record.shamrock_systems_herdr_cname = {
-        zone_id = zones."shamrock.systems";
-        name = sshName;
-        type = "CNAME";
-        content = "\${${tunnel}.id}.cfargotunnel.com";
-        proxied = true;
-        ttl = 1;
-      };
-
-      resource.cloudflare_zero_trust_access_application.herdr_ssh = {
-        account_id = account;
-        name = "herdr MicroVM SSH";
-        type = "self_hosted";
-        domain = sshName;
-        session_duration = "24h";
-        # Keycloak is the only IdP (modules/tofu/cloudflare/_terranix/idps.nix): skip the picker.
-        allowed_idps = [ "\${cloudflare_zero_trust_access_identity_provider.idp_keycloak.id}" ];
-        auto_redirect_to_identity = true;
-        policies = [
-          {
-            id = "\${cloudflare_zero_trust_access_policy.operator.id}";
-            precedence = 1;
-          }
-        ];
-      };
-    };
   };
 }

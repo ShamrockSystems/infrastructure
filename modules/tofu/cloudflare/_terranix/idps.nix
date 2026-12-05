@@ -12,7 +12,7 @@
 # Keycloak in the cluster the cost is larger than it was with Pocket ID on
 # greennet (operator's call again, 2026-12-03): a cluster outage, not just a
 # greennet one, means no new Access session anywhere, ha.kerria.dev, WARP
-# enrollment and herdr included, until the operator is home. Keep two or
+# enrollment included, until the operator is home. Keep two or
 # more passkeys registered.
 #
 # The endpoints are Keycloak's own, as its discovery document publishes them

@@ -183,7 +183,7 @@ secrets-rekey:
 # accept principal `agent-ops-<host>` under `Match User shamrock`, so a grant
 # cannot cross hosts or authenticate as root / agent-ro / agent-jump.
 #
-# Override HERDR_SSH=herdr.shamrock.systems when granting away from home.
+# Away from home, `herdr-lan` works over WARP (dandelion0 is a WARP target).
 agent-grant host ttl="30m":
     #!/usr/bin/env bash
     set -euo pipefail
