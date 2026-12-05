@@ -65,6 +65,7 @@
             config,
             lib,
             modulesPath,
+            pkgs,
             ...
           }:
           let
@@ -84,6 +85,17 @@
               {
                 services.cloud-init.enable = lib.mkForce false;
                 image.baseName = host.hostName;
+                # nixpkgs' image, without the root channel it seeds
+                # (make-disk-image's copyChannel): channels are off fleet-wide,
+                # and the leftover made every switch warn about them.
+                system.build.kubevirtImage = lib.mkForce (
+                  import (modulesPath + "/../lib/make-disk-image.nix") {
+                    inherit lib config pkgs;
+                    inherit (config.image) baseName;
+                    format = "qcow2";
+                    copyChannel = false;
+                  }
+                );
                 # No hardware to load firmware into. ../base.nix's
                 # not-detected.nix turns it on for every host; here it was
                 # 825 MiB of a 2.3 GiB closure, and the image would not build

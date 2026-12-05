@@ -951,9 +951,22 @@ in
                     "root"
                     "@wheel"
                   ];
+                  # Builds unpack on the writable store volume (256 GiB,
+                  # sparse, recreated each VM start), not the default /tmp,
+                  # which is the guest's root tmpfs: ~5.9 GB of RAM that
+                  # agents and every build share. Builds kept overflowing it:
+                  # istioctl's tests (2026-12-02, worked around with doCheck =
+                  # false in modules/kubernetes/node/_overlay.nix) and a
+                  # KubeVirt guest's disk image (2026-12-04). A bigger tmpfs
+                  # was rejected: it is RAM, and the 12 GiB here is all
+                  # Strata leaves. The volume is a sparse image on
+                  # dandelion0's SMR /data, so big builds are slower than in
+                  # RAM, but they finish.
+                  build-dir = "/nix/.rw-store/build";
                 };
                 channel.enable = false;
               };
+              systemd.tmpfiles.rules = [ "d /nix/.rw-store/build 0755 root root -" ];
 
               programs.nix-ld.enable = true;
 
