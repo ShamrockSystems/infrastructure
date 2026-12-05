@@ -66,7 +66,7 @@ let
   guest = import ./_guest.nix {
     inherit inputs ipam keys;
     kubevirtHosts = builtins.attrNames (
-      lib.filterAttrs (_: h: h ? kubevirt) config.den.hosts.x86_64-linux
+      lib.filterAttrs (n: h: h ? kubevirt && keys.hostKeys ? ${n}) config.den.hosts.x86_64-linux
     );
   };
 in

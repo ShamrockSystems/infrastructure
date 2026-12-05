@@ -41,5 +41,8 @@
     nut-rack-2200 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICbzAEZqmzQh/g0U4VGazavpjp2Hvc3+23wfzQxuwknc";
     nut-rack-1500 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAXnsIYXf9ibGkXi7ygwPSDPGWUQ8lpuHXMOsDP+g4Ur";
     vm-canary = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIcOGG+gx+m0E8hK5LeFBswrv7zM2RyPi0T1/PRkd25j";
+    # herdr's key since the MicroVM (2026-11-20). Carried over to the
+    # KubeVirt VM at cutover, so clients and sops see the same host.
+    herdr = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINAW/GTujFoot0oX3ILzSkT0vKgWJnfXB1u/YYodeUwY";
   };
 }

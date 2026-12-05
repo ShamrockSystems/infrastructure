@@ -87,6 +87,14 @@
       # The GPU node serving the LLM API (services/llm-gateway.nix).
       dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
 
+      # Where herdr's WireGuard handshakes come from (see the input rule).
+      wgHerdrSources = [
+        dandelion0
+      ]
+      ++ map (
+        n: ipam.staticByName ipam.networks.shamrock-internet n
+      ) ipam.kubernetes.clusters.hellebore.nodes;
+
       # Source prefixes allowed to egress. Everything else that arrives on the
       # transit link is deliberately not in this set.
       internetV4 = map (n: notnft.dsl.cidr n.ipv4) ipam.internetNetworks;
@@ -164,10 +172,14 @@
                   accept
                 ]
 
-                # herdr MicroVM WireGuard overlay (masqueraded behind dandelion0).
+                # herdr's WireGuard overlay. The MicroVM is masqueraded behind
+                # dandelion0; the KubeVirt VM behind whichever hellebore node
+                # runs its pod (pods are masqueraded to their node), and
+                # WireGuard roams with it across live migrations. dandelion0
+                # goes once the MicroVM is retired.
                 [
                   (is.eq meta.iifname transit.interface)
-                  (is.eq ip.saddr (cidr "${dandelion0.ipAddress}/32"))
+                  (is.eq ip.saddr (set (map (h: cidr "${h.ipAddress}/32") wgHerdrSources)))
                   (is.eq udp.dport wgHerdr.listenPort)
                   accept
                 ]

@@ -5,7 +5,7 @@
 # `swapSizeGB` and `stateVersion` are freeform host attributes -- aspects read
 # them back off `host`. stateVersion is pinned to the release each machine was
 # first installed from and must never be bumped.
-{ den, ... }:
+{ den, ipam, ... }:
 {
   den.hosts.x86_64-linux = {
     helianthus-gcp-e2micro-000 = {
@@ -148,6 +148,54 @@
       };
     };
   };
+
+  # herdr: the persistent coding-agent VM (modules/hosts/herdr/), moved off
+  # dandelion0's MicroVM (2026-12). No `users.shamrock`: den's user has a
+  # nushell login shell, and herdr-core's ssh transport needs POSIX sh; the
+  # guest (services/herdr/_guest.nix) defines the user itself.
+  #
+  # Its network policy is what dandelion0's br-microvm firewall was: the
+  # internet, the wg-herdr overlay to greennet (which carries all fleet
+  # access: agent-ro, Tier 2, the NanoKVM proxy, the Kubernetes API
+  # forward), and the LLM gateway; inbound ssh only. DNS is the cluster's.
+  den.hosts.x86_64-linux.herdr =
+    let
+      dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
+    in
+    {
+      stateVersion = "26.05";
+      kubevirt = {
+        cluster = "hellebore";
+        namespace = "agents";
+        cores = 8;
+        memory = "16Gi";
+        # The root disk holds the Nix store and builds.
+        disk = "200Gi";
+        identity = true;
+        dataDisks.home = {
+          size = "100Gi";
+          mountPoint = "/home/shamrock";
+        };
+        services.ssh = {
+          tcp = [ 22 ];
+          address = "herdr";
+        };
+        network = {
+          internet = true;
+          egress = [
+            {
+              cidr = "${ipam.transit.greennet}/32";
+              udp = [ ipam.agentOverlay.listenPort ];
+            }
+            {
+              cidr = "${dandelion0.ipAddress}/32";
+              tcp = [ 8080 ];
+            }
+          ];
+          ingress.tcp = [ 22 ];
+        };
+      };
+    };
 
   # NUT nodes: Pi Zero 2 Ws beside the UPSes (see ./aspects/nut-node.nix).
   # `ups` is freeform, like swapSizeGB: the name upsd serves it under, which

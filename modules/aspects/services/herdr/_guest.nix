@@ -367,7 +367,9 @@ in
     # ── Nix & dynamic binary compatibility inside the VM ────────
     nix = {
       settings = {
-        experimental-features = [
+        # A default: a den host (KubeVirt) already sets it, as a string,
+        # in ../../base.nix.
+        experimental-features = lib.mkDefault [
           "nix-command"
           "flakes"
         ];
