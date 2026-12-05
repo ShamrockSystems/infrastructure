@@ -117,7 +117,10 @@
   # hardware scan: the platform carries the disk layout.
   #
   # vm-canary: the first, and the standing check that the pattern works
-  # (install, switch, live migration, Keycloak identity in the guest).
+  # (install, switch, live migration, Keycloak identity in the guest), and
+  # that every optional part does: a data disk, a load-balancer Service
+  # (ssh, at whatever address is free), and a network policy (internet,
+  # the cluster's Nix cache by namespace, and inbound ssh only).
   den.hosts.x86_64-linux.vm-canary = {
     stateVersion = "26.05";
     users.shamrock = { };
@@ -128,6 +131,21 @@
       memory = "1Gi";
       disk = "10Gi";
       identity = true;
+      dataDisks.scratch = {
+        size = "1Gi";
+        mountPoint = "/var/lib/scratch";
+      };
+      services.ssh.tcp = [ 22 ];
+      network = {
+        internet = true;
+        egress = [
+          {
+            namespace = "nix-cache";
+            tcp = [ 8080 ];
+          }
+        ];
+        ingress.tcp = [ 22 ];
+      };
     };
   };
 

@@ -9,7 +9,15 @@
 #     memory = "2Gi";          # guest RAM, requested in full
 #     disk = "20Gi";           # root disk, ceph-block (RBD Block RWX)
 #     identity = true;         # Keycloak workload identity, optional
+#     dataDisks.home = { size = "50Gi"; mountPoint = "/home/x"; };  # optional
+#     services.ssh = { tcp = [ 22 ]; address = null; };            # optional
+#     network = { internet = true; egress = [ ]; ingress.tcp = [ 22 ]; };
 #   };
+#
+# dataDisks, services and network are described in
+# ../kubernetes/apps/kubevirt-vms.nix. The guest's part is the data disks'
+# mounts, below: each by its serial, formatted ext4 by systemd-makefs on
+# first boot and grown to the volume (growfs) on later ones.
 #
 # The cluster's `kubevirt-vms` aspect (../kubernetes/apps/kubevirt-vms.nix)
 # turns that into the VirtualMachine, its ServiceAccount and Keycloak client.
@@ -146,6 +154,17 @@
                   domain
                 ];
                 networking.resolvconf.extraOptions = [ "ndots:5" ];
+              }
+              {
+                fileSystems = lib.mapAttrs' (
+                  disk: d:
+                  lib.nameValuePair d.mountPoint {
+                    device = "/dev/disk/by-id/virtio-${disk}";
+                    fsType = "ext4";
+                    autoFormat = true;
+                    autoResize = true;
+                  }
+                ) (host.kubevirt.dataDisks or { });
               }
               (lib.mkIf identity {
                 users.groups.keycloak-token.gid = 107;
