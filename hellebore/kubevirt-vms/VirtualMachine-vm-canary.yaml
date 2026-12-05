@@ -17,6 +17,16 @@ spec:
             requests:
               storage: 10Gi
           storageClassName: ceph-block
+    - metadata:
+        name: vm-canary-scratch
+      spec:
+        source:
+          blank: {}
+        storage:
+          resources:
+            requests:
+              storage: 1Gi
+          storageClassName: ceph-block
   runStrategy: Always
   template:
     metadata:
@@ -32,6 +42,10 @@ spec:
             - disk:
                 bus: virtio
               name: root
+            - disk:
+                bus: virtio
+              name: scratch
+              serial: scratch
           filesystems:
             - name: keycloak-token
               virtiofs: {}
@@ -48,6 +62,9 @@ spec:
         - dataVolume:
             name: vm-canary-root
           name: root
+        - dataVolume:
+            name: vm-canary-scratch
+          name: scratch
         - containerPath:
             path: /var/run/secrets/keycloak
           name: keycloak-token
