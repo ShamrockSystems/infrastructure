@@ -537,6 +537,14 @@ in
       '';
     };
 
+    # The home directory belongs to the user even when it is a mount: a
+    # freshly formatted data disk's root is root:root 0755, which left the
+    # user unable to write their own home on the KubeVirt VM's first boot
+    # (2026-12-05; the MicroVM's share was created as 1000:100 by
+    # dandelion0). tmpfiles runs after local mounts, so this applies to the
+    # mounted disk, and `d` fixes an existing directory's owner and mode.
+    systemd.tmpfiles.rules = [ "d ${home} 0700 ${cfg.home.user} users -" ];
+
     # Writes the home directory's managed files (./_home.nix) at every boot,
     # so IPAM, tool and doc changes reach the agents with the next restart.
     systemd.services.herdr-seed-config = {
