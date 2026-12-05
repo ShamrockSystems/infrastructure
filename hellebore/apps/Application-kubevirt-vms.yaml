@@ -1,0 +1,20 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: kubevirt-vms
+  namespace: argocd
+spec:
+  destination:
+    namespace: vms
+    server: https://kubernetes.default.svc
+  project: default
+  source:
+    path: ./hellebore/kubevirt-vms
+    repoURL: git@github.com:ShamrockSystems/infrastructure.git
+    targetRevision: manifests
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true

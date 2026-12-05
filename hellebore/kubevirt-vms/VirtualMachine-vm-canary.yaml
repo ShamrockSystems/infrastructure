@@ -1,0 +1,53 @@
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: vm-canary
+  namespace: vms
+spec:
+  dataVolumeTemplates:
+    - metadata:
+        name: vm-canary-root
+      spec:
+        source:
+          upload: {}
+        storage:
+          resources:
+            requests:
+              storage: 10Gi
+          storageClassName: ceph-block
+  runStrategy: Always
+  template:
+    metadata:
+      labels:
+        kubevirt.io/vm: vm-canary
+        shamrock.systems/keycloak-token: "true"
+    spec:
+      domain:
+        cpu:
+          cores: 1
+        devices:
+          disks:
+            - disk:
+                bus: virtio
+              name: root
+          filesystems:
+            - name: keycloak-token
+              virtiofs: {}
+          interfaces:
+            - masquerade: {}
+              name: default
+        memory:
+          guest: 1Gi
+      networks:
+        - name: default
+          pod: {}
+      serviceAccountName: vm-canary
+      volumes:
+        - dataVolume:
+            name: vm-canary-root
+          name: root
+        - containerPath:
+            path: /var/run/secrets/keycloak
+          name: keycloak-token

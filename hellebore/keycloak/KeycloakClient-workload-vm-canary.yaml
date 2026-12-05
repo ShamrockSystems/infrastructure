@@ -1,0 +1,25 @@
+apiVersion: v1.edp.epam.com/v1
+kind: KeycloakClient
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+  name: workload-vm-canary
+  namespace: keycloak
+spec:
+  attributes:
+    jwt.credential.issuer: kubernetes
+    jwt.credential.sub: system:serviceaccount:vms:vm-canary
+    post.logout.redirect.uris: +
+  clientAuthenticatorType: federated-jwt
+  clientId: vm-canary
+  description: Workload identity for system:serviceaccount:vms:vm-canary
+  directAccess: false
+  implicitFlowEnabled: false
+  public: false
+  realmRef:
+    kind: KeycloakRealm
+    name: shamrock
+  serviceAccount:
+    enabled: true
+  standardFlowEnabled: false
