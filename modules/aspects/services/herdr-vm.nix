@@ -64,6 +64,21 @@ let
   # first by name, held open by the `k8s-api-forward` user unit in the VM.
   k8sDefaultCluster = builtins.head k8sClusters;
   herdrStoreOverlayImage = "/data/agents/herdr-nix-store-overlay.img";
+  # The "Shamrock Agents" GitHub App, which git and gh in herdr act as (see
+  # `herdr-gh-token` in the guest). Created by the operator on 2026-12-04 and
+  # installed on ShamrockSystems/infrastructure only, with contents, pull
+  # requests and issues (write) and metadata (read). Deliberately without
+  # checks, statuses, workflows or administration: agents must not be able
+  # to report CI results, edit Actions workflows, or change repository
+  # settings. Its private key is `herdr/github-app-key` in dandelion0's sops
+  # file. None of these ids is secret.
+  githubApp = {
+    id = "6068588";
+    installationId = "189245581";
+    # The app's bot user, for the noreply address that links commits to it.
+    botUserId = "365081080";
+    slug = "shamrock-agents";
+  };
 in
 {
   den.aspects.herdr-vm = {
@@ -355,6 +370,13 @@ in
           - Changes to the operator's repositories go through pull requests:
             push a topic branch and open a PR (`gh pr create`); never push
             to `main`, merge, or approve. The operator reviews and merges.
+          - `git` and `gh` act as the `${githubApp.slug}[bot]` GitHub App,
+            not as the operator: `herdr-gh-token` mints a one-hour
+            installation token from `/run/secrets/github-app-key` and caches
+            it. The app is installed on `ShamrockSystems/infrastructure` only,
+            with contents, pull requests and issues; it cannot touch
+            workflows, checks or settings, and `gh` commands that need a
+            user (`gh api user`, `gh auth status` details) do not apply.
 
           ## 7. Kubernetes (admin kubeconfig per cluster)
 
@@ -628,6 +650,7 @@ in
         #   - llm-api-key:            0440 root:users  (shamrock / Pi)
         #   - ssh-agent-key:          0400 1000:100    (OpenSSH requires 0400/0600)
         #   - wg-herdr-{private,preshared}-key: 0400 152:152 (systemd-network)
+        #   - github-app-key:         0400 1000:100    (herdr-gh-token)
         systemd.services.herdr-vm-secrets = {
           description = "Materialize scoped secrets for the herdr MicroVM";
           before = [ "microvm-virtiofsd@herdr.service" ];
@@ -650,6 +673,9 @@ in
             install -m 0400 -o 152 -g 152 \
               ${config.sops.secrets."wireguard/herdr/preshared-key".path} \
               /run/herdr-vm-secrets/wg-herdr-preshared-key
+            install -m 0400 -o 1000 -g 100 \
+              ${config.sops.secrets."herdr/github-app-key".path} \
+              /run/herdr-vm-secrets/github-app-key
             ${lib.concatMapStringsSep "\n" (c: ''
               install -m 0400 -o 1000 -g 100 \
                 ${config.sops.secrets."herdr/kubeconfig-${c.name}".path} \
@@ -668,6 +694,10 @@ in
           restartUnits = [ "herdr-vm-secrets.service" ];
         };
         sops.secrets."wireguard/herdr/preshared-key" = {
+          sopsFile = secrets + "/hosts/dandelion0.yaml";
+          restartUnits = [ "herdr-vm-secrets.service" ];
+        };
+        sops.secrets."herdr/github-app-key" = {
           sopsFile = secrets + "/hosts/dandelion0.yaml";
           restartUnits = [ "herdr-vm-secrets.service" ];
         };
@@ -723,6 +753,80 @@ in
           pkgs = vmPkgs;
           config =
             { pkgs, ... }:
+            let
+              # ── GitHub App identity ──────────────────────────────────
+              #
+              # Prints an installation token for the Shamrock Agents app
+              # (githubApp above), minted with gh-token from the private key
+              # on the secrets share. Installation tokens last an hour; one
+              # is cached per user in the runtime dir (tmpfs, 0700) and
+              # replaced once it has under 15 minutes left, so a long push or
+              # `gh` session never starts on a token about to expire. flock
+              # keeps parallel agents from minting one each.
+              #
+              # Replaced the operator's own `gh auth login` (a PAT with repo,
+              # workflow, gist and read:org scopes) on 2026-12-04: agents now
+              # act as the app, scoped to the repositories it is installed on.
+              herdrGhToken = pkgs.writeShellApplication {
+                name = "herdr-gh-token";
+                runtimeInputs = [
+                  pkgs.gh-token
+                  pkgs.jq
+                  pkgs.util-linux
+                  pkgs.coreutils
+                ];
+                text = ''
+                  key=/run/secrets/github-app-key
+                  if [ ! -r "$key" ]; then
+                    echo "herdr-gh-token: $key is not readable" >&2
+                    exit 1
+                  fi
+                  dir="''${XDG_RUNTIME_DIR:-/tmp/herdr-gh-token-$(id -u)}"
+                  [ -d "$dir" ] || mkdir -m 0700 "$dir"
+                  cache="$dir/herdr-gh-token.json"
+                  exec 9>"$cache.lock"
+                  flock 9
+                  if [ -s "$cache" ] \
+                    && jq -e --argjson now "$(date +%s)" \
+                      '(.expires_at | fromdateiso8601) - $now > 900' "$cache" >/dev/null 2>&1; then
+                    jq -r .token "$cache"
+                    exit 0
+                  fi
+                  umask 077
+                  gh-token generate \
+                    --app-id ${githubApp.id} \
+                    --installation-id ${githubApp.installationId} \
+                    --key "$key" > "$cache.new"
+                  mv "$cache.new" "$cache"
+                  jq -r .token "$cache"
+                '';
+              };
+              # git's credential helper protocol: answer `get` with the app
+              # token (an installation token authenticates as user
+              # x-access-token), ignore `store` and `erase`.
+              herdrGitCredential = pkgs.writeShellApplication {
+                name = "herdr-git-credential";
+                text = ''
+                  [ "''${1:-}" = get ] || exit 0
+                  cat >/dev/null
+                  # Assigned first, so a failed mint fails the helper (errexit)
+                  # instead of answering with an empty password.
+                  token="$(${herdrGhToken}/bin/herdr-gh-token)"
+                  printf 'username=x-access-token\npassword=%s\n' "$token"
+                '';
+              };
+              # gh with the app token in GH_TOKEN, which gh prefers over any
+              # stored login. No fallback to a stored login: if the token
+              # can't be minted, gh fails rather than quietly acting as
+              # someone else. An explicit GH_TOKEN is left alone.
+              herdrGh = pkgs.writeShellScriptBin "gh" ''
+                if [ -z "''${GH_TOKEN:-}" ]; then
+                  GH_TOKEN="$(${herdrGhToken}/bin/herdr-gh-token)" || exit 1
+                  export GH_TOKEN
+                fi
+                exec ${pkgs.gh}/bin/gh "$@"
+              '';
+            in
             {
               system.stateVersion = "26.05";
 
@@ -979,13 +1083,24 @@ in
 
               # Commits made by agents in herdr are attributed to them, not to
               # the operator. System-wide (/etc/gitconfig), so it holds for
-              # every agent and survives a fresh home; ~/.gitconfig can
-              # still override it.
+              # every agent and survives a fresh home. The address is the
+              # app's bot noreply address, which GitHub links to the app.
+              # herdr-seed-config strips the operator's old identity and gh
+              # helper from ~/.gitconfig, which would otherwise win.
+              #
+              # The credential helper list starts with "" to drop any helper
+              # set earlier, so pushes over https only ever use the app.
               programs.git = {
                 enable = true;
-                config.user = {
-                  name = "Shamrock Agents";
-                  email = "agents@shamrock.systems";
+                config = {
+                  user = {
+                    name = "Shamrock Agents";
+                    email = "${githubApp.botUserId}+${githubApp.slug}[bot]@users.noreply.github.com";
+                  };
+                  credential."https://github.com".helper = [
+                    ""
+                    "${herdrGitCredential}/bin/herdr-git-credential"
+                  ];
                 };
               };
 
@@ -1016,7 +1131,9 @@ in
 
                 # Core dev tools agents rely on
                 git
-                gh
+                # gh, as the app (see herdrGh)
+                herdrGh
+                herdrGhToken
                 ripgrep
                 fd
                 jq
@@ -1079,6 +1196,22 @@ in
                     /home/shamrock/.config/opencode \
                     /home/shamrock/.config/herdr-core/templates \
                     /home/shamrock/.local/npm/bin
+                  # git and gh authenticate as the GitHub App now. Strip what
+                  # `gh auth login` / `gh auth setup-git` left in ~/.gitconfig
+                  # (the operator's credential helper) and the old identity,
+                  # both of which would override /etc/gitconfig.
+                  if [ -e /home/shamrock/.gitconfig ]; then
+                    for key in \
+                      credential.https://github.com.helper \
+                      credential.https://gist.github.com.helper \
+                      user.name \
+                      user.email; do
+                      ${pkgs.git}/bin/git config --global --unset-all "$key" || true
+                    done
+                    ${pkgs.git}/bin/git config --global --remove-section credential.https://github.com 2>/dev/null || true
+                    ${pkgs.git}/bin/git config --global --remove-section credential.https://gist.github.com 2>/dev/null || true
+                  fi
+
                   mkdir -p /home/shamrock/.ssh/config.d /home/shamrock/.ssh/certs
                   chmod 0700 /home/shamrock/.ssh /home/shamrock/.ssh/config.d /home/shamrock/.ssh/certs
 
