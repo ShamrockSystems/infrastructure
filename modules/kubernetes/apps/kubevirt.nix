@@ -78,6 +78,17 @@
 # No escalation: whoever can create a VM in a namespace can already create
 # pods there that mount any of its ServiceAccounts' tokens.
 #
+# In the guest the token is root:107, mode 640 (107 is QEMU's group, the
+# virt-launcher pod's fsGroup; virtiofs passes ids through), so a guest
+# service reads it as root or with gid 107. Verified on 2026-12-04 with a
+# Fedora guest: Keycloak's audience and the VM's ServiceAccount as subject,
+# the kubelet's rotation visible in the guest seconds later, and after a
+# live migration the guest reading the target pod's token.
+#
+# Also verified then: containerDisks through Kubernetes image volumes (the
+# ImageVolume gate) via nix-snapshotter, and live migration over the pod
+# network (a 2 GiB guest in 2 s, no gap in a once-a-second guest loop).
+#
 # Versions: KubeVirt v1.10.0 (2026-11-18, built against Kubernetes 1.36),
 # CDI v1.67.0 (2026-12-03). virtctl follows the server (../virtctl.nix).
 {

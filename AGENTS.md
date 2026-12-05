@@ -34,7 +34,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
 | `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
 | `modules/aspects/services/` | One file (or directory) per service, holding its NixOS config, DNS records and Cloudflare resources together. `home-assistant/` also holds the one-shot HAOS VM provisioner. |
-| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, Rook/Ceph, the CSI snapshot controller); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
+| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, Rook/Ceph, the CSI snapshot controller, KubeVirt and CDI); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
 | `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. |
@@ -589,6 +589,26 @@ control plane and workloads.
   to the AES cipher: Tentacle makes new keys AES256K, which the kernel reads
   only from Linux 7.0 (`kernelKeys` in `rook-ceph.nix`). Toolbox:
   `kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s`.
+- **Virtual machines: KubeVirt v1.10 + CDI v1.67**
+  (`modules/kubernetes/apps/kubevirt.nix`), day-2, each its upstream
+  operator plus the KubeVirt/CDI object Argo keeps (both refuse to
+  uninstall while VMs or DataVolumes exist). Pod network only, masquerade
+  binding (no Multus, so no secondary or migration networks; migrations
+  run pod to pod over `cluster40`). Disks on `ceph-block` (RBD Block RWX,
+  live-migratable), persistent EFI/TPM state on `hellebore-fs`. Drains and
+  KubeVirt upgrades live-migrate VMs (`evictionStrategy: LiveMigrate`: a VM
+  that cannot migrate blocks the drain). Not in the ambient mesh. A VM
+  gets Keycloak workload identity with `serviceAccountName` plus the label
+  `shamrock.systems/keycloak-token: "true"` on its template and a
+  `containerPath` volume for `/var/run/secrets/keycloak` shared over
+  virtiofs (a MutatingAdmissionPolicy adds the token; root:107 in the
+  guest; the file's header has the details). `virtctl` (1.10, a flake
+  package: herdr and the devshell) reaches VMs through the API server:
+  `virtctl -n <ns> port-forward --stdio=true vmi/<name> 22` as an ssh
+  ProxyCommand (the `vmi/<name>.<ns>` form no longer parses). Raw block
+  volumes need containerd's `device_ownership_from_security_context`
+  (`node/containerd.nix`), which QEMU and CDI's importer (non-root) rely
+  on.
 - **Adding a node**: IPAM statics on 30/40/50 and a `serverPorts` trunk +
   storage port, append it to `nodes`, add its age key to the
   `secrets/clusters/hellebore.yaml` rule and rekey. etcd membership is
@@ -620,6 +640,7 @@ control plane and workloads.
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.shamrock.systems` (RPZ to the load balancer inside; the `hellebore` tunnel outside, path-style only, no cache, `/admin` blocked); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
+| KubeVirt + CDI (VMs, their disks; Keycloak identity for VMs) | hellebore cluster, namespaces `kubevirt`, `cdi`, VMs in their own | `virtctl` through the API server; VMs exposed by Services | `modules/kubernetes/apps/kubevirt.nix`, `virtctl.nix` |
 | metrics-server (`metrics.k8s.io`, TLS verified both ways: kubelets against the cluster CA, the APIService through cert-manager's cainjector) | hellebore cluster, namespace `kube-system` | `kubectl top`, HPAs (istiod's) | `modules/kubernetes/apps/metrics-server.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr-vm.nix` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
