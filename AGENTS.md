@@ -732,12 +732,20 @@ it.
 - **Commits:** an imperative subject that states the outcome ("Serve
   dandelion0's llama.cpp API on one port, with a key, to the LAN"), and a
   wrapped body explaining why. Match `git log`.
-- **Push** finished commits to `origin/main` without being asked. The
-  operator deploys from hawthorn, which pulls from GitHub, so an unpushed
-  commit is one that a `just switch` silently leaves out. Fast-forward only:
-  fetch and rebase onto `origin/main` first; never force-push or rewrite
-  pushed history. Push after `nix eval` or `just build` succeeds, never with
-  a secret or decrypted output in the diff.
+- **Open a pull request** for finished work; never push to `main`. Push
+  a topic branch and open a PR against `main` (`gh pr create`) without
+  being asked, with the commit message's why in its body. The operator
+  reviews and merges. Nothing enforces this: the repository is private on
+  GitHub Free, which has no branch protection, so it rests on trust
+  (operator's call, 2026-12-04). Treat `main` as protected anyway. The
+  operator deploys from hawthorn, which pulls `main` from GitHub, so a
+  change is only deployable once its PR is merged; say so when a deploy is
+  waiting on one. Rebase the branch onto `origin/main` before pushing and
+  force-push only your own unmerged topic branch (`--force-with-lease`),
+  never `main` or anyone else's branch. Push after `nix eval` or
+  `just build` succeeds, never with a secret or decrypted output in the
+  diff. The one other branch agents push is `manifests`, through
+  `just k8s render`, which needs the operator's OK (below).
 
 ---
 
@@ -872,7 +880,8 @@ These machines are live, and greennet is the router for the home network.
 - **Safe without asking:** reading files, `nix eval`, `nix build`,
   `just check`, `just tofu plan <stack>`, `just arista diff`,
   `just easysmart diff`, `just k8s render --dry-run`, `just build <h>`,
-  committing, and fast-forward pushes to `origin/main` (see Conventions).
+  committing, pushing topic branches and opening PRs (see Conventions).
+- **Never:** pushing to `main`, merging your own PR, or approving a PR.
 - **Ask the operator first:** `just test` / `switch` / `offline-*` /
   `pi-switch`, `arista apply`, `easysmart apply`, `tofu apply`,
   `secrets-rekey`, `ha-provision`, `mtls *`, `k8s render` (Argo deploys
