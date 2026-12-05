@@ -28,7 +28,6 @@ let
   inherit (cloudflare) zones account;
 
   sshName = "dandelion0.shamrock.systems";
-  herdrSshName = "herdr.shamrock.systems";
 
   tunnel = "cloudflare_zero_trust_tunnel_cloudflared.dandelion0_ssh";
 in
@@ -274,10 +273,6 @@ in
           {
             hostname = sshName;
             service = "ssh://127.0.0.1:22";
-          }
-          {
-            hostname = herdrSshName;
-            service = "ssh://${ipam.microvm.hosts.herdr.ipAddress}:22";
           }
           # cloudflared requires a terminating rule; without it the config is
           # rejected. Anything not matched above is not ours to serve.
