@@ -966,7 +966,17 @@ in
                 };
                 channel.enable = false;
               };
-              systemd.tmpfiles.rules = [ "d /nix/.rw-store/build 0755 root root -" ];
+              # And a build directory in RAM (the root tmpfs), for builds
+              # known to fit that the volume makes slow: writing a VM disk
+              # image onto the SMR-backed volume ran past 18 minutes against
+              # 45 s here, peaking at 3.4 GB (2026-12-04). Ask for it per
+              # build, `--option build-dir /var/lib/nix-build-ram`, as
+              # `just k8s vm-install` does. Root-owned because Nix refuses a
+              # world-writable build-dir, which rules out /tmp itself.
+              systemd.tmpfiles.rules = [
+                "d /nix/.rw-store/build 0755 root root -"
+                "d /var/lib/nix-build-ram 0755 root root -"
+              ];
 
               programs.nix-ld.enable = true;
 
