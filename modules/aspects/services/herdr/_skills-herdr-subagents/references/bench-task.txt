@@ -1,0 +1,5 @@
+In this repo (read SPEC.md first, then rackviz/model.py and rackviz/render.py), add a feature:
+1. Rack.free_runs() -> list[tuple[int, int]] in rackviz/model.py: the maximal runs of consecutive free units as (top, bottom) tuples, highest first. Example: units=42 with devices occupying U42, U40-39, U30-21, U15-12, U3-1 gives [(41, 41), (38, 31), (20, 16), (11, 4)]. Empty rack of 5U gives [(5, 1)]; a full rack gives [].
+2. CLI flag --runs, only valid together with --free: prints the runs comma-separated, highest first, a single-unit run as "41" and a longer run as "38-31" (e.g. "41,38-31,20-16,11-4"), or "none". --runs without --free: print "error: --runs requires --free" to stderr and return 2.
+3. Document both in SPEC.md and add unittest tests in tests/. All tests must pass: python3 -m unittest discover -s tests
+Edit only files in this repo. Do not start other agents.

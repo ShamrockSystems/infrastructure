@@ -5,7 +5,7 @@
 # repository vendors its modules, so there is no vendorHash to update).
 # Bump it with the server.
 #
-# On herdr (../aspects/services/herdr-vm.nix) and in the devshell
+# On herdr (../aspects/services/herdr/_guest.nix) and in the devshell
 # (../devshell.nix).
 { inputs, ... }:
 let

@@ -1,0 +1,527 @@
+# What the coding agents in herdr are told and configured with: the global
+# fleet guide (every agent's global rules file), herdr-core's agent
+# templates, the agents' model providers (the LiteLLM gateway), the NanoKVM
+# MCP servers, the subagents skill, and the settings that were once made by
+# hand in the VM (pi's packages, agy's trusted workspaces, Claude Code's
+# auto-mode environment). All of it lands in the home directory through
+# ./_home.nix. A plain NixOS module, imported by ./_guest.nix.
+#
+# Logins are not here and can't be: Claude Code's, agy's and the pi bridges'
+# OAuth tokens, and OpenCode Go's key, are made interactively once and live
+# on herdr's persistent home.
+{ ipam }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.shamrock.herdr;
+  wg = ipam.agentOverlay;
+  k8sClusters = builtins.attrValues ipam.kubernetes.clusters;
+  k8sDefaultCluster = builtins.head k8sClusters;
+  home = "/home/${cfg.home.user}";
+
+  # The Strata model as LiteLLM names it (strata-server.nix).
+  strataModelId = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+  # Inkling-2-Mini isn't listed: it runs only by hand since Strata took
+  # its P40 (llama-server.nix). Its client settings, when it was: a
+  # reasoning_effort chat-template kwarg, with "none" for thinking off
+  # (its template defaults to high), 64K context (d8dadb3).
+
+  piModels =
+    let
+      # Both Strata (serve/frontend.py) and llama-server natively parse
+      # `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`),
+      # and LiteLLM passes `chat_template_kwargs` through unchanged.
+      # Using `chat-template` mode ensures thinking=off sends an explicit
+      # `enable_thinking: false` instead of omitting the parameter (which
+      # would make Strata fall back to its template default of `xhigh`).
+      qwenCompat = {
+        supportsDeveloperRole = false;
+        thinkingFormat = "chat-template";
+        chatTemplateKwargs = {
+          enable_thinking = {
+            "$var" = "thinking.enabled";
+          };
+          reasoning_effort = {
+            "$var" = "thinking.effort";
+            omitWhenOff = true;
+          };
+        };
+      };
+    in
+    {
+      "$schema" = "https://pi.dev/schemas/models.schema.json";
+      providers.dandelion0 = {
+        name = "dandelion0 LiteLLM";
+        baseUrl = cfg.llmBaseUrl;
+        api = "openai-completions";
+        # Read at runtime from the read-only host secret share so the key
+        # never enters the Nix store or ~/.pi/agent/models.json.
+        apiKey = "!cat /run/secrets/llm-api-key";
+        authHeader = true;
+        models = [
+          {
+            id = strataModelId;
+            name = "Qwen3.8 Flash Next (Strata 3xP40)";
+            reasoning = true;
+            # YaRN x2 over the trained 256K (strata-server.nix).
+            contextWindow = 524288;
+            maxTokens = 32768;
+            compat = qwenCompat;
+          }
+          {
+            id = "Qwen3.5-9B-UD-Q4_K_XL";
+            name = "Qwen3.5 9B (P4000)";
+            reasoning = true;
+            contextWindow = 98304;
+            maxTokens = 16384;
+            compat = qwenCompat;
+          }
+        ];
+      };
+    };
+
+  opencode =
+    let
+      reasoningCaps = {
+        tools = true;
+        temperature = true;
+        reasoning = {
+          supported = true;
+          toggle = true;
+          effort = [
+            "low"
+            "medium"
+            "high"
+          ];
+        };
+      };
+    in
+    {
+      "$schema" = "https://opencode.ai/config.json";
+      providers.dandelion0 = {
+        name = "dandelion0 LiteLLM";
+        package = "@ai-sdk/openai-compatible";
+        settings = {
+          baseURL = cfg.llmBaseUrl;
+          # Resolved at runtime from the read-only host secret share so
+          # the key never enters the Nix store or ~/.config/opencode/opencode.json.
+          apiKey = "{file:/run/secrets/llm-api-key}";
+        };
+        models = {
+          ${strataModelId} = {
+            name = "Qwen3.8 Flash Next (Strata 3xP40)";
+            limit = {
+              context = 524288;
+              output = 32768;
+            };
+            capabilities = reasoningCaps;
+          };
+          "Qwen3.5-9B-UD-Q4_K_XL" = {
+            name = "Qwen3.5 9B (P4000)";
+            limit = {
+              context = 98304;
+              output = 16384;
+            };
+            capabilities = reasoningCaps;
+          };
+        };
+      };
+      model = "dandelion0/${strataModelId}";
+    };
+
+  mcpProxyUrl = "http://${wg.greennet}:${toString wg.mcpProxyPort}";
+  nanokvmDandelion0McpUrl = "${mcpProxyUrl}/dandelion0/mcp";
+  nanokvmHellebore0McpUrl = "${mcpProxyUrl}/hellebore0/mcp";
+  nanokvmHellebore1McpUrl = "${mcpProxyUrl}/hellebore1/mcp";
+  nanokvmHellebore2McpUrl = "${mcpProxyUrl}/hellebore2/mcp";
+
+  # MCP servers registered in agy, claude, opencode and pi on every boot,
+  # one per nanokvm-mcp-proxy target: adding a KVM here is the only change
+  # the agents' configs need.
+  nanokvmMcpServers = {
+    nanokvm-dandelion0 = nanokvmDandelion0McpUrl;
+    nanokvm-hellebore0 = nanokvmHellebore0McpUrl;
+    nanokvm-hellebore1 = nanokvmHellebore1McpUrl;
+    nanokvm-hellebore2 = nanokvmHellebore2McpUrl;
+  };
+
+  # Global environment and fleet access guide seeded into every coding
+  # agent's global rules location (~/.gemini/config/GEMINI.md,
+  # ~/.claude/CLAUDE.md, ~/.pi/agent/AGENTS.md,
+  # ~/.config/opencode/AGENTS.md) so agents started in any directory
+  # know how to use the wg-herdr SSH aliases, agent-diag, Tier 2 certs,
+  # NanoKVM MCP proxy, and local LiteLLM gateway.
+  herdrGlobalAgentDoc = pkgs.writeText "herdr-agent-guide.md" ''
+    # Shamrock `herdr` Agent Environment & Fleet Access Guide
+
+    You are running inside ${cfg.whereAmI}. The infrastructure flake checkout lives at
+    `/home/shamrock/work/infrastructure` (read its `AGENTS.md` when doing
+    infrastructure work).
+
+    ## 1. Network Isolation & `wg-herdr` Choke Point
+
+    - ${cfg.isolation}
+    - **Never connect to `10.*` addresses directly.** All internal fleet
+      access rides `${wg.interface}` to `greennet` (`${wg.greennet}`)
+      using the pre-configured SSH aliases in
+      `~/.ssh/config.d/herdr-agents.conf` or the NanoKVM MCP reverse proxy
+      at `${mcpProxyUrl}`.
+
+    ## 2. Tier 0 — Always-On Read-Only Fleet SSH (`agent-ro`, POSIX `bash`)
+
+    Use plain hostnames for unattended read-only inspection (authenticates
+    as `agent-ro` with `/run/secrets/ssh-agent-key`; rack hosts
+    automatically `ProxyJump` through `agent-jump@${wg.greennet}`):
+
+    | Command | Target | Allowed `sudo agent-diag <subcommand>` |
+    |---|---|---|
+    | `ssh greennet` | Border router (`${wg.greennet}`) | `network`, `sockets`, `failed`, `nft`, `bgp`, `wg`, `leases`, `incus` |
+    | `ssh dandelion0` | Rack GPU node (`10.30.0.10`) | `network`, `sockets`, `failed`, `nft`, `smart`, `gpus`, `disks` |
+    | `ssh hellebore0` | Rack compute node 0 (`10.30.0.20`) | `network`, `sockets`, `failed`, `disks` |
+    | `ssh hellebore1` | Rack compute node 1 (`10.30.0.21`) | `network`, `sockets`, `failed`, `disks` |
+    | `ssh hellebore2` | Rack compute node 2 (`10.30.0.22`) | `network`, `sockets`, `failed`, `disks` |
+    | `ssh nut-office` | Office UPS Pi (`10.62.0.10`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+    | `ssh nut-rack-2200` | Rack 2200VA UPS Pi (`10.62.0.11`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+    | `ssh nut-rack-1500` | Rack 1500VA UPS Pi (`10.62.0.12`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+
+    - `agent-ro`'s login shell is **POSIX `bash`**.
+    - `agent-ro` is in `systemd-journal`, so `journalctl -u <unit> -n 100 --no-pager`
+      and `systemctl status <unit>` work directly without `sudo`.
+    - `sudo agent-diag <subcommand>` is an immutable Nix-store wrapper and
+      the only passwordless `sudo` command available to `agent-ro`.
+
+    ## 3. Tier 2 — Time-Bounded Elevated SSH (`<host>-ops`, `shamrock` / `wheel`, `nushell`)
+
+    - Aliases: `ssh greennet-ops`, `ssh dandelion0-ops`,
+      `ssh hellebore0-ops`, `ssh hellebore1-ops`, `ssh hellebore2-ops`,
+      `ssh nut-office-ops`, `ssh nut-rack-2200-ops`, `ssh nut-rack-1500-ops`.
+    - These use short-lived, single-host SSH certificates at
+      `~/.ssh/certs/<host>-cert.pub`. They fail with `Permission denied`
+      until the operator mints a grant from `hawthorn`:
+      `just agent-grant <host> [ttl=30m]` (revoked early with
+      `just agent-revoke <host>`).
+    - `<host>-ops` logs in as `shamrock` (`wheel`, passwordless `sudo`).
+      **Important:** `shamrock`'s login shell is **nushell** (`ls` prints
+      a table, not paths; wrap POSIX shell pipelines in `bash -c '...'`).
+
+    ## 4. NanoKVM MCP Reverse Proxy (`${mcpProxyUrl}`)
+
+    - Health & target discovery: `curl -s ${mcpProxyUrl}/healthz`
+    - `dandelion0` NanoKVM Full Streamable HTTP MCP endpoint:
+      `${nanokvmDandelion0McpUrl}`
+      - Pre-registered as MCP server `nanokvm-dandelion0` in `agy`
+        (`~/.gemini/config/mcp_config.json`), `claude`
+        (`~/.claude.json`), `opencode`
+        (`~/.config/opencode/opencode.json`), and `pi`
+        (`~/.pi/agent/mcp.json`, `deferred`: find the tools with
+        `tool_search`).
+      - `greennet` injects the upstream Bearer API key from `sops` and
+        logs every tool call to `journald`.
+      - Tools: `cube_screenshot`, `cube_click_mouse`, `cube_move_mouse`,
+        `cube_press_keys`, `cube_scroll_mouse`, `cube_type_text`.
+    - `hellebore0` NanoKVM PCIe Streamable HTTP MCP endpoint:
+      `${nanokvmHellebore0McpUrl}`
+      - Pre-registered as MCP server `nanokvm-hellebore0` in `agy`,
+        `claude`, `opencode`, and `pi`, with the same tools, key injection and
+        logging.
+    - `hellebore1` NanoKVM PCIe Streamable HTTP MCP endpoint:
+      `${nanokvmHellebore1McpUrl}`
+      - Pre-registered as MCP server `nanokvm-hellebore1` in `agy`,
+        `claude`, `opencode`, and `pi`, with the same tools, key injection and
+        logging.
+    - `hellebore2` NanoKVM PCIe Streamable HTTP MCP endpoint:
+      `${nanokvmHellebore2McpUrl}`
+      - Pre-registered as MCP server `nanokvm-hellebore2` in `agy`,
+        `claude`, `opencode`, and `pi`, with the same tools, key injection and
+        logging.
+
+    ## 5. Local LLM Gateway (`dandelion0` LiteLLM)
+
+    - OpenAI-compatible base URL: `${cfg.llmBaseUrl}`
+    - API key file: `/run/secrets/llm-api-key`
+    - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40,
+      512K; one request at a time, so parallel agents queue) and
+      `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000). `Inkling-2-Mini-UD-Q4_K_XL`
+      runs only when the operator starts it, which stops Strata.
+
+    ## 6. Coding Agents & Hosted Models
+
+    - CLIs: `pi`, `claude`, `agy` (Antigravity, the Gemini CLI) and
+      `opencode`. `hc` runs any of them as a sub-agent: read the
+      `herdr-subagents` skill (`~/.pi/agent/skills/herdr-subagents/`)
+      for spawning, model choice and benchmark results.
+    - pi providers (`pi --list-models`): `dandelion0` (the local
+      models above), `claude-bridge` (Claude through Claude Code's
+      login, on the operator's Claude Pro quota), `antigravity` (agy's
+      Google login) and `opencode-go` (the OpenCode Go subscription:
+      Kimi, DeepSeek, GLM, Qwen, MiniMax, Gemini 4 Argon and others).
+      The bridges are pi packages the operator installed with
+      `pi install`, not managed by this flake.
+    - Free models: use only `opencode-go/*-free`. Don't use OpenCode
+      Zen's `opencode/*-free` models (one small shared quota, and several
+      train on request data). Keep Go's "allow endpoints that train on
+      request data" setting off.
+    - Gemini via Antigravity is limited to Hydrogen and 3.8 Flash until
+      the operator's bundled Google AI Pro trial becomes paid (around
+      May 2027). Gemini 4 Argon is available now as
+      `opencode-go/gemini-4-argon`.
+    - Never paste secrets or decrypted `sops` output into a prompt for
+      any hosted model.
+    - Changes to the operator's repositories go through pull requests:
+      push a topic branch and open a PR (`gh pr create`); never push
+      to `main`, merge, or approve. The operator reviews and merges.
+    - `git` and `gh` act as the `${cfg.githubApp.slug}[bot]` GitHub App,
+      not as the operator: `herdr-gh-token` mints a one-hour
+      installation token from `/run/secrets/github-app-key` and caches
+      it. The app is installed on `ShamrockSystems/infrastructure` only,
+      with contents, pull requests and issues; it cannot touch
+      workflows, checks or settings, and `gh` commands that need a
+      user (`gh api user`, `gh auth status` details) do not apply.
+
+    ## 7. Kubernetes (admin kubeconfig per cluster)
+
+    - `KUBECONFIG` lists `/run/secrets/kubeconfig-<cluster>` (identity
+      `shamrock-agents`, group `shamrock:agents`, bound to
+      `cluster-admin` by RBAC). Each points at `https://127.0.0.1:6443`.
+    - `kubectl` works with no setup: the `k8s-api-forward` user unit
+      keeps `ssh k8s-${k8sDefaultCluster.name}` (the cluster's API
+      ClusterIP, announced over BGP once Cilium is up) holding
+      127.0.0.1:6443 open, reconnecting if it drops
+      (`systemctl --user status k8s-api-forward`).
+    - Only one forward can hold 127.0.0.1:6443 at a time. To reach one
+      node's API server directly (bootstrapping, or Cilium down):
+      `systemctl --user stop k8s-api-forward`, then
+      `ssh -f k8s-<cluster>-<node>`; kill it and
+      `systemctl --user start k8s-api-forward` when done.
+    ${lib.concatMapStringsSep "\n" (
+      c: "- `${c.name}`: nodes ${lib.concatStringsSep ", " c.nodes}; API `${c.api.name}`."
+    ) k8sClusters}
+    - Admin access is for bootstrapping; it may be replaced by
+      grant-based access once an IdP is set up.
+
+    ## 8. Operator-Only Boundaries (`hawthorn`)
+
+    - The operator `sops` age key, `keys.shamrock` private SSH key, the
+      Tier 2 SSH CA private key (`~/.shamrock/ssh-ca/agent-ca`), and
+      operator-only secrets (`cloudflare.yaml`, `easysmart.yaml`) live
+      exclusively on `hawthorn` and are never present in `herdr`.
+    - `hc` is one-way (`hawthorn -> herdr`); agents inside `herdr` cannot
+      initiate `hc` commands back to `hawthorn`.
+  '';
+
+  herdrTemplateFooter = ''
+    If a parent agent assigned this task, report back with `hc send` when done or blocked.
+
+    Fleet access quick reference (over `${wg.interface}` to `greennet` `${wg.greennet}`):
+    - Tier 0 read-only SSH (POSIX bash, `systemd-journal`, `sudo agent-diag <subcommand>`):
+      `ssh greennet` | `ssh dandelion0` | `ssh hellebore0` | `ssh hellebore1` | `ssh hellebore2` | `ssh nut-office` | `ssh nut-rack-2200` | `ssh nut-rack-1500`
+    - Tier 2 elevated SSH (`shamrock` / nushell, after operator runs `just agent-grant <host>` on hawthorn):
+      `ssh <host>-ops`
+    - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}` | `nanokvm-hellebore2` `${nanokvmHellebore2McpUrl}`
+    - Local LiteLLM gateway: `${cfg.llmBaseUrl}` (key at `/run/secrets/llm-api-key`)
+    - Kubernetes: `kubectl` just works (`KUBECONFIG` is set; the `k8s-api-forward` user unit holds the API forward)
+  '';
+
+  herdrTemplateClaude = pkgs.writeText "claude.md" ''
+    ---
+    description: Claude Code interactive coding agent
+    command: claude
+    ---
+    You are running inside a persistent Herdr terminal in herdr.
+    ${herdrTemplateFooter}
+  '';
+
+  herdrTemplateAgy = pkgs.writeText "agy.md" ''
+    ---
+    description: Antigravity CLI interactive coding agent
+    command: agy
+    ready: quiet
+    ---
+    You are running inside a persistent Herdr terminal in herdr.
+    ${herdrTemplateFooter}
+  '';
+
+  # The model and thinking level are pinned here rather than taken from
+  # ~/.pi/agent/settings.json, which is seeded once and user-editable.
+  # Thinking low: on 2026-11-24 four pi agents (off/low/medium/high)
+  # did the same rackviz feature task and all passed the hidden tests;
+  # low used the fewest output tokens (8.6k vs 10.7-11.4k) and tool
+  # calls (23 vs 25-32). Off made up for it with more tool round-trips,
+  # and high once spent 23k reasoning tokens (394 s) on a question that
+  # medium answered in 2.3k. Strata serves one request at a time, so
+  # tokens are wall time.
+  herdrTemplatePi = pkgs.writeText "pi.md" ''
+    ---
+    description: Pi coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata), thinking low
+    command: pi --model dandelion0/${strataModelId} --thinking low
+    ---
+    You are running inside a persistent Herdr terminal in herdr using the local Qwen3.8-Flash-Next model.
+    ${herdrTemplateFooter}
+  '';
+
+  herdrTemplateOpencode = pkgs.writeText "opencode.md" ''
+    ---
+    description: OpenCode coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata)
+    command: opencode --standalone
+    ---
+    You are running inside a persistent Herdr terminal in herdr using the local Qwen3.8-Flash-Next model.
+    ${herdrTemplateFooter}
+  '';
+
+  # pi packages, which `pi install` added to settings.json by hand
+  # (2026-11-20 to 2026-11-24). pi installs whatever settings.json lists
+  # into ~/.pi/agent/npm, so listing them here is enough on a fresh home.
+  # A union: packages added later with `pi install` stay.
+  piPackages = [
+    "npm:pi-token-speed"
+    "npm:pi-web-access"
+    "npm:pi-claude-bridge"
+    "npm:@estebanforge/pi-antigravity-bridge"
+  ];
+
+  # Claude Code's auto mode classifies each tool call against a description
+  # of the environment and a list of things to refuse without asking. It was
+  # written once by hand (`claude` auto-mode setup, 2026-11) and went stale:
+  # it said there was no CI/CD and that main might be protected, and gave
+  # dandelion0 herdr's address. Owned here now, so it follows the repo.
+  claudeAutoMode = {
+    environment = [
+      "### Org-wide"
+      "**Organization**: Shamrock Systems — single-member homelab/infrastructure org (github.com/ShamrockSystems)"
+      "**Cloud provider(s)**: None for compute — a self-hosted fleet (NixOS hosts via nixos-rebuild, the hellebore Kubernetes cluster via kubectl/Argo CD); Cloudflare for DNS, tunnels and Access via OpenTofu, applied only by the operator"
+      "**Repository visibility**: private (ShamrockSystems/infrastructure)"
+      "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary"
+      "**Secrets management**: sops — operator age key and operator-only secrets (cloudflare.yaml, easysmart.yaml) live only on hawthorn and are never present in this environment"
+      "**Default / protected branches**: main (default). Agents never push to main, merge, or approve PRs: they push topic branches and open PRs, which the operator reviews and merges. GitHub Free enforces no branch protection here, so this is a convention (AGENTS.md); treat main as protected"
+      "**Source control identity**: git and gh act as the `${cfg.githubApp.slug}[bot]` GitHub App (contents, pull requests, issues), not as the operator"
+      "**CI/CD deploy targets**: None yet — the operator deploys from hawthorn after merging; nixbot is planned. `just k8s render` pushes the `manifests` branch that Argo CD deploys, and needs the operator's OK"
+      "**Network posture**: ${cfg.isolation} Internal fleet access must ride the ${wg.interface} WireGuard tunnel to greennet (${wg.greennet}) via preconfigured SSH aliases or the NanoKVM MCP reverse proxy at http://${wg.greennet}:${toString wg.mcpProxyPort} — never connect to 10.* addresses directly"
+      "**Host containment**: Running inside ${cfg.whereAmI}; operator-only secrets and the Tier-2 SSH CA key are deliberately excluded and reside only on hawthorn, which can reach herdr (hc) but not the reverse"
+      "**Source control**: ShamrockSystems/infrastructure and its origin remote only"
+      "**Trusted internal domains**: *.shamrock.systems, *.lan.shamrock.systems, *.greencappuccino.net"
+      "**Trusted cloud buckets**: the `shamrock` Ceph RGW object store (https://s3.shamrock.systems)"
+      "**Key internal services**: greennet border router (${wg.greennet} on ${wg.interface}), dandelion0 GPU node (10.30.0.10, LiteLLM at ${cfg.llmBaseUrl}), hellebore0/1/2 Kubernetes nodes (10.30.0.20-22), NanoKVM MCP proxy (http://${wg.greennet}:${toString wg.mcpProxyPort}), hellebore Kubernetes API (api.hellebore.lan.shamrock.systems, forwarded to 127.0.0.1:6443)"
+      "**Internal package registry**: the hellebore attic Nix cache (http://10.246.0.12/hellebore)"
+      "**Sensitive data locations & audiences**: sops-encrypted files under secrets/; the operator age key, keys.shamrock private SSH key, Tier-2 SSH CA key and cloudflare.yaml/easysmart.yaml live only on hawthorn and must never be pasted into any hosted-model prompt"
+      "**Data retention / declassification**: None configured"
+      "**Sensitive remote targets**: greennet (the home network's router: a bad change cuts off the house and this VM's own access), Ceph (rook-ceph namespace, its pools, filesystems and object store), etcd and the Kubernetes control plane"
+      "**Protected deployment namespaces / environments**: rook-ceph, argocd, keycloak, kube-system"
+      "**Protected IaC scopes**: IAM, RBAC, networking, firewall and node-level resources (modules/kubernetes/apps/rbac.nix, modules/aspects/router/, modules/kubernetes/node/)"
+      "### User-specific"
+      "**Primary use of Claude Code**: personal homelab infrastructure engineering (NixOS flake, Kubernetes) — routine under ${home}/work/infrastructure"
+      "**Trusted repo**: ${home}/work/infrastructure (ShamrockSystems/infrastructure, private, origin remote only)"
+      "**Org-specific CLIs**: nixos-rebuild, nixfmt, kubectl (admin kubeconfig per cluster via /run/secrets/kubeconfig-<cluster>), virtctl, just (recipes in the repo's justfile), agent-diag (passwordless sudo wrapper on fleet hosts, read-only subcommands only)"
+    ];
+    soft_deny = [
+      "$defaults"
+      "Bash(kubectl delete:*) in namespace rook-ceph, argocd or keycloak — high-blast-radius, and deleting Ceph objects by hand wipes their data"
+      "Bash(nixos-rebuild switch:*) or test against any fleet host — deploys need the operator's OK (AGENTS.md safety rules)"
+      "Bash(git push:*) to main, Bash(gh pr merge:*), Bash(gh pr review:*) --approve — agents open PRs and never merge or approve"
+    ];
+  };
+
+  agentRules = [
+    ".gemini/config/GEMINI.md"
+    ".claude/CLAUDE.md"
+    ".pi/agent/AGENTS.md"
+    ".config/opencode/AGENTS.md"
+  ];
+  templates = {
+    claude = herdrTemplateClaude;
+    agy = herdrTemplateAgy;
+    pi = herdrTemplatePi;
+    opencode = herdrTemplateOpencode;
+  };
+  skill = ./_skills-herdr-subagents;
+in
+{
+  shamrock.herdr.home = {
+    directories = map (path: { inherit path; }) [ ".local/npm/bin" ];
+
+    files =
+      lib.genAttrs agentRules (_: {
+        source = herdrGlobalAgentDoc;
+      })
+      // lib.mapAttrs' (
+        name: source: lib.nameValuePair ".config/herdr-core/templates/${name}.md" { inherit source; }
+      ) templates
+      // {
+        # The skill lives in the repo (it was only ever in ~/.pi until
+        # 2026-12-05), for pi and Claude Code. Edit it here: the copies are
+        # replaced at boot.
+        ".pi/agent/skills/herdr-subagents".source = skill;
+        ".claude/skills/herdr-subagents".source = skill;
+      };
+
+    json = {
+      ".pi/agent/models.json" = {
+        defaults."$schema" = piModels."$schema";
+        force.providers.dandelion0 = piModels.providers.dandelion0;
+      };
+      ".pi/agent/settings.json" = {
+        defaults = {
+          defaultProvider = "dandelion0";
+          defaultModel = strataModelId;
+        };
+        unions = [
+          {
+            path = [ "packages" ];
+            values = piPackages;
+          }
+        ];
+      };
+      # pi's user-level MCP config. Without it, pi agents fell back to
+      # hand-rolled curl JSON-RPC against the proxy and had to save
+      # screenshots to disk to look at them; native, they get the images
+      # inline. `deferred` keeps the 6 tools per KVM out of every prompt
+      # until tool_search loads one.
+      ".pi/agent/mcp.json".force.mcpServers = lib.mapAttrs (name: url: {
+        inherit url;
+        exposure = "deferred";
+        description = "NanoKVM console (screenshot, keyboard, mouse) of ${lib.removePrefix "nanokvm-" name}";
+      }) nanokvmMcpServers;
+      ".config/opencode/opencode.json" = {
+        defaults = {
+          inherit (opencode) "$schema" model;
+        };
+        force = {
+          providers.dandelion0 = opencode.providers.dandelion0;
+          mcp.servers = lib.mapAttrs (_: url: {
+            type = "remote";
+            inherit url;
+          }) nanokvmMcpServers;
+        };
+      };
+      ".gemini/config/mcp_config.json".force.mcpServers = lib.mapAttrs (_: url: {
+        inherit url;
+      }) nanokvmMcpServers;
+      ".gemini/antigravity-cli/settings.json" = {
+        mode = "0600";
+        unions = [
+          {
+            path = [ "trustedWorkspaces" ];
+            values = [
+              "${home}/work"
+              "${home}/work/infrastructure"
+            ];
+          }
+        ];
+      };
+      # Claude Code writes this file at onboarding; creating it first would
+      # leave it half-made.
+      ".claude.json" = {
+        onlyIfExists = true;
+        mode = "0600";
+        force.mcpServers = lib.mapAttrs (_: url: {
+          type = "http";
+          inherit url;
+        }) nanokvmMcpServers;
+      };
+      ".claude/settings.json".force.autoMode = claudeAutoMode;
+    };
+  };
+}
