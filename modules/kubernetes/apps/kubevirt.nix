@@ -88,6 +88,10 @@
 # Also verified then: containerDisks through Kubernetes image volumes (the
 # ImageVolume gate) via nix-snapshotter, and live migration over the pod
 # network (a 2 GiB guest in 2 s, no gap in a once-a-second guest loop).
+# And with its root disk a CDI import (a registry containerdisk, ~30 s)
+# onto ceph-block, RWX Block: live migration with a 512 MiB checksum
+# intact and writes working after (the RBD exclusive lock follows the VM),
+# and a `kubectl drain` whose eviction virt-api turned into a migration.
 #
 # Versions: KubeVirt v1.10.0 (2026-11-18, built against Kubernetes 1.36),
 # CDI v1.67.0 (2026-12-03). virtctl follows the server (../virtctl.nix).
