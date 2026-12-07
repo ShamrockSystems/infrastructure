@@ -116,6 +116,11 @@ in
         # nixbot.yaml too (wg-deploy-{private,preshared}-key), or the host
         # fails to build.
         wgDeploy = ipam.deployOverlay;
+        patchedNixbot = pkgs.applyPatches {
+          name = "nixbot-source-patched";
+          src = inputs.nixbot;
+          patches = [ ./nixbot-eval-jobs.patch ];
+        };
         wgDeployModule.config =
           lib.mkIf (wgDeploy.greennetPublicKey != null && wgDeploy.peers.nixbot.publicKey != null)
             {
@@ -194,6 +199,28 @@ in
           # memory with the effects added (2026-12-07).
           evalWorkerCount = 2;
           evalMaxMemorySize = 4096;
+
+          # Patched (./nixbot-eval-jobs.patch): at most two Nix evaluations
+          # at a time for effects (NIXBOT_EFFECTS_EVAL_JOBS, below). Every
+          # build checks every effect (instantiates it and builds its
+          # inputs), and nixbot starts all those checks at once, each in its
+          # own queue slot, so the deploys' shared lock doesn't hold them:
+          # 11 nix-instantiate of ~1.4-2.1 GiB each OOM-killed three of PR
+          # #36's (2026-12-07). Two take ~4 GiB beside the eval workers'
+          # 8; the rest wait (a few seconds each), far inside nixbot's
+          # 3-hour effect timeout.
+          #
+          # For upstream (github:Mic92/nixbot, not reported yet): the patch
+          # is opt-in and changes nothing unset; as a proper option it
+          # would be an `effects.evalJobs` setting rather than an
+          # environment variable. Drop the patch when nixbot bounds this
+          # itself (re-check at each bump of the nixbot input: the patch
+          # failing to apply is the reminder).
+          packages.nixbot =
+            config.services.nixbot.packages.python.pkgs.callPackage "${patchedNixbot}/packages/nixbot.nix"
+              {
+                inherit (config.services.nixbot.packages) nix-eval-jobs;
+              };
 
           # Effects (../../ci/effects.nix) run on pushes to main only
           # (../../../nixbot.toml).
@@ -323,6 +350,8 @@ in
           '';
         };
         systemd.services.nixbot = lib.mkMerge [
+          # The patched limit on effect evaluations (services.nixbot above).
+          { environment.NIXBOT_EFFECTS_EVAL_JOBS = "2"; }
           (lib.mkIf haveSecrets {
             requires = [ "nixbot-effects-secrets.service" ];
             after = [ "nixbot-effects-secrets.service" ];
