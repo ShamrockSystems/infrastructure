@@ -29,7 +29,7 @@
   # aspect, modules/aspects/deploy-target.nix); the private half is
   # `deploy-ssh-key` in secrets/hosts/nixbot.yaml. null means no deploy user
   # anywhere and no deploy effects.
-  nixbotDeploy = null;
+  nixbotDeploy = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIc1XcFNB/KQ65r9fqTwB0yttWGx4Qk/sHicxe7DtCp/ nixbot-deploy";
 
   # Each cluster's attic cache signing key (modules/kubernetes/apps/nix-cache.nix).
   # attic generates it when the cache is created and keeps the private half
