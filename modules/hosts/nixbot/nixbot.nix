@@ -147,9 +147,20 @@ in
 
         sops = lib.mkIf haveSecrets {
           secrets = {
-            github-app-key.sopsFile = nixbotSecrets;
-            github-webhook-secret.sopsFile = nixbotSecrets;
-            oidc-client-secret.sopsFile = nixbotSecrets;
+            # nixbot loads these as credentials at start: restart it when
+            # one changes, or it keeps the old value (see effects-secrets).
+            github-app-key = {
+              sopsFile = nixbotSecrets;
+              restartUnits = [ "nixbot.service" ];
+            };
+            github-webhook-secret = {
+              sopsFile = nixbotSecrets;
+              restartUnits = [ "nixbot.service" ];
+            };
+            oidc-client-secret = {
+              sopsFile = nixbotSecrets;
+              restartUnits = [ "nixbot.service" ];
+            };
             attic-push-token.sopsFile = nixbotSecrets;
             builder-ssh-key.sopsFile = nixbotSecrets;
           }
@@ -162,6 +173,12 @@ in
           # render effect to push a cluster's images before committing its
           # manifests (no new credential: the uploaders hold it already).
           # `deploy`: the deploy key, for the deploy effects.
+          #
+          # nixbot copies it in once, at start (LoadCredential), so a change
+          # must restart it: the switch that added the deploy key rewrote the
+          # file at the same path, the unit didn't change, and nixbot kept
+          # offering effects only `attic` (2026-12-07).
+          templates."effects-secrets.json".restartUnits = [ "nixbot.service" ];
           templates."effects-secrets.json".content = builtins.toJSON (
             {
               attic.data.token = config.sops.placeholder.attic-push-token;
