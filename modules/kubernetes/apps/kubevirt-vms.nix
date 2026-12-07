@@ -34,13 +34,15 @@
 #       running VM needs a restart (`virtctl restart`), then a vm-switch to
 #       mount it; removing one from the attr leaves the DataVolume.
 #
-#   services.<name> = { tcp = [ ports ]; udp = [ ]; address = null; };
+#   services.<name> = { tcp = [ ports ]; udp = [ ]; address = null; type = "LoadBalancer"; };
 #       A dual-stack LoadBalancer Service `<vm>-<name>` selecting the VM's
 #       pod. Masquerade forwards every port to the guest, so the Service
 #       is what decides which are published. `address` names an entry in
 #       ipam ... loadBalancers.addresses for a fixed address (Cilium LB
 #       IPAM); null takes the next free one. Load balancers are announced
-#       over BGP, and home and WARP reach them.
+#       over BGP, and home and WARP reach them. `type = "ClusterIP"` keeps
+#       it inside the cluster, for a VM published only through the ingress
+#       Gateway by an HTTPRoute (nixbot).
 #
 #   network = { internet; egress; ingress; };
 #       A CiliumNetworkPolicy on the VM's pod, which is where the guest's
@@ -237,6 +239,7 @@ in
       service =
         vmName: vm: svc: s:
         let
+          type = s.type or "LoadBalancer";
           address = if s.address or null == null then null else cluster.loadBalancers.addresses.${s.address};
           ports =
             map (p: {
@@ -257,11 +260,11 @@ in
             name = "${vmName}-${svc}";
             inherit (vm.kubevirt) namespace;
           }
-          // lib.optionalAttrs (address != null) {
+          // lib.optionalAttrs (address != null && type == "LoadBalancer") {
             annotations."lbipam.cilium.io/ips" = "${address.ipv4},${address.ipv6}";
           };
           spec = {
-            type = "LoadBalancer";
+            inherit type;
             ipFamilyPolicy = "RequireDualStack";
             ipFamilies = [
               "IPv4"

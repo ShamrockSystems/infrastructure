@@ -27,6 +27,7 @@
       den.aspects.cloudflared-tunnel
       den.aspects.canary-public
       den.aspects.keycloak-public
+      den.aspects.nixbot-public
       den.aspects.slzb-mr3u
       den.aspects.shamrock-power
       den.aspects.wg-herdr

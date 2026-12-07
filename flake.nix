@@ -57,6 +57,14 @@
       url = "github:arnarg/nixidy";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # The CI service (modules/hosts/nixbot/): builds every PR's checks and
+    # reports them to GitHub. A standalone rewrite of buildbot-nix that
+    # still changes daily, so pinned to a revision (2026-12-03) and bumped
+    # on purpose. Its NixOS module builds nixbot from our nixpkgs.
+    nixbot = {
+      url = "github:Mic92/nixbot/21b4bfd2c669e576d98c4ebe7587671d1c4c59fc";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     # Typed nftables-as-Nix for greennet's ruleset. Pinned: upstream's last
     # activity was 2025-03-23, and it emits JSON that we apply ourselves.
     notnft = {

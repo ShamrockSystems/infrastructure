@@ -19,6 +19,11 @@
   # operator workstation (~/.shamrock/ssh-ca/agent-ca).
   agentCa = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEl3cD7GcG3cZcPT1aMeXYh3/uxtxUMZb/i5YJ3vkQ8Y shamrock-agent-ca";
 
+  # nixbot's key for its remote builders (`nix-builder` on the hellebores,
+  # modules/aspects/nix-builder.nix); the private half is `builder-ssh-key`
+  # in secrets/hosts/nixbot.yaml. null until it exists: no builder user.
+  nixbotBuilder = null;
+
   # Each cluster's attic cache signing key (modules/kubernetes/apps/nix-cache.nix).
   # attic generates it when the cache is created and keeps the private half
   # in its database; this is what `attic cache info` printed (2026-12-03).

@@ -114,6 +114,13 @@ creation_rules:
       - age:
           - *admin
           - *herdr
+  # nixbot (modules/hosts/nixbot/): the operator only until the VM exists;
+  # then add its key (`just k8s vm-host-key nixbot`) above and here, and in
+  # common.yaml's rule, and `just secrets-rekey`.
+  - path_regex: ^secrets/hosts/nixbot.yaml$
+    key_groups:
+      - age:
+          - *admin
 
   # The hellebore Kubernetes cluster: its certificate authorities, the
   # service-account signing key, and the ACME DNS-01 token. Every control-plane

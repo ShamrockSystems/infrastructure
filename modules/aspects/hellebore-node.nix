@@ -53,6 +53,8 @@ in
     den.aspects.cloudflared-node
     den.aspects.nix-cache-node
     den.aspects.keycloak-node
+    # nixbot's remote builder (./nix-builder.nix).
+    den.aspects.nix-builder
     (
       { host, ... }:
       {
