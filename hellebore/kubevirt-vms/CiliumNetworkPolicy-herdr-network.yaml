@@ -30,6 +30,20 @@ spec:
             - fc00::/7
             - fe80::/10
             - ff00::/8
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: nix-cache
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    - toEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
     - toCIDR:
         - 10.20.0.0/32
       toPorts:

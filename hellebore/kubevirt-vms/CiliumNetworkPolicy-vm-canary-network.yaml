@@ -37,6 +37,13 @@ spec:
         - ports:
             - port: "8080"
               protocol: TCP
+    - toEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
   endpointSelector:
     matchLabels:
       kubevirt.io/vm: vm-canary
