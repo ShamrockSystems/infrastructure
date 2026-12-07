@@ -108,6 +108,7 @@
       kubevirtVersion = "v1.10.0";
       cdiVersion = "v1.67.0";
       wi = import ./_workload-identity.nix;
+      kt = import ./_kubernetes-token.nix;
 
       # The label a VM's template carries to get a Keycloak token.
       identityLabel = "shamrock.systems/keycloak-token";
@@ -239,99 +240,133 @@
         };
       };
 
-      # CEL for the identity mutation, built from ./_workload-identity.nix
-      # so a VM's token is exactly a pod's.
-      token = (lib.head wi.volume.projected.sources).serviceAccountToken;
+      # The token mutations, built from ./_workload-identity.nix and
+      # ./_kubernetes-token.nix so a VM's token is exactly what they say.
       celString = builtins.toJSON;
-      # Two mutations: a projected volume's `sources` is an atomic list,
-      # which an ApplyConfiguration may not write ("may not mutate atomic
-      # arrays, maps or structs: .spec.volumes[0].projected.sources",
+      # Two mutations each: a projected volume's `sources` is an atomic
+      # list, which an ApplyConfiguration may not write ("may not mutate
+      # atomic arrays, maps or structs: .spec.volumes[0].projected.sources",
       # 2026-12-04), so the volume goes in whole by JSON patch; the mount
       # merges into the `compute` container by name.
-      volumeExpression = ''
-        [
-          JSONPatch{
-            op: "add",
-            path: "/spec/volumes/-",
-            value: Object.spec.volumes{
-              name: ${celString wi.volume.name},
-              projected: Object.spec.volumes.projected{
-                sources: [Object.spec.volumes.projected.sources{
-                  serviceAccountToken: Object.spec.volumes.projected.sources.serviceAccountToken{
-                    audience: ${celString token.audience},
-                    expirationSeconds: ${toString token.expirationSeconds},
-                    path: ${celString token.path}
-                  }
-                }]
-              }
-            }
-          }
-        ]
-      '';
-      mountExpression = ''
-        Object{
-          spec: Object.spec{
-            containers: [Object.spec.containers{
-              name: "compute",
-              volumeMounts: [Object.spec.containers.volumeMounts{
-                name: ${celString wi.volumeMount.name},
-                mountPath: ${celString wi.volumeMount.mountPath},
-                readOnly: true
-              }]
-            }]
-          }
-        }
-      '';
+      sourceType = "Object.spec.volumes.projected.sources";
+      tokenSource =
+        t:
+        "${sourceType}{ serviceAccountToken: ${sourceType}.serviceAccountToken{ "
+        + lib.optionalString (t ? audience) "audience: ${celString t.audience}, "
+        + "expirationSeconds: ${toString t.expirationSeconds}, path: ${celString t.path} } }";
+      caSource =
+        ca:
+        "${sourceType}{ configMap: ${sourceType}.configMap{ name: ${celString ca.configMap}, "
+        + "items: [${sourceType}.configMap.items{ key: ${celString ca.key}, path: ${celString ca.path} }] } }";
 
-      identityPolicy = {
-        apiVersion = "admissionregistration.k8s.io/v1";
-        kind = "MutatingAdmissionPolicy";
-        metadata.name = "kubevirt-keycloak-token";
-        spec = {
-          matchConstraints = {
-            resourceRules = [
-              {
-                apiGroups = [ "" ];
-                apiVersions = [ "v1" ];
-                operations = [ "CREATE" ];
-                resources = [ "pods" ];
-              }
-            ];
-            objectSelector.matchLabels = {
-              "kubevirt.io" = "virt-launcher";
-              ${identityLabel} = "true";
+      # A MutatingAdmissionPolicy and its binding: add `volume` (name and CEL
+      # sources) to virt-launcher pods carrying `label`, and mount it in
+      # their `compute` container.
+      tokenPolicy =
+        {
+          name,
+          label,
+          volumeName,
+          sources,
+          mount,
+        }:
+        [
+          {
+            apiVersion = "admissionregistration.k8s.io/v1";
+            kind = "MutatingAdmissionPolicy";
+            metadata.name = name;
+            spec = {
+              matchConstraints = {
+                resourceRules = [
+                  {
+                    apiGroups = [ "" ];
+                    apiVersions = [ "v1" ];
+                    operations = [ "CREATE" ];
+                    resources = [ "pods" ];
+                  }
+                ];
+                objectSelector.matchLabels = {
+                  "kubevirt.io" = "virt-launcher";
+                  ${label} = "true";
+                };
+              };
+              matchConditions = [
+                {
+                  name = "not-yet-mounted";
+                  # A virt-launcher pod always has volumes, so "-" can append.
+                  expression = "has(object.spec.volumes) && !object.spec.volumes.exists(v, v.name == ${celString volumeName})";
+                }
+              ];
+              # A VM that asked for a token does not start without one.
+              failurePolicy = "Fail";
+              # KubeVirt's own pod webhook wires containerPath volumes to the
+              # mounts it finds; let either run again after the other.
+              reinvocationPolicy = "IfNeeded";
+              mutations = [
+                {
+                  patchType = "JSONPatch";
+                  jsonPatch.expression = ''
+                    [
+                      JSONPatch{
+                        op: "add",
+                        path: "/spec/volumes/-",
+                        value: Object.spec.volumes{
+                          name: ${celString volumeName},
+                          projected: Object.spec.volumes.projected{
+                            sources: [${lib.concatStringsSep ", " sources}]
+                          }
+                        }
+                      }
+                    ]
+                  '';
+                }
+                {
+                  patchType = "ApplyConfiguration";
+                  applyConfiguration.expression = ''
+                    Object{
+                      spec: Object.spec{
+                        containers: [Object.spec.containers{
+                          name: "compute",
+                          volumeMounts: [Object.spec.containers.volumeMounts{
+                            name: ${celString mount.name},
+                            mountPath: ${celString mount.mountPath},
+                            readOnly: true
+                          }]
+                        }]
+                      }
+                    }
+                  '';
+                }
+              ];
             };
-          };
-          matchConditions = [
-            {
-              name = "not-yet-mounted";
-              # A virt-launcher pod always has volumes, so "-" can append.
-              expression = "has(object.spec.volumes) && !object.spec.volumes.exists(v, v.name == ${celString wi.volume.name})";
-            }
-          ];
-          # A VM that asked for an identity does not start without one.
-          failurePolicy = "Fail";
-          # KubeVirt's own pod webhook wires containerPath volumes to the
-          # mounts it finds; let either run again after the other.
-          reinvocationPolicy = "IfNeeded";
-          mutations = [
-            {
-              patchType = "JSONPatch";
-              jsonPatch.expression = volumeExpression;
-            }
-            {
-              patchType = "ApplyConfiguration";
-              applyConfiguration.expression = mountExpression;
-            }
-          ];
-        };
+          }
+          {
+            apiVersion = "admissionregistration.k8s.io/v1";
+            kind = "MutatingAdmissionPolicyBinding";
+            metadata.name = name;
+            spec.policyName = name;
+          }
+        ];
+
+      identityPolicies = tokenPolicy {
+        name = "kubevirt-keycloak-token";
+        label = identityLabel;
+        volumeName = wi.volume.name;
+        sources = [ (tokenSource (lib.head wi.volume.projected.sources).serviceAccountToken) ];
+        mount = wi.volumeMount;
       };
 
-      identityBinding = {
-        apiVersion = "admissionregistration.k8s.io/v1";
-        kind = "MutatingAdmissionPolicyBinding";
-        metadata.name = "kubevirt-keycloak-token";
-        spec.policyName = "kubevirt-keycloak-token";
+      # The Kubernetes API token (./_kubernetes-token.nix): the API server's
+      # own audience, and the cluster's CA beside it.
+      kubernetesTokenPolicies = tokenPolicy {
+        name = "kubevirt-kubernetes-token";
+        inherit (kt) label;
+        volumeName = kt.volume.name;
+        sources = [
+          (tokenSource kt.token)
+          (caSource kt.ca)
+        ];
+        mount = kt.volumeMount;
       };
 
       # Each object is a kind its own application's CRD brings; the first
@@ -356,9 +391,9 @@
           kubevirtOperator
           ++ [
             kubevirt
-            identityPolicy
-            identityBinding
           ]
+          ++ identityPolicies
+          ++ kubernetesTokenPolicies
         );
       };
 

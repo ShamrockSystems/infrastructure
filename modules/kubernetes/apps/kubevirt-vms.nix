@@ -12,6 +12,10 @@
 #     client bound to it (shamrock.keycloak.workloads, ./keycloak.nix), and
 #     the label and containerPath volume that put its token in the guest
 #     (./kubevirt.nix, "Workload identity").
+#   - with `kubernetesApi`, the same ServiceAccount, and the label and
+#     containerPath volume that put a 10-minute Kubernetes API token for it
+#     and the cluster's CA in the guest (./_kubernetes-token.nix). RBAC for
+#     the account lives with the app that needs it.
 #
 # The VirtualMachine carries Prune=false,Delete=false: its DataVolume is the
 # host's disk, owned by the VM, and deleting the VM deletes the disk. Taking a
@@ -89,6 +93,7 @@ let
   # The guest mounts this virtiofs tag (../../aspects/kubevirt-guest.nix).
   identityTag = "keycloak-token";
   wi = import ./_workload-identity.nix;
+  kt = import ./_kubernetes-token.nix;
 
   # Not the internet: RFC 1918, CGNAT, loopback, link-local, and the
   # multicast and reserved space; ULA, link-local and multicast for IPv6.
@@ -131,6 +136,9 @@ in
     let
       vms = lib.filterAttrs (_: h: h ? kubevirt && h.kubevirt.cluster == cluster.name) denHosts;
       identityOf = vm: vm.kubevirt.identity or false;
+      kubernetesApiOf = vm: vm.kubevirt.kubernetesApi or false;
+      # Either token needs the VM's own ServiceAccount.
+      serviceAccountOf = vm: identityOf vm || kubernetesApiOf vm;
       namespaces = lib.unique (lib.mapAttrsToList (_: vm: vm.kubevirt.namespace) vms);
 
       virtualMachine =
@@ -138,6 +146,7 @@ in
         let
           kv = vm.kubevirt;
           identity = identityOf vm;
+          kubernetesApi = kubernetesApiOf vm;
           dataDisks = lib.mapAttrs (
             disk: d:
             lib.throwIf (
@@ -183,7 +192,8 @@ in
               metadata.labels = {
                 "kubevirt.io/vm" = name;
               }
-              // lib.optionalAttrs identity { ${identityLabel} = "true"; };
+              // lib.optionalAttrs identity { ${identityLabel} = "true"; }
+              // lib.optionalAttrs kubernetesApi { ${kt.label} = "true"; };
               spec = {
                 domain = {
                   cpu.cores = kv.cores;
@@ -206,10 +216,15 @@ in
                         masquerade = { };
                       }
                     ];
-                    filesystems = lib.optional identity {
-                      name = identityTag;
-                      virtiofs = { };
-                    };
+                    filesystems =
+                      lib.optional identity {
+                        name = identityTag;
+                        virtiofs = { };
+                      }
+                      ++ lib.optional kubernetesApi {
+                        name = kt.tag;
+                        virtiofs = { };
+                      };
                   };
                 };
                 networks = [
@@ -231,9 +246,13 @@ in
                 ++ lib.optional identity {
                   name = identityTag;
                   containerPath.path = wi.volumeMount.mountPath;
+                }
+                ++ lib.optional kubernetesApi {
+                  name = kt.tag;
+                  containerPath.path = kt.volumeMount.mountPath;
                 };
               }
-              // lib.optionalAttrs identity { serviceAccountName = name; };
+              // lib.optionalAttrs (serviceAccountOf vm) { serviceAccountName = name; };
             };
           };
         };
@@ -400,7 +419,7 @@ in
           namespaces = lib.genAttrs namespaces (_: { });
           serviceAccounts = lib.mapAttrs (_: vm: {
             metadata.namespace = vm.kubevirt.namespace;
-          }) (lib.filterAttrs (_: identityOf) vms);
+          }) (lib.filterAttrs (_: serviceAccountOf) vms);
         };
         yamls = map builtins.toJSON (lib.mapAttrsToList virtualMachine vms ++ services ++ policies);
       };

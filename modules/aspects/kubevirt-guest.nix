@@ -9,6 +9,7 @@
 #     memory = "2Gi";          # guest RAM, requested in full
 #     disk = "20Gi";           # root disk, ceph-block (RBD Block RWX)
 #     identity = true;         # Keycloak workload identity, optional
+#     kubernetesApi = true;    # its ServiceAccount's API token at /run/kubernetes, optional
 #     dataDisks.home = { size = "50Gi"; mountPoint = "/home/x"; };  # optional
 #     services.ssh = { tcp = [ 22 ]; address = null; };            # optional
 #     network = { internet = true; nixCache = true; egress = [ ]; ingress.tcp = [ 22 ]; };
@@ -95,6 +96,8 @@
           }:
           let
             identity = host.kubevirt.identity or false;
+            kubernetesApi = host.kubevirt.kubernetesApi or false;
+            kt = import ../kubernetes/apps/_kubernetes-token.nix;
             cluster = ipam.kubernetes.clusters.${host.kubevirt.cluster};
             nixCache = import ../kubernetes/apps/_nix-cache-client.nix { inherit keys; };
             inherit (cluster) domain;
@@ -107,6 +110,12 @@
               readOnly = true;
               default = if identity then "/run/keycloak/token" else null;
               description = "The guest's Keycloak workload-identity token, re-read on every use (it rotates).";
+            };
+            options.shamrock.kubevirt.kubernetesTokenDir = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              readOnly = true;
+              default = if kubernetesApi then kt.guestDir else null;
+              description = "Where the guest's Kubernetes API token (`token`, rotating) and the cluster CA (`ca.crt`) are.";
             };
 
             config = lib.mkMerge [
@@ -175,6 +184,20 @@
               }
               (lib.mkIf (host.kubevirt.network.nixCache or false) {
                 nix.settings = nixCache.settings cluster;
+              })
+              # The Kubernetes API token and CA (`kubernetesApi`), the same
+              # way: virtiofs, root:107 mode 640. A guest with both tokens has
+              # gid 107 named keycloak-token; services join either group.
+              (lib.mkIf kubernetesApi {
+                users.groups.${if identity then "keycloak-token" else "kubernetes-token"}.gid = 107;
+                fileSystems.${kt.guestDir} = {
+                  device = kt.tag;
+                  fsType = "virtiofs";
+                  options = [
+                    "ro"
+                    "nofail"
+                  ];
+                };
               })
               (lib.mkIf identity {
                 users.groups.keycloak-token.gid = 107;

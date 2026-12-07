@@ -91,6 +91,7 @@ in
       }:
       let
         deployEnabled = keys.nixbotDeploy != null;
+        kubernetesTokenDir = config.shamrock.kubevirt.kubernetesTokenDir;
         effectsSecrets = "/run/nixbot-effects/secrets.json";
         effectsSecretsUnits = [
           "nixbot-effects-secrets.service"
@@ -136,6 +137,7 @@ in
 
           # Effects (../../ci/effects.nix) run on pushes to main only
           # (../../../nixbot.toml).
+          effects.extraSandboxPaths = [ kubernetesTokenDir ];
           effects.perRepoSecretFiles = lib.mkIf haveSecrets {
             "github:ShamrockSystems/infrastructure" = effectsSecrets;
           };
@@ -253,10 +255,23 @@ in
             mv ${effectsSecrets}.new ${effectsSecrets}
           '';
         };
-        systemd.services.nixbot = lib.mkIf haveSecrets {
-          requires = [ "nixbot-effects-secrets.service" ];
-          after = [ "nixbot-effects-secrets.service" ];
-        };
+        systemd.services.nixbot = lib.mkMerge [
+          (lib.mkIf haveSecrets {
+            requires = [ "nixbot-effects-secrets.service" ];
+            after = [ "nixbot-effects-secrets.service" ];
+          })
+          # The Kubernetes API token for ServiceAccount ci/nixbot
+          # (`kubernetesApi` in ../../hosts.nix; RBAC in
+          # ../../kubernetes/apps/nixbot.nix), for the hellebore deploys.
+          # It is root:107 mode 640 in the guest: the service, not the user,
+          # gets that group, and effects see the directory read-only
+          # (extraSandboxPaths below). The token lives 10 minutes and
+          # rotates; nothing stores it.
+          {
+            serviceConfig.SupplementaryGroups = [ "kubernetes-token" ];
+            unitConfig.RequiresMountsFor = [ kubernetesTokenDir ];
+          }
+        ];
 
         # The Gateway reaches nginx here through the ClusterIP Service.
         networking.firewall.allowedTCPPorts = [ 80 ];

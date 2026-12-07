@@ -215,6 +215,10 @@
         cores = 8;
         memory = "16Gi";
         disk = "300Gi";
+        # A rotating API token for ServiceAccount ci/nixbot, for the hellebore
+        # deploys (cordon, migrate nixbot off, health); its RBAC is in
+        # modules/kubernetes/apps/nixbot.nix.
+        kubernetesApi = true;
         services.http = {
           tcp = [ 80 ];
           type = "ClusterIP";
@@ -231,6 +235,12 @@
             {
               namespace = "vms";
               tcp = [ 22 ];
+            }
+            # The API server, for the hellebore deploys: its ClusterIP turns
+            # into a node's address on 6443 (Cilium translates before policy).
+            {
+              nodes = true;
+              tcp = [ 6443 ];
             }
             # ... and to dandelion0, on the service network.
             {
