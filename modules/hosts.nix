@@ -138,12 +138,7 @@
       services.ssh.tcp = [ 22 ];
       network = {
         internet = true;
-        egress = [
-          {
-            namespace = "nix-cache";
-            tcp = [ 8080 ];
-          }
-        ];
+        nixCache = true;
         ingress.tcp = [ 22 ];
       };
     };
@@ -158,6 +153,7 @@
   # internet, the wg-herdr overlay to greennet (which carries all fleet
   # access: agent-ro, Tier 2, the NanoKVM proxy, the Kubernetes API
   # forward), and the LLM gateway; inbound ssh only. DNS is the cluster's.
+  # Since 2026-12-06 also the cluster's Nix cache, to substitute from.
   den.hosts.x86_64-linux.herdr =
     let
       dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
@@ -182,6 +178,8 @@
         };
         network = {
           internet = true;
+          # Pull only: herdr never gets a push token (../aspects/kubevirt-guest.nix).
+          nixCache = true;
           egress = [
             {
               cidr = "${ipam.transit.greennet}/32";

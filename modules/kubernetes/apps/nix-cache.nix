@@ -101,9 +101,11 @@ let
   atticImage = "ghcr.io/zhaofengli/attic:${attic}@sha256:18574aba70fc89d2b695273fbe2e7b2f8ad7e8e786b4cc535124fbe14bada1d0";
   postgresImage = "ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f";
 
-  # What the nodes substitute from: one cache per cluster, named after it.
+  # What clients substitute from: one cache per cluster, named after it
+  # (./_nix-cache-client.nix, shared with KubeVirt guests).
   cacheAddressOf = c: c.loadBalancers.addresses.cache;
-  substituterOf = c: "http://${(cacheAddressOf c).ipv4}/${c.name}";
+  client = import ./_nix-cache-client.nix { inherit keys; };
+  apiPort = client.ports.attic;
 in
 {
   # ── The cluster (day-2, Argo CD).
@@ -118,7 +120,7 @@ in
       serveLabels."app.kubernetes.io/name" = "atticd";
 
       serverToml = ''
-        listen = "[::]:8080"
+        listen = "[::]:${toString apiPort}"
         # The nodes' Host, and the push port-forward's.
         allowed-hosts = ["${address.ipv4}", "localhost:${toString pushPort}"]
         # Clients switch to the API endpoint the server advertises, and the
@@ -193,7 +195,7 @@ in
         ports = [
           {
             name = "http";
-            containerPort = 8080;
+            containerPort = apiPort;
             protocol = "TCP";
           }
         ];
@@ -441,17 +443,7 @@ in
             config.sops.secrets."attic/token-rs256-secret-base64".path;
         })
         (lib.mkIf cfg.nixCache.substitute {
-          nix.settings = {
-            # extra-, so the cache.nixos.org defaults stay.
-            extra-substituters = [ (substituterOf cluster) ];
-            extra-trusted-public-keys = [ keys.nixCache.${cluster.name} ];
-            # A pull retried before its push lands would otherwise cache
-            # "missing" for an hour.
-            narinfo-cache-negative-ttl = 0;
-            # Builds with the cluster down fall through to cache.nixos.org
-            # quickly.
-            connect-timeout = 5;
-          };
+          nix.settings = client.settings cluster;
         })
       ];
     };
