@@ -464,10 +464,14 @@ let
   # nixbot's API is reached on the VM's loopback, not at its public URL
   # (which effects are given): that is behind Cloudflare Access, and only
   # the webhook path bypasses it. nixbot-pr-comment uses the same base.
+  # nginx's port 80, the one the Gateway uses: nixbot itself listens only on
+  # a Unix socket (/run/nixbot/web.sock) when nginx fronts it, which the
+  # sandbox doesn't see and nixbot-pr-comment can't use (the first run
+  # failed on 127.0.0.1:8010, 2026-12-07).
   # The API needs a user's token (secrets `nixbot-api`, from
   # ../hosts/nixbot/nixbot.nix); nixbot's task token only covers comments
   # and state. Without it the effect fails, saying so.
-  nixbotLocal = "http://127.0.0.1:8010"; # services.nixbot.port's default
+  nixbotLocal = "http://127.0.0.1";
   repoApi = "${nixbotLocal}/api/repos/github/ShamrockSystems/infrastructure";
   # How each host gets a change, for the plan's table.
   deployModes = pkgs.writeText "deploy-modes.json" (
