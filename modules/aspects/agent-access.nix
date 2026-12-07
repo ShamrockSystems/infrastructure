@@ -186,6 +186,15 @@ in
                           zstdcat -q "$f" | tail -n 150
                         done
                       ;;
+                    logs)
+                      # Every log file nixbot keeps, newest last: where
+                      # they are, how big, when written. `effects` reads
+                      # only logs/effects/, and push effects' logs were not
+                      # there (2026-12-07); this shows where they went.
+                      find ${nixbotLogs} -type f -printf '%TY-%Tm-%Td %TH:%TM  %10s  %P\n' 2>/dev/null \
+                        | sort | tail -n 60
+                      echo "--- $(find ${nixbotLogs} -type f 2>/dev/null | wc -l) files, $(du -sh ${nixbotLogs} 2>/dev/null | cut -f1) ---"
+                      ;;
                     builds)
                       # The newest build's attribute logs, the last 100
                       # lines of each.
@@ -206,7 +215,7 @@ in
                     ${lib.optionalString isDandelion0 ''echo "dandelion0: nft | smart | gpus | disks"''}
                     ${lib.optionalString isHellebore ''echo "hellebore: disks"''}
                     ${lib.optionalString isNut ''echo "nut: ups | usb"''}
-                    ${lib.optionalString isNixbot ''echo "nixbot: effects | builds"''}
+                    ${lib.optionalString isNixbot ''echo "nixbot: effects | builds | logs"''}
                     ;;
                   *)
                     echo "agent-diag: unknown subcommand '$1' (try 'help')" >&2
