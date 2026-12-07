@@ -22,6 +22,7 @@ spec:
     metadata:
       labels:
         kubevirt.io/vm: nixbot
+        shamrock.systems/kubernetes-token: "true"
     spec:
       domain:
         cpu:
@@ -31,16 +32,22 @@ spec:
             - disk:
                 bus: virtio
               name: root
-          filesystems: []
+          filesystems:
+            - name: kubernetes-token
+              virtiofs: {}
           interfaces:
             - masquerade: {}
               name: default
         memory:
-          guest: 16Gi
+          guest: 24Gi
       networks:
         - name: default
           pod: {}
+      serviceAccountName: nixbot
       volumes:
         - dataVolume:
             name: nixbot-root
           name: root
+        - containerPath:
+            path: /var/run/secrets/kubernetes-api
+          name: kubernetes-token

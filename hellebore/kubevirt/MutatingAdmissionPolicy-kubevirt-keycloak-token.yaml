@@ -31,13 +31,7 @@ spec:
               value: Object.spec.volumes{
                 name: "keycloak-token",
                 projected: Object.spec.volumes.projected{
-                  sources: [Object.spec.volumes.projected.sources{
-                    serviceAccountToken: Object.spec.volumes.projected.sources.serviceAccountToken{
-                      audience: "https://id.shamrock.systems/realms/shamrock",
-                      expirationSeconds: 600,
-                      path: "token"
-                    }
-                  }]
+                  sources: [Object.spec.volumes.projected.sources{ serviceAccountToken: Object.spec.volumes.projected.sources.serviceAccountToken{ audience: "https://id.shamrock.systems/realms/shamrock", expirationSeconds: 600, path: "token" } }]
                 }
               }
             }

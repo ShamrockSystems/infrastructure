@@ -1,0 +1,55 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: kubevirt-kubernetes-token
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - expression: has(object.spec.volumes) && !object.spec.volumes.exists(v, v.name == "kubernetes-token")
+      name: not-yet-mounted
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        kubevirt.io: virt-launcher
+        shamrock.systems/kubernetes-token: "true"
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+        resources:
+          - pods
+  mutations:
+    - jsonPatch:
+        expression: |
+          [
+            JSONPatch{
+              op: "add",
+              path: "/spec/volumes/-",
+              value: Object.spec.volumes{
+                name: "kubernetes-token",
+                projected: Object.spec.volumes.projected{
+                  sources: [Object.spec.volumes.projected.sources{ serviceAccountToken: Object.spec.volumes.projected.sources.serviceAccountToken{ expirationSeconds: 600, path: "token" } }, Object.spec.volumes.projected.sources{ configMap: Object.spec.volumes.projected.sources.configMap{ name: "kube-root-ca.crt", items: [Object.spec.volumes.projected.sources.configMap.items{ key: "ca.crt", path: "ca.crt" }] } }]
+                }
+              }
+            }
+          ]
+      patchType: JSONPatch
+    - applyConfiguration:
+        expression: |
+          Object{
+            spec: Object.spec{
+              containers: [Object.spec.containers{
+                name: "compute",
+                volumeMounts: [Object.spec.containers.volumeMounts{
+                  name: "kubernetes-token",
+                  mountPath: "/var/run/secrets/kubernetes-api",
+                  readOnly: true
+                }]
+              }]
+            }
+          }
+      patchType: ApplyConfiguration
+  reinvocationPolicy: IfNeeded
