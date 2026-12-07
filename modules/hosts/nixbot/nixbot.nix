@@ -50,6 +50,11 @@
 #   deploy-ssh-key         private half of keys.nixbotDeploy, for the deploy
 #                          effects (../../aspects/deploy-target.nix); only
 #                          once keys.nixbotDeploy is set
+#   nixbot-api-token       a personal API token of nixbot's own (Settings ->
+#                          API tokens, as the operator), for the deploy-plan
+#                          effect to read builds' output paths
+#                          (../../ci/effects.nix); used once the key is in
+#                          the file
 #
 # Changed with `just k8s vm-switch nixbot`; first installed with
 # `just k8s vm-install nixbot`.
@@ -66,6 +71,11 @@ let
   publicName = "nixbot.shamrock.systems";
   nixbotSecrets = secrets + "/hosts/nixbot.yaml";
   haveSecrets = builtins.pathExists nixbotSecrets;
+  # Whether the file has a key: sops leaves key names in plaintext, and
+  # sops-nix refuses a declared secret the file lacks.
+  hasSecret =
+    key:
+    haveSecrets && inputs.nixpkgs.lib.hasInfix "\n${key}:" ("\n" + builtins.readFile nixbotSecrets);
   nixCache = import ../../kubernetes/apps/_nix-cache-client.nix { inherit keys; };
   nodeNet = ipam.networks.${cluster.networks.node};
   builderAddress = node: (ipam.staticByName nodeNet node).ipAddress;
@@ -91,6 +101,7 @@ in
       }:
       let
         deployEnabled = keys.nixbotDeploy != null;
+        apiTokenEnabled = hasSecret "nixbot-api-token";
         kubernetesTokenDir = config.shamrock.kubevirt.kubernetesTokenDir;
         effectsSecrets = "/run/nixbot-effects/secrets.json";
         effectsSecretsUnits = [
@@ -186,6 +197,12 @@ in
               sopsFile = nixbotSecrets;
               restartUnits = effectsSecretsUnits;
             };
+          }
+          // lib.optionalAttrs apiTokenEnabled {
+            nixbot-api-token = {
+              sopsFile = nixbotSecrets;
+              restartUnits = effectsSecretsUnits;
+            };
           };
           # attic reads its token from its config file only.
           templates."attic-config.toml" = {
@@ -229,6 +246,7 @@ in
         # secrets.json shape. `attic`: the uploaders' push token, for the
         # render and deploy effects to push to the cache (no new credential:
         # the uploaders hold it already). `deploy`: the deploy key.
+        # `nixbot-api`: nixbot's own API token, for the deploy plan.
         #
         # Written by jq at boot, not a sops template: a template pastes the
         # value in raw, and an SSH private key's newlines inside a JSON string
@@ -252,9 +270,9 @@ in
           script = ''
             jq -n \
               --rawfile token ${config.sops.secrets.attic-push-token.path} \
-              ${lib.optionalString deployEnabled "--rawfile key ${config.sops.secrets.deploy-ssh-key.path}"} \
+              ${lib.optionalString deployEnabled "--rawfile key ${config.sops.secrets.deploy-ssh-key.path}"}${lib.optionalString apiTokenEnabled " --rawfile api ${config.sops.secrets.nixbot-api-token.path}"} \
               '{ attic: { data: { token: ($token | rtrimstr("\n")) } } }
-               ${lib.optionalString deployEnabled "+ { deploy: { data: { privateKey: $key } } }"}' \
+               ${lib.optionalString deployEnabled "+ { deploy: { data: { privateKey: $key } } }"}${lib.optionalString apiTokenEnabled " + { \"nixbot-api\": { data: { token: ($api | rtrimstr(\"\\n\")) } } }"}' \
               >${effectsSecrets}.new
             mv ${effectsSecrets}.new ${effectsSecrets}
           '';
