@@ -10,6 +10,11 @@
     includes = [
       den.aspects.cloud-vm-disk
 
+      # CI deploys every cloud VM (./deploy-target.nix). They see CI from the
+      # home's dynamic public address, so the key is not pinned to a source.
+      den.aspects.deploy-target
+      { nixos.shamrock.deployTarget.restrictFrom = false; }
+
       # swapfile size is per host, so this piece needs the host context
       (
         { host, ... }:

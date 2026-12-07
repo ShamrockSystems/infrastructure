@@ -25,6 +25,12 @@
   # null would mean no builder user.
   nixbotBuilder = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIONYERheK5g8tRmv5RTcKS6qhLgYTBvicR85vdHZb7To nixbot-builder";
 
+  # nixbot's key for deploying (`deploy` on hosts with the deploy-target
+  # aspect, modules/aspects/deploy-target.nix); the private half is
+  # `deploy-ssh-key` in secrets/hosts/nixbot.yaml. null means no deploy user
+  # anywhere and no deploy effects.
+  nixbotDeploy = null;
+
   # Each cluster's attic cache signing key (modules/kubernetes/apps/nix-cache.nix).
   # attic generates it when the cache is created and keeps the private half
   # in its database; this is what `attic cache info` printed (2026-12-03).
@@ -52,5 +58,11 @@
     herdr = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINAW/GTujFoot0oX3ILzSkT0vKgWJnfXB1u/YYodeUwY";
     # nixbot's first-boot key (2026-12-06); a vm-install makes a new one.
     nixbot = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF9CBhIECJr6se2+EXN+bjs420GCWiQV04wI+NxSAmp5";
+    # The cloud VMs, read from each by ssh-keyscan on 2026-12-07 and checked
+    # against its age recipient in /.sops.yaml (ssh-to-age), as above.
+    helianthus-gcp-e2micro-000 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHKlS6gaMf45KO2LR2iO7RknqOCxTHh3jj+9joBeWFzR";
+    helianthus-oci-e2-1micro-000 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMsIL2kIRcqxZlX+ErEMhag/YyLEW6JDag8Q9MbP+dQa";
+    helianthus-oci-e2-1micro-001 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJwM0WVJVb6Gkb3qdaw1Iowu4dx9iQtWjib7c5PZVP0Z";
+    helianthus-oci-a1flex4-24-000 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGAGIk+pzGN+TtdXc1Xp89TIgu1tQtjZ8EENKk2vpX/P";
   };
 }

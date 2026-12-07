@@ -47,6 +47,9 @@
 #                          (Secret keycloak/keycloak-client-web-nixbot-secret)
 #   attic-push-token       push and pull on cache `hellebore` only
 #   builder-ssh-key        private half of keys.nixbotBuilder
+#   deploy-ssh-key         private half of keys.nixbotDeploy, for the deploy
+#                          effects (../../aspects/deploy-target.nix); only
+#                          once keys.nixbotDeploy is set
 #
 # Changed with `just k8s vm-switch nixbot`; first installed with
 # `just k8s vm-install nixbot`.
@@ -149,15 +152,24 @@ in
             oidc-client-secret.sopsFile = nixbotSecrets;
             attic-push-token.sopsFile = nixbotSecrets;
             builder-ssh-key.sopsFile = nixbotSecrets;
+          }
+          // lib.optionalAttrs (keys.nixbotDeploy != null) {
+            deploy-ssh-key.sopsFile = nixbotSecrets;
           };
           # Effects' secrets (../../ci/effects.nix), in Hercules CI's
           # secrets.json shape; nixbot loads it as a systemd credential, so
           # root-only is enough. `attic`: the uploaders' push token, for the
           # render effect to push a cluster's images before committing its
           # manifests (no new credential: the uploaders hold it already).
-          templates."effects-secrets.json".content = builtins.toJSON {
-            attic.data.token = config.sops.placeholder.attic-push-token;
-          };
+          # `deploy`: the deploy key, for the deploy effects.
+          templates."effects-secrets.json".content = builtins.toJSON (
+            {
+              attic.data.token = config.sops.placeholder.attic-push-token;
+            }
+            // lib.optionalAttrs (keys.nixbotDeploy != null) {
+              deploy.data.privateKey = config.sops.placeholder.deploy-ssh-key;
+            }
+          );
           # attic reads its token from its config file only.
           templates."attic-config.toml" = {
             owner = "nixbot";
