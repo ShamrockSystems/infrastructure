@@ -11,8 +11,14 @@
 #                             attic's, never something unsigned.
 #     2. <action> <toplevel>  through sudo, `shamrock-switch`, below.
 #
-# shamrock-switch <test|switch|boot|dry-activate> <toplevel>, as root, refuses
-# anything but:
+# shamrock-switch <test|switch|boot|dry-activate|try|confirm> <toplevel>, or
+# `rollback`, as root. `try` / `confirm` / `rollback` are the safe switch
+# (P6 of the plan, used for the hellebores): `try` activates without touching
+# the profile or bootloader and arms a 10-minute timer that rolls back;
+# `confirm` keeps it (profile, boot default, timer cancelled); `rollback`
+# returns to the profile's system now. If CI never comes back, the timer
+# rolls back; a reboot would too. The path checks below apply to every
+# action that takes a path; it refuses anything but:
 #   - a store path named nixos-system-<this host>-..., so one host's key
 #     can't activate another host's system;
 #   - signed by the attic cache (keys.nixCache.hellebore), checked on the
@@ -81,11 +87,48 @@
           config.nix.package
         ];
         text = ''
-          usage() { echo "usage: shamrock-switch <test|switch|boot|dry-activate> <toplevel>" >&2; exit 2; }
+          usage() {
+            echo "usage: shamrock-switch <test|switch|boot|dry-activate|try|confirm> <toplevel>" >&2
+            echo "       shamrock-switch rollback" >&2
+            exit 2
+          }
+          rollbackUnit=shamrock-switch-rollback
+          profile=/nix/var/nix/profiles/system
+
+          # nixos-rebuild's way: a transient unit, so the activation survives
+          # sshd (and this session) being restarted by it.
+          activate() {
+            systemd-run -E LOCALE_ARCHIVE -E NIXOS_INSTALL_BOOTLOADER \
+              --collect --no-ask-password --pipe --quiet --service-type=exec \
+              --unit=shamrock-switch-to-configuration --wait \
+              "$1/bin/switch-to-configuration" "$2"
+          }
+          disarm() { systemctl stop "$rollbackUnit.timer" 2>/dev/null || true; }
+
+          # rollback: back to the system profile's, which a `try` never
+          # moved. It needs no signature: the profile is what the host boots
+          # anyway. Waits for the lock (a `try` still activating holds it),
+          # so the dead-man timer can't be lost to a race.
+          if [ "''${1:-}" = rollback ]; then
+            [ "$#" = 1 ] || usage
+            exec 9>/run/shamrock-switch.lock
+            flock -w 1800 9 || { echo "shamrock-switch: lock busy for 30 min" >&2; exit 1; }
+            disarm
+            current="$(readlink -f /run/current-system)"
+            persisted="$(readlink -f "$profile")"
+            if [ "$current" = "$persisted" ]; then
+              echo "shamrock-switch: already on the profile's system, nothing to roll back"
+              exit 0
+            fi
+            echo "shamrock-switch: rolling back to $persisted"
+            activate "$persisted" test
+            exit 0
+          fi
+
           [ "$#" = 2 ] || usage
           action="$1"; path="$2"
           case "$action" in
-            test|switch|boot|dry-activate) ;;
+            test|switch|boot|dry-activate|try|confirm) ;;
             *) usage ;;
           esac
           if ! [[ "$path" =~ ^/nix/store/[0-9a-df-np-sv-z]{32}-nixos-system-${hostName}-[A-Za-z0-9._+-]+$ ]]; then
@@ -97,6 +140,27 @@
           flock -n 9 || { echo "shamrock-switch: another switch is running" >&2; exit 1; }
 
           current="$(readlink -f /run/current-system)"
+
+          # confirm: a `try` passed its health checks. Keep it: cancel the
+          # dead-man timer, set the profile, make it the boot default. Only
+          # for the system that is running, which `try` already checked.
+          if [ "$action" = confirm ]; then
+            if [ "$path" != "$current" ]; then
+              echo "shamrock-switch: $path is not the running system; nothing to confirm" >&2
+              exit 1
+            fi
+            if ! nix store verify --no-contents --sigs-needed 1 \
+                --option trusted-public-keys ${lib.escapeShellArg atticKey} "$path"; then
+              echo "shamrock-switch: $path is not signed by the attic cache; refusing" >&2
+              exit 1
+            fi
+            disarm
+            nix-env --profile "$profile" --set "$path"
+            activate "$path" boot
+            echo "shamrock-switch: confirmed $path"
+            exit 0
+          fi
+
           if [ "$path" = "$current" ] && [ "$action" != boot ]; then
             echo "shamrock-switch: $path is already active"
             exit 0
@@ -110,15 +174,31 @@
           fi
           [ -x "$path/bin/switch-to-configuration" ] || { echo "shamrock-switch: no switch-to-configuration in $path" >&2; exit 1; }
 
-          if [ "$action" = switch ] || [ "$action" = boot ]; then
-            nix-env --profile /nix/var/nix/profiles/system --set "$path"
-          fi
-          # nixos-rebuild's way: a transient unit, so the activation survives
-          # sshd (and this session) being restarted by it.
-          systemd-run -E LOCALE_ARCHIVE -E NIXOS_INSTALL_BOOTLOADER \
-            --collect --no-ask-password --pipe --quiet --service-type=exec \
-            --unit=shamrock-switch-to-configuration --wait \
-            "$path/bin/switch-to-configuration" "$action"
+          case "$action" in
+            try)
+              # Activate without touching the profile or the bootloader, with a
+              # dead-man timer that rolls back in 10 minutes unless `confirm`
+              # comes first. Armed before activating, so a switch that cuts
+              # the connection still reverts. It runs this very wrapper (the
+              # running system's), not the new system's, which may be the
+              # broken thing. A reboot reverts too: the bootloader is untouched.
+              self="$(readlink -f "$0")"
+              disarm
+              systemctl reset-failed "$rollbackUnit.service" 2>/dev/null || true
+              systemd-run --quiet --collect --unit="$rollbackUnit" \
+                --on-active=600 --timer-property=AccuracySec=1s \
+                "$self" rollback
+              echo "shamrock-switch: trying $path; rolls back at $(date -d '+10 min' -Is) unless confirmed"
+              activate "$path" test
+              ;;
+            switch|boot)
+              nix-env --profile "$profile" --set "$path"
+              activate "$path" "$action"
+              ;;
+            *)
+              activate "$path" "$action"
+              ;;
+          esac
 
           booted=/run/booted-system
           for f in kernel initrd kernel-modules; do
@@ -138,7 +218,10 @@
           "nix-daemon --stdio")
             exec ${config.nix.package}/bin/nix-daemon --stdio
             ;;
-          "test /nix/store/"* | "switch /nix/store/"* | "boot /nix/store/"* | "dry-activate /nix/store/"*)
+          rollback)
+            exec /run/wrappers/bin/sudo -n /run/current-system/sw/bin/shamrock-switch rollback
+            ;;
+          "test /nix/store/"* | "switch /nix/store/"* | "boot /nix/store/"* | "dry-activate /nix/store/"* | "try /nix/store/"* | "confirm /nix/store/"*)
             # Two words, no shell: the wrapper validates both.
             set -f
             # shellcheck disable=SC2086

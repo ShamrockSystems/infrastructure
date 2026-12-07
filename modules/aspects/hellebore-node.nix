@@ -55,6 +55,9 @@ in
     den.aspects.keycloak-node
     # nixbot's remote builder (./nix-builder.nix).
     den.aspects.nix-builder
+    # CI deploys the nodes one at a time with the safe switch
+    # (./deploy-target.nix, ../ci/effects.nix deployNode).
+    den.aspects.deploy-target
     (
       { host, ... }:
       {
