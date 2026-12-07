@@ -202,37 +202,46 @@
   # Keycloak's public name, cache.nixos.org, the cloud VMs it deploys), the
   # cluster's Nix cache, which it pushes to, ssh to the nodes, its remote
   # builders, and ssh to the VMs in namespace `vms` it deploys (vm-canary).
-  den.hosts.x86_64-linux.nixbot = {
-    stateVersion = "26.05";
-    users.shamrock = { };
-    kubevirt = {
-      cluster = "hellebore";
-      namespace = "ci";
-      cores = 8;
-      memory = "16Gi";
-      disk = "300Gi";
-      services.http = {
-        tcp = [ 80 ];
-        type = "ClusterIP";
-      };
-      network = {
-        internet = true;
-        nixCache = true;
-        egress = [
-          {
-            nodes = true;
-            tcp = [ 22 ];
-          }
-          # Deploys (modules/ci/effects.nix): ssh to the VMs CI deploys.
-          {
-            namespace = "vms";
-            tcp = [ 22 ];
-          }
-        ];
-        ingress.tcp = [ 80 ];
+  den.hosts.x86_64-linux.nixbot =
+    let
+      dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
+    in
+    {
+      stateVersion = "26.05";
+      users.shamrock = { };
+      kubevirt = {
+        cluster = "hellebore";
+        namespace = "ci";
+        cores = 8;
+        memory = "16Gi";
+        disk = "300Gi";
+        services.http = {
+          tcp = [ 80 ];
+          type = "ClusterIP";
+        };
+        network = {
+          internet = true;
+          nixCache = true;
+          egress = [
+            {
+              nodes = true;
+              tcp = [ 22 ];
+            }
+            # Deploys (modules/ci/effects.nix): ssh to the VMs CI deploys.
+            {
+              namespace = "vms";
+              tcp = [ 22 ];
+            }
+            # ... and to dandelion0, on the service network.
+            {
+              cidr = "${dandelion0.ipAddress}/32";
+              tcp = [ 22 ];
+            }
+          ];
+          ingress.tcp = [ 80 ];
+        };
       };
     };
-  };
 
   # NUT nodes: Pi Zero 2 Ws beside the UPSes (see ./aspects/nut-node.nix).
   # `ups` is freeform, like swapSizeGB: the name upsd serves it under, which

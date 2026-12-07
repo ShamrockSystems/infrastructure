@@ -31,7 +31,8 @@
 # secrets/hosts/nixbot.yaml. Null means no deploy user anywhere, so the
 # aspect is inert until the operator generates it. Taken only from the
 # cluster's pod and node networks, as nix-builder does (nixbot's VM is a pod,
-# masqueraded or not). Except on the cloud VMs (`restrictFrom = false`, set
+# masqueraded or not), and from the nodes' addresses on the service network,
+# which is what a host there (dandelion0) sees after masquerading. Except on the cloud VMs (`restrictFrom = false`, set
 # by ./cloud-vm.nix): they see CI as the home's public address after
 # greennet's NAT, which is dynamic and not in the repo, so there the key
 # alone decides.
@@ -51,15 +52,21 @@
     let
       cluster = ipam.kubernetes.clusters.hellebore;
       nodeNet = ipam.networks.${cluster.networks.node};
+      serviceNet = ipam.networks.${cluster.networks.service};
       hostName = config.networking.hostName;
       atticKey = keys.nixCache.hellebore;
 
-      from = lib.concatStringsSep "," [
-        cluster.pods.ipv4
-        cluster.pods.ipv6
-        nodeNet.ipv4
-        nodeNet.ula
-      ];
+      from = lib.concatStringsSep "," (
+        [
+          cluster.pods.ipv4
+          cluster.pods.ipv6
+          nodeNet.ipv4
+          nodeNet.ula
+        ]
+        # The nodes' own service-network addresses: a pod's traffic to a host
+        # on that network (dandelion0) leaves masqueraded to its node's.
+        ++ map (n: (ipam.staticByName serviceNet n).ipAddress) cluster.nodes
+      );
       keyOptions =
         "restrict"
         + lib.optionalString config.shamrock.deployTarget.restrictFrom '',from="${from}"''
