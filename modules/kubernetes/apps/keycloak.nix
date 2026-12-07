@@ -188,6 +188,39 @@ let
           }
         );
       };
+
+      options.shamrock.keycloak.webClients = lib.mkOption {
+        description = ''
+          Confidential OIDC clients for people's browser logins
+          (authorization code, with PKCE where the app supports it), keyed
+          by client id. Keycloak
+          generates the secret; edp stores it in the Secret
+          `keycloak-client-web-<client id>-secret` (key `clientSecret`) in
+          this namespace, and the app's operator copies it into the app's
+          sops file once. Its one home is Keycloak: deleting the client
+          makes a new secret.
+        '';
+        default = { };
+        type = lib.types.attrsOf (
+          lib.types.submodule {
+            options = {
+              name = lib.mkOption {
+                type = lib.types.str;
+                description = "Shown on Keycloak's consent and account pages.";
+              };
+              redirectUris = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                description = "Exact callback URLs.";
+              };
+              pkce = lib.mkOption {
+                type = lib.types.bool;
+                default = true;
+                description = "Require PKCE (S256). Off only for an app that cannot send it; the client secret still protects the code exchange.";
+              };
+            };
+          }
+        );
+      };
     };
 in
 {
@@ -253,6 +286,34 @@ in
       realmRef = {
         name = realm;
         kind = "KeycloakRealm";
+      };
+
+      webClient = name: c: {
+        apiVersion = "v1.edp.epam.com/v1";
+        kind = "KeycloakClient";
+        metadata = {
+          name = "web-${name}";
+          inherit namespace;
+          annotations = crKind 3;
+        };
+        spec = {
+          inherit realmRef;
+          clientId = name;
+          inherit (c) redirectUris;
+          inherit (c) name;
+          public = false;
+          # No `secret`: edp generates one (see the option). It then writes
+          # the Secret's reference into spec.secret, a field Argo does not
+          # own, so the two do not fight over it.
+          standardFlowEnabled = true;
+          directAccess = false;
+          implicitFlowEnabled = false;
+          webOrigins = [ ];
+          attributes = {
+            "pkce.code.challenge.method" = if c.pkce then "S256" else "";
+            "post.logout.redirect.uris" = "+";
+          };
+        };
       };
 
       workloadClient = name: w: {
@@ -663,6 +724,7 @@ in
               }
             ]
             ++ lib.mapAttrsToList workloadClient config.shamrock.keycloak.workloads
+            ++ lib.mapAttrsToList webClient config.shamrock.keycloak.webClients
           )
           ++ [
             # Official operator CRDs, as published.

@@ -51,11 +51,13 @@
 #
 # Pushing (`nix-cache-push`, run by `just k8s render` and `just k8s
 # cache-push`): mint a one-hour token inside the atticd pod with atticadm,
-# port-forward to the Service through the API server (works from herdr and
-# hawthorn alike, with no new network path), push the environment's
-# closure. attic skips what cache.nixos.org already has, so only our own
-# builds go up. No standing push token exists; push rights are cluster-admin
-# rights, which already mean root on the nodes.
+# push the environment's closure to the load balancer (from home, WARP or
+# herdr; a port-forward through the API server until 2026-12, when nixbot
+# needed attic to advertise an API endpoint its VM can reach). attic skips
+# what cache.nixos.org already has, so only our own builds go up. Minting
+# needs cluster-admin, which already means root on the nodes. The one
+# standing token is nixbot's (push and pull on this cache only, made by
+# hand, in secrets/hosts/nixbot.yaml); agent VMs only ever pull.
 #
 # Nodes trust the cache (shamrock.kubernetes.nixCache.substitute) with its
 # public key from keys/default.nix, read once from `attic cache info` after
@@ -88,6 +90,7 @@
 # 2026-12-03), PostgreSQL 18.7 (CNPG 1.30.2's default image).
 {
   inputs,
+  ipam,
   keys,
   secrets,
   ...
@@ -95,7 +98,6 @@
 let
   namespace = "nix-cache";
   bucket = "nix-cache";
-  pushPort = 18080;
 
   attic = "12cbeca141f46e1ade76728bce8adc447f2166c6";
   atticImage = "ghcr.io/zhaofengli/attic:${attic}@sha256:18574aba70fc89d2b695273fbe2e7b2f8ad7e8e786b4cc535124fbe14bada1d0";
@@ -121,12 +123,13 @@ in
 
       serverToml = ''
         listen = "[::]:${toString apiPort}"
-        # The nodes' Host, and the push port-forward's.
-        allowed-hosts = ["${address.ipv4}", "localhost:${toString pushPort}"]
-        # Clients switch to the API endpoint the server advertises, and the
-        # only API client is nix-cache-push through its port-forward; Nix
-        # gets the substituter endpoint instead.
-        api-endpoint = "http://localhost:${toString pushPort}/"
+        # Every client, Nix and attic alike, by the load balancer's address.
+        allowed-hosts = ["${address.ipv4}"]
+        # attic clients switch to the API endpoint the server advertises.
+        # It was a port-forward's localhost until nixbot (2026-12), which
+        # pushes from its VM; pushers now need a route to the load balancer
+        # (home, WARP, or a KubeVirt VM with network.nixCache) and a token.
+        api-endpoint = "http://${address.ipv4}/"
         substituter-endpoint = "http://${address.ipv4}/"
 
         # url from ATTIC_SERVER_DATABASE_URL.
@@ -464,13 +467,17 @@ in
         kubectl
         attic-client
         coreutils
-        gnugrep
       ];
       text = ''
         cluster="''${1:?usage: nix-cache-push <cluster> <store path>}"
         path="''${2:?usage: nix-cache-push <cluster> <store path>}"
         ns=${namespace}
-        port=${toString pushPort}
+        case "$cluster" in
+        ${pkgs.lib.concatMapStrings (c: ''
+          ${c.name}) endpoint="${client.endpoint c}" ;;
+        '') (builtins.attrValues ipam.kubernetes.clusters)}
+          *) echo "nix-cache-push: unknown cluster $cluster" >&2; exit 1 ;;
+        esac
 
         if ! kubectl -n "$ns" get deployment atticd >/dev/null 2>&1; then
           echo "warning: attic is not deployed in $ns yet; not pushing $path" >&2
@@ -479,12 +486,7 @@ in
         kubectl -n "$ns" rollout status deployment/atticd --timeout=120s >/dev/null
 
         work="$(mktemp -d -p "''${XDG_RUNTIME_DIR:-/tmp}" nix-cache-push.XXXXXX)"
-        pf=""
-        cleanup() {
-          [ -n "$pf" ] && kill "$pf" 2>/dev/null || true
-          rm -rf "$work"
-        }
-        trap cleanup EXIT
+        trap 'rm -rf "$work"' EXIT
 
         # A token for this run only, signed inside the pod with the key
         # atticd already holds.
@@ -493,21 +495,13 @@ in
             --sub "push@$(uname -n)" --validity 1h \
             --pull "$cluster" --push "$cluster" --create-cache "$cluster")"
 
-        kubectl -n "$ns" port-forward service/atticd "$port:80" >"$work/pf.log" 2>&1 &
-        pf=$!
-        for _ in $(seq 1 50); do
-          grep -q "Forwarding from" "$work/pf.log" && break
-          kill -0 "$pf" 2>/dev/null || { cat "$work/pf.log" >&2; exit 1; }
-          sleep 0.2
-        done
-
         # The token goes in a private config file, not on a command line.
         export XDG_CONFIG_HOME="$work"
         mkdir -p "$work/attic"
         (
           umask 077
-          printf 'default-server = "push"\n[servers.push]\nendpoint = "http://localhost:%s/"\ntoken = "%s"\n' \
-            "$port" "$token" >"$work/attic/config.toml"
+          printf 'default-server = "push"\n[servers.push]\nendpoint = "%s"\ntoken = "%s"\n' \
+            "$endpoint" "$token" >"$work/attic/config.toml"
         )
 
         attic cache info "push:$cluster" >/dev/null 2>&1 \

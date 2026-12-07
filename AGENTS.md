@@ -37,6 +37,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, Rook/Ceph, the CSI snapshot controller, KubeVirt and CDI); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
+| `modules/ci/` + `nixbot.toml` | What CI builds: the flake's `checks` (every host's system, the nixidy environments, the Arista config, the Cloudflare stack, nixfmt). nixbot (below) builds them on every PR and push to main. |
 | `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. |
 | `.tofu/<stack>/` | Gitignored OpenTofu workdir: state, provider cache, the symlinked config. Not a source of anything. |
 
@@ -497,10 +498,13 @@ control plane and workloads.
   behind the LoadBalancer `http://10.246.0.12/hellebore` (`ipam ...
   addresses.cache`), which nodes substitute from once
   `shamrock.kubernetes.nixCache.substitute` is on (public key in
-  `keys/default.nix`). `just k8s render` pushes the rendered environment
-  before committing it, with a one-hour token minted in the atticd pod and a
-  `kubectl port-forward`, so it works from herdr; `just k8s cache-push`
-  does only the push. An L4 AuthorizationPolicy lets only atticd, the
+  `keys/default.nix`), as do KubeVirt VMs with `network.nixCache` (herdr,
+  nixbot; pull only). `just k8s render` pushes the rendered environment
+  before committing it, with a one-hour token minted in the atticd pod,
+  straight to the load balancer (from home, WARP or herdr); `just k8s
+  cache-push` does only the push. nixbot holds the one standing push token
+  (this cache only); agents never get one, since whatever is in the cache
+  is signed by the key every node trusts. An L4 AuthorizationPolicy lets only atticd, the
   instances and the CNPG operator reach the database. No time-based
   retention.
 - **Identity: Keycloak** (`modules/kubernetes/apps/keycloak.nix`), which replaced
@@ -638,12 +642,13 @@ control plane and workloads.
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, Istio ambient, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
 | Public ingress for `hellebore` (cloudflared connectors → Istio Gateway) | hellebore cluster, namespace `cloudflared` | `<app>.shamrock.systems` via the `hellebore` tunnel; check with `canary.shamrock.systems` | `modules/kubernetes/apps/cloudflared.nix`, `canary.nix` |
 | PostgreSQL operator (CloudNativePG) | hellebore cluster, namespace `cnpg-system` | CNPG `Cluster` objects in each app's namespace | `modules/kubernetes/apps/cnpg.nix` |
-| Nix binary cache (attic) for day-2 Nix images | hellebore cluster, namespace `nix-cache` | nodes: `http://10.246.0.12/hellebore`; pushed by `just k8s render` / `just k8s cache-push` | `modules/kubernetes/apps/nix-cache.nix` |
+| Nix binary cache (attic) for day-2 Nix images and CI builds | hellebore cluster, namespace `nix-cache` | nodes, herdr, nixbot: `http://10.246.0.12/hellebore`; pushed by `just k8s render` / `just k8s cache-push` and nixbot | `modules/kubernetes/apps/nix-cache.nix` |
 | Keycloak (IdP: passkey logins behind Access, Kubernetes workload identity) | hellebore cluster, namespace `keycloak` | `id.shamrock.systems` via the `hellebore` tunnel, realm `shamrock` only; workloads use the in-cluster Service | `modules/kubernetes/apps/keycloak.nix`, `_workload-identity.nix` |
 | Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.shamrock.systems` (RPZ to the load balancer inside; the `hellebore` tunnel outside, path-style only, no cache, `/admin` blocked); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
 | KubeVirt + CDI (VMs, their disks; Keycloak identity for VMs) | hellebore cluster, namespaces `kubevirt`, `cdi`, VMs in their own | `virtctl` through the API server; VMs exposed by Services | `modules/kubernetes/apps/kubevirt.nix`, `virtctl.nix` |
+| nixbot (CI: builds `checks` on every PR and push to main, reports GitHub check runs as the Shamrock CI app, pushes to attic; no deploy effects yet) | hellebore cluster, KubeVirt VM in namespace `ci`; builds offload to hellebore0-2 as `nix-builder` | `nixbot.shamrock.systems` via the `hellebore` tunnel, behind Access (operator), except `/webhooks/github`; login with Keycloak | `modules/hosts/nixbot/`, `modules/kubernetes/apps/nixbot.nix`, `modules/aspects/nix-builder.nix`, `modules/ci/` |
 | metrics-server (`metrics.k8s.io`, TLS verified both ways: kubelets against the cluster CA, the APIService through cert-manager's cainjector) | hellebore cluster, namespace `kube-system` | `kubectl top`, HPAs (istiod's) | `modules/kubernetes/apps/metrics-server.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr/` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
@@ -675,6 +680,7 @@ it.
 | Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
 | Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect, commit, then `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
 | Push day-2 Nix images to the cluster's cache | `just k8s cache-push [cluster]` |
+| CI (nixbot) | open a PR: nixbot posts a check run per `checks` attribute. Run the same set locally with `nix flake check`, or one with `nix build .#checks.x86_64-linux.<name>` |
 | Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
 
 ### Checklists

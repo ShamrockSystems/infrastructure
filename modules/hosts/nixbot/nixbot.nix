@@ -1,0 +1,187 @@
+# nixbot: the CI service (github:Mic92/nixbot), as a KubeVirt VM on the
+# hellebore cluster (namespace `ci`). Its `kubevirt` attr is in
+# ../../hosts.nix; its cluster side (the HTTPRoute, the Keycloak client) and
+# its Cloudflare side (the public name, Access) are
+# ../../kubernetes/apps/nixbot.nix.
+#
+# What it does today (P4 of the plan, builds only): on every push to main
+# and every pull request, evaluate the flake's `checks` (../../ci/ci.nix)
+# with nix-eval-jobs, build them, report each as a GitHub check run through
+# the "Shamrock CI" GitHub App, and push what it built to the cluster's
+# attic cache. No effects, so nothing it runs touches a host; deploys
+# (effects on main) are the next phase.
+#
+#   GitHub --webhook--> Cloudflare (Access bypass, /webhooks/github only)
+#     -> hellebore tunnel -> Istio Gateway -> HTTPRoute nixbot.shamrock.systems
+#     -> Service nixbot-http (ClusterIP) -> VM :80 nginx -> nixbot (unix socket)
+#   people -> Cloudflare Access (operator policy) -> the same path;
+#             nixbot's own login is Keycloak OIDC (client `nixbot`).
+#   nixbot -> local nix-daemon -> ssh-ng nix-builder@hellebore0-2 (cluster40)
+#          -> attic push (http://10.246.0.12, token from sops)
+#
+# Why a VM and not pods: nixbot is one NixOS service with a local Postgres,
+# its own Nix store and nix-daemon (builds, gcroots, remote builders), and
+# bubblewrap sandboxes for effects later. That is a host, and the
+# kubevirt-guest platform makes it one that live-migrates.
+#
+# Store on the root disk (RBD, replicated), not CephFS: a Nix store is
+# millions of small files, hard links and fsyncs, and its SQLite database
+# wants local locking; on CephFS each of those is an MDS round trip, on EC
+# data pools that are slow for small writes. The store is only a working
+# set anyway: attic is what is shared (decided with the operator,
+# 2026-12-06).
+#
+# Builders: the hellebores (x86_64), as the trusted user `nix-builder`
+# (../../aspects/nix-builder.nix), with their nix-daemon capped so builds
+# can't starve pods or OSDs. Trusted means root-equivalent on the node
+# through the daemon's settings, so this VM holding the key is as trusted
+# as a node; it will hold deploy rights in P5 anyway. aarch64 (the Pis, the
+# a1flex4) is not built yet: evalSystems leaves it out until the a1flex4 is
+# a builder.
+#
+# Secrets (secrets/hosts/nixbot.yaml, flat keys, declared once the file
+# exists so the host builds before it does):
+#   github-app-key         the Shamrock CI app's private key (PEM)
+#   github-webhook-secret  the app's webhook secret
+#   oidc-client-secret     Keycloak's generated secret for client `nixbot`
+#                          (Secret keycloak/keycloak-client-web-nixbot-secret)
+#   attic-push-token       push and pull on cache `hellebore` only
+#   builder-ssh-key        private half of keys.nixbotBuilder
+#
+# Changed with `just k8s vm-switch nixbot`; first installed with
+# `just k8s vm-install nixbot`.
+{
+  den,
+  inputs,
+  ipam,
+  keys,
+  secrets,
+  ...
+}:
+let
+  cluster = ipam.kubernetes.clusters.hellebore;
+  publicName = "nixbot.shamrock.systems";
+  nixbotSecrets = secrets + "/hosts/nixbot.yaml";
+  haveSecrets = builtins.pathExists nixbotSecrets;
+  nixCache = import ../../kubernetes/apps/_nix-cache-client.nix { inherit keys; };
+  nodeNet = ipam.networks.${cluster.networks.node};
+  builderAddress = node: (ipam.staticByName nodeNet node).ipAddress;
+
+  # The operator's Keycloak user (realm shamrock, `cappy`): nixbot matches
+  # admins on the issuer host and the stable `sub`, never a username.
+  operator = "oidc:id.shamrock.systems:9e1e8da3-005c-4c65-80ea-19939077e123";
+in
+{
+  den.aspects.nixbot = {
+    includes = [
+      den.aspects.kubevirt-guest
+      den.aspects.agent-ro
+    ];
+    nixos =
+      {
+        config,
+        lib,
+        pkgs,
+        ...
+      }:
+      {
+        imports = [ inputs.nixbot.nixosModules.nixbot ];
+
+        services.nixbot = {
+          enable = true;
+          domain = publicName;
+          # Cloudflare ends TLS; nginx here is plain HTTP behind the Gateway.
+          useHTTPS = true;
+          admins = [ operator ];
+          privateRepoViewers."github:ShamrockSystems/*" = [ operator ];
+
+          github = {
+            enable = lib.mkDefault haveSecrets;
+            appId = 6092523;
+            appSecretKeyFile = config.sops.secrets.github-app-key.path;
+            webhookSecretFile = config.sops.secrets.github-webhook-secret.path;
+            repoAllowlist = [ "ShamrockSystems/infrastructure" ];
+            # Projects are enabled in the web UI by an admin, once.
+            topic = null;
+          };
+
+          oidc = {
+            enable = lib.mkDefault haveSecrets;
+            name = "Shamrock";
+            discoveryUrl = "https://id.shamrock.systems/realms/shamrock/.well-known/openid-configuration";
+            clientId = "nixbot";
+            clientSecretFile = config.sops.secrets.oidc-client-secret.path;
+          };
+
+          # x86_64 only until there is an aarch64 builder (see the header).
+          buildSystems = [ "x86_64-linux" ];
+          evalSystems = [ "x86_64-linux" ];
+          # A host's evaluation takes 1-2 GB; three workers fit the VM next
+          # to Postgres and the builds.
+          evalWorkerCount = 3;
+          evalMaxMemorySize = 4096;
+
+          uploaders = lib.optional haveSecrets {
+            name = "attic";
+            command = [
+              (lib.getExe' pkgs.attic-client "attic")
+              "push"
+              "--stdin"
+              "shamrock:${cluster.name}"
+            ];
+            pathsVia = "stdin";
+            environment.XDG_CONFIG_HOME = "/run/nixbot-attic";
+          };
+        };
+
+        sops = lib.mkIf haveSecrets {
+          secrets = {
+            github-app-key.sopsFile = nixbotSecrets;
+            github-webhook-secret.sopsFile = nixbotSecrets;
+            oidc-client-secret.sopsFile = nixbotSecrets;
+            attic-push-token.sopsFile = nixbotSecrets;
+            builder-ssh-key.sopsFile = nixbotSecrets;
+          };
+          # attic reads its token from its config file only.
+          templates."attic-config.toml" = {
+            owner = "nixbot";
+            path = "/run/nixbot-attic/attic/config.toml";
+            content = ''
+              default-server = "shamrock"
+              [servers.shamrock]
+              endpoint = "${nixCache.endpoint cluster}"
+              token = "${config.sops.placeholder.attic-push-token}"
+            '';
+          };
+        };
+
+        # Remote builders: the cluster's nodes on their node network.
+        nix = lib.mkIf haveSecrets {
+          distributedBuilds = true;
+          settings.builders-use-substitutes = true;
+          buildMachines = map (node: {
+            hostName = builderAddress node;
+            sshUser = "nix-builder";
+            protocol = "ssh-ng";
+            sshKey = config.sops.secrets.builder-ssh-key.path;
+            systems = [ "x86_64-linux" ];
+            maxJobs = 2;
+            speedFactor = 1;
+            supportedFeatures = [
+              "nixos-test"
+              "benchmark"
+              "big-parallel"
+              "kvm"
+            ];
+          }) cluster.nodes;
+        };
+        programs.ssh.knownHosts = lib.genAttrs cluster.nodes (node: {
+          hostNames = [ (builderAddress node) ];
+          publicKey = keys.hostKeys.${node};
+        });
+
+        # The Gateway reaches nginx here through the ClusterIP Service.
+        networking.firewall.allowedTCPPorts = [ 80 ];
+      };
+  };
+}

@@ -195,6 +195,39 @@
       };
     };
 
+  # nixbot: the CI service (modules/hosts/nixbot/). Root disk for its Nix
+  # store and Postgres (RBD, not CephFS: see its header). Published only
+  # through the ingress Gateway (a ClusterIP Service; the HTTPRoute is
+  # modules/kubernetes/apps/nixbot.nix). Egress: the internet (GitHub,
+  # Keycloak's public name, cache.nixos.org), the cluster's Nix cache, which
+  # it pushes to, and ssh to the nodes, its remote builders.
+  den.hosts.x86_64-linux.nixbot = {
+    stateVersion = "26.05";
+    users.shamrock = { };
+    kubevirt = {
+      cluster = "hellebore";
+      namespace = "ci";
+      cores = 8;
+      memory = "16Gi";
+      disk = "300Gi";
+      services.http = {
+        tcp = [ 80 ];
+        type = "ClusterIP";
+      };
+      network = {
+        internet = true;
+        nixCache = true;
+        egress = [
+          {
+            nodes = true;
+            tcp = [ 22 ];
+          }
+        ];
+        ingress.tcp = [ 80 ];
+      };
+    };
+  };
+
   # NUT nodes: Pi Zero 2 Ws beside the UPSes (see ./aspects/nut-node.nix).
   # `ups` is freeform, like swapSizeGB: the name upsd serves it under, which
   # is also what Home Assistant shows. Each also needs a `members` or `peers`

@@ -3,7 +3,8 @@
 # ./nix-cache.nix) and KubeVirt guests with `network.nixCache`
 # (../../aspects/kubevirt-guest.nix, ./kubevirt-vms.nix).
 #
-#   substituter   the cache's URL for a cluster (from ipam).
+#   endpoint      attic's API for a cluster (from ipam), for pushers.
+#   substituter   the cache's URL for a cluster, for Nix.
 #   settings      nix.settings for substituting from a cluster's cache.
 #   attic         the cache's API port inside the pod, which is what a
 #                 network policy sees after Cilium translates the load
@@ -15,7 +16,10 @@
 #                 load balancer, whose backends are the nodes themselves.
 { keys }:
 rec {
-  substituter = cluster: "http://${cluster.loadBalancers.addresses.cache.ipv4}/${cluster.name}";
+  # attic's API and its substituters share the load balancer; a cache is a
+  # path under it, named after its cluster.
+  endpoint = cluster: "http://${cluster.loadBalancers.addresses.cache.ipv4}/";
+  substituter = cluster: "${endpoint cluster}${cluster.name}";
 
   ports = {
     attic = 8080;
