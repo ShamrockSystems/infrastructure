@@ -199,8 +199,9 @@
   # store and Postgres (RBD, not CephFS: see its header). Published only
   # through the ingress Gateway (a ClusterIP Service; the HTTPRoute is
   # modules/kubernetes/apps/nixbot.nix). Egress: the internet (GitHub,
-  # Keycloak's public name, cache.nixos.org), the cluster's Nix cache, which
-  # it pushes to, and ssh to the nodes, its remote builders.
+  # Keycloak's public name, cache.nixos.org, the cloud VMs it deploys), the
+  # cluster's Nix cache, which it pushes to, ssh to the nodes, its remote
+  # builders, and ssh to the VMs in namespace `vms` it deploys (vm-canary).
   den.hosts.x86_64-linux.nixbot = {
     stateVersion = "26.05";
     users.shamrock = { };
@@ -220,6 +221,11 @@
         egress = [
           {
             nodes = true;
+            tcp = [ 22 ];
+          }
+          # Deploys (modules/ci/effects.nix): ssh to the VMs CI deploys.
+          {
+            namespace = "vms";
             tcp = [ 22 ];
           }
         ];

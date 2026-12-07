@@ -193,6 +193,16 @@ rec {
   # interface. greennet drops all forwarded traffic from it and disables
   # IPv4Forwarding on the interface, so agents never gain L3 reachability to
   # shamrock-mgmt, oob, power, swmgmt, or home.
+  # The cloud VMs' public addresses, which is how anything reaches them (the
+  # operator's ssh config, CI's deploys in modules/ci/effects.nix). Not in a
+  # network: they are each their provider's.
+  cloud = {
+    helianthus-gcp-e2micro-000 = "35.185.104.28";
+    helianthus-oci-e2-1micro-000 = "150.230.165.183";
+    helianthus-oci-e2-1micro-001 = "150.136.173.117";
+    helianthus-oci-a1flex4-24-000 = "129.213.99.148";
+  };
+
   agentOverlay = {
     interface = "wg-herdr";
     ipv4 = "172.27.67.0/24";

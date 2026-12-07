@@ -11,7 +11,13 @@
 #                         `just k8s render` does by hand, with the same
 #                         git half (../kubernetes/manifests-commit.nix).
 #
-# Host deploys come later, each behind its own decision (see the plan).
+#   deploy-<host>         per host with the deploy-target aspect
+#                         (../aspects/deploy-target.nix) and a known
+#                         address: push its system to attic, copy the
+#                         closure to the host as `deploy`, and switch it
+#                         there through `shamrock-switch`. So far vm-canary
+#                         and the x86_64 cloud VMs; the rack hosts need the
+#                         wg-deploy path through greennet first.
 #
 # When effects run: nixbot runs `onPush` effects only for the default branch
 # (nixbot.toml, read from main, says no pull request effects), after every
@@ -64,6 +70,26 @@ let
   # `<cluster>-bootstrap`, which every node applies itself).
   renderable = lib.filterAttrs (name: _: envs ? ${name}) ipam.kubernetes.clusters;
 
+  # Push a closure to a cluster's cache with nixbot's standing token (the
+  # effects secret `attic`). The token never reaches the log or the store.
+  atticPush = cluster: path: ''
+    token="$(readSecretString attic .token)"
+    export XDG_CONFIG_HOME="$TMPDIR/xdg"
+    mkdir -p "$XDG_CONFIG_HOME/attic"
+    (
+      umask 077
+      cat >"$XDG_CONFIG_HOME/attic/config.toml" <<EOF
+    default-server = "shamrock"
+    [servers.shamrock]
+    endpoint = "${nixCache.endpoint cluster}"
+    token = "$token"
+    EOF
+    )
+    unset token
+    attic push "shamrock:${cluster.name}" ${path}
+    rm -rf "$XDG_CONFIG_HOME"
+  '';
+
   render =
     cluster:
     let
@@ -81,22 +107,7 @@ let
         packages.k8s-manifests-commit
       ];
       effectScript = ''
-        token="$(readSecretString attic .token)"
-        export XDG_CONFIG_HOME="$TMPDIR/xdg"
-        mkdir -p "$XDG_CONFIG_HOME/attic"
-        (
-          umask 077
-          cat >"$XDG_CONFIG_HOME/attic/config.toml" <<EOF
-        default-server = "shamrock"
-        [servers.shamrock]
-        endpoint = "${nixCache.endpoint cluster}"
-        token = "$token"
-        EOF
-        )
-        unset token
-        attic push "shamrock:${cluster.name}" ${env}
-        rm -rf "$XDG_CONFIG_HOME"
-
+        ${atticPush cluster env}
         export GIT_AUTHOR_NAME=${lib.escapeShellArg ciAuthor.name}
         export GIT_AUTHOR_EMAIL=${lib.escapeShellArg ciAuthor.email}
         export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
@@ -104,16 +115,102 @@ let
         k8s-manifests-commit ${cluster.name} ${env} HEAD
       '';
     };
+
+  # --- Deploys -------------------------------------------------------------
+  # Hosts CI deploys: those whose system has the `deploy` user (the
+  # deploy-target aspect, once keys.nixbotDeploy is set) and that nixbot
+  # builds (x86_64 only, until there is an aarch64 builder). Each needs an
+  # address below; a deploy target without one fails evaluation rather than
+  # being skipped quietly.
+  hellebore = ipam.kubernetes.clusters.hellebore;
+  denHosts = config.den.hosts.x86_64-linux;
+  addressOf =
+    name:
+    if ipam.cloud ? ${name} then
+      ipam.cloud.${name}
+    # A KubeVirt VM's ssh Service (../kubernetes/apps/kubevirt-vms.nix),
+    # by its in-cluster name; nixbot's VM uses the cluster's DNS.
+    else if denHosts.${name}.kubevirt.services.ssh or null != null then
+      "${name}-ssh.${denHosts.${name}.kubevirt.namespace}.svc.${hellebore.domain}"
+    else
+      throw "effects.nix: ${name} has the deploy-target aspect but no address CI can reach";
+
+  deployable = lib.filterAttrs (
+    _: c: c.pkgs.stdenv.hostPlatform.system == "x86_64-linux" && c.config.users.users ? deploy
+  ) config.flake.nixosConfigurations;
+
+  deploy =
+    name: c:
+    let
+      toplevel = c.config.system.build.toplevel;
+      knownHosts = pkgs.writeText "known_hosts-${name}" "${name} ${keys.hostKeys.${name}}\n";
+      substituter = nixCache.substituter hellebore;
+    in
+    mkEffect {
+      name = "deploy-${name}";
+      lock = "deploy-${name}";
+      when.changed.system = "${toplevel}";
+      secretsMap = {
+        attic = "attic";
+        deploy = "deploy";
+      };
+      inputs = with pkgs; [
+        attic-client
+        coreutils
+        curl
+        findutils
+        gnugrep
+        gnused
+        jq
+        nix
+        openssh
+      ];
+      effectScript = ''
+        ${atticPush hellebore toplevel}
+        export NIX_CONFIG="experimental-features = nix-command"
+        key="$TMPDIR/deploy-key"
+        (umask 077; readSecretString deploy .privateKey >"$key")
+        export NIX_SSHOPTS="-i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${knownHosts} -o HostKeyAlias=${name} -o ConnectTimeout=20"
+        dest="deploy@${addressOf name}"
+
+        # The closure, split by where the host can take each path from with a
+        # signature it trusts: attic's copy (our builds, and whatever else
+        # attic holds), copied over as is; the rest from cache.nixos.org,
+        # which the host substitutes itself (-s). attic can be set to skip
+        # paths cache.nixos.org has, so not everything is in it.
+        nix path-info -r ${toplevel} >"$TMPDIR/closure"
+        : >"$TMPDIR/attic"
+        : >"$TMPDIR/upstream"
+        while read -r p; do
+          h="$(basename "$p" | cut -c1-32)"
+          printf '%s %s\n' "$h" "$p"
+        done <"$TMPDIR/closure" \
+          | xargs -P 16 -L 1 sh -c 'if curl -sf -o /dev/null "${substituter}/$0.narinfo"; then echo "$1" >>"$TMPDIR/attic"; else echo "$1" >>"$TMPDIR/upstream"; fi'
+        echo "closure: $(wc -l <"$TMPDIR/closure") paths, $(wc -l <"$TMPDIR/attic") from attic, $(wc -l <"$TMPDIR/upstream") from cache.nixos.org"
+        if [ -s "$TMPDIR/upstream" ]; then
+          xargs nix copy --substitute-on-destination --from https://cache.nixos.org \
+            --to "ssh-ng://$dest" <"$TMPDIR/upstream"
+        fi
+        xargs nix copy --no-recursive --substitute-on-destination --from ${substituter} \
+          --to "ssh-ng://$dest" <"$TMPDIR/attic"
+
+        # shellcheck disable=SC2086
+        ssh $NIX_SSHOPTS "$dest" switch ${toplevel}
+        rm -f "$key"
+      '';
+    };
 in
 {
   flake.herculesCI =
     { primaryRepo, ... }:
     {
-      onPush.default.outputs.effects = lib.mapAttrs' (
-        name: cluster:
-        lib.nameValuePair "k8s-render-${name}" (
-          runIf (primaryRepo.branch == "main" && primaryRepo.tag == null) (render cluster)
-        )
-      ) renderable;
+      onPush.default.outputs.effects =
+        let
+          onMain = runIf (primaryRepo.branch == "main" && primaryRepo.tag == null);
+        in
+        lib.mapAttrs' (
+          name: cluster: lib.nameValuePair "k8s-render-${name}" (onMain (render cluster))
+        ) renderable
+        // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) deployable;
     };
 }

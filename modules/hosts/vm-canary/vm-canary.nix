@@ -4,10 +4,13 @@
 # changed by `just k8s vm-switch vm-canary`, carried across node reboots by
 # live migration, and holding a Keycloak workload-identity token at
 # /run/keycloak/token. Nothing depends on it; it can be reinstalled at will.
+# Also the first host CI deploys on every push to main (../../ci/effects.nix).
 { den, ... }:
 {
   den.aspects.vm-canary.includes = [
     den.aspects.kubevirt-guest
     den.aspects.agent-ro
+    # The first host CI deploys (../../aspects/deploy-target.nix).
+    den.aspects.deploy-target
   ];
 }
