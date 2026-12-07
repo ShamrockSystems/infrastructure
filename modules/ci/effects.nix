@@ -15,10 +15,10 @@
 #                         (../aspects/deploy-target.nix) and a known
 #                         address: push its system to attic, copy the
 #                         closure to the host as `deploy`, and switch it
-#                         there through `shamrock-switch`. So far vm-canary,
-#                         the x86_64 cloud VMs and dandelion0. The hellebores
-#                         come next, with their drain sequence; greennet and
-#                         the Pis need a path through greennet.
+#                         there through `shamrock-switch`: vm-canary, the
+#                         x86_64 cloud VMs and dandelion0. The hellebores one
+#                         at a time with the safe switch (deployNode below).
+#                         greennet and the Pis need a path through greennet.
 #
 # When effects run: nixbot runs `onPush` effects only for the default branch
 # (nixbot.toml, read from main, says no pull request effects), after every
@@ -130,6 +130,10 @@ let
     name:
     if ipam.cloud ? ${name} then
       ipam.cloud.${name}
+    # The cluster's nodes on their node network, as nixbot reaches them as
+    # builders.
+    else if lib.elem name hellebore.nodes then
+      (ipam.staticByName ipam.networks.${hellebore.networks.node} name).ipAddress
     # A KubeVirt VM's ssh Service (../kubernetes/apps/kubevirt-vms.nix),
     # by its in-cluster name; nixbot's VM uses the cluster's DNS.
     else if denHosts.${name}.kubevirt.services.ssh or null != null then
@@ -146,12 +150,64 @@ let
     _: c: c.pkgs.stdenv.hostPlatform.system == "x86_64-linux" && c.config.users.users ? deploy
   ) config.flake.nixosConfigurations;
 
+  substituter = nixCache.substituter hellebore;
+  deployInputs = with pkgs; [
+    attic-client
+    coreutils
+    curl
+    findutils
+    gnugrep
+    gnused
+    jq
+    nix
+    openssh
+  ];
+
+  # Shell for every deploy: push the system to attic, write the deploy key,
+  # copy the closure to the host as `deploy`, and define `remote <command>`
+  # for the forced command there (../aspects/deploy-target.nix).
+  copySystem =
+    name: toplevel:
+    let
+      knownHosts = pkgs.writeText "known_hosts-${name}" "${name} ${keys.hostKeys.${name}}\n";
+    in
+    ''
+      ${atticPush hellebore toplevel}
+      export NIX_CONFIG="experimental-features = nix-command"
+      key="$TMPDIR/deploy-key"
+      (umask 077; readSecretString deploy .privateKey >"$key")
+      export NIX_SSHOPTS="-i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${knownHosts} -o HostKeyAlias=${name} -o ConnectTimeout=20 -o ServerAliveInterval=15"
+      dest="deploy@${addressOf name}"
+      # shellcheck disable=SC2086
+      remote() { ssh $NIX_SSHOPTS "$dest" "$@"; }
+
+      # The closure, split by where the host can take each path from with a
+      # signature it trusts: attic's copy (our builds, and whatever else
+      # attic holds), copied over as is; the rest from cache.nixos.org,
+      # which the host substitutes itself (-s). attic can be set to skip
+      # paths cache.nixos.org has, so not everything is in it.
+      nix path-info -r ${toplevel} >"$TMPDIR/closure"
+      : >"$TMPDIR/attic"
+      : >"$TMPDIR/upstream"
+      while read -r p; do
+        h="$(basename "$p" | cut -c1-32)"
+        printf '%s %s\n' "$h" "$p"
+      done <"$TMPDIR/closure" \
+        | xargs -P 16 -L 1 sh -c 'if curl -sf -o /dev/null "${substituter}/$0.narinfo"; then echo "$1" >>"$TMPDIR/attic"; else echo "$1" >>"$TMPDIR/upstream"; fi'
+      echo "closure: $(wc -l <"$TMPDIR/closure") paths, $(wc -l <"$TMPDIR/attic") from attic, $(wc -l <"$TMPDIR/upstream") from cache.nixos.org"
+      if [ -s "$TMPDIR/upstream" ]; then
+        xargs nix copy --substitute-on-destination --from https://cache.nixos.org \
+          --to "ssh-ng://$dest" <"$TMPDIR/upstream"
+      fi
+      xargs nix copy --no-recursive --substitute-on-destination --from ${substituter} \
+        --to "ssh-ng://$dest" <"$TMPDIR/attic"
+    '';
+
+  # Every host but the cluster's nodes: copy, switch.
   deploy =
     name: c:
     let
       toplevel = c.config.system.build.toplevel;
-      knownHosts = pkgs.writeText "known_hosts-${name}" "${name} ${keys.hostKeys.${name}}\n";
-      substituter = nixCache.substituter hellebore;
     in
     mkEffect {
       name = "deploy-${name}";
@@ -161,51 +217,199 @@ let
         attic = "attic";
         deploy = "deploy";
       };
-      inputs = with pkgs; [
-        attic-client
-        coreutils
-        curl
-        findutils
-        gnugrep
-        gnused
-        jq
-        nix
-        openssh
-      ];
+      inputs = deployInputs;
       effectScript = ''
-        ${atticPush hellebore toplevel}
-        export NIX_CONFIG="experimental-features = nix-command"
-        key="$TMPDIR/deploy-key"
-        (umask 077; readSecretString deploy .privateKey >"$key")
-        export NIX_SSHOPTS="-i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${knownHosts} -o HostKeyAlias=${name} -o ConnectTimeout=20"
-        dest="deploy@${addressOf name}"
-
-        # The closure, split by where the host can take each path from with a
-        # signature it trusts: attic's copy (our builds, and whatever else
-        # attic holds), copied over as is; the rest from cache.nixos.org,
-        # which the host substitutes itself (-s). attic can be set to skip
-        # paths cache.nixos.org has, so not everything is in it.
-        nix path-info -r ${toplevel} >"$TMPDIR/closure"
-        : >"$TMPDIR/attic"
-        : >"$TMPDIR/upstream"
-        while read -r p; do
-          h="$(basename "$p" | cut -c1-32)"
-          printf '%s %s\n' "$h" "$p"
-        done <"$TMPDIR/closure" \
-          | xargs -P 16 -L 1 sh -c 'if curl -sf -o /dev/null "${substituter}/$0.narinfo"; then echo "$1" >>"$TMPDIR/attic"; else echo "$1" >>"$TMPDIR/upstream"; fi'
-        echo "closure: $(wc -l <"$TMPDIR/closure") paths, $(wc -l <"$TMPDIR/attic") from attic, $(wc -l <"$TMPDIR/upstream") from cache.nixos.org"
-        if [ -s "$TMPDIR/upstream" ]; then
-          xargs nix copy --substitute-on-destination --from https://cache.nixos.org \
-            --to "ssh-ng://$dest" <"$TMPDIR/upstream"
-        fi
-        xargs nix copy --no-recursive --substitute-on-destination --from ${substituter} \
-          --to "ssh-ng://$dest" <"$TMPDIR/attic"
-
-        # shellcheck disable=SC2086
-        ssh $NIX_SSHOPTS "$dest" switch ${toplevel}
+        ${copySystem name toplevel}
+        remote switch ${toplevel}
         rm -f "$key"
       '';
     };
+
+  # The cluster's nodes, one at a time (decided with the operator,
+  # 2026-12-07). Under one lock, in node order, each `after` the one before:
+  # a failed node skips the rest, an unchanged one passes straight through.
+  #   1. gate, before touching anything: every node Ready, Rook's CephCluster
+  #      HEALTH_OK, no VM migration running. No `noout`: with three hosts and
+  #      host as the failure domain there is nowhere to recover to, so an OSD
+  #      marked out moves nothing, and setting it needs Ceph's admin key.
+  #   2. cordon; if nixbot's VM (where this runs) is on the node, migrate it
+  #      off and wait. Nothing else moves: a switch restarts the node's
+  #      services (kubelet, containerd with KillMode=process, etcd, the API
+  #      server), not its pods.
+  #   3. `try`: activate, profile and bootloader untouched, with the node's
+  #      dead-man timer armed (rollback in 10 minutes unless confirmed).
+  #   4. health, up to 10 minutes, two passes in a row 20 s apart: the node
+  #      Ready, the API's /readyz (etcd included), no pod on the node unready
+  #      that was ready before, and CephCluster HEALTH_OK as Rook checked it
+  #      after the switch.
+  #   5. healthy: `confirm`, uncordon. Not: `rollback` now, and fail, leaving
+  #      the node cordoned for a person to look at. If CI loses the node
+  #      entirely, its timer rolls back.
+  # Kubernetes access: nixbot's ServiceAccount token, 10 minutes and
+  # rotating, in the VM at /run/kubernetes (`kubernetesApi`; RBAC in
+  # ../kubernetes/apps/nixbot.nix), read-only in the sandbox.
+  nodeNames = hellebore.nodes;
+  deployNode =
+    name: c:
+    let
+      toplevel = c.config.system.build.toplevel;
+      index = lib.lists.findFirstIndex (n: n == name) null nodeNames;
+      previous = if index == 0 then null else builtins.elemAt nodeNames (index - 1);
+      tokenDir = "/run/kubernetes";
+      kubeconfig = pkgs.writeText "kubeconfig-nixbot" (
+        builtins.toJSON {
+          apiVersion = "v1";
+          kind = "Config";
+          clusters = [
+            {
+              name = hellebore.name;
+              cluster = {
+                server = "https://kubernetes.default.svc.${hellebore.domain}";
+                certificate-authority = "${tokenDir}/ca.crt";
+              };
+            }
+          ];
+          users = [
+            {
+              name = "nixbot";
+              # Re-read on every request: the kubelet rotates it.
+              user.tokenFile = "${tokenDir}/token";
+            }
+          ];
+          contexts = [
+            {
+              name = "nixbot";
+              context = {
+                cluster = hellebore.name;
+                user = "nixbot";
+              };
+            }
+          ];
+          current-context = "nixbot";
+        }
+      );
+    in
+    mkEffect {
+      name = "deploy-${name}";
+      lock = "hellebore";
+      after = lib.optional (previous != null) [
+        "default"
+        "deploy-${previous}"
+      ];
+      when.changed.system = "${toplevel}";
+      secretsMap = {
+        attic = "attic";
+        deploy = "deploy";
+      };
+      inputs = deployInputs ++ [ pkgs.kubectl ];
+      effectScript = ''
+        export KUBECONFIG=${kubeconfig}
+        node=${name}
+
+        notReadyNodes() {
+          kubectl get nodes -o json | jq -r '.items[]
+            | select(any(.status.conditions[]; .type == "Ready" and .status == "True") | not)
+            | .metadata.name'
+        }
+        cephHealth() {
+          kubectl -n rook-ceph get cephcluster -o json \
+            | jq -r '.items[0].status.ceph | "\(.health) \(.lastChecked)"'
+        }
+        # Pods on the node that should be ready and aren't (finished pods
+        # don't count), as namespace/name.
+        unreadyPods() {
+          kubectl get pods -A --field-selector "spec.nodeName=$node" -o json | jq -r '.items[]
+            | select(.status.phase == "Running" or .status.phase == "Pending")
+            | select(any(.status.conditions[]?; .type == "Ready" and .status == "True") | not)
+            | "\(.metadata.namespace)/\(.metadata.name)"' | sort
+        }
+
+        echo "--- gate"
+        bad="$(notReadyNodes)"
+        [ -z "$bad" ] || { echo "not Ready: $bad; not touching $node"; exit 1; }
+        read -r health _ <<<"$(cephHealth)"
+        [ "$health" = HEALTH_OK ] || { echo "Ceph is $health; not touching $node"; exit 1; }
+        running="$(kubectl get vmim -A -o json | jq -r '[.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed")] | length')"
+        [ "$running" = 0 ] || { echo "$running VM migration(s) running; not touching $node"; exit 1; }
+
+        ${copySystem name toplevel}
+
+        echo "--- cordon $node"
+        kubectl cordon "$node"
+        if [ "$(kubectl -n ci get vmi nixbot -o jsonpath='{.status.nodeName}')" = "$node" ]; then
+          echo "--- nixbot runs on $node: migrating it off"
+          mig="$(kubectl -n ci create -o name -f - <<EOF
+        apiVersion: kubevirt.io/v1
+        kind: VirtualMachineInstanceMigration
+        metadata:
+          generateName: nixbot-deploy-
+        spec:
+          vmiName: nixbot
+        EOF
+        )"
+          for _ in $(seq 90); do
+            phase="$(kubectl -n ci get "$mig" -o jsonpath='{.status.phase}')"
+            [ "$phase" = Succeeded ] && break
+            [ "$phase" = Failed ] && { echo "migration failed; uncordoning $node"; kubectl uncordon "$node"; exit 1; }
+            sleep 10
+          done
+          [ "$phase" = Succeeded ] || { echo "migration still $phase after 15 min; uncordoning $node"; kubectl uncordon "$node"; exit 1; }
+          echo "nixbot now on $(kubectl -n ci get vmi nixbot -o jsonpath='{.status.nodeName}')"
+        fi
+
+        before="$(unreadyPods)"
+        since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "--- try"
+        if ! remote try ${toplevel} | tee "$TMPDIR/try.log"; then
+          echo "try failed; rolling back"
+          remote rollback || echo "rollback unreachable: $node's timer reverts it"
+          exit 1
+        fi
+        # Already running it (the bootstrap: a person switched the node to
+        # this very system, built there, so unsigned and not confirmable):
+        # nothing was changed, so nothing to check or confirm.
+        if grep -q "is already active" "$TMPDIR/try.log"; then
+          kubectl uncordon "$node"
+          rm -f "$key"
+          exit 0
+        fi
+
+        echo "--- health (since $since)"
+        healthy() {
+          [ -z "$(notReadyNodes)" ] || { echo "  node(s) not Ready: $(notReadyNodes | tr '\n' ' ')"; return 1; }
+          [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ] || { echo "  /readyz not ok"; return 1; }
+          new="$(comm -13 <(printf '%s\n' "$before") <(unreadyPods))"
+          [ -z "$new" ] || { echo "  newly unready: $(echo "$new" | tr '\n' ' ')"; return 1; }
+          read -r health checked <<<"$(cephHealth)"
+          [[ "$checked" > "$since" ]] || { echo "  Ceph not re-checked since the switch (last $checked)"; return 1; }
+          [ "$health" = HEALTH_OK ] || { echo "  Ceph $health"; return 1; }
+        }
+        passes=0
+        for _ in $(seq 30); do
+          if healthy; then
+            passes=$((passes + 1))
+            [ "$passes" -ge 2 ] && break
+          else
+            passes=0
+          fi
+          sleep 20
+        done
+
+        if [ "$passes" -ge 2 ]; then
+          echo "--- healthy: confirm"
+          remote confirm ${toplevel}
+          kubectl uncordon "$node"
+          grep -h "reboot needed" "$TMPDIR/try.log" || true
+          rm -f "$key"
+        else
+          echo "--- unhealthy after 10 min: rolling back $node (left cordoned)"
+          remote rollback || echo "rollback unreachable: $node's timer reverts it"
+          rm -f "$key"
+          exit 1
+        fi
+      '';
+    };
+
 in
 {
   flake.herculesCI =
@@ -218,6 +422,11 @@ in
         lib.mapAttrs' (
           name: cluster: lib.nameValuePair "k8s-render-${name}" (onMain (render cluster))
         ) renderable
-        // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) deployable;
+        // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) (
+          lib.filterAttrs (name: _: !lib.elem name nodeNames) deployable
+        )
+        // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deployNode name c))) (
+          lib.filterAttrs (name: _: lib.elem name nodeNames) deployable
+        );
     };
 }
