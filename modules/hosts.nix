@@ -213,7 +213,9 @@
         cluster = "hellebore";
         namespace = "ci";
         cores = 8;
-        memory = "16Gi";
+        # 24Gi since 2026-12-07: at 16Gi the guest ran out (no swap) and
+        # thrashed for good, sshd included (see modules/hosts/nixbot/).
+        memory = "24Gi";
         disk = "300Gi";
         # A rotating API token for ServiceAccount ci/nixbot, for the hellebore
         # deploys (cordon, migrate nixbot off, health); its RBAC is in

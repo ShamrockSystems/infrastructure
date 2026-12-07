@@ -130,9 +130,13 @@ in
           # x86_64 only until there is an aarch64 builder (see the header).
           buildSystems = [ "x86_64-linux" ];
           evalSystems = [ "x86_64-linux" ];
-          # A host's evaluation takes 1-2 GB; three workers fit the VM next
-          # to Postgres and the builds.
-          evalWorkerCount = 3;
+          # A host's evaluation takes 1-2 GB, and a worker is only recycled
+          # once it is past evalMaxMemorySize, so one evaluation peaks above
+          # workers x that. Two workers of 4 GiB: 8 GiB and change, beside
+          # the effects' evaluation (every deploy target's system at once),
+          # the effects themselves and Postgres. Three ran the guest out of
+          # memory with the effects added (2026-12-07).
+          evalWorkerCount = 2;
           evalMaxMemorySize = 4096;
 
           # Effects (../../ci/effects.nix) run on pushes to main only
@@ -267,11 +271,29 @@ in
           # gets that group, and effects see the directory read-only
           # (extraSandboxPaths below). The token lives 10 minutes and
           # rotates; nothing stores it.
+          { serviceConfig.MemoryMax = "14G"; }
           {
             serviceConfig.SupplementaryGroups = [ "kubernetes-token" ];
             unitConfig.RequiresMountsFor = [ kubernetesTokenDir ];
           }
         ];
+
+        # Memory. On 2026-12-07 (16 GiB, no caps) the guest ran out: usable
+        # memory 21 MB, ~2,100 major faults a second, and no OOM kill for
+        # minutes, because without swap the kernel evicts program code and
+        # re-reads it instead. sshd stopped answering, so nothing could get
+        # in to fix it; the VM had to be restarted.
+        #
+        # So nixbot and the Nix daemon each get a hard cap (MemoryMax, never
+        # MemoryHigh: without swap MemoryHigh stalls instead of failing, as
+        # on the builders, ../../aspects/nix-builder.nix). Past it the kernel
+        # OOM-kills inside that cgroup only: an evaluation worker or an
+        # effect dies, its build goes red, and sshd, Postgres and the rest of
+        # the guest keep running. nixbot.service holds nix-eval-jobs, the
+        # effects' evaluation, the effects and their private Nix daemons;
+        # nix-daemon.service the local builds and copies. Postgres and the
+        # system keep the remaining ~4 GiB of 24.
+        systemd.services.nix-daemon.serviceConfig.MemoryMax = "6G";
 
         # The Gateway reaches nginx here through the ClusterIP Service.
         networking.firewall.allowedTCPPorts = [ 80 ];
