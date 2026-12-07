@@ -71,6 +71,12 @@ spec:
         - ports:
             - port: "22"
               protocol: TCP
+    - toCIDR:
+        - 10.20.0.0/32
+      toPorts:
+        - ports:
+            - port: "51823"
+              protocol: UDP
   endpointSelector:
     matchLabels:
       kubevirt.io/vm: nixbot
