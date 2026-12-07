@@ -793,6 +793,13 @@ hosts):
   and `systemctl status <unit>` work directly without `sudo`.
 - `sudo agent-diag <subcommand>` is the only `NOPASSWD` sudo command for
   `agent-ro`. It takes fixed subcommands with no flags.
+- KubeVirt VMs with `agent-ro` (nixbot, vm-canary) have no alias: reach
+  them through the API server, e.g. `ssh -o ProxyCommand="$(nix build
+  --no-link --print-out-paths .#virtctl)/bin/virtctl port-forward -n ci
+  --stdio=true vmi/nixbot 22" -o HostKeyAlias=nixbot -i
+  /run/secrets/ssh-agent-key agent-ro@nixbot`. On nixbot, `sudo agent-diag
+  effects` prints the newest effect runs' logs and `builds` the newest
+  build's attribute logs (both under its 0700 state directory otherwise).
 
 ### 2. Tier 2 — Time-bounded elevated SSH (`<host>-ops`, `shamrock` / `wheel`, `nushell`)
 

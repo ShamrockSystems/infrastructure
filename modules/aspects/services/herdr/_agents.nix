@@ -193,6 +193,13 @@ let
       and `systemctl status <unit>` work directly without `sudo`.
     - `sudo agent-diag <subcommand>` is an immutable Nix-store wrapper and
       the only passwordless `sudo` command available to `agent-ro`.
+    - KubeVirt VMs with `agent-ro` (nixbot, vm-canary) have no alias: reach
+      them through the API server, e.g. `ssh -o ProxyCommand="$(nix build
+      --no-link --print-out-paths .#virtctl)/bin/virtctl port-forward -n ci
+      --stdio=true vmi/nixbot 22" -o HostKeyAlias=nixbot -i
+      /run/secrets/ssh-agent-key agent-ro@nixbot`. On nixbot, `sudo agent-diag
+      effects` prints the newest effect runs' logs and `builds` the newest
+      build's attribute logs (both under its 0700 state directory otherwise).
 
     ## 3. Tier 2 — Time-Bounded Elevated SSH (`<host>-ops`, `shamrock` / `wheel`, `nushell`)
 
