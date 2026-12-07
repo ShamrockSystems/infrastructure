@@ -51,23 +51,36 @@
 #         - the cluster's DNS, always;
 #         - `internet = true`: public IPv4 and IPv6, every private, CGNAT,
 #           link-local and ULA range excepted;
+#         - `nixCache = true`: the cluster's attic cache (./nix-cache.nix),
+#           and RGW on the nodes, where attic redirects NAR downloads;
+#           the guest (../../aspects/kubevirt-guest.nix) then substitutes
+#           from the cache. The ports are in ./_nix-cache-client.nix.
 #         - `egress`, a list of `{ cidr; tcp ? [ ]; udp ? [ ]; }` (outside
-#           the cluster) or `{ namespace; tcp ? [ ]; udp ? [ ]; }` (pods in
+#           the cluster), `{ namespace; tcp ? [ ]; udp ? [ ]; }` (pods in
 #           the cluster, also when reached through their Service or load
 #           balancer address: Cilium applies policy after translating the
 #           service address to a pod, so a CIDR rule for a load balancer
-#           would never match). Empty port lists mean every port.
+#           would never match) or `{ nodes = true; tcp ? [ ]; udp ? [ ]; }`
+#           (the cluster's nodes, and so host-networked pods such as RGW:
+#           Cilium gives node addresses the `host` and `remote-node`
+#           identities, which a CIDR rule doesn't select; a remote node's
+#           IPv4 address is identity 7, kube-apiserver plus remote-node,
+#           which the `remote-node` entity still matches, checked in
+#           cilium-dbg's ipcache 2026-12-06). Empty port lists mean every
+#           port.
 #       `ingress = { tcp = [ ]; udp = [ ]; }` admits only those ports, from
 #       anywhere; leaving it out leaves ingress open. virtctl port-forward
 #       and console reach the guest from inside the pod, so the policy
 #       never cuts off vm-switch.
 {
   config,
+  keys,
   lib,
   ...
 }:
 let
   denHosts = config.den.hosts.x86_64-linux;
+  nixCache = import ./_nix-cache-client.nix { inherit keys; };
   identityLabel = "shamrock.systems/keycloak-token";
   # The guest mounts this virtiofs tag (../../aspects/kubevirt-guest.nix).
   identityTag = "keycloak-token";
@@ -300,12 +313,29 @@ in
             (
               if r ? cidr then
                 { toCIDR = [ r.cidr ]; }
+              else if r.nodes or false then
+                {
+                  toEntities = [
+                    "host"
+                    "remote-node"
+                  ];
+                }
               else
                 {
                   toEndpoints = [ { matchLabels."k8s:io.kubernetes.pod.namespace" = r.namespace; } ];
                 }
             )
             // toPorts r;
+          cacheRules = lib.optionals (net.nixCache or false) [
+            {
+              namespace = "nix-cache";
+              tcp = [ nixCache.ports.attic ];
+            }
+            {
+              nodes = true;
+              tcp = [ nixCache.ports.objectStore ];
+            }
+          ];
           ingress = net.ingress or null;
         in
         {
@@ -318,7 +348,11 @@ in
           spec = {
             description = "What the ${vmName} VM may reach (modules/kubernetes/apps/kubevirt-vms.nix)";
             endpointSelector = vmSelector vmName;
-            egress = [ dns ] ++ lib.optional (net.internet or false) internet ++ map rule (net.egress or [ ]);
+            egress = [
+              dns
+            ]
+            ++ lib.optional (net.internet or false) internet
+            ++ map rule (cacheRules ++ net.egress or [ ]);
           }
           // lib.optionalAttrs (ingress != null) {
             ingress = [ ({ fromEntities = [ "all" ]; } // toPorts ingress) ];

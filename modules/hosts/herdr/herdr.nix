@@ -15,7 +15,8 @@
 #   - Home: the `home` data disk at /home/shamrock, so the root disk can be
 #     re-imaged (vm-install) without losing agent state or checkouts.
 #   - Network: the pod network behind the CiliumNetworkPolicy from hosts.nix.
-#     DNS is the cluster's; NTP is the public pool.
+#     DNS is the cluster's; NTP is the public pool. Nix substitutes from the
+#     cluster's attic cache (pull only).
 #
 # Its sshd host key is the MicroVM's, copied in at cutover: clients'
 # known_hosts, keys.hostKeys and the .sops.yaml recipient stayed valid. A
@@ -63,7 +64,7 @@ in
         shamrock.herdr = {
           llmBaseUrl = "http://${dandelion0.ipAddress}:8080/v1";
           whereAmI = "the `herdr` persistent coding-agent VM, a KubeVirt VM on the `hellebore` cluster (namespace `agents`; `${address.name}`, `${wg.peers.herdr.ipAddress}` on `${wg.interface}`)";
-          isolation = "Direct traffic to private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, ULA) from `herdr` is dropped by its CiliumNetworkPolicy (only the cluster's DNS, greennet's WireGuard port and dandelion0's LiteLLM are allowed), and `greennet` drops all L3 forwarding off `${wg.interface}`.";
+          isolation = "Direct traffic to private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, ULA) from `herdr` is dropped by its CiliumNetworkPolicy (only the cluster's DNS and Nix cache (`http://${cluster.loadBalancers.addresses.cache.ipv4}/${cluster.name}`, pull only), greennet's WireGuard port and dandelion0's LiteLLM are allowed), and `greennet` drops all L3 forwarding off `${wg.interface}`.";
         };
 
         sops.secrets = lib.mkIf (builtins.pathExists herdrSecrets) (

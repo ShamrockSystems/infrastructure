@@ -755,8 +755,8 @@ Coding agents inside `herdr` (a KubeVirt VM on hellebore, namespace
 `agents`; `172.27.67.2` on `wg-herdr`) reach the estate exclusively over
 `wg-herdr` to `greennet` (`172.27.67.1`). Its CiliumNetworkPolicy
 (`kubevirt.network` in `modules/hosts.nix`) drops direct traffic to
-private networks except greennet's WireGuard port and dandelion0's
-LiteLLM, and `greennet` drops all L3 forwarding off `wg-herdr` — never
+private networks except greennet's WireGuard port, dandelion0's
+LiteLLM and the cluster's Nix cache (substitute only), and `greennet` drops all L3 forwarding off `wg-herdr` — never
 connect to other `10.*` addresses directly from `herdr`.
 
 ### 1. Tier 0 — Always-on read-only SSH (`agent-ro`, POSIX `bash`)

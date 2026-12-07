@@ -11,7 +11,7 @@
 #     identity = true;         # Keycloak workload identity, optional
 #     dataDisks.home = { size = "50Gi"; mountPoint = "/home/x"; };  # optional
 #     services.ssh = { tcp = [ 22 ]; address = null; };            # optional
-#     network = { internet = true; egress = [ ]; ingress.tcp = [ 22 ]; };
+#     network = { internet = true; nixCache = true; egress = [ ]; ingress.tcp = [ 22 ]; };
 #   };
 #
 # dataDisks, services and network are described in
@@ -60,6 +60,12 @@
 # so `<svc>.<namespace>` names would stop resolving as they do in pods; and
 # not DHCP's, which carries no IPv6 server and no ndots.
 #
+# Nix cache: with `network.nixCache` the guest substitutes from its
+# cluster's attic cache, as the nodes do (the same settings,
+# ../kubernetes/apps/_nix-cache-client.nix), and the network policy lets
+# it reach the cache. Pull only: pushing takes a token, and what is in the
+# cache is signed by the key every node trusts.
+#
 # Secrets: sops-nix as everywhere, keyed off the guest's own sshd host key,
 # which the first boot generates. Until that key is in .sops.yaml (and
 # rekeyed) activation logs a decrypt failure for common.yaml's placeholder
@@ -73,7 +79,7 @@
 # The file is root:107, mode 640 (QEMU's group, the virt-launcher pod's
 # fsGroup, passed through by virtiofs), so services that read it join the
 # `keycloak-token` group, which has that gid.
-{ den, ipam, ... }:
+{ ipam, keys, ... }:
 {
   den.aspects.kubevirt-guest.includes = [
     (
@@ -90,6 +96,7 @@
           let
             identity = host.kubevirt.identity or false;
             cluster = ipam.kubernetes.clusters.${host.kubevirt.cluster};
+            nixCache = import ../kubernetes/apps/_nix-cache-client.nix { inherit keys; };
             inherit (cluster) domain;
           in
           {
@@ -166,6 +173,9 @@
                   }
                 ) (host.kubevirt.dataDisks or { });
               }
+              (lib.mkIf (host.kubevirt.network.nixCache or false) {
+                nix.settings = nixCache.settings cluster;
+              })
               (lib.mkIf identity {
                 users.groups.keycloak-token.gid = 107;
                 fileSystems."/run/keycloak" = {
