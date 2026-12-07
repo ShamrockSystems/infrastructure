@@ -70,6 +70,17 @@ in
             isDandelion0 = hostName == "dandelion0";
             isHellebore = lib.hasPrefix "hellebore" hostName;
             isNut = lib.hasPrefix "nut-" hostName;
+            isNixbot = hostName == "nixbot";
+
+            # nixbot (../hosts/nixbot/) keeps its logs under its 0700 state
+            # directory, which agent-ro can't read, and its web socket
+            # without a login shows nothing of a private repository. These
+            # print the newest ones, read-only, newest last. Effect logs are
+            # stored after nixbot redacts the secrets it injected (effects
+            # secrets, git and task tokens; redact.py), the same text the
+            # web UI serves; an effect that prints a secret it derived
+            # itself would show here too, so effects never do.
+            nixbotLogs = "/var/lib/nixbot/logs";
 
             # Immutable read-only diagnostic wrapper invoked via NOPASSWD sudo.
             # Subcommands are fixed cases with zero user-supplied flags or eval.
@@ -98,6 +109,10 @@ in
                 ++ lib.optionals isNut [
                   nut
                   usbutils
+                ]
+                ++ lib.optionals isNixbot [
+                  findutils
+                  zstd
                 ];
               text = ''
                 case "''${1:-help}" in
@@ -162,6 +177,28 @@ in
                       lsusb
                       ;;
                   ''}
+                  ${lib.optionalString isNixbot ''
+                    effects)
+                      # The three newest effect runs, last 150 lines each.
+                      find ${nixbotLogs}/effects -maxdepth 1 -name '*.zst' -printf '%T@ %p\n' 2>/dev/null \
+                        | sort -n | tail -n 3 | while read -r _ f; do
+                          echo "=== effect run $(basename "$f" .zst) ($(date -r "$f" -Is)) ==="
+                          zstdcat -q "$f" | tail -n 150
+                        done
+                      ;;
+                    builds)
+                      # The newest build's attribute logs, the last 100
+                      # lines of each.
+                      d="$(find ${nixbotLogs} -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
+                      [ -n "$d" ] || { echo "no build logs"; exit 0; }
+                      echo "=== build $(basename "$d") ==="
+                      for f in "$d"/*.zst; do
+                        [ -e "$f" ] || continue
+                        echo "--- $(basename "$f" .zst) ---"
+                        zstdcat -q "$f" | tail -n 100
+                      done
+                      ;;
+                  ''}
                   help|-h|--help)
                     echo "usage: sudo agent-diag <subcommand>"
                     echo "common:  network | sockets | failed"
@@ -169,6 +206,7 @@ in
                     ${lib.optionalString isDandelion0 ''echo "dandelion0: nft | smart | gpus | disks"''}
                     ${lib.optionalString isHellebore ''echo "hellebore: disks"''}
                     ${lib.optionalString isNut ''echo "nut: ups | usb"''}
+                    ${lib.optionalString isNixbot ''echo "nixbot: effects | builds"''}
                     ;;
                   *)
                     echo "agent-diag: unknown subcommand '$1' (try 'help')" >&2
