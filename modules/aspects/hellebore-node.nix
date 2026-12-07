@@ -53,6 +53,7 @@ in
     den.aspects.cloudflared-node
     den.aspects.nix-cache-node
     den.aspects.keycloak-node
+    den.aspects.transit-tracker-node
     # nixbot's remote builder (./nix-builder.nix).
     den.aspects.nix-builder
     # CI deploys the nodes one at a time with the safe switch
@@ -112,6 +113,12 @@ in
             # too (`keycloak/*`, 2026-12-03); see
             # modules/kubernetes/apps/keycloak.nix.
             shamrock.kubernetes.keycloak.secrets = true;
+
+            # Transit Tracker's NJ TRANSIT credentials stay off until the
+            # operator copies `transit-tracker/njt-{username,password}` into
+            # secrets/clusters/hellebore.yaml; see
+            # modules/kubernetes/apps/transit-tracker.nix.
+            # shamrock.kubernetes.transitTracker.secrets = true;
 
             time.timeZone = "America/New_York";
             i18n.defaultLocale = "en_US.UTF-8";

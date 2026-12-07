@@ -26,5 +26,6 @@
     den.aspects.kubevirt # VMs (KubeVirt) and their disks (CDI)
     den.aspects.kubevirt-vms # the NixOS VMs declared in hosts.nix
     den.aspects.nixbot-app # CI: nixbot's HTTPRoute and Keycloak client (the VM is a host)
+    den.aspects.transit-tracker # NJ TRANSIT departure boards' API, Postgres and Valkey
   ];
 }
