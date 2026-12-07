@@ -54,3 +54,9 @@ spec:
         - ports:
             - port: "22"
               protocol: TCP
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "22"
+              protocol: TCP
