@@ -68,8 +68,10 @@ let
   builderAddress = node: (ipam.staticByName nodeNet node).ipAddress;
 
   # The operator's Keycloak user (realm shamrock, `cappy`): nixbot matches
-  # admins on the issuer host and the stable `sub`, never a username.
-  operator = "oidc:id.shamrock.systems:9e1e8da3-005c-4c65-80ea-19939077e123";
+  # admins on `oidc:<issuer>:<sub>`, never a username. <issuer> is the whole
+  # issuer minus https:// (auth.py at 21b4bfd), realm path included; its docs
+  # say "issuer host", and the host alone matched nobody (2026-12-07).
+  operator = "oidc:id.shamrock.systems/realms/shamrock:9e1e8da3-005c-4c65-80ea-19939077e123";
 in
 {
   den.aspects.nixbot = {
