@@ -5,13 +5,8 @@
     # which Hydra has tested and cache.nixos.org has built.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     # Latest coding agents (claude-code, pi-coding-agent, opencode,
-    # antigravity-cli) and herdr-core, used by dandelion0's agent MicroVM.
+    # antigravity-cli) and herdr-core, used by the herdr agent VM.
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    # Declarative NixOS MicroVMs on dandelion0 (shared /nix/store via virtiofs).
-    microvm = {
-      url = "github:microvm-nix/microvm.nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     disko = {
       url = "github:nix-community/disko/v1.13.0";
       inputs.nixpkgs.follows = "nixpkgs";

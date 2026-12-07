@@ -88,10 +88,7 @@
       dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
 
       # Where herdr's WireGuard handshakes come from (see the input rule).
-      wgHerdrSources = [
-        dandelion0
-      ]
-      ++ map (
+      wgHerdrSources = map (
         n: ipam.staticByName ipam.networks.shamrock-internet n
       ) ipam.kubernetes.clusters.hellebore.nodes;
 
@@ -172,11 +169,11 @@
                   accept
                 ]
 
-                # herdr's WireGuard overlay. The MicroVM is masqueraded behind
-                # dandelion0; the KubeVirt VM behind whichever hellebore node
-                # runs its pod (pods are masqueraded to their node), and
-                # WireGuard roams with it across live migrations. dandelion0
-                # goes once the MicroVM is retired.
+                # herdr's WireGuard overlay. The KubeVirt VM is masqueraded
+                # behind whichever hellebore node runs its pod (pods are
+                # masqueraded to their node), and WireGuard roams with it
+                # across live migrations. dandelion0 was a source too while
+                # herdr was its MicroVM (until 2026-12).
                 [
                   (is.eq meta.iifname transit.interface)
                   (is.eq ip.saddr (set (map (h: cidr "${h.ipAddress}/32") wgHerdrSources)))

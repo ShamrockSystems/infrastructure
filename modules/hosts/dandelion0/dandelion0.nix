@@ -38,7 +38,6 @@ in
       den.aspects.llama-server
       den.aspects.strata-server
       den.aspects.llm-gateway
-      den.aspects.herdr-vm
       den.aspects.agent-ro
       den.aspects.cephfs-dandelion
     ];
@@ -195,6 +194,11 @@ in
           dns = [ ipam.transit.greennet ];
           linkConfig.RequiredForOnline = "routable";
         };
+
+        # The firewall stays on nftables, as it has been since the herdr
+        # MicroVM (its NAT and isolation rules, retired 2026-12) turned it
+        # on, and `agent-diag nft` reads it.
+        networking.nftables.enable = true;
 
         # ── SSH tunnel ────────────────────────────────────────────────────
         #

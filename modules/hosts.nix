@@ -154,7 +154,7 @@
   # nushell login shell, and herdr-core's ssh transport needs POSIX sh; the
   # guest (services/herdr/_guest.nix) defines the user itself.
   #
-  # Its network policy is what dandelion0's br-microvm firewall was: the
+  # Its network policy is what the MicroVM's firewall on dandelion0 was: the
   # internet, the wg-herdr overlay to greennet (which carries all fleet
   # access: agent-ro, Tier 2, the NanoKVM proxy, the Kubernetes API
   # forward), and the LLM gateway; inbound ssh only. DNS is the cluster's.

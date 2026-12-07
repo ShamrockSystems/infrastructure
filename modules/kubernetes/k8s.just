@@ -16,8 +16,8 @@ pki-init cluster="hellebore":
 kubeconfig name cluster="hellebore":
     nix develop -c nix run .#k8s-pki -- kubeconfig {{cluster}} {{name}}
 
-# The coding agents' admin kubeconfig, into secrets/hosts/dandelion0.yaml for
-# herdr. Deliver it with `just switch dandelion0`, which restarts herdr.
+# The coding agents' admin kubeconfig, into secrets/hosts/herdr.yaml.
+# Deliver it with `just k8s vm-switch herdr`.
 agent-kubeconfig cluster="hellebore":
     nix develop -c nix run .#k8s-pki -- agent-kubeconfig {{cluster}}
 
@@ -112,10 +112,7 @@ vm-install vm:
     [ -n "$ns" ] || { echo "no VirtualMachine {{vm}} (render first?)" >&2; exit 1; }
     phase="$(kubectl -n "$ns" get dv {{vm}}-root -o jsonpath='{.status.phase}')"
     [ "$phase" = UploadReady ] || { echo "{{vm}}-root is $phase, not UploadReady: not overwriting" >&2; exit 1; }
-    # On herdr, build the image in RAM: its default build-dir is a volume on
-    # SMR disk, where writing the image is ~20x slower (../aspects/services/herdr/herdr-vm.nix).
-    ram=(); [ -d /var/lib/nix-build-ram ] && ram=(--option build-dir /var/lib/nix-build-ram)
-    img="$(nix build --no-link --print-out-paths "${ram[@]}" .#nixosConfigurations.{{vm}}.config.system.build.image)"
+    img="$(nix build --no-link --print-out-paths .#nixosConfigurations.{{vm}}.config.system.build.image)"
     qcow="$(find "$img" -name '*.qcow2' | head -1)"
     virtctl="$(nix build --no-link --print-out-paths .#virtctl)/bin/virtctl"
     # CDI's upload proxy is not exposed; reach it through the API server. Its

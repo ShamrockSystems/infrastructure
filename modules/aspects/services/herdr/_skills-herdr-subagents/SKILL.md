@@ -26,10 +26,11 @@ and agy 1.5.13 backends added and benchmarked 2026-11-25).
 | OpenCode TUI | `opencode:opencode-go/kimi-k3.1-pro` | Go allowance | OpenCode's own harness; **not status-tracked by hc** |
 | pi + free Go models | `go:hy4-flash-free:high`, `go:hungerg-free:high`, `go:beam-free:high` | free with the Go subscription | cheap extra workers; Hy4 Flash Free was the quick one |
 | Antigravity CLI | `agy:gemini-4-hydrogen-high` | Google subscription | Gemini second opinion; stops for trust and Bash approvals |
-| hc templates | `hc run --bg --name X --cwd D pi\|claude\|agy\|opencode "task"` | | template `pi` = `pi --model dandelion0/<Strata model> --thinking low`, `opencode` = local Qwen (herdr-vm.nix); a template takes no extra flags |
+| hc templates | `hc run --bg --name X --cwd D pi\|claude\|agy\|opencode "task"` | | template `pi` = `pi --model dandelion0/<Strata model> --thinking low`, `opencode` = local Qwen (`_agents.nix`); a template takes no extra flags |
 
 Templates live in `~/.config/herdr-core/templates/*.md` (seeded on boot by
-`herdr-vm.nix`; local edits are overwritten). `pi --list-models` lists
+`herdr-seed-config` from the infrastructure flake's `_agents.nix`; local
+edits are overwritten). `pi --list-models` lists
 model ids (`opencode models`, `agy models` for those CLIs). Gemini via
 Antigravity: only `gemini-4-hydrogen-{low,medium,high,xhigh}` and
 `gemini-3.8-flash-*` exist on this account; Neon and Carbon don't. The
@@ -151,13 +152,11 @@ Inspect a pi child's full conversation in
   30-day retention.
 - Children often write logs to fixed `/tmp/` names (`/tmp/plan-tests.log`),
   which collide between parallel children. Ask for paths inside their cwd.
-- **Deploying dandelion0 from inside herdr can kill you and your children.**
-  `microvm.vms.herdr.restartIfChanged = true`, so a switch that changes
-  the VM (templates, guest packages, the seeded agent docs) restarts
-  `microvm@herdr`. Before deploying, finish your report and commit your
-  work, and hand activation to a detached `systemd-run` on the host (see
-  the infrastructure AGENTS.md). Strata-only changes don't restart the VM,
-  but they do take Qwen offline for 4-9 minutes while it reloads.
+- **Deploying dandelion0 takes Qwen offline** for 4-9 minutes when the
+  switch changes Strata, which then reloads. (herdr itself no longer runs
+  on dandelion0, so a switch there doesn't restart you.) herdr's own
+  changes land with `just k8s vm-switch herdr`, which doesn't restart the
+  VM; new seeded files (templates, docs) arrive at its next boot.
 
 ## Qwen thinking level
 

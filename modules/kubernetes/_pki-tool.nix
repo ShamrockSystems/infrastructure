@@ -17,8 +17,9 @@
 #
 #   k8s-pki agent-kubeconfig <cluster>
 #       The coding agents' kubeconfig, in group shamrock:agents, valid a year,
-#       stored in secrets/hosts/dandelion0.yaml as herdr/kubeconfig-<cluster>
-#       for herdr (services/herdr/herdr-vm.nix) to hand to the VM. It talks to https://127.0.0.1:6443
+#       stored in secrets/hosts/herdr.yaml as kubeconfig-<cluster>, which
+#       herdr's sops-nix puts in /run/secrets (hosts/herdr/herdr.nix). It
+#       talks to https://127.0.0.1:6443
 #       -- the local end of the ssh forward through greennet -- and trusts the
 #       cluster CA, which signs the certificate the API server presents to a
 #       client that sends no name.
@@ -136,10 +137,10 @@ pkgs.writeShellApplication {
         kubeadm kubeconfig user --config "$tmp/kubeadm.yaml" \
           --client-name shamrock-agents --org shamrock:agents --validity-period 8760h \
           > "$tmp/kubeconfig"
-        sops set secrets/hosts/dandelion0.yaml "[\"herdr\"][\"kubeconfig-$cluster\"]" \
+        sops set secrets/hosts/herdr.yaml "[\"kubeconfig-$cluster\"]" \
           "$(jq -Rs . < "$tmp/kubeconfig")"
-        echo "==> stored herdr/kubeconfig-$cluster in secrets/hosts/dandelion0.yaml."
-        echo "    Commit it and switch dandelion0 (which restarts herdr) to deliver it."
+        echo "==> stored kubeconfig-$cluster in secrets/hosts/herdr.yaml."
+        echo "    Commit it and deliver it with just k8s vm-switch herdr."
         ;;
 
       *) usage ;;

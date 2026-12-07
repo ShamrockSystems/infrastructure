@@ -4,11 +4,10 @@
 # greennet, fleet SSH aliases with pinned host keys, the Kubernetes API
 # forward, and the home directory (./_home.nix, ./_agents.nix).
 #
-# The platform is someone else's job: ./herdr-vm.nix runs it as a MicroVM on
-# dandelion0 (network, shares, store overlay, secrets share, host keys), and
-# sets the options below. A KubeVirt platform is planned
-# (~/plans/herdr-kubevirt-nixbot.md in herdr); keeping this part
-# platform-free makes that move a platform swap.
+# The platform is someone else's job: ../../../hosts/herdr/herdr.nix runs it
+# as a KubeVirt VM on hellebore (secrets, home disk, network policy) and
+# sets the options below. Until 2026-12 a MicroVM on dandelion0 ran it
+# instead; keeping this part platform-free made that move a platform swap.
 #
 # Contract with the platform:
 #   - secrets are files directly in /run/secrets: llm-api-key,
@@ -103,7 +102,7 @@ let
     );
 
   herdrSshAgentsConf = pkgs.writeText "herdr-agents.conf" ''
-    # Managed by herdr-vm.nix -- overwritten on VM boot.
+    # Managed by the infrastructure flake (services/herdr/_guest.nix) -- overwritten on VM boot.
     # Put custom SSH entries in ~/.ssh/config outside this include.
 
     Host agent-jump-greennet

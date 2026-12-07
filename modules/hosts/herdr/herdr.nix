@@ -1,9 +1,9 @@
 # herdr: the persistent coding-agent VM (herdr-core, claude, agy, pi,
 # opencode), as a KubeVirt VM on the hellebore cluster. Its `kubevirt` attr
 # (resources, the home data disk, the ssh load balancer, the network policy)
-# is in ../../hosts.nix; what herdr *is* is ../../aspects/services/herdr/_guest.nix,
-# shared with the MicroVM on dandelion0 that it replaces
-# (../../aspects/services/herdr/herdr-vm.nix, retired once this is validated).
+# is in ../../hosts.nix; what herdr *is* is ../../aspects/services/herdr/_guest.nix.
+# It replaced a MicroVM on dandelion0 (cut over and retired 2026-12; the
+# runbook is in PR #6).
 #
 # This file is the KubeVirt platform's side of the guest's contract:
 #
@@ -17,15 +17,14 @@
 #   - Network: the pod network behind the CiliumNetworkPolicy from hosts.nix.
 #     DNS is the cluster's; NTP is the public pool.
 #
-# Its sshd host key is the MicroVM's, copied in at cutover (the runbook is in
-# the PR that added this file, #6): clients' known_hosts, keys.hostKeys and
-# the .sops.yaml recipient all stay valid, and because the VM's first boot
-# makes a key of its own, nothing decrypts (and the WireGuard key is never
-# live twice) until the MicroVM is stopped and the key is moved.
+# Its sshd host key is the MicroVM's, copied in at cutover: clients'
+# known_hosts, keys.hostKeys and the .sops.yaml recipient stayed valid. A
+# reinstall (vm-install) makes a new key, so copy /etc/ssh's ed25519 key
+# back from a backup or re-key herdr.yaml for the new one.
 #
 # Reached as herdr.lan.shamrock.systems (ipam ... loadBalancers.addresses.herdr),
 # from home and over WARP; changed with `just k8s vm-switch herdr`, which
-# doesn't restart it (a dandelion0 switch no longer touches herdr).
+# doesn't restart it.
 {
   den,
   inputs,
