@@ -231,11 +231,11 @@ rec {
     ipv4 = "172.27.68.0/24";
     greennet = "172.27.68.1";
     listenPort = 51823;
-    greennetPublicKey = null;
+    greennetPublicKey = "KSRONP0ZLK9+fqBodYSKdKE0yiP5HUjjL+iMvrTsOno=";
     peers.nixbot = {
       hostname = "nixbot";
       ipAddress = "172.27.68.2";
-      publicKey = null;
+      publicKey = "RmssBM2J1xyUxR3CqlIR0kZOboQMJzuTXOQbuAwlUA8=";
     };
   };
 
