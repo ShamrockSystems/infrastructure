@@ -54,8 +54,10 @@ spec:
         - ports:
             - port: "22"
               protocol: TCP
-    - fromEntities:
-        - host
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kubevirt
+            kubevirt.io: virt-api
       toPorts:
         - ports:
             - port: "22"
