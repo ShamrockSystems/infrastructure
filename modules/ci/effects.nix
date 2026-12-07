@@ -20,6 +20,10 @@
 #                         at a time with the safe switch (deployNode below).
 #                         greennet and the Pis need a path through greennet.
 #
+#   deploy-plan           (onEvent pull_request) a PR comment with what
+#                         merging would deploy, per host and cluster app
+#                         (../ci/deploy-plan.nix).
+#
 # When effects run: nixbot runs `onPush` effects only for the default branch
 # (nixbot.toml, read from main, says no pull request effects), after every
 # check built. A pull request still builds each effect's inputs and evaluates
@@ -448,6 +452,73 @@ let
       '';
     };
 
+  # --- Deploy plan ---------------------------------------------------------
+  # P5 step 4: on every pull request that builds green, a comment saying
+  # what merging it would deploy (../ci/deploy-plan.nix renders it), edited
+  # in place on each new push. An event effect: always evaluated from main,
+  # whatever the PR changes, and it runs nothing from the PR. It reads both
+  # sides' output paths from nixbot's own API (the PR's green build and
+  # main's newest green one), so it evaluates nothing itself; a fresh
+  # evaluation of every host would take ~6 GiB twice.
+  #
+  # nixbot's API is reached on the VM's loopback, not at its public URL
+  # (which effects are given): that is behind Cloudflare Access, and only
+  # the webhook path bypasses it. nixbot-pr-comment uses the same base.
+  # The API needs a user's token (secrets `nixbot-api`, from
+  # ../hosts/nixbot/nixbot.nix); nixbot's task token only covers comments
+  # and state. Without it the effect fails, saying so.
+  nixbotLocal = "http://127.0.0.1:8010"; # services.nixbot.port's default
+  repoApi = "${nixbotLocal}/api/repos/github/ShamrockSystems/infrastructure";
+  # How each host gets a change, for the plan's table.
+  deployModes = pkgs.writeText "deploy-modes.json" (
+    builtins.toJSON (
+      lib.mapAttrs (name: _: if lib.elem name nodeNames then "chain" else "ci") deployable
+    )
+  );
+  deployPlan = mkEffect {
+    name = "deploy-plan";
+    when.branches = [ "main" ];
+    secretsMap.nixbot-api = "nixbot-api";
+    inputs = [
+      packages.deploy-plan
+      pkgs.coreutils
+      pkgs.curl
+      pkgs.jq
+    ];
+    effectScript = ''
+      export NIXBOT_API_URL=${nixbotLocal}
+      token="$(readSecretString nixbot-api .token)" || {
+        echo "no nixbot API token (secret nixbot-api-token in nixbot.yaml)" >&2
+        exit 1
+      }
+      api() { curl -fsS --max-time 60 -H "Authorization: Bearer $token" "${repoApi}$1"; }
+      # checks.x86_64-linux.<name> -> its out path, for one build.
+      outputs() {
+        api "/builds/$1" | jq '[.attributes[]
+          | select((.outputs.out // null) != null)
+          | { key: (.attr | sub(".*\\."; "")), value: .outputs.out }] | from_entries'
+      }
+
+      prBuild="$(jq -r .build.number "$NIXBOT_EVENT_JSON")"
+      prRev="$(jq -r .build.rev "$NIXBOT_EVENT_JSON")"
+      main="$(api "/builds?branch=main&status=succeeded" \
+        | jq -c '[.items[] | select(.pr_number == null)][0]')"
+      mainBuild="$(jq -r .number <<<"$main")"
+      mainRev="$(jq -r .commit_sha <<<"$main")"
+      outputs "$mainBuild" >"$TMPDIR/base.json"
+      outputs "$prBuild" >"$TMPDIR/head.json"
+      echo "main: build $mainBuild ($mainRev), $(jq length "$TMPDIR/base.json") outputs"
+      echo "PR #$NIXBOT_PR_NUMBER: build $prBuild ($prRev), $(jq length "$TMPDIR/head.json") outputs"
+      unset token
+
+      export DEPLOY_PLAN_BASE="''${mainRev:0:7} (build $mainBuild)"
+      export DEPLOY_PLAN_HEAD="''${prRev:0:7} (build $prBuild)"
+      deploy-plan "$TMPDIR/base.json" "$TMPDIR/head.json" ${deployModes} >"$TMPDIR/plan.md"
+      cat "$TMPDIR/plan.md"
+      nixbot-pr-comment --replace-marker deploy-plan <"$TMPDIR/plan.md"
+    '';
+  };
+
 in
 {
   flake.herculesCI =
@@ -466,5 +537,7 @@ in
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deployNode name c))) (
           lib.filterAttrs (name: _: lib.elem name nodeNames) deployable
         );
+
+      onEvent.pull_request.deploy-plan = deployPlan;
     };
 }
