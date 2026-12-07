@@ -29,11 +29,17 @@ data:
     endpoint = "https://s3.shamrock.systems"
 
     # attic's template values; changing them later costs deduplication.
+    # Bigger than attic's example (16K/64K/256K): every chunk is an RGW
+    # object on HDD EC and a database row, and nixbot's first upload
+    # (2026-12-07) ran at ~18 MB/s with attic, Postgres, RGW and the
+    # OSDs each under a third of a core, i.e. bound by per-chunk round
+    # trips. 1 MiB average cuts those ~16x for a little less dedup.
+    # Existing chunks stay valid; only new NARs are cut this way.
     [chunking]
-    nar-size-threshold = 65536
-    min-size = 16384
-    avg-size = 65536
-    max-size = 262144
+    nar-size-threshold = 262144
+    min-size = 262144
+    avg-size = 1048576
+    max-size = 4194304
 
     [compression]
     type = "zstd"

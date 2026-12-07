@@ -14,7 +14,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: 9b49d9f91a6fce2d5bef17906ece9bf5529a56743f3dd16be7992d1794e35be5
+        checksum/config: c38a2e083c8f1207b9d3ddd8e4c2b27a49af166d43a4dd7a03fd1de716cea740
       labels:
         app.kubernetes.io/component: monolithic
         app.kubernetes.io/name: atticd
