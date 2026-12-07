@@ -19,11 +19,18 @@
 # The daemon is capped so builds can't starve the node: the kubelet
 # reserves only 4 GiB and 2 CPUs for everything outside pods
 # (systemReserved, ../kubernetes/node/kubelet.nix), and OSDs and VMs live
-# here too. MemoryHigh throttles and reclaims first; MemoryMax is the hard stop, killing a build rather
-# than letting the kernel pick an OSD. Low CPU and IO weight let pods win
-# under contention while builds still use idle cores. The cap applies to
+# here too. MemoryHigh throttles and reclaims first; MemoryMax is the
+# hard stop, killing a build rather than letting the kernel pick an OSD.
+# Low CPU and IO weight let pods win under contention while builds still
+# use idle cores. The cap applies to
 # every build on the node, including an operator's `just switch` built
-# there; 12 GiB is plenty for a NixOS system.
+# there.
+#
+# Sized from nixbot's first build (2026-12-07): at 10G high / 12G max, a
+# CUDA build for dandelion0 (ninja -j32, ~185 nvcc processes) sat at 10.7G
+# and was stalled on reclaim 13% of the time (memory.pressure `full`),
+# while the node had 21G available. 16G / 20G leaves the node well over
+# half its 62G for pods, OSDs and VMs (they used 17-49% then).
 { ipam, keys, ... }:
 {
   den.aspects.nix-builder.nixos =
@@ -52,8 +59,8 @@
       nix.settings.trusted-users = [ "nix-builder" ];
 
       systemd.services.nix-daemon.serviceConfig = {
-        MemoryHigh = "10G";
-        MemoryMax = "12G";
+        MemoryHigh = "16G";
+        MemoryMax = "20G";
         CPUWeight = 20;
         IOWeight = 20;
       };
