@@ -322,7 +322,10 @@ in
       group = "users";
       extraGroups = [ "wheel" ];
       linger = true;
-      openssh.authorizedKeys.keys = [ keys.shamrock ];
+      openssh.authorizedKeys.keys = [
+        keys.shamrock
+        keys.herdrMobilePixel10
+      ];
     };
 
     security.sudo.wheelNeedsPassword = false;

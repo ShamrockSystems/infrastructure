@@ -9,6 +9,9 @@
 {
   shamrock = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC3lKHLCCuKIML3lMMY3tK+uUrc9XUViU3P8O8r0bFmZ";
 
+  # Operator mobile key for SSH access to herdr (Pixel 10).
+  herdrMobilePixel10 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICLduvsz9rJ8PyIysvqNh5ELAd+VCmv4lkPjcCgcb6rZ herdr-mobile-pixel-10";
+
   # Dedicated key for coding agents inside the herdr VM. Grants only
   # read-only diagnostics (`agent-ro`) and allowlisted bastion forwarding
   # (`agent-jump`), never standing wheel/root privileges.
