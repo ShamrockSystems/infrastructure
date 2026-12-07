@@ -35,6 +35,7 @@
       den.aspects.agent-jump
       den.aspects.wg-deploy
       den.aspects.deploy-jump
+      den.aspects.greennet-deploy
       den.aspects.nanokvm-mcp-proxy
       den.aspects.greennet-tunnel
     ];
