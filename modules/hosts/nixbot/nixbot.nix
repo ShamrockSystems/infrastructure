@@ -89,6 +89,14 @@ in
         pkgs,
         ...
       }:
+      let
+        deployEnabled = keys.nixbotDeploy != null;
+        effectsSecrets = "/run/nixbot-effects/secrets.json";
+        effectsSecretsUnits = [
+          "nixbot-effects-secrets.service"
+          "nixbot.service"
+        ];
+      in
       {
         imports = [ inputs.nixbot.nixosModules.nixbot ];
 
@@ -129,7 +137,7 @@ in
           # Effects (../../ci/effects.nix) run on pushes to main only
           # (../../../nixbot.toml).
           effects.perRepoSecretFiles = lib.mkIf haveSecrets {
-            "github:ShamrockSystems/infrastructure" = config.sops.templates."effects-secrets.json".path;
+            "github:ShamrockSystems/infrastructure" = effectsSecrets;
           };
 
           uploaders = lib.optional haveSecrets {
@@ -161,32 +169,18 @@ in
               sopsFile = nixbotSecrets;
               restartUnits = [ "nixbot.service" ];
             };
-            attic-push-token.sopsFile = nixbotSecrets;
+            attic-push-token = {
+              sopsFile = nixbotSecrets;
+              restartUnits = effectsSecretsUnits;
+            };
             builder-ssh-key.sopsFile = nixbotSecrets;
           }
-          // lib.optionalAttrs (keys.nixbotDeploy != null) {
-            deploy-ssh-key.sopsFile = nixbotSecrets;
+          // lib.optionalAttrs deployEnabled {
+            deploy-ssh-key = {
+              sopsFile = nixbotSecrets;
+              restartUnits = effectsSecretsUnits;
+            };
           };
-          # Effects' secrets (../../ci/effects.nix), in Hercules CI's
-          # secrets.json shape; nixbot loads it as a systemd credential, so
-          # root-only is enough. `attic`: the uploaders' push token, for the
-          # render effect to push a cluster's images before committing its
-          # manifests (no new credential: the uploaders hold it already).
-          # `deploy`: the deploy key, for the deploy effects.
-          #
-          # nixbot copies it in once, at start (LoadCredential), so a change
-          # must restart it: the switch that added the deploy key rewrote the
-          # file at the same path, the unit didn't change, and nixbot kept
-          # offering effects only `attic` (2026-12-07).
-          templates."effects-secrets.json".restartUnits = [ "nixbot.service" ];
-          templates."effects-secrets.json".content = builtins.toJSON (
-            {
-              attic.data.token = config.sops.placeholder.attic-push-token;
-            }
-            // lib.optionalAttrs (keys.nixbotDeploy != null) {
-              deploy.data.privateKey = config.sops.placeholder.deploy-ssh-key;
-            }
-          );
           # attic reads its token from its config file only.
           templates."attic-config.toml" = {
             owner = "nixbot";
@@ -224,6 +218,45 @@ in
           hostNames = [ (builderAddress node) ];
           publicKey = keys.hostKeys.${node};
         });
+
+        # Effects' secrets (../../ci/effects.nix), in Hercules CI's
+        # secrets.json shape. `attic`: the uploaders' push token, for the
+        # render and deploy effects to push to the cache (no new credential:
+        # the uploaders hold it already). `deploy`: the deploy key.
+        #
+        # Written by jq at boot, not a sops template: a template pastes the
+        # value in raw, and an SSH private key's newlines inside a JSON string
+        # made nixbot reject the whole file ("Invalid control character at:
+        # line 1 column 974", 2026-12-07). Root-only: nixbot loads it as a
+        # systemd credential, copied in once at start, so nixbot restarts
+        # after this (the secrets' restartUnits), or it keeps the old file.
+        systemd.services.nixbot-effects-secrets = lib.mkIf haveSecrets {
+          description = "Assemble nixbot's effects secrets";
+          wantedBy = [ "nixbot.service" ];
+          before = [ "nixbot.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            UMask = "0077";
+            RuntimeDirectory = "nixbot-effects";
+            RuntimeDirectoryMode = "0700";
+            RuntimeDirectoryPreserve = true;
+          };
+          path = [ pkgs.jq ];
+          script = ''
+            jq -n \
+              --rawfile token ${config.sops.secrets.attic-push-token.path} \
+              ${lib.optionalString deployEnabled "--rawfile key ${config.sops.secrets.deploy-ssh-key.path}"} \
+              '{ attic: { data: { token: ($token | rtrimstr("\n")) } } }
+               ${lib.optionalString deployEnabled "+ { deploy: { data: { privateKey: $key } } }"}' \
+              >${effectsSecrets}.new
+            mv ${effectsSecrets}.new ${effectsSecrets}
+          '';
+        };
+        systemd.services.nixbot = lib.mkIf haveSecrets {
+          requires = [ "nixbot-effects-secrets.service" ];
+          after = [ "nixbot-effects-secrets.service" ];
+        };
 
         # The Gateway reaches nginx here through the ClusterIP Service.
         networking.firewall.allowedTCPPorts = [ 80 ];
