@@ -203,6 +203,24 @@ let
         --to "ssh-ng://$dest" <"$TMPDIR/attic"
     '';
 
+  # Every deploy holds this one lock, so they run one at a time, across
+  # builds too (a lock is handed out in build order). Two reasons:
+  #   - a node's deploy may live-migrate nixbot's VM, the very place the
+  #     effects run, and a migration cuts every connection the VM has open
+  #     (its pod IP and node change). Build 23 lost the cloud VMs' ssh
+  #     sessions mid-switch that way, 4 s after nixbot moved.
+  #   - nixbot claims an effect, and only then instantiates it: unlocked,
+  #     seven deploys ran nix-instantiate at once (~2 GiB each) and hit
+  #     nixbot.service's MemoryMax. Waiting on the lock costs nothing.
+  # The render keeps its own lock ("manifests"), so a migration can still cut
+  # one short; it runs first with no dependencies and takes seconds, and a
+  # failed push is simply run again.
+  # Mind the names: a lock's queue is strict FIFO, and nixbot queues one
+  # build's effects in name order. An effect `after` one whose name sorts
+  # later, under the same lock, would wait for it forever while blocking it.
+  # deploy-hellebore0 -> 1 -> 2 sort in their order.
+  deployLock = "deploy";
+
   # Every host but the cluster's nodes: copy, switch.
   deploy =
     name: c:
@@ -211,7 +229,7 @@ let
     in
     mkEffect {
       name = "deploy-${name}";
-      lock = "deploy-${name}";
+      lock = deployLock;
       when.changed.system = "${toplevel}";
       secretsMap = {
         attic = "attic";
@@ -226,23 +244,27 @@ let
     };
 
   # The cluster's nodes, one at a time (decided with the operator,
-  # 2026-12-07). Under one lock, in node order, each `after` the one before:
+  # 2026-12-07). Under the deploy lock, in node order, each `after` the one before:
   # a failed node skips the rest, an unchanged one passes straight through.
   #   1. gate, before touching anything: every node Ready, Rook's CephCluster
   #      HEALTH_OK, no VM migration running. No `noout`: with three hosts and
   #      host as the failure domain there is nowhere to recover to, so an OSD
   #      marked out moves nothing, and setting it needs Ceph's admin key.
-  #   2. cordon; if nixbot's VM (where this runs) is on the node, migrate it
+  #   2. copy, then `dry-activate`: a node already running this system (a
+  #      person switched it, e.g. the bootstrap) passes straight through,
+  #      with no cordon and no migration. Otherwise it is a dry run of the
+  #      switch, through the same path and signature checks.
+  #   3. cordon; if nixbot's VM (where this runs) is on the node, migrate it
   #      off and wait. Nothing else moves: a switch restarts the node's
   #      services (kubelet, containerd with KillMode=process, etcd, the API
   #      server), not its pods.
-  #   3. `try`: activate, profile and bootloader untouched, with the node's
+  #   4. `try`: activate, profile and bootloader untouched, with the node's
   #      dead-man timer armed (rollback in 10 minutes unless confirmed).
-  #   4. health, up to 10 minutes, two passes in a row 20 s apart: the node
+  #   5. health, up to 10 minutes, two passes in a row 20 s apart: the node
   #      Ready, the API's /readyz (etcd included), no pod on the node unready
   #      that was ready before, and CephCluster HEALTH_OK as Rook checked it
   #      after the switch.
-  #   5. healthy: `confirm`, uncordon. Not: `rollback` now, and fail, leaving
+  #   6. healthy: `confirm`, uncordon. Not: `rollback` now, and fail, leaving
   #      the node cordoned for a person to look at. If CI loses the node
   #      entirely, its timer rolls back.
   # Kubernetes access: nixbot's ServiceAccount token, 10 minutes and
@@ -289,9 +311,13 @@ let
         }
       );
     in
+    # The lock queue's name order (deployLock above) must match the chain's.
+    assert lib.assertMsg (
+      previous == null || previous < name
+    ) "effects.nix: deploy-${name} sorts before deploy-${previous}, which it runs after";
     mkEffect {
       name = "deploy-${name}";
-      lock = "hellebore";
+      lock = deployLock;
       after = lib.optional (previous != null) [
         "default"
         "deploy-${previous}"
@@ -334,6 +360,18 @@ let
 
         ${copySystem name toplevel}
 
+        # Already running it: nothing to change, so nothing to move or
+        # check (the wrapper answers "already active" without activating).
+        echo "--- dry-activate"
+        if ! remote dry-activate ${toplevel} | tee "$TMPDIR/dry.log"; then
+          echo "dry-activate failed; not touching $node"
+          exit 1
+        fi
+        if grep -q "is already active" "$TMPDIR/dry.log"; then
+          rm -f "$key"
+          exit 0
+        fi
+
         echo "--- cordon $node"
         kubectl cordon "$node"
         if [ "$(kubectl -n ci get vmi nixbot -o jsonpath='{.status.nodeName}')" = "$node" ]; then
@@ -365,8 +403,8 @@ let
           remote rollback || echo "rollback unreachable: $node's timer reverts it"
           exit 1
         fi
-        # Already running it (the bootstrap: a person switched the node to
-        # this very system, built there, so unsigned and not confirmable):
+        # Already running it (a person switched the node to this very
+        # system since the dry run, so maybe unsigned and not confirmable):
         # nothing was changed, so nothing to check or confirm.
         if grep -q "is already active" "$TMPDIR/try.log"; then
           kubectl uncordon "$node"
