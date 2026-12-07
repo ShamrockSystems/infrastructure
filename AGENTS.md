@@ -634,7 +634,7 @@ control plane and workloads.
 | UPS monitoring (NUT) | NUT Pis; greennet terminates the network | `shamrock-power`, tcp/3493 from HA and server VLANs | `nut-node.nix`, `services/shamrock-power.nix` |
 | LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
-| Herdr coding-agent MicroVM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`) | dandelion0 (`microvm@herdr`, `10.200.0.10` on `br-microvm`), moving to a KubeVirt VM on hellebore (`modules/hosts/herdr/`, namespace `agents`) | `herdr-lan` (`ProxyJump dandelion0`), from home or over WARP; after the move `herdr.lan.shamrock.systems` (LB `10.246.0.13`); `herdr-desktop` connects over SSH | `services/herdr/` (`herdr-vm.nix` the MicroVM, `_guest.nix` the VM itself) |
+| Herdr coding-agent VM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`); a MicroVM on dandelion0 until 2026-12 | hellebore cluster, KubeVirt VM in namespace `agents` | `herdr.lan.shamrock.systems` (LB `10.246.0.13`, the operator's `herdr-lan` alias), from home or over WARP; `herdr-desktop` connects over SSH | `modules/hosts/herdr/` (the platform: secrets, home disk, network policy), `services/herdr/` (`_guest.nix` the VM itself) |
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, Istio ambient, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
 | Public ingress for `hellebore` (cloudflared connectors → Istio Gateway) | hellebore cluster, namespace `cloudflared` | `<app>.shamrock.systems` via the `hellebore` tunnel; check with `canary.shamrock.systems` | `modules/kubernetes/apps/cloudflared.nix`, `canary.nix` |
 | PostgreSQL operator (CloudNativePG) | hellebore cluster, namespace `cnpg-system` | CNPG `Cluster` objects in each app's namespace | `modules/kubernetes/apps/cnpg.nix` |
@@ -749,13 +749,15 @@ it.
 
 ---
 
-## Operating from inside the `herdr` MicroVM
+## Operating from inside the `herdr` VM
 
-Coding agents inside `herdr` (`10.200.0.10` on `br-microvm`, `172.27.67.2` on
-`wg-herdr`) reach the estate exclusively over `wg-herdr` to `greennet`
-(`172.27.67.1`). Direct RFC1918 traffic from `br-microvm` is rejected by
-`dandelion0`, and `greennet` drops all L3 forwarding off `wg-herdr` — never
-connect to `10.*` addresses directly from `herdr`.
+Coding agents inside `herdr` (a KubeVirt VM on hellebore, namespace
+`agents`; `172.27.67.2` on `wg-herdr`) reach the estate exclusively over
+`wg-herdr` to `greennet` (`172.27.67.1`). Its CiliumNetworkPolicy
+(`kubevirt.network` in `modules/hosts.nix`) drops direct traffic to
+private networks except greennet's WireGuard port and dandelion0's
+LiteLLM, and `greennet` drops all L3 forwarding off `wg-herdr` — never
+connect to other `10.*` addresses directly from `herdr`.
 
 ### 1. Tier 0 — Always-on read-only SSH (`agent-ro`, POSIX `bash`)
 
@@ -826,7 +828,7 @@ hosts):
 
 ### 5. Local LLM gateway (`dandelion0` LiteLLM)
 
-- OpenAI-compatible endpoint: `http://10.200.0.1:8080/v1`
+- OpenAI-compatible endpoint: `http://10.30.0.10:8080/v1`
 - Bearer token file: `/run/secrets/llm-api-key`
 - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40, 512K,
   one request at a time) and `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
@@ -869,15 +871,11 @@ With the operator's OK (see the safety rules) and a live Tier 2 grant:
   --build-host <h>-ops --sudo --no-reexec`.
 - **NUT Pis can't be deployed from herdr:** `just pi-switch` builds on
   `helianthus-oci-a1flex4-24-000`, which herdr has no alias or grant for.
-- **Before activating dandelion0, check whether it restarts herdr.**
-  Compare what HEAD would run with what is running:
-  `nix eval --raw .#nixosConfigurations.dandelion0.config.microvm.vms.herdr.config.config.microvm.declaredRunner.outPath`
-  against `ssh dandelion0 readlink -f /var/lib/microvms/herdr/current`.
-  If they differ, an earlier undeployed commit may be the cause, not the
-  change at hand; a switch then restarts herdr and ends this session either
-  way.
-- **A detached dandelion0 switch** (when herdr must restart): realise the
-  system on dandelion0, then
+- **herdr itself** is a KubeVirt VM: `just k8s vm-switch herdr`, which
+  doesn't restart it. A dandelion0 switch no longer touches herdr (it was
+  a MicroVM there until 2026-12).
+- **A detached switch** (when the switch would cut the session driving
+  it): realise the system on the host, then
   `sudo systemd-run --unit=<name> --on-active=2min
   --setenv=PATH=/run/current-system/sw/bin:/run/wrappers/bin bash -c
   "nix-env -p /nix/var/nix/profiles/system --set <out> &&
@@ -909,14 +907,9 @@ These machines are live, and greennet is the router for the home network.
   on 8081, or llama-inkling-p40, stops Strata (and llama-flash-next also
   stops the 9B), which may be in use.
   A switch that changes strata-flash-next restarts it: 4-9 minutes to reload.
-- **A dandelion0 switch that changes the herdr VM restarts it**
-  (`microvm.vms.herdr.restartIfChanged`), which ends every agent and
-  terminal inside it, including the `nixos-rebuild` driving the deploy if it
-  runs there. From inside `herdr`, deploy the rest first, then build the
-  VM change on the host and hand activation to a delayed, detached unit
-  after committing and reporting (recipe, and how to tell whether a switch
-  restarts the VM, under "Deploying hosts from `herdr`"). Or deploy it from
-  hawthorn.
+- **Restarting herdr ends every agent and terminal inside it**
+  (`virtctl restart herdr`, a reinstall, a node reboot that can't
+  live-migrate it). A drain live-migrates it instead.
 - **hellebore0's network change needs the Arista first.** Its internet and
   cluster VLANs moved onto the X540 trunk (Et17). Apply the Arista config
   (Et17 becomes a trunk) before `just test hellebore0`; until then the host
@@ -926,9 +919,9 @@ These machines are live, and greennet is the router for the home network.
   validation until `secrets/clusters/hellebore.yaml` holds `pki/` (`just
   k8s pki-init`) and, with `shamrock.kubernetes.argocd.repoKey` on (it is,
   for hellebore), `argocd/repo-key`; a new cluster turns that option on only
-  after its deploy key is in sops. A dandelion0 build fails until
-  `dandelion0.yaml` holds `herdr/kubeconfig-hellebore` (`just k8s
-  agent-kubeconfig`).
+  after its deploy key is in sops. A herdr build fails until
+  `secrets/hosts/herdr.yaml` holds `kubeconfig-<cluster>` for every
+  cluster (`just k8s agent-kubeconfig <cluster>`).
 - **Ceph's network is fixed for good.** Rook does not support changing
   `network` (provider, address ranges) once the CephCluster exists, and the
   mons keep the address they were created with. Don't touch it, the

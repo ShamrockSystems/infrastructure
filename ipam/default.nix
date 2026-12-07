@@ -15,9 +15,8 @@
 #
 # VLANs 70-99 are unallocated -- guest, IoT, cameras, lab. Above 99 a VLAN
 # cannot have a GUA (see subnetIdOf), so 10.100-10.255 are effectively free
-# of the scheme: 10.200 is the microvm bridge, and 10.244-10.246 are the
-# hellebore Kubernetes cluster's pods, services and load balancers
-# (`kubernetes` below).
+# of the scheme: 10.244-10.246 are the hellebore Kubernetes cluster's pods,
+# services and load balancers (`kubernetes` below).
 #
 # ## Where gateways live
 #
@@ -183,21 +182,8 @@ rec {
 
   wan.interface = "enp1s0f1"; # 10G ixgbe, cabled to the Fios ONT (links at 1G)
 
-  # Host-internal NAT bridge for MicroVMs on dandelion0. Not routed by the
-  # Arista or greennet: dandelion0 masquerades egress and filters forwarding so
-  # autonomous coding agents can reach the internet and LiteLLM without seeing
-  # the rest of the LAN (home, mgmt, oob, power, swmgmt).
-  microvm = {
-    bridge = "br-microvm";
-    ipv4 = "10.200.0.0/24";
-    gateway = "10.200.0.1";
-    hosts.herdr = {
-      ipAddress = "10.200.0.10";
-      mac = "02:00:00:c8:00:10";
-    };
-  };
-
-  # Point-to-point WireGuard overlay between coding-agent MicroVMs and greennet.
+  # Point-to-point WireGuard overlay between the herdr coding-agent VM and
+  # greennet.
   # Deliberately outside 10.0.0.0/8 (following slzb-mr3u's 172.27.66.0/24) and
   # outside `networks`: this is an overlay tunnel, not a VLAN, so it must not
   # appear in localNetworks/isolatedNetworks/BGP/DNS ACLs.

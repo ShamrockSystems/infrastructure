@@ -1,11 +1,11 @@
-# greennet's end of the WireGuard overlay for coding-agent MicroVMs (`wg-herdr`).
+# greennet's end of the WireGuard overlay for the herdr coding-agent VM (`wg-herdr`).
 #
 # Mirrors modules/aspects/services/slzb-mr3u.nix: declared as plain
 # systemd-networkd units rather than networking.wireguard so a secret that
 # fails to decrypt takes down only `wg-herdr` and never prevents
 # systemd-networkd from bringing up WAN or the LAN interfaces.
 #
-# All internal agent traffic from `herdr` on dandelion0 rides this tunnel and
+# All internal agent traffic from `herdr` (on hellebore) rides this tunnel and
 # terminates on greennet itself (SSH `agent-ro` / `agent-jump`, and the NanoKVM
 # MCP proxy). `IPv4Forwarding = false` here backs up router/firewall.nix's
 # explicit forward drops so packets from `wg-herdr` can never be routed onto

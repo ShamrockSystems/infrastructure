@@ -3,7 +3,7 @@
 # Why a proxy on greennet rather than direct L3 forwarding to shamrock-mgmt:
 #   - Credential isolation: NanoKVM MCP API keys stay in
 #     secrets/hosts/greennet.yaml (delivered via systemd LoadCredential) and
-#     never enter the `herdr` MicroVM.
+#     never enter the `herdr` VM.
 #   - Zero L3 reachability to VLAN 60: `herdr` talks only to greennet's
 #     wg-herdr address (`172.27.67.1:8090`), so BMCs, PDUs, and other
 #     shamrock-mgmt kit remain completely unreachable from the agent VM.
