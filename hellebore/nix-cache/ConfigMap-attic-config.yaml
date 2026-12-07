@@ -2,12 +2,13 @@ apiVersion: v1
 data:
   server.toml: |
     listen = "[::]:8080"
-    # The nodes' Host, and the push port-forward's.
-    allowed-hosts = ["10.246.0.12", "localhost:18080"]
-    # Clients switch to the API endpoint the server advertises, and the
-    # only API client is nix-cache-push through its port-forward; Nix
-    # gets the substituter endpoint instead.
-    api-endpoint = "http://localhost:18080/"
+    # Every client, Nix and attic alike, by the load balancer's address.
+    allowed-hosts = ["10.246.0.12"]
+    # attic clients switch to the API endpoint the server advertises.
+    # It was a port-forward's localhost until nixbot (2026-12), which
+    # pushes from its VM; pushers now need a route to the load balancer
+    # (home, WARP, or a KubeVirt VM with network.nixCache) and a token.
+    api-endpoint = "http://10.246.0.12/"
     substituter-endpoint = "http://10.246.0.12/"
 
     # url from ATTIC_SERVER_DATABASE_URL.

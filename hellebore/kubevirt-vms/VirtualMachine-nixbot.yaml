@@ -1,0 +1,46 @@
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+  name: nixbot
+  namespace: ci
+spec:
+  dataVolumeTemplates:
+    - metadata:
+        name: nixbot-root
+      spec:
+        source:
+          upload: {}
+        storage:
+          resources:
+            requests:
+              storage: 300Gi
+          storageClassName: ceph-block
+  runStrategy: Always
+  template:
+    metadata:
+      labels:
+        kubevirt.io/vm: nixbot
+    spec:
+      domain:
+        cpu:
+          cores: 8
+        devices:
+          disks:
+            - disk:
+                bus: virtio
+              name: root
+          filesystems: []
+          interfaces:
+            - masquerade: {}
+              name: default
+        memory:
+          guest: 16Gi
+      networks:
+        - name: default
+          pod: {}
+      volumes:
+        - dataVolume:
+            name: nixbot-root
+          name: root
