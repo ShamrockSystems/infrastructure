@@ -108,9 +108,54 @@ in
           "nixbot-effects-secrets.service"
           "nixbot.service"
         ];
+        # CI's overlay to greennet (ipam.deployOverlay, greennet's end and the
+        # why in ../../aspects/services/wg-deploy.nix): the deploys' path to
+        # greennet and the NUT Pis. Plain networkd units, like herdr's
+        # wg-herdr, so a missing secret takes down only this link. Off until
+        # both public keys are in ipam, and then the secrets must be in
+        # nixbot.yaml too (wg-deploy-{private,preshared}-key), or the host
+        # fails to build.
+        wgDeploy = ipam.deployOverlay;
+        wgDeployModule.config =
+          lib.mkIf (wgDeploy.greennetPublicKey != null && wgDeploy.peers.nixbot.publicKey != null)
+            {
+              sops.secrets = lib.genAttrs [ "wg-deploy-private-key" "wg-deploy-preshared-key" ] (_: {
+                sopsFile = nixbotSecrets;
+                owner = "systemd-network";
+                mode = "0400";
+                restartUnits = [ "systemd-networkd.service" ];
+              });
+              systemd.network.netdevs."40-${wgDeploy.interface}" = {
+                netdevConfig = {
+                  Name = wgDeploy.interface;
+                  Kind = "wireguard";
+                };
+                wireguardConfig = {
+                  PrivateKeyFile = config.sops.secrets.wg-deploy-private-key.path;
+                  RouteTable = "main";
+                };
+                wireguardPeers = [
+                  {
+                    PublicKey = wgDeploy.greennetPublicKey;
+                    PresharedKeyFile = config.sops.secrets.wg-deploy-preshared-key.path;
+                    Endpoint = "${ipam.transit.greennet}:${toString wgDeploy.listenPort}";
+                    AllowedIPs = [ "${wgDeploy.greennet}/32" ];
+                    PersistentKeepalive = 25;
+                  }
+                ];
+              };
+              systemd.network.networks."40-${wgDeploy.interface}" = {
+                matchConfig.Name = wgDeploy.interface;
+                address = [ "${wgDeploy.peers.nixbot.ipAddress}/32" ];
+                linkConfig.RequiredForOnline = "no";
+              };
+            };
       in
       {
-        imports = [ inputs.nixbot.nixosModules.nixbot ];
+        imports = [
+          inputs.nixbot.nixosModules.nixbot
+          wgDeployModule
+        ];
 
         services.nixbot = {
           enable = true;

@@ -249,6 +249,12 @@
               cidr = "${dandelion0.ipAddress}/32";
               tcp = [ 22 ];
             }
+            # CI's WireGuard overlay to greennet (wg-deploy), for greennet's
+            # and the NUT Pis' deploys: handshakes to greennet's transit address.
+            {
+              cidr = "${ipam.transit.greennet}/32";
+              udp = [ ipam.deployOverlay.listenPort ];
+            }
           ];
           ingress.tcp = [ 80 ];
         };

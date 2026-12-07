@@ -33,6 +33,8 @@
       den.aspects.wg-herdr
       den.aspects.agent-ro
       den.aspects.agent-jump
+      den.aspects.wg-deploy
+      den.aspects.deploy-jump
       den.aspects.nanokvm-mcp-proxy
       den.aspects.greennet-tunnel
     ];
