@@ -4,12 +4,12 @@
 # its Cloudflare side (the public name, Access) are
 # ../../kubernetes/apps/nixbot.nix.
 #
-# What it does today (P4 of the plan, builds only): on every push to main
-# and every pull request, evaluate the flake's `checks` (../../ci/ci.nix)
-# with nix-eval-jobs, build them, report each as a GitHub check run through
-# the "Shamrock CI" GitHub App, and push what it built to the cluster's
-# attic cache. No effects, so nothing it runs touches a host; deploys
-# (effects on main) are the next phase.
+# What it does: on every push to main and every pull request, evaluate the
+# flake's `checks` (../../ci/ci.nix) with nix-eval-jobs, build them, report
+# each as a GitHub check run through the "Shamrock CI" GitHub App, and push
+# what it built to the cluster's attic cache. On main only, it then runs the
+# flake's effects (../../ci/effects.nix, P5 of the plan): so far the day-2
+# render into the `manifests` branch. No effect touches a host yet.
 #
 #   GitHub --webhook--> Cloudflare (Access bypass, /webhooks/github only)
 #     -> hellebore tunnel -> Istio Gateway -> HTTPRoute nixbot.shamrock.systems
@@ -123,6 +123,12 @@ in
           evalWorkerCount = 3;
           evalMaxMemorySize = 4096;
 
+          # Effects (../../ci/effects.nix) run on pushes to main only
+          # (../../../nixbot.toml).
+          effects.perRepoSecretFiles = lib.mkIf haveSecrets {
+            "github:ShamrockSystems/infrastructure" = config.sops.templates."effects-secrets.json".path;
+          };
+
           uploaders = lib.optional haveSecrets {
             name = "attic";
             command = [
@@ -143,6 +149,14 @@ in
             oidc-client-secret.sopsFile = nixbotSecrets;
             attic-push-token.sopsFile = nixbotSecrets;
             builder-ssh-key.sopsFile = nixbotSecrets;
+          };
+          # Effects' secrets (../../ci/effects.nix), in Hercules CI's
+          # secrets.json shape; nixbot loads it as a systemd credential, so
+          # root-only is enough. `attic`: the uploaders' push token, for the
+          # render effect to push a cluster's images before committing its
+          # manifests (no new credential: the uploaders hold it already).
+          templates."effects-secrets.json".content = builtins.toJSON {
+            attic.data.token = config.sops.placeholder.attic-push-token;
           };
           # attic reads its token from its config file only.
           templates."attic-config.toml" = {

@@ -36,6 +36,9 @@ cache-push cluster="hellebore":
 # where Argo CD syncs it from: one directory per cluster, replaced whole, one
 # commit per render naming the main commit it came from. Fast-forward only.
 #
+# CI does this on every push to main (k8s-render-<cluster>, ../ci/effects.nix),
+# so by hand it is for when CI is down, or for --dry-run.
+#
 # Renders what is committed, not the working tree, so the branch always names
 # a revision someone can check out; commit (and push) first. Pass --dry-run
 # to build and show the diff without committing or pushing. Pass --no-push
@@ -66,34 +69,12 @@ render cluster="hellebore" *flags:
       nix run "git+file://$PWD?rev=$rev#nix-cache-push" -- {{cluster}} "$env"
     fi
 
-    wt="$(mktemp -d)"
-    trap 'git worktree remove --force "$wt" >/dev/null 2>&1 || true; rm -rf "$wt"' EXIT
-    git fetch --quiet origin
-    if git rev-parse --verify --quiet origin/manifests >/dev/null; then
-      git worktree add --quiet --detach "$wt" origin/manifests
-    else
-      # First render: an orphan branch, so it shares no history with main.
-      git worktree add --quiet --orphan -b manifests "$wt"
-    fi
-
-    rm -rf "${wt:?}/{{cluster}}"
-    cp -rL "$env" "$wt/{{cluster}}"
-    chmod -R u+w "$wt/{{cluster}}"
-
-    cd "$wt"
-    git add -A "{{cluster}}"
-    if git diff --cached --quiet; then
-      echo "{{cluster}}: manifests already match $rev"
-      exit 0
-    fi
-    git diff --cached --stat
-    if [ "$dry" = 1 ]; then
-      git diff --cached
-      exit 0
-    fi
-    git commit --quiet -m "Render {{cluster}} from $(git -C "$OLDPWD" log -1 --format='%h %s' "$rev")"
-    git push --quiet origin HEAD:manifests
-    echo "{{cluster}}: pushed $(git rev-parse --short HEAD) to manifests"
+    # The git half (./manifests-commit.nix) is shared with CI's render effect
+    # (../ci/effects.nix), which runs the same thing on every push to main.
+    dryflag=()
+    if [ "$dry" = 1 ]; then dryflag=(--dry-run); fi
+    nix run "git+file://$PWD?rev=$rev#k8s-manifests-commit" -- \
+      "${dryflag[@]}" {{cluster}} "$env" "$rev"
 
 # --- NixOS VMs on KubeVirt (../aspects/kubevirt-guest.nix) -------------------
 # A VM is a host in hosts.nix with a `kubevirt` attr; its VirtualMachine comes

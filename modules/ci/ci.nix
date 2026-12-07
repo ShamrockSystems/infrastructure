@@ -18,8 +18,8 @@
 # aarch64 hosts (the Pis, the a1flex4) are listed under aarch64-linux but
 # nixbot leaves that system out until it has an aarch64 builder.
 #
-# Effects (deploys, the k8s render) are P5; they will be the `herculesCI`
-# output, next to this.
+# Effects (the k8s render, later deploys) are the `herculesCI` output, in
+# ./effects.nix.
 {
   config,
   inputs,
