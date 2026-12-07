@@ -540,8 +540,11 @@ control plane and workloads.
   Cilium, CoreDNS, Gateway API CRDs, Istio, Cilium BGP, Argo CD) renders to `.#nixidyEnvs.x86_64-linux.<cluster>-bootstrap`
   and is applied by every node's `kubernetes-bootstrap.service` in
   `bootstrapWave` order. `k8s` (day-2) renders to
-  `.#nixidyEnvs.x86_64-linux.<cluster>`; `just k8s render` commits it to the
-  orphan `manifests` branch (`<cluster>/`), and Argo CD syncs it from there.
+  `.#nixidyEnvs.x86_64-linux.<cluster>`; on every push to main, nixbot's
+  `k8s-render-<cluster>` effect (`modules/ci/effects.nix`) pushes its images
+  to attic and commits it to the orphan `manifests` branch (`<cluster>/`) as
+  `shamrock-ci[bot]`, and Argo CD syncs it from there. `just k8s render` does
+  the same by hand (CI down, or `--dry-run`).
   An app aspect must be included by the cluster aspect, not a host: a class
   key lands in the scope that includes it.
 - **Argo CD** (`modules/kubernetes/apps/argocd.nix`) is itself bootstrap,
@@ -648,7 +651,7 @@ control plane and workloads.
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.shamrock.systems` (RPZ to the load balancer inside; the `hellebore` tunnel outside, path-style only, no cache, `/admin` blocked); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
 | KubeVirt + CDI (VMs, their disks; Keycloak identity for VMs) | hellebore cluster, namespaces `kubevirt`, `cdi`, VMs in their own | `virtctl` through the API server; VMs exposed by Services | `modules/kubernetes/apps/kubevirt.nix`, `virtctl.nix` |
-| nixbot (CI: builds `checks` on every PR and push to main, reports GitHub check runs as the Shamrock CI app, pushes to attic; no deploy effects yet) | hellebore cluster, KubeVirt VM in namespace `ci`; builds offload to hellebore0-2 as `nix-builder` | `nixbot.shamrock.systems` via the `hellebore` tunnel, behind Access (operator), except `/webhooks/github`; login with Keycloak | `modules/hosts/nixbot/`, `modules/kubernetes/apps/nixbot.nix`, `modules/aspects/nix-builder.nix`, `modules/ci/` |
+| nixbot (CI: builds `checks` on every PR and push to main, reports GitHub check runs as the Shamrock CI app, pushes to attic; on main, effects: the day-2 render into `manifests`; no host deploys yet) | hellebore cluster, KubeVirt VM in namespace `ci`; builds offload to hellebore0-2 as `nix-builder` | `nixbot.shamrock.systems` via the `hellebore` tunnel, behind Access (operator), except `/webhooks/github`; login with Keycloak | `modules/hosts/nixbot/`, `modules/kubernetes/apps/nixbot.nix`, `modules/aspects/nix-builder.nix`, `modules/ci/` |
 | metrics-server (`metrics.k8s.io`, TLS verified both ways: kubelets against the cluster CA, the APIService through cert-manager's cainjector) | hellebore cluster, namespace `kube-system` | `kubectl top`, HPAs (istiod's) | `modules/kubernetes/apps/metrics-server.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr/` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
@@ -678,7 +681,7 @@ it.
 | mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
 | Agent Tier 2 SSH grant | `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
 | Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
-| Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect, commit, then `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
+| Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect and open a PR; once merged, CI renders it into `manifests`. By hand: `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
 | Push day-2 Nix images to the cluster's cache | `just k8s cache-push [cluster]` |
 | CI (nixbot) | open a PR: nixbot posts a check run per `checks` attribute. Run the same set locally with `nix flake check`, or one with `nix build .#checks.x86_64-linux.<name>` |
 | Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
@@ -693,8 +696,8 @@ it.
 - **New KubeVirt VM** (`modules/aspects/kubevirt-guest.nix`): a host in
   `modules/hosts.nix` with a `kubevirt` attr (cluster, namespace, cores,
   memory, disk, optional `identity`) and an aspect including
-  `den.aspects.kubevirt-guest` (and `agent-ro`); commit, `just k8s render`
-  (its VirtualMachine waits for an upload), `just k8s vm-install <vm>`,
+  `den.aspects.kubevirt-guest` (and `agent-ro`); merge it (CI renders it;
+  its VirtualMachine waits for an upload), `just k8s vm-install <vm>`,
   then `just k8s vm-host-key <vm>` into `.sops.yaml` and
   `just secrets-rekey`. Changes after that: `just k8s vm-switch <vm>`.
   Removing it from hosts.nix leaves the VM (and its disk) running: delete
@@ -752,6 +755,10 @@ it.
   `just build` succeeds, never with a secret or decrypted output in the
   diff. The one other branch agents push is `manifests`, through
   `just k8s render`, which needs the operator's OK (below).
+  **A push to main is a deploy:** CI renders it into `manifests` and Argo
+  CD applies it, and host deploys from CI are coming (plan P5). Accepted
+  until the repository goes public and gets branch protection (operator's
+  call, 2026-12-07); one more reason never to push `main`.
 
 ---
 
