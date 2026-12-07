@@ -1,0 +1,74 @@
+Limit concurrent Nix evaluations in nixbot_effects (NIXBOT_EFFECTS_EVAL_JOBS).
+Applied to the pinned nixbot by ./nixbot.nix; see the note there.
+
+--- a/nixbot_effects/nixbot_effects/eval.py
++++ b/nixbot_effects/nixbot_effects/eval.py
+@@ -6,6 +6,7 @@
+ import asyncio
+ import contextlib
+ import json
++import os
+ import tempfile
+ from dataclasses import replace
+ from pathlib import Path
+@@ -169,13 +170,42 @@
+     return await _effects_expr(opts, f"hci.onEvent.{kind} or {{}}")
+ 
+ 
++# Concurrent Nix evaluations (`nix eval`, `nix-instantiate`) in this
++# process, across effects, effect checks and listings. Each can take
++# gigabytes, and the service starts every queued effect check at once, so
++# a build with many effects can run the host out of memory.
++# NIXBOT_EFFECTS_EVAL_JOBS=N allows N at a time; unset or 0, no limit.
++_eval_slots: asyncio.Semaphore | None = None
++
++
++def _eval_jobs() -> int:
++    try:
++        return max(0, int(os.environ.get("NIXBOT_EFFECTS_EVAL_JOBS", "0")))
++    except ValueError:
++        return 0
++
++
++@contextlib.asynccontextmanager
++async def _eval_slot() -> AsyncIterator[None]:
++    global _eval_slots  # noqa: PLW0603
++    jobs = _eval_jobs()
++    if jobs == 0:
++        yield
++        return
++    if _eval_slots is None:
++        _eval_slots = asyncio.Semaphore(jobs)
++    async with _eval_slots:
++        yield
++
++
+ async def _nix_eval_json(expr: str, opts: EffectsOptions) -> Any:  # noqa: ANN401
+-    out = await stream_command(
+-        nix_command("eval", "--json", "--expr", expr),
+-        capture_stdout=True,
+-        log=opts.log,
+-        debug=opts.debug,
+-    )
++    async with _eval_slot():
++        out = await stream_command(
++            nix_command("eval", "--json", "--expr", expr),
++            capture_stdout=True,
++            log=opts.log,
++            debug=opts.debug,
++        )
+     return json.loads(out)
+ 
+ 
+@@ -296,7 +326,10 @@
+         "--expr",
+         expr,
+     ]
+-    out = await stream_command(cmd, capture_stdout=True, log=opts.log, debug=opts.debug)
++    async with _eval_slot():
++        out = await stream_command(
++            cmd, capture_stdout=True, log=opts.log, debug=opts.debug
++        )
+     paths = out.split()
+     if not paths:
+         return ""
