@@ -208,12 +208,20 @@ in
           initialDelaySeconds = 30;
           periodSeconds = 20;
         };
+        # 1Gi held while only renders pushed. nixbot's first build pushed
+        # batches of hundreds of paths, several uploads at once, and every
+        # API pod and the monolith were OOMKilled at 1Gi in turn (2026-12-07,
+        # one sitting at 605Mi between kills); memory grows with concurrent
+        # uploads (chunking and zstd per stream). nixbot keeps attic's
+        # default of 5 jobs per batch; if 4Gi proves tight under a big
+        # build, cap its `attic push --jobs` (../../hosts/nixbot/nixbot.nix)
+        # before raising this again.
         resources = {
           requests = {
             cpu = "50m";
-            memory = "128Mi";
+            memory = "512Mi";
           };
-          limits.memory = "1Gi";
+          limits.memory = "4Gi";
         };
         securityContext = {
           allowPrivilegeEscalation = false;
