@@ -72,10 +72,10 @@
 #           port.
 #       `ingress = { tcp = [ ]; udp = [ ]; }` admits only those ports, from
 #       anywhere; leaving it out leaves ingress open. `virtctl port-forward`
-#       connects from `virt-handler` on the node (`host` entity) to the pod
-#       IP, so when `ingress` is set, TCP 22 from `host` is always added so
-#       `vm-host-key` and `vm-switch` are never cut off (observed on nixbot,
-#       2026-12-06).
+#       connects from the `virt-api` pods in namespace `kubevirt` to the pod
+#       IP, so when `ingress` is set, TCP 22 from `virt-api` is always added
+#       so `vm-host-key` and `vm-switch` are never cut off (observed on
+#       nixbot, 2026-12-06).
 {
   config,
   keys,
@@ -362,8 +362,20 @@ in
           // lib.optionalAttrs (ingress != null) {
             ingress = [
               ({ fromEntities = [ "all" ]; } // toPorts ingress)
-              # virtctl port-forward connects from virt-handler on the node.
-              ({ fromEntities = [ "host" ]; } // toPorts { tcp = [ 22 ]; })
+              # virtctl port-forward connects from the virt-api pods in kubevirt.
+              (
+                {
+                  fromEndpoints = [
+                    {
+                      matchLabels = {
+                        "k8s:io.kubernetes.pod.namespace" = "kubevirt";
+                        "kubevirt.io" = "virt-api";
+                      };
+                    }
+                  ];
+                }
+                // toPorts { tcp = [ 22 ]; }
+              )
             ];
           };
         };
