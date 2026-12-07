@@ -187,6 +187,10 @@ let
     | `ssh nut-office` | Office UPS Pi (`10.62.0.10`) | `network`, `sockets`, `failed`, `ups`, `usb` |
     | `ssh nut-rack-2200` | Rack 2200VA UPS Pi (`10.62.0.11`) | `network`, `sockets`, `failed`, `ups`, `usb` |
     | `ssh nut-rack-1500` | Rack 1500VA UPS Pi (`10.62.0.12`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+    ${lib.concatMapStringsSep "\n" (
+      n:
+      "| `ssh ${n}` | Cloud VM (`${ipam.cloud.${n}}`, direct over the internet) | `network`, `sockets`, `failed` |"
+    ) (builtins.attrNames ipam.cloud)}
 
     - `agent-ro`'s login shell is **POSIX `bash`**.
     - `agent-ro` is in `systemd-journal`, so `journalctl -u <unit> -n 100 --no-pager`
@@ -206,7 +210,8 @@ let
 
     - Aliases: `ssh greennet-ops`, `ssh dandelion0-ops`,
       `ssh hellebore0-ops`, `ssh hellebore1-ops`, `ssh hellebore2-ops`,
-      `ssh nut-office-ops`, `ssh nut-rack-2200-ops`, `ssh nut-rack-1500-ops`.
+      `ssh nut-office-ops`, `ssh nut-rack-2200-ops`, `ssh nut-rack-1500-ops`,
+      and `ssh <cloud VM>-ops` for each cloud VM above.
     - These use short-lived, single-host SSH certificates at
       `~/.ssh/certs/<host>-cert.pub`. They fail with `Permission denied`
       until the operator mints a grant from `hawthorn`:
