@@ -16,6 +16,15 @@
 # Fast-forward only is what keeps the two callers safe side by side: whichever
 # pushes second fails and is re-run, it never overwrites the other.
 #
+# `manifests` is cloned fresh (one commit deep) from origin's URL into a
+# repository of its own, never checked out from the calling clone's objects:
+# nixbot's effect clone comes from its blobless mirror (`--filter=blob:none`)
+# with `origin` re-pointed at GitHub, so it holds the branch's commits but not
+# their blobs and has no promisor to fetch them from, and `git fetch` brings
+# none either, since GitHub sees the commits as present. The first CI run
+# died on exactly that ("unable to read sha1 file", 2026-12-07). The URL
+# carries the app token in CI; by hand, git's credential helper applies.
+#
 # Pushing the environment's Nix images to the cluster's cache is the caller's
 # job (each has its own credential for it), and must happen first: a pod
 # whose image is not in the cache sits in ImagePullBackOff.
@@ -39,14 +48,22 @@ in
       rev="''${3:?$usage}"
       subject="$(git log -1 --format='%h %s' "$rev")"
 
+      url="$(git remote get-url origin)"
       wt="$(mktemp -d)"
-      trap 'git worktree remove --force "$wt" >/dev/null 2>&1 || true; rm -rf "$wt"' EXIT
-      git fetch --quiet origin
-      if git rev-parse --verify --quiet origin/manifests >/dev/null; then
-        git worktree add --quiet --detach "$wt" origin/manifests
+      trap 'rm -rf "$wt"' EXIT
+      # 2: no such branch. Anything else non-zero (network, auth) is an error,
+      # not a reason to start the branch over.
+      found=0
+      git ls-remote --exit-code --heads "$url" manifests >/dev/null || found=$?
+      if [ "$found" = 0 ]; then
+        git clone --quiet --depth 1 --single-branch --branch manifests "$url" "$wt"
+      elif [ "$found" != 2 ]; then
+        echo "k8s-manifests-commit: cannot list origin's branches" >&2
+        exit 1
       else
         # First render: an orphan branch, so it shares no history with main.
-        git worktree add --quiet --orphan -b manifests "$wt"
+        git init --quiet --initial-branch manifests "$wt"
+        git -C "$wt" remote add origin "$url"
       fi
 
       rm -rf "''${wt:?}/$cluster"
