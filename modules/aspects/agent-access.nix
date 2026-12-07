@@ -183,7 +183,14 @@ in
                       find ${nixbotLogs}/effects -maxdepth 1 -name '*.zst' -printf '%T@ %p\n' 2>/dev/null \
                         | sort -n | tail -n 3 | while read -r _ f; do
                           echo "=== effect run $(basename "$f" .zst) ($(date -r "$f" -Is)) ==="
-                          zstdcat -q "$f" | tail -n 150
+                          # An empty log (an effect check with no output)
+                          # makes zstdcat fail, which under pipefail ended
+                          # the loop before the newest run (2026-12-07).
+                          if [ -s "$f" ]; then
+                            zstdcat -q "$f" | tail -n 150 || echo "(unreadable)"
+                          else
+                            echo "(empty)"
+                          fi
                         done
                       ;;
                     logs)
@@ -204,7 +211,11 @@ in
                       for f in "$d"/*.zst; do
                         [ -e "$f" ] || continue
                         echo "--- $(basename "$f" .zst) ---"
-                        zstdcat -q "$f" | tail -n 100
+                        if [ -s "$f" ]; then
+                          zstdcat -q "$f" | tail -n 100 || echo "(unreadable)"
+                        else
+                          echo "(empty)"
+                        fi
                       done
                       ;;
                   ''}
