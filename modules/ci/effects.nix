@@ -15,9 +15,10 @@
 #                         (../aspects/deploy-target.nix) and a known
 #                         address: push its system to attic, copy the
 #                         closure to the host as `deploy`, and switch it
-#                         there through `shamrock-switch`. So far vm-canary
-#                         and the x86_64 cloud VMs; the rack hosts need the
-#                         wg-deploy path through greennet first.
+#                         there through `shamrock-switch`. So far vm-canary,
+#                         the x86_64 cloud VMs and dandelion0. The hellebores
+#                         come next, with their drain sequence; greennet and
+#                         the Pis need a path through greennet.
 #
 # When effects run: nixbot runs `onPush` effects only for the default branch
 # (nixbot.toml, read from main, says no pull request effects), after every
@@ -123,6 +124,7 @@ let
   # address below; a deploy target without one fails evaluation rather than
   # being skipped quietly.
   hellebore = ipam.kubernetes.clusters.hellebore;
+  serviceNet = ipam.networks.${hellebore.networks.service};
   denHosts = config.den.hosts.x86_64-linux;
   addressOf =
     name:
@@ -132,6 +134,11 @@ let
     # by its in-cluster name; nixbot's VM uses the cluster's DNS.
     else if denHosts.${name}.kubevirt.services.ssh or null != null then
       "${name}-ssh.${denHosts.${name}.kubevirt.namespace}.svc.${hellebore.domain}"
+    # A host on the cluster's service network (dandelion0), straight from
+    # nixbot's VM: no hop through greennet, which only the hosts behind its
+    # firewall need (decided with the operator, 2026-12-07).
+    else if lib.any (s: s.hostname == name) (serviceNet.statics or [ ]) then
+      (ipam.staticByName serviceNet name).ipAddress
     else
       throw "effects.nix: ${name} has the deploy-target aspect but no address CI can reach";
 

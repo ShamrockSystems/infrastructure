@@ -40,6 +40,8 @@ in
       den.aspects.llm-gateway
       den.aspects.agent-ro
       den.aspects.cephfs-dandelion
+      # CI deploys it on every change (../../aspects/deploy-target.nix).
+      den.aspects.deploy-target
     ];
 
     nixos =
