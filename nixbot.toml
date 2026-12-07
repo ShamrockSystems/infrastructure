@@ -3,7 +3,7 @@
 # `effects_on_pull_requests` from the default branch's copy only, so a pull
 # request cannot grant itself builds or effects.
 #
-# The defaults are what we want for now: build `checks` on main and on every
-# pull request, run effects (none yet) on main only, and never on a pull
-# request, whose author might be an agent.
+# The defaults are what we want: build `checks` on main and on every pull
+# request, run effects (modules/ci/effects.nix) on main only, and never on a
+# pull request, whose author might be an agent.
 effects_on_pull_requests = false
