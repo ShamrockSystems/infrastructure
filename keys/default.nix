@@ -50,5 +50,7 @@
     # herdr's key since it was a MicroVM on dandelion0 (2026-11-20). Carried
     # over to the KubeVirt VM at cutover, so clients and sops see the same host.
     herdr = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINAW/GTujFoot0oX3ILzSkT0vKgWJnfXB1u/YYodeUwY";
+    # nixbot's first-boot key (2026-12-06); a vm-install makes a new one.
+    nixbot = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF9CBhIECJr6se2+EXN+bjs420GCWiQV04wI+NxSAmp5";
   };
 }

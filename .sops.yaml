@@ -42,6 +42,9 @@ keys:
   # cutover (modules/hosts/herdr/herdr.nix), so this recipient predates the
   # VM.
   - &herdr age1vza9vvxrmrqt9mps304yu4xuk50nnt54d4efgq3rr96tnryd4gmspun099
+  # nixbot, the CI VM (modules/hosts/nixbot/), from its first boot
+  # (2026-12-06; checked against its live sshd key with ssh-to-age).
+  - &nixbot age134jvavw5l6hu0nty6lg38x3uldfxc3teml6ll3gq5qv6zkl2wg9s76p7yg
 
 # sops takes the first rule that matches, so the narrow ones come first.
 creation_rules:
@@ -114,13 +117,11 @@ creation_rules:
       - age:
           - *admin
           - *herdr
-  # nixbot (modules/hosts/nixbot/): the operator only until the VM exists;
-  # then add its key (`just k8s vm-host-key nixbot`) above and here, and in
-  # common.yaml's rule, and `just secrets-rekey`.
   - path_regex: ^secrets/hosts/nixbot.yaml$
     key_groups:
       - age:
           - *admin
+          - *nixbot
 
   # The hellebore Kubernetes cluster: its certificate authorities, the
   # service-account signing key, and the ACME DNS-01 token. Every control-plane
@@ -154,3 +155,4 @@ creation_rules:
           - *dandelion0
           - *vm-canary
           - *herdr
+          - *nixbot
