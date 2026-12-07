@@ -59,6 +59,26 @@ let
   # Tier 0 read-only `agent-ro`; `<host>-ops` aliases use Tier 2  # short-lived SSH CA certificates pushed by `just agent-grant <host> [ttl]`.
   jumpTargets = internetHosts ++ nutNodes;
 
+  # The cloud VMs (ipam.cloud: name -> public address), reached directly
+  # over the internet rather than through greennet.
+  cloudHosts = lib.mapAttrsToList (hostname: ipAddress: { inherit hostname ipAddress; }) ipam.cloud;
+  mkDirectConf = t: ''
+    Host ${t.hostname}
+      HostName ${t.ipAddress}
+      User agent-ro
+      IdentityFile /run/secrets/ssh-agent-key
+      IdentitiesOnly yes
+      StrictHostKeyChecking yes
+
+    Host ${t.hostname}-ops
+      HostName ${t.ipAddress}
+      User shamrock
+      IdentityFile /run/secrets/ssh-agent-key
+      CertificateFile ~/.ssh/certs/${t.hostname}-cert.pub
+      IdentitiesOnly yes
+      StrictHostKeyChecking yes
+  '';
+
   mkJumpTargetConf = t: ''
     Host ${t.hostname}
       HostName ${t.ipAddress}
@@ -128,6 +148,9 @@ let
       StrictHostKeyChecking yes
 
     ${lib.concatMapStringsSep "\n" mkJumpTargetConf jumpTargets}
+
+    # Cloud VMs: direct, over the internet.
+    ${lib.concatMapStringsSep "\n" mkDirectConf cloudHosts}
 
     # Kubernetes API forwards: `ssh -f k8s-<cluster>` holds
     # 127.0.0.1:<port> open to the cluster's API (its announced
@@ -231,7 +254,7 @@ let
         ];
         publicKey = keys.hostKeys.${t.hostname};
       };
-    }) jumpTargets
+    }) (jumpTargets ++ cloudHosts)
   )
   // lib.genAttrs kubevirtHosts (name: {
     hostNames = [ name ];

@@ -15,6 +15,13 @@
       den.aspects.deploy-target
       { nixos.shamrock.deployTarget.restrictFrom = false; }
 
+      # Agent access (./agent-access.nix): read-only `agent-ro`, and the
+      # Tier 2 CA for `just agent-grant <host>`. herdr reaches them straight
+      # over the internet (its aliases in services/herdr/_guest.nix), from
+      # the home's dynamic public address, so as with the deploy key the
+      # key (or a short-lived certificate) alone decides.
+      den.aspects.agent-ro
+
       # swapfile size is per host, so this piece needs the host context
       (
         { host, ... }:
