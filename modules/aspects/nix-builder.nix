@@ -19,18 +19,28 @@
 # The daemon is capped so builds can't starve the node: the kubelet
 # reserves only 4 GiB and 2 CPUs for everything outside pods
 # (systemReserved, ../kubernetes/node/kubelet.nix), and OSDs and VMs live
-# here too. MemoryHigh throttles and reclaims first; MemoryMax is the
-# hard stop, killing a build rather than letting the kernel pick an OSD.
-# Low CPU and IO weight let pods win under contention while builds still
-# use idle cores. The cap applies to
-# every build on the node, including an operator's `just switch` built
-# there.
+# here too. The cap applies to every build on the node, including an
+# operator's `just switch` built there.
 #
-# Sized from nixbot's first build (2026-12-07): at 10G high / 12G max, a
-# CUDA build for dandelion0 (ninja -j32, ~185 nvcc processes) sat at 10.7G
-# and was stalled on reclaim 13% of the time (memory.pressure `full`),
-# while the node had 21G available. 16G / 20G leaves the node well over
-# half its 62G for pods, OSDs and VMs (they used 17-49% then).
+#   MemoryMax 20G   the hard stop: past it the kernel OOM-kills a build in
+#                   this cgroup, not an OSD or a pod. nixbot then reports
+#                   the check red, which says what to fix.
+#   no MemoryHigh   it was 10G, then 16G (2026-12-07), and both were a
+#                   trap: with no swap the kernel cannot reclaim a build's
+#                   anonymous memory, so MemoryHigh parks the cgroup in
+#                   reclaim for as long as it is over, instead of failing.
+#                   A CUDA build for dandelion0 crawled for over an hour at
+#                   10.7G of 10G (memory.pressure `full` 13-16%), and an
+#                   operator's switch, whose gcc landed in the same cgroup,
+#                   sat in D state for 30 minutes until the limit was
+#                   lifted at runtime.
+#   cores 12        each build's parallelism (NIX_BUILD_CORES, which make
+#                   and ninja follow). nvcc at -j32 is ~185 processes and
+#                   over 10G per CUDA build; two such builds at once
+#                   (nixbot sends up to 2 per builder) at 12 jobs each
+#                   fit under MemoryMax and leave cores for pods.
+#   CPU, IO weight  low, so pods win under contention while builds still
+#                   use idle cores.
 { ipam, keys, ... }:
 {
   den.aspects.nix-builder.nixos =
@@ -58,8 +68,8 @@
       users.groups.nix-builder = { };
       nix.settings.trusted-users = [ "nix-builder" ];
 
+      nix.settings.cores = 12;
       systemd.services.nix-daemon.serviceConfig = {
-        MemoryHigh = "16G";
         MemoryMax = "20G";
         CPUWeight = 20;
         IOWeight = 20;
