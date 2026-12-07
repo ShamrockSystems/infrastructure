@@ -12,12 +12,15 @@
 #     2. <action> <toplevel>  through sudo, `shamrock-switch`, below.
 #
 # shamrock-switch <test|switch|boot|dry-activate|try|confirm> <toplevel>, or
-# `rollback`, as root. `try` / `confirm` / `rollback` are the safe switch
+# `rollback` or `health`, as root. `try` / `confirm` / `rollback` are the safe switch
 # (P6 of the plan, used for the hellebores): `try` activates without touching
 # the profile or bootloader and arms a 10-minute timer that rolls back;
 # `confirm` keeps it (profile, boot default, timer cancelled); `rollback`
 # returns to the profile's system now. If CI never comes back, the timer
-# rolls back; a reboot would too. The path checks below apply to every
+# rolls back; a reboot would too. `health` runs the host's own health checks
+# (shamrock.deployTarget.healthCheck; none means healthy), for CI to call
+# between `try` and `confirm` where it can't check from outside (greennet).
+# The path checks below apply to every
 # action that takes a path; it refuses anything but:
 #   - a store path named nixos-system-<this host>-..., so one host's key
 #     can't activate another host's system;
@@ -62,7 +65,7 @@
       hostName = config.networking.hostName;
       atticKey = keys.nixCache.hellebore;
 
-      from = lib.concatStringsSep "," (
+      defaultFrom = (
         [
           cluster.pods.ipv4
           cluster.pods.ipv6
@@ -73,9 +76,20 @@
         # on that network (dandelion0) leaves masqueraded to its node's.
         ++ map (n: (ipam.staticByName serviceNet n).ipAddress) cluster.nodes
       );
+
+      # The host's health checks, as root, for `shamrock-switch health`.
+      healthCheck = pkgs.writeShellApplication {
+        name = "shamrock-health";
+        runtimeInputs = [ pkgs.coreutils ] ++ cfg.healthInputs;
+        # Checks are usually functions run through a helper.
+        excludeShellChecks = [ "SC2329" ];
+        text =
+          if cfg.healthCheck == "" then "echo \"no health checks for ${hostName}\"" else cfg.healthCheck;
+      };
+      cfg = config.shamrock.deployTarget;
       keyOptions =
         "restrict"
-        + lib.optionalString config.shamrock.deployTarget.restrictFrom '',from="${from}"''
+        + lib.optionalString cfg.restrictFrom '',from="${lib.concatStringsSep "," cfg.from}"''
         + '',command="${deployCommand}"'';
 
       shamrockSwitch = pkgs.writeShellApplication {
@@ -89,7 +103,7 @@
         text = ''
           usage() {
             echo "usage: shamrock-switch <test|switch|boot|dry-activate|try|confirm> <toplevel>" >&2
-            echo "       shamrock-switch rollback" >&2
+            echo "       shamrock-switch rollback|health" >&2
             exit 2
           }
           rollbackUnit=shamrock-switch-rollback
@@ -109,6 +123,13 @@
           # moved. It needs no signature: the profile is what the host boots
           # anyway. Waits for the lock (a `try` still activating holds it),
           # so the dead-man timer can't be lost to a race.
+          # health: the host's checks (no lock: a `try` has finished by
+          # the time CI asks, and checks only read).
+          if [ "''${1:-}" = health ]; then
+            [ "$#" = 1 ] || usage
+            exec ${lib.getExe healthCheck}
+          fi
+
           if [ "''${1:-}" = rollback ]; then
             [ "$#" = 1 ] || usage
             exec 9>/run/shamrock-switch.lock
@@ -218,8 +239,8 @@
           "nix-daemon --stdio")
             exec ${config.nix.package}/bin/nix-daemon --stdio
             ;;
-          rollback)
-            exec /run/wrappers/bin/sudo -n /run/current-system/sw/bin/shamrock-switch rollback
+          rollback | health)
+            exec /run/wrappers/bin/sudo -n /run/current-system/sw/bin/shamrock-switch "$cmd"
             ;;
           "test /nix/store/"* | "switch /nix/store/"* | "boot /nix/store/"* | "dry-activate /nix/store/"* | "try /nix/store/"* | "confirm /nix/store/"*)
             # Two words, no shell: the wrapper validates both.
@@ -237,10 +258,27 @@
       '';
     in
     {
-      options.shamrock.deployTarget.restrictFrom = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Accept the deploy key only from the cluster's pod and node networks.";
+      options.shamrock.deployTarget = {
+        restrictFrom = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Accept the deploy key only from the addresses in `from`.";
+        };
+        from = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = defaultFrom;
+          description = "Where the deploy key is accepted from (sshd `from=`): by default the cluster's pod and node networks and its nodes' service-network addresses.";
+        };
+        healthCheck = lib.mkOption {
+          type = lib.types.lines;
+          default = "";
+          description = "Shell (bash, strict mode) run as root by `shamrock-switch health`: exits non-zero when the host is unhealthy, saying why.";
+        };
+        healthInputs = lib.mkOption {
+          type = lib.types.listOf lib.types.package;
+          default = [ ];
+          description = "Packages on the health check's PATH.";
+        };
       };
 
       config = lib.mkIf (keys.nixbotDeploy != null) {

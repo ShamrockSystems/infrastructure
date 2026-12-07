@@ -147,12 +147,21 @@ let
     # firewall need (decided with the operator, 2026-12-07).
     else if lib.any (s: s.hostname == name) (serviceNet.statics or [ ]) then
       (ipam.staticByName serviceNet name).ipAddress
+    # greennet, over CI's own WireGuard overlay to it
+    # (../aspects/services/wg-deploy.nix).
+    else if name == "greennet" then
+      ipam.deployOverlay.greennet
     else
       throw "effects.nix: ${name} has the deploy-target aspect but no address CI can reach";
 
   deployable = lib.filterAttrs (
     _: c: c.pkgs.stdenv.hostPlatform.system == "x86_64-linux" && c.config.users.users ? deploy
   ) config.flake.nixosConfigurations;
+
+  # Deploy targets CI never deploys on merge, only on an admin's
+  # `/deploy <host>` comment (decided with the operator, 2026-12-04):
+  # greennet, which everything else's network goes through.
+  onCommand = [ "greennet" ];
 
   substituter = nixCache.substituter hellebore;
   deployInputs = with pkgs; [
@@ -452,6 +461,113 @@ let
       '';
     };
 
+  # --- Deploys on command --------------------------------------------------
+  # `/deploy <host>` as a pull request comment by a repository admin
+  # (nixbot ignores bots, so the agents' app can't), for the hosts in
+  # onCommand. An event effect: evaluated from main, so it deploys main's
+  # system whatever PR the comment is on; its result goes back as a comment
+  # there. The safe switch, with the checks on the host itself
+  # (shamrock.deployTarget.healthCheck, ../hosts/greennet/deploy.nix):
+  #   1. copy; `dry-activate`: already running it -> say so, done.
+  #   2. `try`, dead-man timer armed on the host (rollback in 10 min). The
+  #      switch may cut its own ssh session (networkd, the firewall); then
+  #      ask again over a fresh one until the new system is the running one.
+  #   3. `health` over fresh connections, two passes in a row 20 s apart,
+  #      within 5 minutes: each pass also proves the path CI comes in on.
+  #   4. healthy: `confirm`. Not: `rollback` now. CI gone: the timer.
+  deployOnCommand =
+    name: c:
+    let
+      toplevel = c.config.system.build.toplevel;
+    in
+    mkEffect {
+      name = "deploy-${name}";
+      when = {
+        commands = [ "deploy" ];
+        permission = "admin";
+      };
+      lock = deployLock;
+      secretsMap = {
+        attic = "attic";
+        deploy = "deploy";
+      };
+      inputs = deployInputs;
+      effectScript = ''
+        # nixbot-pr-comment's API, on the loopback (see the deploy plan).
+        export NIXBOT_API_URL=${nixbotLocal}
+        report() { printf '%s\n' "$@" | nixbot-pr-comment || true; }
+        if [ "''${NIXBOT_COMMAND_ARGS:-}" != ${name} ]; then
+          echo "/deploy ''${NIXBOT_COMMAND_ARGS:-}: not for ${name}"
+          exit 0
+        fi
+        system=${toplevel}
+
+        ${copySystem name toplevel}
+
+        echo "--- dry-activate"
+        if ! remote dry-activate "$system" | tee "$TMPDIR/dry.log"; then
+          report "\`/deploy ${name}\`: dry run failed, nothing changed. See nixbot's log."
+          exit 1
+        fi
+        if grep -q "is already active" "$TMPDIR/dry.log"; then
+          report "\`/deploy ${name}\`: already running main's system (\`$(basename "$system")\`)."
+          rm -f "$key"
+          exit 0
+        fi
+
+        echo "--- try"
+        if ! remote try "$system" | tee "$TMPDIR/try.log"; then
+          echo "--- try's session ended early; asking again"
+          active=
+          for _ in $(seq 18); do
+            sleep 10
+            # Refused while the switch still holds the lock; "already
+            # active" once it is the running system.
+            if out="$(remote dry-activate "$system" 2>&1)"; then
+              grep -q "is already active" <<<"$out" && active=1
+              break
+            fi
+            echo "  $(tail -n 1 <<<"$out")"
+          done
+          if [ -z "$active" ]; then
+            remote rollback || echo "rollback unreachable: ${name}'s timer reverts it"
+            report "\`/deploy ${name}\`: the switch failed and was rolled back (or the host's 10-minute timer will). See nixbot's log."
+            exit 1
+          fi
+        fi
+
+        echo "--- health"
+        passes=0
+        for _ in $(seq 15); do
+          if remote health >"$TMPDIR/health.log" 2>&1; then
+            passes=$((passes + 1))
+            [ "$passes" -ge 2 ] && break
+          else
+            passes=0
+          fi
+          cat "$TMPDIR/health.log"
+          sleep 20
+        done
+        cat "$TMPDIR/health.log"
+
+        if [ "$passes" -ge 2 ]; then
+          echo "--- healthy: confirm"
+          remote confirm "$system"
+          rm -f "$key"
+          report "\`/deploy ${name}\`: switched to \`$(basename "$system")\` and confirmed." "" \
+            '```' "$(cat "$TMPDIR/health.log")" '```' \
+            "$(grep -h "reboot needed" "$TMPDIR/try.log" || true)"
+        else
+          echo "--- unhealthy after 5 min: rolling back"
+          remote rollback || echo "rollback unreachable: ${name}'s timer reverts it"
+          rm -f "$key"
+          report "\`/deploy ${name}\`: **unhealthy, rolled back.** Last checks:" "" \
+            '```' "$(cat "$TMPDIR/health.log")" '```'
+          exit 1
+        fi
+      '';
+    };
+
   # --- Deploy plan ---------------------------------------------------------
   # P5 step 4: on every pull request that builds green, a comment saying
   # what merging it would deploy (../ci/deploy-plan.nix renders it), edited
@@ -472,7 +588,15 @@ let
   # How each host gets a change, for the plan's table.
   deployModes = pkgs.writeText "deploy-modes.json" (
     builtins.toJSON (
-      lib.mapAttrs (name: _: if lib.elem name nodeNames then "chain" else "ci") deployable
+      lib.mapAttrs (
+        name: _:
+        if lib.elem name nodeNames then
+          "chain"
+        else if lib.elem name onCommand then
+          "/deploy ${name}"
+        else
+          "ci"
+      ) deployable
     )
   );
   deployPlan = mkEffect {
@@ -532,12 +656,15 @@ in
           name: cluster: lib.nameValuePair "k8s-render-${name}" (onMain (render cluster))
         ) renderable
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) (
-          lib.filterAttrs (name: _: !lib.elem name nodeNames) deployable
+          lib.filterAttrs (name: _: !lib.elem name (nodeNames ++ onCommand)) deployable
         )
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deployNode name c))) (
           lib.filterAttrs (name: _: lib.elem name nodeNames) deployable
         );
 
       onEvent.pull_request.deploy-plan = deployPlan;
+      onEvent.comment = lib.mapAttrs' (
+        name: c: lib.nameValuePair "deploy-${name}" (deployOnCommand name c)
+      ) (lib.filterAttrs (name: _: lib.elem name onCommand) deployable);
     };
 }
