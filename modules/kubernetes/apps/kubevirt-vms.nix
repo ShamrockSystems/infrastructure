@@ -71,9 +71,11 @@
 #           cilium-dbg's ipcache 2026-12-06). Empty port lists mean every
 #           port.
 #       `ingress = { tcp = [ ]; udp = [ ]; }` admits only those ports, from
-#       anywhere; leaving it out leaves ingress open. virtctl port-forward
-#       and console reach the guest from inside the pod, so the policy
-#       never cuts off vm-switch.
+#       anywhere; leaving it out leaves ingress open. `virtctl port-forward`
+#       connects from `virt-handler` on the node (`host` entity) to the pod
+#       IP, so when `ingress` is set, TCP 22 from `host` is always added so
+#       `vm-host-key` and `vm-switch` are never cut off (observed on nixbot,
+#       2026-12-06).
 {
   config,
   keys,
@@ -358,7 +360,11 @@ in
             ++ map rule (cacheRules ++ net.egress or [ ]);
           }
           // lib.optionalAttrs (ingress != null) {
-            ingress = [ ({ fromEntities = [ "all" ]; } // toPorts ingress) ];
+            ingress = [
+              ({ fromEntities = [ "all" ]; } // toPorts ingress)
+              # virtctl port-forward connects from virt-handler on the node.
+              ({ fromEntities = [ "host" ]; } // toPorts { tcp = [ 22 ]; })
+            ];
           };
         };
 
