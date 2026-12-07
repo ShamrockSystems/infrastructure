@@ -217,6 +217,28 @@ rec {
     };
   };
 
+  # CI's WireGuard overlay to greennet (modules/aspects/services/wg-deploy.nix),
+  # the agents' overlay's twin, kept apart from it so greennet can tell CI
+  # from the agents: nixbot's deploys reach greennet (ssh as `deploy`) and,
+  # through its `deploy-jump`, the NUT Pis behind its firewall. The hosts on
+  # the cluster's networks (the nodes, dandelion0) nixbot reaches directly.
+  # Same rules as wg-herdr: outside 10.0.0.0/8 and `networks`, terminated on
+  # greennet, nothing forwarded.
+  # The keys are null until the operator generates them (`wg genkey`); until
+  # both are set, neither end brings the tunnel up.
+  deployOverlay = {
+    interface = "wg-deploy";
+    ipv4 = "172.27.68.0/24";
+    greennet = "172.27.68.1";
+    listenPort = 51823;
+    greennetPublicKey = null;
+    peers.nixbot = {
+      hostname = "nixbot";
+      ipAddress = "172.27.68.2";
+      publicKey = null;
+    };
+  };
+
   networks = {
     home = mkNetwork "home" {
       vlan = 10;

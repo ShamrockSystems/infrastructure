@@ -69,6 +69,7 @@
       power = ipam.networks.shamrock-power;
       swmgmt = ipam.networks.shamrock-swmgmt;
       wgHerdr = ipam.agentOverlay;
+      wgDeploy = ipam.deployOverlay;
 
       # shamrock-power arrives two ways (see ipam/default.nix): VLAN 62 from
       # the Arista, and the WireGuard overlay. Policy treats them as one.
@@ -181,6 +182,24 @@
                   accept
                 ]
 
+                # CI's overlay (wg-deploy, services/wg-deploy.nix): nixbot is a
+                # KubeVirt VM too, masqueraded to its node the same way.
+                [
+                  (is.eq meta.iifname transit.interface)
+                  (is.eq ip.saddr (set (map (h: cidr "${h.ipAddress}/32") wgHerdrSources)))
+                  (is.eq udp.dport wgDeploy.listenPort)
+                  accept
+                ]
+
+                # On it, only ssh from nixbot: `deploy` (greennet's own
+                # switch) and `deploy-jump` (to the NUT Pis).
+                [
+                  (is.eq meta.iifname wgDeploy.interface)
+                  (is.eq ip.saddr (cidr "${wgDeploy.peers.nixbot.ipAddress}/32"))
+                  (is.eq tcp.dport 22)
+                  accept
+                ]
+
                 # Agent overlay (wg-herdr): only SSH (agent-ro / agent-jump /
                 # Tier 2 CA) and the NanoKVM MCP proxy. Nothing else on
                 # greennet is exposed, and nothing is forwarded off this link.
@@ -288,6 +307,9 @@
                 # Agent overlay terminates on greennet (SSH bastion + MCP
                 # proxy): nothing is ever forwarded to or from wg-herdr.
                 [ (is.eq meta.iifname wgHerdr.interface) drop ] [ (is.eq meta.oifname wgHerdr.interface) drop ]
+                # The same for CI's overlay: deploy-jump's forwards are sshd's
+                # own connections, not routed packets.
+                [ (is.eq meta.iifname wgDeploy.interface) drop ] [ (is.eq meta.oifname wgDeploy.interface) drop ]
 
                 # IPv4: only internet=true sources may reach the WAN.
                 [
