@@ -221,7 +221,13 @@ in
   no aaa root
   username admin privilege 15 role network-admin nopassword
   username admin ssh-key ${keys.shamrock}
-  !
+  ${
+    lib.optionalString (keys.nixbotArista != null) ''
+      ! CI (nixbot) for `/deploy arista`, through deploy-jump on greennet.
+      username nixbot privilege 15 role network-admin nopassword
+      username nixbot ssh-key ${keys.nixbotArista}
+    ''
+  }!
   management ssh
      idle-timeout 60
      no shutdown

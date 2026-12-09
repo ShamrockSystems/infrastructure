@@ -13,9 +13,25 @@
 # only confirm after verifying the switch is still reachable and BGP still
 # works. If the new config cuts our own path to the switch, doing nothing is
 # the correct response and the switch reverts itself.
+#
+# Run by hand (`just arista`, as `admin` with the operator's key, jumping
+# through greennet) or by CI (`/deploy arista`, modules/ci/effects.nix), which
+# sets:
+#   ARISTA_USER=nixbot, ARISTA_KEY      its own switch account and key
+#   ARISTA_JUMP= (empty), ARISTA_SSH_CONFIG
+#                                       no -J; an ssh config whose
+#                                       ProxyCommand goes through
+#                                       deploy-jump@greennet over wg-deploy
+#   ARISTA_GREENNET_HEALTH              a command that runs greennet's own
+#                                       health checks (BGP with the switch,
+#                                       every shamrock prefix learned), in
+#                                       place of reading greennet's FIB
+#                                       through sudo, which CI can't
+# The switch's host key is pinned (keys.hostKeys.arista) either way.
 {
   pkgs,
   ipam,
+  keys,
   startupConfig,
 }:
 
@@ -27,6 +43,7 @@ let
   # and go through the same session, so a count would fail (and revert) the
   # moment a cluster announced one.
   expectedPrefixes = toString (map (n: n.ipv4) ipam.routedNetworks);
+  knownHosts = pkgs.writeText "known_hosts-arista" "arista ${keys.hostKeys.arista}\n";
 in
 pkgs.writeShellApplication {
   name = "arista-deploy";
@@ -38,7 +55,7 @@ pkgs.writeShellApplication {
   ];
   text = ''
     CONFIG="${startupConfig}"
-    SWITCH="admin@${sw.oobIpv4}"
+    SWITCH="''${ARISTA_USER:-admin}@${sw.oobIpv4}"
     SESSION_PREFIX="${session}"
     # EOS keeps the most recent *completed* session, and re-entering that name
     # fails with "already completed" -- after which every config line lands
@@ -51,15 +68,20 @@ pkgs.writeShellApplication {
 
     # Tunnelled through greennet over the out-of-band link: the switch needs no
     # route from here, and this is the path that survives the trunk flapping.
-    JUMP="''${ARISTA_JUMP:-greennet}"
+    # Empty (CI): no -J, ARISTA_SSH_CONFIG says how to get there instead.
+    JUMP="''${ARISTA_JUMP-greennet}"
+    via=()
+    if [ -n "$JUMP" ]; then via+=(-J "$JUMP"); fi
+    if [ -n "''${ARISTA_SSH_CONFIG:-}" ]; then via+=(-F "$ARISTA_SSH_CONFIG"); fi
 
     # EOS echoes commands and OpenSSH warns about the key exchange; neither is
     # signal.
     noise='warning:|post-quantum|store now|may need to be upgraded|^\*\*|Pseudo-terminal|^> '
 
     eos() {
-      ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new \
-          -J "$JUMP" -i "$KEY" "$SWITCH" 2>&1 | grep -vE "$noise" || true
+      ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
+          -o UserKnownHostsFile=${knownHosts} -o HostKeyAlias=arista \
+          "''${via[@]}" -i "$KEY" -o IdentitiesOnly=yes "$SWITCH" 2>&1 | grep -vE "$noise" || true
     }
 
     # The generated file ends with `end`, which would drop us out of the
@@ -122,6 +144,14 @@ pkgs.writeShellApplication {
       estab=$(printf '%s' "$out" | grep -c 'Estab' || true)
       echo "  - BGP sessions established: $estab (want 2)"
       [ "$estab" -ge 2 ] || rc=1
+
+      # CI: greennet's own health checks, which include BGP with the switch
+      # and every shamrock prefix in its FIB (modules/hosts/greennet/deploy.nix).
+      if [ -n "''${ARISTA_GREENNET_HEALTH:-}" ]; then
+        echo "  - greennet's health checks"
+        if ! "$ARISTA_GREENNET_HEALTH" | sed 's/^/      /'; then rc=1; fi
+        return $rc
+      fi
 
       # Check greennet actually has the prefixes in its FIB, not just that the
       # switch claims a session -- the routes are the thing that matters.

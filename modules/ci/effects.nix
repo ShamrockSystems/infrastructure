@@ -194,11 +194,11 @@ let
     openssh
   ];
 
-  # Shell for every deploy: push the system to attic, write the deploy key,
-  # copy the closure to the host as `deploy`, and define `remote <command>`
-  # for the forced command there (../aspects/deploy-target.nix).
-  copySystem =
-    name: toplevel:
+  # Shell: the deploy key in $key, NIX_SSHOPTS for the host (with the hop
+  # through deploy-jump for the Pis), and `remote <command>` for the forced
+  # command there (../aspects/deploy-target.nix).
+  sshSetup =
+    name:
     let
       jump = viaJump name;
       knownHosts = pkgs.writeText "known_hosts-${name}" (
@@ -206,14 +206,8 @@ let
         + lib.optionalString jump "greennet ${keys.hostKeys.greennet}\n"
       );
       sshOpts = "-i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${knownHosts} -o ConnectTimeout=20 -o ServerAliveInterval=15";
-      # Nothing from cache.nixos.org on the host itself for the Pis: no
-      # internet on shamrock-power, so asking would only wait out timeouts.
-      # Those paths go through nixbot instead, signatures and all.
-      substitute = lib.optionalString (!jump) "--substitute-on-destination";
     in
     ''
-      ${atticPush hellebore toplevel}
-      export NIX_CONFIG="experimental-features = nix-command"
       key="$TMPDIR/deploy-key"
       (umask 077; readSecretString deploy .privateKey >"$key")
       export NIX_SSHOPTS="${sshOpts} -o HostKeyAlias=${name}"
@@ -221,15 +215,31 @@ let
         # Through deploy-jump@greennet, over wg-deploy. A ProxyCommand in a
         # config file: nix splits NIX_SSHOPTS on spaces, so the command
         # can't go there.
-        cat >"$TMPDIR/ssh_config" <<EOF
+        cat >"$TMPDIR/ssh_config-${name}" <<EOF
         Host ${addressOf name}
           ProxyCommand ssh ${sshOpts} -o HostKeyAlias=greennet -W %h:%p deploy-jump@${ipam.deployOverlay.greennet}
         EOF
-        NIX_SSHOPTS="$NIX_SSHOPTS -F $TMPDIR/ssh_config"
+        NIX_SSHOPTS="$NIX_SSHOPTS -F $TMPDIR/ssh_config-${name}"
       ''}
       dest="deploy@${addressOf name}"
       # shellcheck disable=SC2086
       remote() { ssh $NIX_SSHOPTS "$dest" "$@"; }
+    '';
+
+  # Shell for every deploy: push the system to attic, then copy the closure
+  # to the host as `deploy` (sshSetup above).
+  copySystem =
+    name: toplevel:
+    let
+      # Nothing from cache.nixos.org on the host itself for the Pis: no
+      # internet on shamrock-power, so asking would only wait out timeouts.
+      # Those paths go through nixbot instead, signatures and all.
+      substitute = lib.optionalString (!viaJump name) "--substitute-on-destination";
+    in
+    ''
+      ${atticPush hellebore toplevel}
+      export NIX_CONFIG="experimental-features = nix-command"
+      ${sshSetup name}
 
       # The closure, split by where the host can take each path from with a
       # signature it trusts: attic's copy (our builds, and whatever else
@@ -642,6 +652,76 @@ let
       '';
     };
 
+  # --- The Arista on command ----------------------------------------------
+  # `/deploy arista` by a repository admin (decided with the operator,
+  # 2026-12-09): converge the switch to main's generated config with the
+  # same tool as `just arista apply` (../network/arista/_deploy.nix), which
+  # commits with the switch's 5-minute auto-revert timer and confirms only
+  # once BGP is up and greennet has every shamrock prefix. The path:
+  #   nixbot --wg-deploy--> deploy-jump@greennet -W 10.61.0.2:22 (out of band)
+  #     --> nixbot@arista (keys.nixbotArista, network-admin on the switch)
+  # and greennet's view of the result through its own `health` over the
+  # deploy key (the BGP and prefix checks in ../hosts/greennet/deploy.nix),
+  # since CI has no sudo there. The deploy lock: never beside a greennet or
+  # host deploy. The result, with the session's diff, goes back as a PR
+  # comment. Inert until keys.nixbotArista is set.
+  aristaSwitch = ipam.switches.arista;
+  deployArista = mkEffect {
+    name = "deploy-arista";
+    when = {
+      commands = [ "deploy" ];
+      permission = "admin";
+    };
+    lock = deployLock;
+    secretsMap = {
+      deploy = "deploy";
+      arista = "arista";
+    };
+    inputs = deployInputs ++ [ packages.arista-deploy ];
+    effectScript = ''
+      export NIXBOT_API_URL=${nixbotLocal}
+      report() { printf '%s\n' "$@" | nixbot-pr-comment || true; }
+      if [ "''${NIXBOT_COMMAND_ARGS:-}" != arista ]; then
+        echo "/deploy ''${NIXBOT_COMMAND_ARGS:-}: not for arista"
+        exit 0
+      fi
+
+      # greennet's deploy user and deploy-jump, over wg-deploy, with the
+      # deploy key: $NIX_SSHOPTS carries the key and greennet's pinned host key.
+      ${sshSetup "greennet"}
+      cat >"$TMPDIR/greennet-health" <<EOF
+      #!${pkgs.runtimeShell}
+      exec ssh $NIX_SSHOPTS deploy@${ipam.deployOverlay.greennet} health
+      EOF
+      chmod +x "$TMPDIR/greennet-health"
+      cat >"$TMPDIR/ssh_config-arista" <<EOF
+      Host ${aristaSwitch.oobIpv4}
+        ProxyCommand ssh $NIX_SSHOPTS -W %h:%p deploy-jump@${ipam.deployOverlay.greennet}
+      EOF
+
+      aristaKey="$TMPDIR/arista-key"
+      (umask 077; readSecretString arista .privateKey >"$aristaKey")
+      export ARISTA_USER=nixbot ARISTA_KEY="$aristaKey" ARISTA_JUMP="" \
+        ARISTA_SSH_CONFIG="$TMPDIR/ssh_config-arista" \
+        ARISTA_GREENNET_HEALTH="$TMPDIR/greennet-health"
+
+      config=${packages.arista-startup-config}
+      if arista-deploy apply >"$TMPDIR/apply.log" 2>&1; then
+        status="applied \`$(basename "$config")\` and confirmed (saved to startup-config)."
+        rc=0
+      else
+        status="**not confirmed.** A commit that went in reverts by itself when the switch's ${aristaSwitch.commitTimer} timer runs out; \`just arista abort\` reverts now."
+        rc=1
+      fi
+      cat "$TMPDIR/apply.log"
+      rm -f "$key" "$aristaKey"
+      report "\`/deploy arista\`: $status" "" \
+        "<details><summary>arista-deploy apply</summary>" "" \
+        '```' "$(tail -n 200 "$TMPDIR/apply.log" | cut -c1-300)" '```' "</details>"
+      exit "$rc"
+    '';
+  };
+
   # --- Deploy plan ---------------------------------------------------------
   # P5 step 4: on every pull request that builds green, a comment saying
   # what merging it would deploy (../ci/deploy-plan.nix renders it), edited
@@ -746,8 +826,10 @@ in
         );
 
       onEvent.pull_request.deploy-plan = deployPlan;
-      onEvent.comment = lib.mapAttrs' (
-        name: c: lib.nameValuePair "deploy-${name}" (deployOnCommand name c)
-      ) (lib.filterAttrs (name: _: lib.elem name onCommand) deployable);
+      onEvent.comment =
+        lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (deployOnCommand name c)) (
+          lib.filterAttrs (name: _: lib.elem name onCommand) deployable
+        )
+        // lib.optionalAttrs (keys.nixbotArista != null) { deploy-arista = deployArista; };
     };
 }

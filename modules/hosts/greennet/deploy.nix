@@ -17,7 +17,7 @@ in
   den.aspects.greennet-deploy = {
     includes = [ den.aspects.deploy-target ];
     nixos =
-      { pkgs, ... }:
+      { lib, pkgs, ... }:
       {
         shamrock.deployTarget = {
           from = [ ipam.deployOverlay.peers.nixbot.ipAddress ];
@@ -55,6 +55,14 @@ in
               newest="$(wg show "$1" latest-handshakes | awk '{ print $2 }' | sort -n | tail -1)"
               [ -n "$newest" ] && [ $(($(date +%s) - newest)) -lt 300 ]
             }
+            # Every network the Arista routes is in greennet's BGP routes:
+            # sessions up is not the same as routes received (what
+            # `just arista apply` checks by hand, and `/deploy arista` through
+            # this).
+            prefixes() {
+              vtysh -c 'show ip route bgp json' | jq -e \
+                '${lib.concatMapStringsSep " and " (n: "has(\"${n.ipv4}\")") ipam.routedNetworks}' >/dev/null
+            }
             bgp() {
               vtysh -c 'show bgp neighbors json' | jq -e \
                 '.["${t.arista}"].bgpState == "Established"
@@ -69,6 +77,7 @@ in
             check "DNS, own zone" nonEmpty dig +short +time=3 +tries=1 @127.0.0.1 greennet.lan.shamrock.systems A
             check "DNS, recursion" nonEmpty dig +short +time=3 +tries=1 @127.0.0.1 one.one.one.one A
             check "BGP v4 + v6 with the Arista" bgp
+            check "shamrock prefixes learned from the Arista" prefixes
             check "wg-herdr handshake" handshake wg-herdr
             check "wg-deploy handshake" handshake wg-deploy
             exit "$failed"

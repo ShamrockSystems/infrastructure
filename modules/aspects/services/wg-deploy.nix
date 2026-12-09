@@ -5,7 +5,8 @@
 #   nixbot (KubeVirt, masqueraded to its node) --udp 51823--> greennet transit
 #     wg-deploy 172.27.68.2 -> 172.27.68.1:22
 #       deploy@greennet          (deploy-target, once greennet is one)
-#       deploy-jump@greennet -W  <NUT Pi>:22, deploy@<Pi> (once the Pis are)
+#       deploy-jump@greennet -W  <NUT Pi>:22, deploy@<Pi>
+#                                <Arista OOB>:22, nixbot@arista (`/deploy arista`)
 #
 # The wg-herdr pattern (./wg-herdr.nix), as a separate tunnel so greennet's
 # firewall and sshd can tell CI from the agents: plain networkd units, so a
@@ -19,8 +20,9 @@
 #
 # deploy-jump: a ProxyJump bastion like agent-jump (../agent-access.nix),
 # with the tunnel: nixbot's deploy key (keys.nixbotDeploy), only from
-# 172.27.68.2, no shell, no tty, local forwards to exactly the NUT Pis'
-# port 22. What a Pi then accepts is its own deploy user's business.
+# 172.27.68.2, no shell, no tty, local forwards to exactly the NUT Pis' and
+# the Arista's out-of-band port 22. What they then accept is their own
+# business (a Pi's deploy user; the switch's `nixbot` user, with its own key).
 {
   ipam,
   keys,
@@ -107,7 +109,11 @@ in
           X11Forwarding no
           AllowAgentForwarding no
           ForceCommand ${pkgs.shadow}/bin/nologin
-          PermitOpen ${lib.concatMapStringsSep " " (n: "${n.ipAddress}:22") nutNodes}
+          PermitOpen ${
+            lib.concatMapStringsSep " " (a: "${a}:22") (
+              map (n: n.ipAddress) nutNodes ++ [ ipam.switches.arista.oobIpv4 ]
+            )
+          }
       '';
     };
 }
