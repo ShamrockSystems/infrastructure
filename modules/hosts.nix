@@ -164,7 +164,11 @@
         cluster = "hellebore";
         namespace = "agents";
         cores = 8;
-        memory = "16Gi";
+        # 24Gi since 2026-12-09: at 16Gi without swap, concurrent agent
+        # workloads and Nix evaluations (nix-eval-jobs OOM) drove the guest into
+        # page-cache thrashing where sshd and qemu-guest-agent stopped
+        # answering (see modules/aspects/services/herdr/_guest.nix).
+        memory = "24Gi";
         # The root disk holds the Nix store and builds.
         disk = "200Gi";
         identity = true;

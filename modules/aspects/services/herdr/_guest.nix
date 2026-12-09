@@ -402,8 +402,69 @@ in
           "root"
           "@wheel"
         ];
+        # Cap local build fan-out on an 8-vCPU interactive VM: defaults
+        # (`max-jobs = auto`, `cores = 0`) let one build spawn 8×8 jobs.
+        max-jobs = 2;
+        cores = 4;
       };
       channel.enable = false;
+    };
+
+    # ── Memory & OOM protection ───────────────────────────────────
+    # On 2026-12-09 (16 GiB, no swap) herdr hit an OOM on nix-eval-jobs and
+    # later wedged in page-cache thrashing: TCP :22 accepted connections, but
+    # sshd never sent a banner and qemu-guest-agent timed out (the same failure
+    # mode nixbot hit at 16 GiB on 2026-12-07).
+    #
+    # Unlike nixbot, user workloads here run under herdr-core inside
+    # user@1000.service, so cgroup-wide killers like systemd-oomd would wipe out
+    # every active agent PTY at once. Instead:
+    #   - zramSwap (25% = 6 GiB zstd) lets cold anonymous pages compress in
+    #     RAM without Ceph RBD swap I/O, keeping executable pages (sshd,
+    #     qemu-ga) from thrashing.
+    #   - earlyoom kills only the single highest-oom_score process once
+    #     MemAvailable drops below 5% (SIGTERM) / 2% (SIGKILL) regardless of
+    #     remaining zram, biasing away from sshd/qemu-ga/herdr-core/systemd and
+    #     toward evaluators/compilers.
+    #   - system.slice keeps a 512M MemoryMin floor (64M each for sshd and
+    #     qemu-guest-agent, plus OOMScoreAdjust = -900); user.slice is capped
+    #     at 22G so user work always leaves 2 GiB for the kernel and system
+    #     daemons; nix-daemon is capped at 12G with MemorySwapMax = 0 so a
+    #     runaway build OOM-kills inside its own cgroup without filling zram.
+    zramSwap = {
+      enable = true;
+      memoryPercent = 25;
+    };
+
+    services.earlyoom = {
+      enable = true;
+      freeMemThreshold = 5;
+      freeMemKillThreshold = 2;
+      freeSwapThreshold = 100;
+      freeSwapKillThreshold = 100;
+      extraArgs = [
+        "--avoid"
+        "^(sshd.*|qemu-ga|herdr-core|systemd.*)$"
+        "--prefer"
+        "^(nix-eval-jobs|nix|iets|cc1plus|c[+][+]|rustc|ld|lld)$"
+      ];
+    };
+
+    systemd.slices.system.sliceConfig.MemoryMin = "512M";
+    systemd.slices.user.sliceConfig.MemoryMax = "22G";
+    systemd.services = {
+      sshd.serviceConfig = {
+        MemoryMin = "64M";
+        OOMScoreAdjust = -900;
+      };
+      qemu-guest-agent.serviceConfig = {
+        MemoryMin = "64M";
+        OOMScoreAdjust = -900;
+      };
+      nix-daemon.serviceConfig = {
+        MemoryMax = "12G";
+        MemorySwapMax = "0";
+      };
     };
 
     programs.nix-ld.enable = true;
