@@ -34,7 +34,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal`, `kubevirt-guest` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
 | `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
 | `modules/aspects/services/` | One file (or directory) per service, holding its NixOS config, DNS records and Cloudflare resources together. `home-assistant/` also holds the one-shot HAOS VM provisioner. |
-| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, Rook/Ceph, the CSI snapshot controller, KubeVirt and CDI); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
+| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, Rook/Ceph, the CSI snapshot controller, KubeVirt and CDI, OpenBao); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`, `openbao-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
 | `modules/ci/` + `nixbot.toml` | What CI builds: the flake's `checks` (every host's system, the nixidy environments, the Arista config, the Cloudflare stack, nixfmt). nixbot (below) builds them on every PR and push to main. |
@@ -599,6 +599,18 @@ control plane and workloads.
   to the AES cipher: Tentacle makes new keys AES256K, which the kernel reads
   only from Linux 7.0 (`kernelKeys` in `rook-ceph.nix`). Toolbox:
   `kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s`.
+- **Secrets and identity: OpenBao** (`modules/kubernetes/apps/openbao.nix`,
+  design in its header), at `https://bao.lan.shamrock.systems` (LB `10.246.0.14`,
+  internal only), 3 servers (Raft on `ceph-block`, one per node), Let's Encrypt
+  TLS. Shamir 5 shares, threshold 2: one sealed to each hellebore's TPM
+  (`systemd-creds`, PCR 7 only), whose `openbao-unseal.service` submits it to
+  every sealed server, so any two nodes unseal it by themselves; the
+  operator holds the other two (password vault, YubiKey). People log in
+  with Keycloak (`bao login -method=oidc`); there is no standing root token.
+  The ceremony (`just bao init|rekey|unseal|root|bootstrap`) runs on the
+  operator's workstation only, never in herdr: agents never see a share or
+  a root token. A node whose share stops decrypting (BIOS update, Secure
+  Boot keys) needs a `just bao rekey`, then a bump of `unsealGeneration`.
 - **Virtual machines: KubeVirt v1.10 + CDI v1.67**
   (`modules/kubernetes/apps/kubevirt.nix`), day-2, each its upstream
   operator plus the KubeVirt/CDI object Argo keeps (both refuse to
@@ -659,6 +671,7 @@ control plane and workloads.
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr/` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | greennet Cloudflare tunnel + WARP routing (`ipam.warp`) | greennet | WARP client enrolled through the `warp` Access app; split tunnel includes only the WARP targets, `lan.*` names resolved by greennet | `services/greennet-tunnel.nix`, `router/firewall.nix` |
+| OpenBao (secrets and identity; unsealed by the nodes' TPMs) | hellebore cluster, namespace `openbao`; `openbao-unseal.service` on hellebore0-2 | `https://bao.lan.shamrock.systems` from home, WARP and the cluster | `modules/kubernetes/apps/openbao.nix` |
 | Transit Tracker API (+ Postgres, Valkey) | hellebore cluster, namespace `transit-tracker` | `transit-tracker.greencappuccino.net` via the `hellebore` tunnel | `modules/kubernetes/apps/transit-tracker.nix` |
 | Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `modules/tofu/cloudflare/_terranix/records/home-assistant-kerria.nix` |
 | Email routing, GitHub Pages, SendGrid, site verification, Minecraft records | Cloudflare | DNS only | `modules/tofu/cloudflare/_terranix/records/*` |
@@ -685,6 +698,7 @@ it.
 | mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
 | Agent Tier 2 SSH grant | `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
 | Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
+| OpenBao unseal shares, root token, operator login | `just bao init` (once), `just bao rekey` (then bump `unsealGeneration`), `just bao unseal`, `just bao root` (break-glass subshell), `just bao bootstrap`: operator workstation only |
 | Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect and open a PR; once merged, CI renders it into `manifests`. By hand: `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
 | Push day-2 Nix images to the cluster's cache | `just k8s cache-push [cluster]` |
 | CI (nixbot) | open a PR: nixbot posts a check run per `checks` attribute. Run the same set locally with `nix flake check`, or one with `nix build .#checks.x86_64-linux.<name>` |
@@ -919,7 +933,9 @@ These machines are live, and greennet is the router for the home network.
   `just check`, `just tofu plan <stack>`, `just arista diff`,
   `just easysmart diff`, `just k8s render --dry-run`, `just build <h>`,
   committing, pushing topic branches and opening PRs (see Conventions).
-- **Never:** pushing to `main`, merging your own PR, or approving a PR.
+- **Never:** pushing to `main`, merging your own PR, or approving a PR;
+  running `just bao` recipes (OpenBao's shares and root token are the
+  operator's, on their workstation).
 - **Ask the operator first:** `just test` / `switch` / `offline-*` /
   `pi-switch`, `arista apply`, `easysmart apply`, `tofu apply`,
   `secrets-rekey`, `ha-provision`, `mtls *`, `k8s render` (Argo deploys

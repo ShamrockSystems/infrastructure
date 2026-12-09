@@ -1083,6 +1083,15 @@ rec {
           ipv4 = "10.246.0.13";
           ipv6 = "fd91:c924:a9ee:246::13";
         };
+        # OpenBao, the secrets and identity service
+        # (modules/kubernetes/apps/openbao.nix): its active server, by this
+        # name, which greennet serves and its Let's Encrypt certificate
+        # carries. Internal only: from home, WARP and the cluster.
+        openbao = {
+          name = "bao.lan.shamrock.systems";
+          ipv4 = "10.246.0.14";
+          ipv6 = "fd91:c924:a9ee:246::14";
+        };
       };
     };
 

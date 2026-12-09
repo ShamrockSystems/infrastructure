@@ -21,6 +21,7 @@
       den.aspects.home-assistant-dns
       den.aspects.llm-gateway-dns
       den.aspects.herdr-dns
+      den.aspects.openbao-dns
       den.aspects.kubernetes-dns
       den.aspects.rook-ceph-dns
       den.aspects.rook-ceph-public

@@ -84,7 +84,7 @@ let
   # admins on `oidc:<issuer>:<sub>`, never a username. <issuer> is the whole
   # issuer minus https:// (auth.py at 21b4bfd), realm path included; its docs
   # say "issuer host", and the host alone matched nobody (2026-12-07).
-  operator = "oidc:id.shamrock.systems/realms/shamrock:9e1e8da3-005c-4c65-80ea-19939077e123";
+  operator = "oidc:id.shamrock.systems/realms/shamrock:${keys.operatorKeycloakSub}";
 in
 {
   den.aspects.nixbot = {

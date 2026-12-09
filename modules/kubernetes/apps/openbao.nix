@@ -1,0 +1,1115 @@
+# OpenBao: the cluster's secrets and identity service, at
+# https://bao.lan.shamrock.systems (ipam ... loadBalancers.addresses.openbao),
+# internal only (home, WARP, the cluster). Designed with the operator on
+# 2026-12-08 (plans/openbao-token-broker.md). It is the home for what
+# replaces standing credentials: short-lived SSH certificates for CI's
+# deploys and agent grants, GitHub tokens for herdr, and nixbot's deploy
+# signing key. Those come in later changes; this file is the server, how it
+# unseals itself, and the operator's ceremony.
+#
+#   operator (home/WARP) --https--> 10.246.0.14 (LB, active server only)
+#   cluster pods ----------https--> the same name (greennet resolves it)
+#   openbao-0..2 (StatefulSet, one per node) <--raft :8201--> each other
+#   hellebore<n> openbao-unseal.service --https :8200--> every sealed pod
+#
+# Storage: integrated Raft, one 10Gi ceph-block PVC per server. Raft needs 2
+# of 3, as etcd and Ceph do, so it adds no new way to fail. Not CNPG:
+# Raft is what upstream recommends and what `bao operator raft snapshot`
+# backs up. The PVCs outlive the StatefulSet (retention Retain, and Argo
+# doesn't own them), and ceph-block's reclaim policy is Delete: deleting a
+# PVC by hand deletes that server's data.
+#
+# TLS: a Let's Encrypt certificate for the name (cert-manager's
+# `letsencrypt` issuer, DNS-01), so no private CA has to be pinned by
+# clients or by the node units. OpenBao re-reads its listener certificate on
+# SIGHUP only, so a small sidecar (shared process namespace) sends one when
+# the mounted certificate changes, instead of restarting servers, which
+# would seal them. Raft joins (retry_join) dial each pod by its headless
+# name and check the certificate against the public name
+# (leader_tls_servername). Not in the ambient mesh: OpenBao does its own TLS,
+# and the node units connect from the hosts' network namespace.
+#
+# The load balancer selects only the active server (the `openbao-active`
+# label OpenBao's Kubernetes service registration keeps on its own pod), so
+# it has no endpoint until the cluster is initialised and unsealed.
+#
+# A second listener, on the pod's loopback only (8202), keeps the legacy
+# unauthenticated rekey and generate-root endpoints, which OpenBao turns
+# off by default since 2.5 because anyone who can reach them can cancel an
+# operation in flight. Only `kubectl port-forward` reaches a pod's loopback,
+# and that takes rights on the openbao namespace that already mean owning
+# the cluster. The ceremony uses it for everything (init, rekey, unseal,
+# root), so a rekey or a break-glass root token never depends on Keycloak.
+#
+# Unsealing (operator's decisions, 2026-12-08): Shamir, 5 shares, threshold
+# 2. Shares 1-3 are sealed to the TPMs of hellebore0, 1, 2
+# (`systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7`, verified on all
+# three on 2026-12-08); share 4 is in the operator's password vault; share 5
+# is age-encrypted to their YubiKey (keys.openbaoShareRecipients). Any two
+# nodes up unseal everything by themselves; the operator's two shares
+# recover everything if every TPM is gone. PCR 7 only: it pins "this board,
+# Secure Boot on, our keys" and survives NixOS and kernel updates; a BIOS
+# update, a Secure Boot key change or a dbx update kills that node's share,
+# and the cluster carries on with the other two until a rekey. Threshold 3
+# would buy nothing: root on one node already reaches a running OpenBao.
+#
+# Each node's openbao-unseal.service loads its share through
+# LoadCredentialEncrypted (PID 1 talks to the TPM; the service doesn't),
+# finds every server by its headless name through the cluster DNS, and PUTs
+# the share to each sealed one, every 30 s. Every node unseals every server:
+# a server needs two shares, and they come from two nodes. OpenBao ignores a
+# share it already holds (seal_manager.go recordUnsealPart) and keeps
+# progress with no timeout; a wrong share fails the attempt at the threshold
+# and resets it. So a node holding a stale share (one that missed a rekey)
+# would spoil attempts: the share file is named by its generation, below,
+# and a node only uses the generation its config names.
+#
+# The ceremony (`just bao init|rekey|unseal|bootstrap`, the openbao-ceremony
+# package below) runs on the operator's workstation, never in herdr, and
+# keeps shares in memory and pipes only: never argv, never a file except
+# share 5's ciphertext. See its comments for each step.
+{
+  inputs,
+  ipam,
+  keys,
+  ...
+}:
+let
+  namespace = "openbao";
+  app = "openbao";
+  apiPort = 8200;
+  clusterPort = 8201;
+  # Loopback only: the ceremony's port-forwards (see the header).
+  ceremonyPort = 8202;
+  # 65532 is the "nonroot" uid the other Nix images here run as.
+  uid = 65532;
+
+  # Which generation of node shares is current, per cluster. `just bao
+  # rekey` writes generation N+1 to the nodes; then bump this (a PR), and
+  # the nodes' units switch to the new files. Old files are ignored.
+  unsealGeneration.hellebore = 1;
+
+  credentialName = "openbao-unseal-share";
+  shareDir = "/var/lib/openbao-unseal";
+  shareFile = gen: "${shareDir}/share-gen${toString gen}.cred";
+
+  wi = import ./_workload-identity.nix;
+
+  addressOf = c: c.loadBalancers.addresses.openbao;
+  serverNames = c: builtins.genList (i: "${app}-${toString i}") (builtins.length c.nodes);
+  internalName = pod: "${pod}.${app}-internal.${namespace}.svc.cluster.local";
+
+  # The operator's login (the ceremony's `bootstrap`): Keycloak, matched on
+  # the operator's `sub`, with OpenBao's built-in admin policy below.
+  oidcRedirects = c: [
+    # `bao login -method=oidc` on the operator's machine.
+    "http://localhost:8250/oidc/callback"
+    # The web UI.
+    "https://${(addressOf c).name}/ui/vault/auth/oidc/oidc/callback"
+  ];
+
+  adminPolicy = ''
+    # Everything. Held only by the operator's OIDC login (role `operator`).
+    path "*" {
+      capabilities = ["create", "read", "update", "patch", "delete", "list", "sudo"]
+    }
+  '';
+in
+{
+  # ── The cluster (day-2, Argo CD).
+  den.aspects.openbao.k8s =
+    {
+      cluster,
+      lib,
+      pkgs,
+      nix-snapshotter,
+      ...
+    }:
+    let
+      inherit (import ./_nix-image.nix { inherit pkgs nix-snapshotter; }) buildNixImage;
+      address = addressOf cluster;
+      labels."app.kubernetes.io/name" = app;
+      pods = serverNames cluster;
+
+      baoImage = buildNixImage {
+        name = "openbao";
+        config = {
+          entrypoint = [
+            "${pkgs.openbao}/bin/bao"
+            "server"
+            "-config=/etc/openbao/config.hcl"
+          ];
+          # Raft joins check the leader's Let's Encrypt certificate.
+          env = [ "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" ];
+        };
+      };
+
+      # SIGHUP to the server when cert-manager renews the certificate (a
+      # Secret volume updates in place within a minute or so).
+      tlsReload = pkgs.writeShellApplication {
+        name = "openbao-tls-reload";
+        runtimeInputs = with pkgs; [
+          coreutils
+          procps
+        ];
+        text = ''
+          crt=/tls/tls.crt
+          last="$(sha256sum "$crt")"
+          while sleep 60; do
+            now="$(sha256sum "$crt")" || continue
+            if [ "$now" != "$last" ]; then
+              if pkill -HUP -x bao; then
+                echo "certificate changed: sent SIGHUP to bao"
+                last="$now"
+              fi
+            fi
+          done
+        '';
+      };
+      reloadImage = buildNixImage {
+        name = "openbao-tls-reload";
+        config.entrypoint = [ "${tlsReload}/bin/openbao-tls-reload" ];
+      };
+
+      retryJoins = lib.concatMapStrings (
+        pod:
+        lib.concatStringsSep "\n" [
+          "  retry_join {"
+          "    leader_api_addr       = \"https://${internalName pod}:${toString apiPort}\""
+          "    leader_tls_servername = \"${address.name}\""
+          "  }"
+          ""
+        ]
+      ) pods;
+
+      configHcl = ''
+        ui = true
+        cluster_name = "${cluster.name}"
+
+        listener "tcp" {
+          address         = "[::]:${toString apiPort}"
+          cluster_address = "[::]:${toString clusterPort}"
+          tls_cert_file   = "/tls/tls.crt"
+          tls_key_file    = "/tls/tls.key"
+        }
+
+        # Loopback only: reached by `kubectl port-forward` alone (the header).
+        listener "tcp" {
+          address                                  = "127.0.0.1:${toString ceremonyPort}"
+          tls_cert_file                            = "/tls/tls.crt"
+          tls_key_file                             = "/tls/tls.key"
+          disable_unauthed_rekey_endpoints         = false
+          disable_unauthed_generate_root_endpoints = false
+        }
+
+        storage "raft" {
+          path = "/openbao/data"
+        ${retryJoins}}
+
+        # Labels its own pod openbao-active/-sealed/-initialized; the load
+        # balancer selects on openbao-active.
+        service_registration "kubernetes" {}
+
+        # Every request and response (secrets HMAC'd) in the pod's log.
+        audit "file" "stdout" {
+          description = "Audit log to standard output"
+          options {
+            file_path = "stdout"
+          }
+        }
+      '';
+
+      securityContext = {
+        allowPrivilegeEscalation = false;
+        capabilities.drop = [ "ALL" ];
+        readOnlyRootFilesystem = true;
+      };
+
+      healthPath = query: "/v1/sys/health?${query}";
+    in
+    {
+      shamrock.keycloak.webClients.openbao = {
+        name = "OpenBao";
+        redirectUris = oidcRedirects cluster;
+        # OpenBao's OIDC auth sends S256 with the code flow (path_oidc.go).
+        pkce = true;
+      };
+
+      applications.openbao = {
+        inherit namespace;
+        createNamespace = true;
+        # The Certificate kind exists once cert-manager has synced.
+        syncPolicy.retry = {
+          limit = 10;
+          backoff = {
+            duration = "30s";
+            factor = 2;
+            maxDuration = "10m";
+          };
+        };
+
+        resources = {
+          serviceAccounts.${app} = { };
+          # Service registration: the server patches its own pod's labels.
+          roles.${app}.rules = [
+            {
+              apiGroups = [ "" ];
+              resources = [ "pods" ];
+              verbs = [
+                "get"
+                "update"
+                "patch"
+              ];
+            }
+          ];
+          roleBindings.${app} = {
+            roleRef = {
+              apiGroup = "rbac.authorization.k8s.io";
+              kind = "Role";
+              name = app;
+            };
+            subjects = [
+              {
+                kind = "ServiceAccount";
+                name = app;
+                inherit namespace;
+              }
+            ];
+          };
+
+          configMaps."${app}-config".data."config.hcl" = configHcl;
+
+          statefulSets.${app}.spec = {
+            serviceName = "${app}-internal";
+            replicas = builtins.length pods;
+            # All start at once: the others' retry_join waits for the leader.
+            podManagementPolicy = "Parallel";
+            updateStrategy.type = "RollingUpdate";
+            persistentVolumeClaimRetentionPolicy = {
+              whenDeleted = "Retain";
+              whenScaled = "Retain";
+            };
+            selector.matchLabels = labels;
+            template = {
+              metadata = {
+                inherit labels;
+                annotations."checksum/config" = builtins.hashString "sha256" configHcl;
+              };
+              spec = {
+                serviceAccountName = app;
+                # The tls-reload sidecar signals the server.
+                shareProcessNamespace = true;
+                terminationGracePeriodSeconds = 30;
+                securityContext = {
+                  runAsNonRoot = true;
+                  runAsUser = uid;
+                  runAsGroup = uid;
+                  fsGroup = uid;
+                  fsGroupChangePolicy = "OnRootMismatch";
+                  seccompProfile.type = "RuntimeDefault";
+                };
+                # One server per node: a node down costs one Raft voter.
+                affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution = [
+                  {
+                    labelSelector.matchLabels = labels;
+                    topologyKey = "kubernetes.io/hostname";
+                  }
+                ];
+                containers = [
+                  {
+                    name = "openbao";
+                    image = "nix:0${baoImage}";
+                    env = [
+                      {
+                        name = "BAO_K8S_POD_NAME";
+                        valueFrom.fieldRef.fieldPath = "metadata.name";
+                      }
+                      {
+                        name = "BAO_K8S_NAMESPACE";
+                        valueFrom.fieldRef.fieldPath = "metadata.namespace";
+                      }
+                      {
+                        name = "BAO_RAFT_NODE_ID";
+                        value = "$(BAO_K8S_POD_NAME)";
+                      }
+                      {
+                        name = "BAO_API_ADDR";
+                        value = "https://$(BAO_K8S_POD_NAME).${app}-internal.${namespace}.svc.cluster.local:${toString apiPort}";
+                      }
+                      {
+                        name = "BAO_CLUSTER_ADDR";
+                        value = "https://$(BAO_K8S_POD_NAME).${app}-internal.${namespace}.svc.cluster.local:${toString clusterPort}";
+                      }
+                      # For `kubectl exec ... bao status` in the pod.
+                      {
+                        name = "BAO_ADDR";
+                        value = "https://127.0.0.1:${toString apiPort}";
+                      }
+                      {
+                        name = "BAO_TLS_SERVER_NAME";
+                        value = address.name;
+                      }
+                      {
+                        name = "PATH";
+                        value = "${pkgs.openbao}/bin";
+                      }
+                    ];
+                    ports = [
+                      {
+                        name = "https";
+                        containerPort = apiPort;
+                        protocol = "TCP";
+                      }
+                      {
+                        name = "cluster";
+                        containerPort = clusterPort;
+                        protocol = "TCP";
+                      }
+                    ];
+                    # Ready = unsealed (active or standby): 503 while sealed,
+                    # 501 before init.
+                    readinessProbe = {
+                      httpGet = {
+                        path = healthPath "standbyok=true";
+                        port = "https";
+                        scheme = "HTTPS";
+                      };
+                      periodSeconds = 5;
+                    };
+                    # Alive even when sealed or uninitialised: restarting a
+                    # sealed server only seals it again.
+                    livenessProbe = {
+                      httpGet = {
+                        path = healthPath "standbyok=true&sealedcode=204&uninitcode=204";
+                        port = "https";
+                        scheme = "HTTPS";
+                      };
+                      initialDelaySeconds = 60;
+                      periodSeconds = 30;
+                      failureThreshold = 4;
+                    };
+                    resources = {
+                      requests = {
+                        cpu = "100m";
+                        memory = "256Mi";
+                      };
+                      limits.memory = "1Gi";
+                    };
+                    inherit securityContext;
+                    volumeMounts = [
+                      {
+                        name = "config";
+                        mountPath = "/etc/openbao";
+                        readOnly = true;
+                      }
+                      {
+                        name = "tls";
+                        mountPath = "/tls";
+                        readOnly = true;
+                      }
+                      {
+                        name = "data";
+                        mountPath = "/openbao/data";
+                      }
+                      {
+                        name = "tmp";
+                        mountPath = "/tmp";
+                      }
+                    ];
+                  }
+                  {
+                    name = "tls-reload";
+                    image = "nix:0${reloadImage}";
+                    resources = {
+                      requests = {
+                        cpu = "5m";
+                        memory = "16Mi";
+                      };
+                      limits.memory = "64Mi";
+                    };
+                    inherit securityContext;
+                    volumeMounts = [
+                      {
+                        name = "tls";
+                        mountPath = "/tls";
+                        readOnly = true;
+                      }
+                    ];
+                  }
+                ];
+                volumes = [
+                  {
+                    name = "config";
+                    configMap.name = "${app}-config";
+                  }
+                  {
+                    name = "tls";
+                    secret.secretName = "${app}-tls";
+                  }
+                  {
+                    name = "tmp";
+                    emptyDir = { };
+                  }
+                ];
+              };
+            };
+            volumeClaimTemplates = [
+              {
+                metadata.name = "data";
+                spec = {
+                  accessModes = [ "ReadWriteOnce" ];
+                  storageClassName = "ceph-block";
+                  resources.requests.storage = "10Gi";
+                };
+              }
+            ];
+          };
+
+          # Every server, sealed or not: Raft joins, the node units, and
+          # port-forwards for init.
+          services."${app}-internal".spec = {
+            clusterIP = "None";
+            publishNotReadyAddresses = true;
+            selector = labels;
+            ports = [
+              {
+                name = "https";
+                port = apiPort;
+                targetPort = "https";
+                protocol = "TCP";
+              }
+              {
+                name = "cluster";
+                port = clusterPort;
+                targetPort = "cluster";
+                protocol = "TCP";
+              }
+            ];
+          };
+
+          # The active server, at the fixed IPAM address and port 443.
+          services.${app} = {
+            metadata.annotations."lbipam.cilium.io/ips" = "${address.ipv4},${address.ipv6}";
+            spec = {
+              type = "LoadBalancer";
+              ipFamilyPolicy = "RequireDualStack";
+              ipFamilies = [
+                "IPv4"
+                "IPv6"
+              ];
+              selector = labels // {
+                "openbao-active" = "true";
+              };
+              ports = [
+                {
+                  name = "https";
+                  port = 443;
+                  targetPort = "https";
+                  protocol = "TCP";
+                }
+              ];
+            };
+          };
+
+          podDisruptionBudgets.${app}.spec = {
+            maxUnavailable = 1;
+            selector.matchLabels = labels;
+          };
+        };
+
+        yamls = map builtins.toJSON [
+          {
+            apiVersion = "cert-manager.io/v1";
+            kind = "Certificate";
+            metadata = {
+              name = "${app}-tls";
+              inherit namespace;
+              annotations."argocd.argoproj.io/sync-options" = "SkipDryRunOnMissingResource=true";
+            };
+            spec = {
+              secretName = "${app}-tls";
+              issuerRef = {
+                kind = "ClusterIssuer";
+                name = "letsencrypt";
+              };
+              dnsNames = [ address.name ];
+              privateKey = {
+                algorithm = "ECDSA";
+                size = 256;
+                rotationPolicy = "Always";
+              };
+            };
+          }
+          {
+            apiVersion = "cilium.io/v2";
+            kind = "CiliumNetworkPolicy";
+            metadata = {
+              name = app;
+              inherit namespace;
+            };
+            spec = {
+              description = "Who may reach OpenBao (modules/kubernetes/apps/openbao.nix)";
+              endpointSelector.matchLabels = labels;
+              ingress = [
+                # The API: TLS and OpenBao's own auth. Clients, the load
+                # balancer, kubelet probes and the node units.
+                {
+                  fromEntities = [ "all" ];
+                  toPorts = [
+                    {
+                      ports = [
+                        {
+                          port = toString apiPort;
+                          protocol = "TCP";
+                        }
+                      ];
+                    }
+                  ];
+                }
+                # Raft and request forwarding: the servers only.
+                {
+                  fromEndpoints = [ { matchLabels = labels; } ];
+                  toPorts = [
+                    {
+                      ports = [
+                        {
+                          port = toString clusterPort;
+                          protocol = "TCP";
+                        }
+                      ];
+                    }
+                  ];
+                }
+              ];
+            };
+          }
+        ];
+      };
+    };
+
+  # ── Its name, served by greennet (included there).
+  den.aspects.openbao-dns.dns.records =
+    let
+      address = addressOf ipam.kubernetes.clusters.hellebore;
+    in
+    {
+      ${address.name} = {
+        a = [ address.ipv4 ];
+        aaaa = [ address.ipv6 ];
+      };
+    };
+
+  # ── Hosts: every node (included by ../../aspects/hellebore-node.nix).
+  # Inert until the ceremony has written this node's share for the current
+  # generation (ConditionPathExists).
+  den.aspects.openbao-node.nixos =
+    { config, pkgs, ... }:
+    let
+      inherit (config.shamrock.kubernetes) cluster;
+      address = addressOf cluster;
+      generation = unsealGeneration.${cluster.name};
+      file = shareFile generation;
+
+      unseal = pkgs.writeShellApplication {
+        name = "openbao-unseal";
+        runtimeInputs = with pkgs; [
+          coreutils
+          curl
+          dnsutils
+          jq
+        ];
+        text = ''
+          share="$CREDENTIALS_DIRECTORY/${credentialName}"
+          name=${address.name}
+          dns=${cluster.services.dnsIpv4}
+          declare -A said=()
+
+          # Log a pod's state only when it changes.
+          note() {
+            if [ "''${said[$1]:-}" != "$2" ]; then
+              said[$1]="$2"
+              echo "$1: $2"
+            fi
+          }
+
+          while true; do
+            for pod in ${toString (serverNames cluster)}; do
+              ip="$(dig +short +time=2 +tries=1 A \
+                "$pod.${app}-internal.${namespace}.svc.cluster.local" "@$dns" | head -n1)"
+              if [ -z "$ip" ]; then
+                note "$pod" "not scheduled"
+                continue
+              fi
+              url="https://$name:${toString apiPort}/v1"
+              pin=(--resolve "$name:${toString apiPort}:$ip")
+              if ! status="$(curl -sS --fail --max-time 5 "''${pin[@]}" "$url/sys/seal-status" 2>&1)"; then
+                note "$pod" "unreachable at $ip: $status"
+                continue
+              fi
+              if [ "$(printf '%s' "$status" | jq -r .sealed)" != true ]; then
+                note "$pod" "unsealed"
+                continue
+              fi
+              # The share goes through pipes only: jq reads the credential
+              # file, curl reads the body from stdin. Never argv, never logged.
+              if out="$(jq -Rs '{key: rtrimstr("\n")}' "$share" |
+                curl -sS --max-time 10 "''${pin[@]}" -X PUT --data-binary @- \
+                  "$url/sys/unseal" 2>&1)"; then
+                progress="$(printf '%s' "$out" |
+                  jq -r 'if .errors then "error: \(.errors | join("; "))"
+                    else "sealed=\(.sealed) progress=\(.progress)/\(.t)" end' 2>/dev/null ||
+                  echo "unexpected reply")"
+                note "$pod" "share submitted: $progress"
+              else
+                note "$pod" "submit failed: $out"
+              fi
+            done
+            sleep 30
+          done
+        '';
+      };
+    in
+    {
+      systemd.tmpfiles.rules = [ "d ${shareDir} 0700 root root -" ];
+
+      systemd.services.openbao-unseal = {
+        description = "Unseal OpenBao with this node's TPM-sealed share";
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" ];
+        unitConfig.ConditionPathExists = file;
+        # A share that no longer decrypts (PCR 7 moved: BIOS update, Secure
+        # Boot keys, dbx) fails in PID 1 before the script starts and won't
+        # heal by itself: retry slowly, so the journal says so every 5 min.
+        startLimitIntervalSec = 0;
+        serviceConfig = {
+          ExecStart = "${unseal}/bin/openbao-unseal";
+          LoadCredentialEncrypted = "${credentialName}:${file}";
+          Restart = "always";
+          RestartSec = "5min";
+          DynamicUser = true;
+          NoNewPrivileges = true;
+          PrivateTmp = true;
+          PrivateDevices = true;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectControlGroups = true;
+          RestrictAddressFamilies = [
+            "AF_INET"
+            "AF_INET6"
+            "AF_UNIX"
+          ];
+          RestrictNamespaces = true;
+          LockPersonality = true;
+          MemoryDenyWriteExecute = true;
+          SystemCallArchitectures = "native";
+          CapabilityBoundingSet = "";
+        };
+      };
+    };
+
+  # ── The operator's ceremony (`just bao <command>`), on their workstation:
+  #   openbao-ceremony <init|rekey|unseal|bootstrap> [cluster]
+  flake.packages.x86_64-linux.openbao-ceremony =
+    let
+      pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
+      inherit (pkgs) lib;
+      clusters = builtins.attrValues ipam.kubernetes.clusters;
+      policyFile = pkgs.writeText "openbao-admin-policy.hcl" adminPolicy;
+      # stdin: the encoded root token, a newline, the one-time pad.
+      decodeRoot = pkgs.writeText "openbao-decode-root.py" ''
+        import base64, sys
+        encoded, otp = sys.stdin.read().split("\n", 1)
+        raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4))
+        sys.stdout.write(bytes(a ^ b for a, b in zip(raw, otp.encode())).decode())
+      '';
+      clusterCase = lib.concatMapStrings (c: ''
+        ${c.name})
+          name=${(addressOf c).name}
+          nodes=(${toString c.nodes})
+          pods=(${toString (serverNames c)})
+          generation=${toString unsealGeneration.${c.name}}
+          redirects='${builtins.toJSON (oidcRedirects c)}'
+          ;;
+      '') (builtins.filter (c: unsealGeneration ? ${c.name}) clusters);
+    in
+    pkgs.writeShellApplication {
+      name = "openbao-ceremony";
+      runtimeInputs = with pkgs; [
+        age
+        age-plugin-yubikey
+        coreutils
+        curl
+        jq
+        kubectl
+        ncurses
+        openbao
+        openssh
+        python3Minimal
+      ];
+      # Secrets are never in argv or here-strings (bash may back those with
+      # temp files): printf (a builtin) into pipes only.
+      text = ''
+        usage() {
+          cat >&2 <<'EOF'
+        usage: openbao-ceremony <command> [cluster]
+
+          init       initialise OpenBao: 5 shares, threshold 2; seal shares 1-3 to
+                     the nodes' TPMs, show share 4 once for the vault, encrypt share
+                     5 to keys.openbaoShareRecipients; then bootstrap with the root
+                     token and revoke it
+          rekey      new shares from shares 4 and 5, distributed as by init, as
+                     the next generation; then bump unsealGeneration (a PR)
+          unseal     submit shares 4 and 5 to every sealed server (all TPMs lost)
+          root       break-glass: a root token from shares 4 and 5, held only by a
+                     subshell (BAO_TOKEN, BAO_ADDR set) and revoked when it exits
+          bootstrap  (re)apply the admin policy and the operator's OIDC login,
+                     with the token from `bao login -method=oidc` (BAO_TOKEN or
+                     ~/.vault-token)
+
+        Environment: OPENBAO_SSH_SUFFIX (appended to node names for ssh, default
+        none), OPENBAO_PORT (local port-forward port, default 18200),
+        OPENBAO_OUT (where share 5's ciphertext goes, default ~/.shamrock/openbao).
+        EOF
+          exit 2
+        }
+
+        die() { echo "openbao-ceremony: $*" >&2; exit 1; }
+        say() { printf '==> %s\n' "$*" >&2; }
+
+        command="''${1:-}"
+        cluster="''${2:-hellebore}"
+        [ -n "$command" ] || usage
+        case "$cluster" in
+        ${clusterCase}
+          *) die "unknown cluster $cluster" ;;
+        esac
+
+        ns=${namespace}
+        cred=${credentialName}
+        sharedir=${shareDir}
+        policy=${policyFile}
+        issuer=${wi.issuer}
+        operator_sub=${keys.operatorKeycloakSub}
+        recipients=(${toString keys.openbaoShareRecipients})
+        port="''${OPENBAO_PORT:-18200}"
+        outdir="''${OPENBAO_OUT:-$HOME/.shamrock/openbao}"
+        suffix="''${OPENBAO_SSH_SUFFIX:-}"
+        pf_pid=
+
+        cleanup() { [ -z "$pf_pid" ] || kill "$pf_pid" 2>/dev/null || true; }
+        trap cleanup EXIT
+
+        # ── Talking to one server by port-forward, checked against its name.
+        forward() {
+          cleanup
+          kubectl -n "$ns" port-forward "pod/$1" "$port:${toString ceremonyPort}" >/dev/null 2>&1 &
+          pf_pid=$!
+          for _ in $(seq 1 30); do
+            if api GET sys/seal-status >/dev/null 2>&1; then return 0; fi
+            sleep 1
+          done
+          die "no answer from $1 through a port-forward on $port"
+        }
+        # api METHOD PATH: body (if any) on stdin; reply on stdout.
+        api() {
+          local data=()
+          [ "$1" = GET ] || data=(--data-binary @-)
+          curl -sS --fail-with-body --max-time 30 \
+            --resolve "$name:$port:127.0.0.1" -X "$1" \
+            -H 'Content-Type: application/json' "''${data[@]}" \
+            "https://$name:$port/v1/$2"
+        }
+        sealed() { api GET sys/seal-status | jq -r .sealed; }
+
+        # ── The nodes. The operator's login shell there is nushell, so every
+        # command goes through `bash -c '...'` (none contains a single
+        # quote); stdin passes through to it, which is how a share arrives.
+        node_sh() { ssh -o BatchMode=yes "$1$suffix" "bash -c '$2'"; }
+
+        preflight_nodes() {
+          local node
+          for node in "''${nodes[@]}"; do
+            node_sh "$node" "sudo test -d $sharedir" ||
+              die "$node: $sharedir missing (is the openbao-node change deployed?)"
+            printf 'preflight' |
+              node_sh "$node" "sudo systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7 --name=preflight - -" \
+                >/dev/null || die "$node: TPM sealing failed"
+            say "$node: reachable, TPM seals"
+          done
+        }
+
+        # seal_node NODE GEN: the share on stdin. Written, then decrypted to
+        # nowhere as a check.
+        seal_node() {
+          local node="$1" file="$sharedir/share-gen$2.cred"
+          node_sh "$node" "sudo systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7 --name=$cred - $file" ||
+            return 1
+          node_sh "$node" "sudo systemd-creds decrypt --name=$cred $file - >/dev/null" </dev/null
+        }
+
+        preflight_recipients() {
+          [ "''${#recipients[@]}" -gt 0 ] ||
+            die "keys.openbaoShareRecipients is empty: add your YubiKey's age1yubikey1... recipient first"
+          printf 'preflight' | age "''${recipient_args[@]}" >/dev/null ||
+            die "age can't encrypt to keys.openbaoShareRecipients"
+          say "share 5 recipients: ''${recipients[*]}"
+        }
+
+        # The YubiKey decrypts what's on stdin (PIN and touch).
+        yubikey_decrypt() {
+          local ids
+          ids="$(age-plugin-yubikey --identity 2>/dev/null)" || die "no YubiKey identity found"
+          [ -n "$ids" ] || die "no YubiKey identity found (is it plugged in?)"
+          age -d -i <(printf '%s\n' "$ids")
+        }
+
+        # Share 5 is whichever generation's file is newest here: after a
+        # rekey, that is ahead of unsealGeneration until the bump is merged.
+        latest_gen() {
+          local f g best=0
+          for f in "$outdir/$cluster"-gen*-share5.age; do
+            [ -e "$f" ] || continue
+            g="''${f##*-gen}"
+            g="''${g%-share5.age}"
+            if [ "$g" -gt "$best" ]; then best="$g"; fi
+          done
+          echo "$best"
+        }
+        share5_file() {
+          local g
+          g="$(latest_gen)"
+          [ "$g" -gt 0 ] || die "no $cluster-gen*-share5.age in $outdir (copy it back from the vault)"
+          [ "$g" -le "$generation" ] ||
+            say "share 5 is generation $g, ahead of unsealGeneration ($generation): bump it (a PR) if not done"
+          echo "$outdir/$cluster-gen$g-share5.age"
+        }
+
+        read_share4() {
+          local s
+          IFS= read -rs -p "Share 4 (from the password vault): " s </dev/tty
+          echo >/dev/tty
+          printf '%s' "$s"
+        }
+
+        # distribute GEN: the JSON with keys_base64 on stdin.
+        distribute() {
+          local gen="$1" json s4 s5 file check i failed=()
+          json="$(cat)"
+          mkdir -p "$outdir"
+          file="$outdir/$cluster-gen$gen-share5.age"
+
+          # The operator's shares first: they are the recovery path.
+          s5="$(printf '%s' "$json" | jq -r '.keys_base64[4]')"
+          (umask 077; printf '%s' "$s5" | age -a "''${recipient_args[@]}" >"$file")
+          say "share 5 encrypted to ''${#recipients[@]} recipient(s): $file"
+          say "checking it decrypts with the YubiKey (PIN, then touch)"
+          check="$(yubikey_decrypt <"$file")"
+          [ "$check" = "$s5" ] || die "share 5 did not decrypt back to itself; keep this terminal open and investigate"
+          unset check s5
+          say "share 5 verified. Keep a copy of $file in the vault as well."
+
+          s4="$(printf '%s' "$json" | jq -r '.keys_base64[3]')"
+          {
+            echo
+            echo "  Share 4 (generation $gen). Store it in the password vault now:"
+            echo
+            printf '    %s\n' "$s4"
+            echo
+          } >/dev/tty
+          local answer=
+          until [ "$answer" = stored ]; do
+            read -r -p "Type 'stored' once it is in the vault: " answer </dev/tty
+          done
+          unset s4
+          # Clear the screen and, where the terminal supports it, scrollback.
+          { tput clear; printf '\033[3J'; } >/dev/tty 2>/dev/null || true
+
+          for i in "''${!nodes[@]}"; do
+            if printf '%s' "$json" | jq -r ".keys_base64[$i]" | seal_node "''${nodes[$i]}" "$gen"; then
+              say "''${nodes[$i]}: share $((i + 1)) sealed to its TPM (generation $gen)"
+            else
+              failed+=("''${nodes[$i]}")
+            fi
+          done
+          unset json
+          if [ "''${#failed[@]}" -gt 0 ]; then
+            echo "WARNING: no share was sealed on: ''${failed[*]}. Their shares are gone;" >&2
+            echo "the others and yours still unseal. Rekey once those nodes are fixed." >&2
+          fi
+        }
+
+        # ── bootstrap: the admin policy and the operator's OIDC login.
+        # Needs BAO_TOKEN (or ~/.vault-token) and BAO_ADDR set by the caller.
+        bootstrap() {
+          local secret
+          bao policy write admin "$policy" >/dev/null
+          if ! bao auth list -format=json | jq -e 'has("oidc/")' >/dev/null; then
+            bao auth enable oidc >/dev/null
+          fi
+          secret="$(kubectl -n keycloak get secret keycloak-client-web-openbao-secret \
+            -o jsonpath='{.data.clientSecret}' | base64 -d)" ||
+            die "can't read the Keycloak client secret (is the openbao web client synced?)"
+          [ -n "$secret" ] || die "the Keycloak client secret is empty"
+          printf '%s' "$secret" |
+            jq -Rs --arg issuer "$issuer" '{
+              oidc_discovery_url: $issuer,
+              oidc_client_id: "openbao",
+              oidc_client_secret: .,
+              default_role: "operator"
+            }' | bao write auth/oidc/config - >/dev/null
+          unset secret
+          jq -n --arg sub "$operator_sub" --argjson redirects "$redirects" '{
+            role_type: "oidc",
+            user_claim: "sub",
+            bound_claims: { sub: $sub },
+            allowed_redirect_uris: $redirects,
+            oidc_scopes: ["openid"],
+            token_policies: ["admin"],
+            token_ttl: "1h",
+            token_max_ttl: "8h"
+          }' | bao write auth/oidc/role/operator - >/dev/null
+          bao write sys/auth/oidc/tune listing_visibility=unauth >/dev/null
+          say "admin policy and OIDC login (role operator) applied"
+        }
+
+        recipient_args=()
+        for r in "''${recipients[@]}"; do recipient_args+=(-r "$r"); done
+
+        case "$command" in
+        init)
+          preflight_recipients
+          preflight_nodes
+          forward "''${pods[0]}"
+          [ "$(api GET sys/init | jq -r .initialized)" = false ] ||
+            die "''${pods[0]} is already initialised"
+          say "initialising ''${pods[0]}: 5 shares, threshold 2"
+          init="$(jq -n '{secret_shares: 5, secret_threshold: 2}' | api PUT sys/init)" ||
+            die "init failed: $init"
+          printf '%s' "$init" | distribute "$generation"
+
+          say "waiting for the nodes to unseal ''${pods[0]} (up to 3 min)"
+          for node in "''${nodes[@]}"; do
+            node_sh "$node" "sudo systemctl start openbao-unseal.service" </dev/null || true
+          done
+          for _ in $(seq 1 36); do
+            [ "$(sealed)" = false ] && break
+            sleep 5
+          done
+          [ "$(sealed)" = false ] ||
+            die "''${pods[0]} is still sealed: check 'journalctl -u openbao-unseal' on the nodes. The root token is lost with this shell: unseal with 'just bao unseal', then 'just bao root' and run 'just bao bootstrap' in its subshell"
+          say "''${pods[0]} unsealed by the nodes' TPM shares"
+
+          export BAO_ADDR="https://127.0.0.1:$port" BAO_TLS_SERVER_NAME="$name"
+          BAO_TOKEN="$(printf '%s' "$init" | jq -r .root_token)"
+          export BAO_TOKEN
+          unset init
+          for _ in $(seq 1 24); do
+            bao read -format=json sys/leader 2>/dev/null | jq -e .is_self >/dev/null && break
+            sleep 5
+          done
+          bootstrap
+          bao token revoke -self >/dev/null
+          unset BAO_TOKEN
+          say "root token revoked. Log in with: BAO_ADDR=https://$name bao login -method=oidc"
+          ;;
+
+        rekey)
+          latest="$(latest_gen)"
+          next=$(( (latest > generation ? latest : generation) + 1 ))
+          s5file="$(share5_file)"
+          preflight_recipients
+          preflight_nodes
+          forward "''${pods[0]}"
+          [ "$(sealed)" = false ] || die "''${pods[0]} is sealed; unseal first"
+          say "starting a rekey to 5 shares, threshold 2 (generation $next)"
+          nonce="$(jq -n '{secret_shares: 5, secret_threshold: 2}' | api PUT sys/rekey/init | jq -r .nonce)"
+          say "share 5 from the YubiKey (PIN, then touch)"
+          yubikey_decrypt <"$s5file" |
+            jq -Rs --arg nonce "$nonce" '{key: ., nonce: $nonce}' |
+            api PUT sys/rekey/update >/dev/null || { api DELETE sys/rekey/init </dev/null || true; die "share 5 rejected"; }
+          result="$(read_share4 | jq -Rs --arg nonce "$nonce" '{key: ., nonce: $nonce}' |
+            api PUT sys/rekey/update)" || { api DELETE sys/rekey/init </dev/null || true; die "share 4 rejected"; }
+          [ "$(printf '%s' "$result" | jq -r .complete)" = true ] || die "rekey did not complete"
+          printf '%s' "$result" | distribute "$next"
+          unset result
+          echo
+          echo "Rekeyed. The old shares no longer work. Now set unsealGeneration.$cluster = $next"
+          echo "in modules/kubernetes/apps/openbao.nix (a PR) so the nodes use the new files."
+          echo "Until that is deployed the nodes still hold old shares: a server that restarts"
+          echo "in between stays sealed, and needs 'just bao unseal'."
+          ;;
+
+        unseal)
+          s5file="$(share5_file)"
+          # Both shares first, then submitted back to back: a node holding a
+          # stale share (between a rekey and its bump) submits every 30 s, and
+          # landing between ours would spoil the attempt.
+          s4="$(read_share4)"
+          say "share 5 from the YubiKey (PIN, then touch)"
+          s5="$(yubikey_decrypt <"$s5file")"
+          for pod in "''${pods[@]}"; do
+            forward "$pod"
+            if [ "$(sealed)" != true ]; then say "$pod: not sealed"; continue; fi
+            # Drop whatever is pending (a stale node share), then ours at once.
+            for attempt in 1 2 3; do
+              jq -n '{reset: true}' | api PUT sys/unseal >/dev/null || true
+              printf '%s' "$s5" | jq -Rs '{key: .}' | api PUT sys/unseal >/dev/null || true
+              printf '%s' "$s4" | jq -Rs '{key: .}' | api PUT sys/unseal >/dev/null || true
+              [ "$(sealed)" = false ] && break
+              say "$pod: attempt $attempt failed, retrying"
+              sleep 1
+            done
+            if [ "$(sealed)" = false ]; then say "$pod: unsealed"; else say "$pod: STILL SEALED"; fi
+          done
+          unset s4 s5
+          ;;
+
+        bootstrap)
+          export BAO_ADDR="''${BAO_ADDR:-https://$name}"
+          bootstrap
+          ;;
+
+        root)
+          s5file="$(share5_file)"
+          forward "''${pods[0]}"
+          [ "$(sealed)" = false ] || die "''${pods[0]} is sealed; unseal first"
+          attempt="$(jq -n '{}' | api PUT sys/generate-root/attempt)"
+          nonce="$(printf '%s' "$attempt" | jq -r .nonce)"
+          otp="$(printf '%s' "$attempt" | jq -r .otp)"
+          unset attempt
+          abort() { api DELETE sys/generate-root/attempt </dev/null >/dev/null || true; die "$1"; }
+          say "share 5 from the YubiKey (PIN, then touch)"
+          yubikey_decrypt <"$s5file" |
+            jq -Rs --arg nonce "$nonce" '{key: ., nonce: $nonce}' |
+            api PUT sys/generate-root/update >/dev/null || abort "share 5 rejected"
+          result="$(read_share4 | jq -Rs --arg nonce "$nonce" '{key: ., nonce: $nonce}' |
+            api PUT sys/generate-root/update)" || abort "share 4 rejected"
+          [ "$(printf '%s' "$result" | jq -r .complete)" = true ] || abort "generate-root did not complete"
+          export BAO_ADDR="https://127.0.0.1:$port" BAO_TLS_SERVER_NAME="$name"
+          # The token is the encoded one (unpadded base64) XOR the pad
+          # (sdk/helper/roottoken). Done here: `bao operator generate-root
+          # -decode` asks the authenticated endpoint for the pad length, which
+          # needs the token it is decoding. Both values go by stdin.
+          BAO_TOKEN="$({
+            printf '%s' "$result" | jq -r .encoded_token
+            printf '%s' "$otp"
+          } | python3 -I ${decodeRoot})"
+          export BAO_TOKEN
+          unset result otp
+          say "root shell: BAO_TOKEN and BAO_ADDR are set; the token is revoked when you exit"
+          "''${SHELL:-bash}" </dev/tty || true
+          if bao token revoke -self >/dev/null; then
+            say "root token revoked"
+          else
+            echo "WARNING: could not revoke the root token; revoke it by accessor" >&2
+          fi
+          ;;
+
+        *) usage ;;
+        esac
+      '';
+    };
+}
