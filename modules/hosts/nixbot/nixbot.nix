@@ -17,6 +17,7 @@
 #   people -> Cloudflare Access (operator policy) -> the same path;
 #             nixbot's own login is Keycloak OIDC (client `nixbot`).
 #   nixbot -> local nix-daemon -> ssh-ng nix-builder@hellebore0-2 (cluster40)
+#                                 -> ssh-ng nix-builder@a1flex4 (aarch64, internet)
 #          -> attic push (http://10.246.0.12, token from sops)
 #
 # Why a VM and not pods: nixbot is one NixOS service with a local Postgres,
@@ -36,8 +37,8 @@
 # can't starve pods or OSDs. Trusted means root-equivalent on the node
 # through the daemon's settings, so this VM holding the key is as trusted
 # as a node; it will hold deploy rights in P5 anyway. aarch64 (the Pis, the
-# a1flex4) is not built yet: evalSystems leaves it out until the a1flex4 is
-# a builder.
+# a1flex4 itself): helianthus-oci-a1flex4-24-000, the same user, over the
+# internet at its public address (its key is not pinned to a source there).
 #
 # Secrets (secrets/hosts/nixbot.yaml, flat keys, declared once the file
 # exists so the host builds before it does):
@@ -79,6 +80,8 @@ let
   nixCache = import ../../kubernetes/apps/_nix-cache-client.nix { inherit keys; };
   nodeNet = ipam.networks.${cluster.networks.node};
   builderAddress = node: (ipam.staticByName nodeNet node).ipAddress;
+  # The aarch64 builder, at its public address (ipam.cloud).
+  aarch64Builder = "helianthus-oci-a1flex4-24-000";
 
   # The operator's Keycloak user (realm shamrock, `cappy`): nixbot matches
   # admins on `oidc:<issuer>:<sub>`, never a username. <issuer> is the whole
@@ -188,9 +191,16 @@ in
             clientSecretFile = config.sops.secrets.oidc-client-secret.path;
           };
 
-          # x86_64 only until there is an aarch64 builder (see the header).
-          buildSystems = [ "x86_64-linux" ];
-          evalSystems = [ "x86_64-linux" ];
+          # aarch64 builds go to the a1flex4 (buildMachines below); both are
+          # evaluated here.
+          buildSystems = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
+          evalSystems = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
           # A host's evaluation takes 1-2 GB, and a worker is only recycled
           # once it is past evalMaxMemorySize, so one evaluation peaks above
           # workers x that. Two workers of 4 GiB: 8 GiB and change, beside
@@ -289,11 +299,32 @@ in
           };
         };
 
-        # Remote builders: the cluster's nodes on their node network.
+        # Remote builders: the cluster's nodes on their node network, and the
+        # a1flex4 for aarch64. builders-use-substitutes: each fetches what
+        # cache.nixos.org has itself (the a1flex4 can't reach attic, so the
+        # rest of its inputs come from here).
         nix = lib.mkIf haveSecrets {
           distributedBuilds = true;
           settings.builders-use-substitutes = true;
-          buildMachines = map (node: {
+          buildMachines = [
+            {
+              hostName = ipam.cloud.${aarch64Builder};
+              sshUser = "nix-builder";
+              protocol = "ssh-ng";
+              sshKey = config.sops.secrets.builder-ssh-key.path;
+              systems = [ "aarch64-linux" ];
+              # 2 OCPUs: one build at a time, both cores
+              # (../helianthus-oci-a1flex4-24-000/).
+              maxJobs = 1;
+              speedFactor = 1;
+              # No kvm: OCI's A1 VMs have no nested virtualisation.
+              supportedFeatures = [
+                "benchmark"
+                "big-parallel"
+              ];
+            }
+          ]
+          ++ map (node: {
             hostName = builderAddress node;
             sshUser = "nix-builder";
             protocol = "ssh-ng";
@@ -309,10 +340,17 @@ in
             ];
           }) cluster.nodes;
         };
-        programs.ssh.knownHosts = lib.genAttrs cluster.nodes (node: {
-          hostNames = [ (builderAddress node) ];
-          publicKey = keys.hostKeys.${node};
-        });
+        programs.ssh.knownHosts =
+          lib.genAttrs cluster.nodes (node: {
+            hostNames = [ (builderAddress node) ];
+            publicKey = keys.hostKeys.${node};
+          })
+          // {
+            ${aarch64Builder} = {
+              hostNames = [ ipam.cloud.${aarch64Builder} ];
+              publicKey = keys.hostKeys.${aarch64Builder};
+            };
+          };
 
         # Effects' secrets (../../ci/effects.nix), in Hercules CI's
         # secrets.json shape. `attic`: the uploaders' push token, for the
