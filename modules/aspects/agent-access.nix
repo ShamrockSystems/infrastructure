@@ -179,6 +179,21 @@ in
                   ''}
                   ${lib.optionalString isNixbot ''
                     effects)
+                      # `effects <run>`: that run's whole log (the last
+                      # 2000 lines). The number is all that reaches a path,
+                      # and only digits pass.
+                      if [ -n "''${2:-}" ]; then
+                        [[ "$2" =~ ^[0-9]+$ ]] || { echo "agent-diag: effects <run number>" >&2; exit 2; }
+                        f=${nixbotLogs}/effects/$2.zst
+                        [ -e "$f" ] || { echo "no log for effect run $2"; exit 1; }
+                        echo "=== effect run $2 ($(date -r "$f" -Is)) ==="
+                        if [ -s "$f" ]; then
+                          zstdcat -q "$f" | tail -n 2000 || echo "(unreadable)"
+                        else
+                          echo "(empty)"
+                        fi
+                        exit 0
+                      fi
                       # The three newest effect runs, last 150 lines each.
                       find ${nixbotLogs}/effects -maxdepth 1 -name '*.zst' -printf '%T@ %p\n' 2>/dev/null \
                         | sort -n | tail -n 3 | while read -r _ f; do
@@ -203,10 +218,16 @@ in
                       echo "--- $(find ${nixbotLogs} -type f 2>/dev/null | wc -l) files, $(du -sh ${nixbotLogs} 2>/dev/null | cut -f1) ---"
                       ;;
                     builds)
-                      # The newest build's attribute logs, the last 100
-                      # lines of each.
-                      d="$(find ${nixbotLogs} -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
-                      [ -n "$d" ] || { echo "no build logs"; exit 0; }
+                      # The newest build's attribute logs, or `builds <n>`'s,
+                      # the last 100 lines of each.
+                      if [ -n "''${2:-}" ]; then
+                        [[ "$2" =~ ^[0-9]+$ ]] || { echo "agent-diag: builds <build number>" >&2; exit 2; }
+                        d=${nixbotLogs}/$2
+                        [ -d "$d" ] || { echo "no logs for build $2"; exit 1; }
+                      else
+                        d="$(find ${nixbotLogs} -mindepth 1 -maxdepth 1 -type d -regex '.*/[0-9]+' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
+                        [ -n "$d" ] || { echo "no build logs"; exit 0; }
+                      fi
                       echo "=== build $(basename "$d") ==="
                       for f in "$d"/*.zst; do
                         [ -e "$f" ] || continue
@@ -226,7 +247,7 @@ in
                     ${lib.optionalString isDandelion0 ''echo "dandelion0: nft | smart | gpus | disks"''}
                     ${lib.optionalString isHellebore ''echo "hellebore: disks"''}
                     ${lib.optionalString isNut ''echo "nut: ups | usb"''}
-                    ${lib.optionalString isNixbot ''echo "nixbot: effects | builds | logs"''}
+                    ${lib.optionalString isNixbot ''echo "nixbot: effects [run] | builds [build] | logs"''}
                     ;;
                   *)
                     echo "agent-diag: unknown subcommand '$1' (try 'help')" >&2
