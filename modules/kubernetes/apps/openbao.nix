@@ -69,6 +69,7 @@
 # keeps shares in memory and pipes only: never argv, never a file except
 # share 5's ciphertext. See its comments for each step.
 {
+  den,
   inputs,
   ipam,
   keys,
@@ -94,6 +95,15 @@ let
   shareFile = gen: "${shareDir}/share-gen${toString gen}.cred";
 
   wi = import ./_workload-identity.nix;
+
+  # The audience of the projected ServiceAccount tokens pods log in to
+  # OpenBao's `kubernetes` auth with (../../tofu/openbao/openbao.nix): every
+  # role names it, so a pod's API token is never accepted.
+  tokenAudience = "openbao";
+  tokenDir = "/var/run/secrets/openbao";
+
+  # The daily Raft snapshot (the backup CronJob and its OpenBao role).
+  backup = "openbao-backup";
 
   addressOf = c: c.loadBalancers.addresses.openbao;
   serverNames = c: builtins.genList (i: "${app}-${toString i}") (builtins.length c.nodes);
@@ -131,11 +141,51 @@ in
       labels."app.kubernetes.io/name" = app;
       pods = serverNames cluster;
 
+      # Without PKCS#11 (nixpkgs builds it in by default on Linux): we use
+      # no HSM, and that build logs that its distribution is discontinued.
+      openbao = pkgs.openbao.override { withHsm = false; };
+
+      # ── Backup: `bao operator raft snapshot save`, daily, into an RGW
+      # bucket (OBC), 30 days kept. It logs in with its own projected token
+      # (role openbao-backup, policy raft-snapshot: openbao-backup-config
+      # below). Same Ceph as OpenBao, so it covers mistakes in OpenBao, not
+      # losing the cluster. A snapshot opens only with the unseal shares that
+      # were current when it was taken.
+      backupScript = pkgs.writeShellApplication {
+        name = backup;
+        runtimeInputs = [
+          openbao
+          pkgs.coreutils
+          pkgs.rclone
+        ];
+        text = ''
+          export BAO_ADDR=https://${address.name}
+          BAO_TOKEN="$(bao write -field=token auth/kubernetes/login \
+            role=${backup} jwt=@${tokenDir}/token)"
+          export BAO_TOKEN
+          trap 'bao token revoke -self >/dev/null 2>&1 || true' EXIT
+
+          name="${cluster.name}-$(date -u +%Y%m%dT%H%M%SZ).snap"
+          bao operator raft snapshot save "/work/$name"
+          size="$(stat -c %s "/work/$name")"
+          rclone copyto "/work/$name" "rgw:$BUCKET_NAME/$name"
+          rclone delete --min-age 30d "rgw:$BUCKET_NAME"
+          echo "saved $name ($size bytes) to $BUCKET_NAME"
+        '';
+      };
+      backupImage = buildNixImage {
+        name = backup;
+        config = {
+          entrypoint = [ "${backupScript}/bin/${backup}" ];
+          env = [ "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" ];
+        };
+      };
+
       baoImage = buildNixImage {
         name = "openbao";
         config = {
           entrypoint = [
-            "${pkgs.openbao}/bin/bao"
+            "${openbao}/bin/bao"
             "server"
             "-config=/etc/openbao/config.hcl"
           ];
@@ -351,7 +401,7 @@ in
                       }
                       {
                         name = "PATH";
-                        value = "${pkgs.openbao}/bin";
+                        value = "${openbao}/bin";
                       }
                     ];
                     ports = [
@@ -515,9 +565,124 @@ in
             maxUnavailable = 1;
             selector.matchLabels = labels;
           };
+
+          # The `kubernetes` auth method checks pods' tokens with TokenReview,
+          # as OpenBao's own ServiceAccount.
+          clusterRoleBindings."${app}-tokenreview" = {
+            roleRef = {
+              apiGroup = "rbac.authorization.k8s.io";
+              kind = "ClusterRole";
+              name = "system:auth-delegator";
+            };
+            subjects = [
+              {
+                kind = "ServiceAccount";
+                name = app;
+                inherit namespace;
+              }
+            ];
+          };
+
+          serviceAccounts.${backup}.automountServiceAccountToken = false;
+          cronJobs.${backup}.spec = {
+            schedule = "23 3 * * *";
+            concurrencyPolicy = "Forbid";
+            successfulJobsHistoryLimit = 1;
+            failedJobsHistoryLimit = 3;
+            jobTemplate.spec = {
+              backoffLimit = 2;
+              template.spec = {
+                serviceAccountName = backup;
+                restartPolicy = "Never";
+                securityContext = {
+                  runAsNonRoot = true;
+                  runAsUser = uid;
+                  runAsGroup = uid;
+                  seccompProfile.type = "RuntimeDefault";
+                };
+                containers = [
+                  {
+                    name = "backup";
+                    image = "nix:0${backupImage}";
+                    # The OBC's Secret (AWS_*) and ConfigMap (BUCKET_NAME).
+                    envFrom = [
+                      { secretRef.name = backup; }
+                      { configMapRef.name = backup; }
+                    ];
+                    env = lib.mapAttrsToList (name: value: { inherit name value; }) {
+                      HOME = "/work";
+                      RCLONE_CONFIG = "/work/rclone.conf";
+                      RCLONE_CONFIG_RGW_TYPE = "s3";
+                      RCLONE_CONFIG_RGW_PROVIDER = "Ceph";
+                      RCLONE_CONFIG_RGW_ENV_AUTH = "true";
+                      # The object store's public name, path-style, as attic
+                      # uses it (./nix-cache.nix); greennet answers it with the
+                      # load balancer from inside.
+                      RCLONE_CONFIG_RGW_ENDPOINT = "https://${cluster.loadBalancers.addresses.s3.name}";
+                      RCLONE_CONFIG_RGW_FORCE_PATH_STYLE = "true";
+                    };
+                    resources = {
+                      requests = {
+                        cpu = "50m";
+                        memory = "64Mi";
+                      };
+                      limits.memory = "512Mi";
+                    };
+                    securityContext = {
+                      allowPrivilegeEscalation = false;
+                      capabilities.drop = [ "ALL" ];
+                      readOnlyRootFilesystem = true;
+                    };
+                    volumeMounts = [
+                      {
+                        name = "token";
+                        mountPath = tokenDir;
+                        readOnly = true;
+                      }
+                      {
+                        name = "work";
+                        mountPath = "/work";
+                      }
+                    ];
+                  }
+                ];
+                volumes = [
+                  {
+                    name = "token";
+                    projected.sources = [
+                      {
+                        serviceAccountToken = {
+                          audience = tokenAudience;
+                          expirationSeconds = 600;
+                          path = "token";
+                        };
+                      }
+                    ];
+                  }
+                  {
+                    name = "work";
+                    emptyDir = { };
+                  }
+                ];
+              };
+            };
+          };
         };
 
         yamls = map builtins.toJSON [
+          {
+            apiVersion = "objectbucket.io/v1alpha1";
+            kind = "ObjectBucketClaim";
+            metadata = {
+              name = backup;
+              inherit namespace;
+              annotations."argocd.argoproj.io/sync-options" = "SkipDryRunOnMissingResource=true";
+            };
+            spec = {
+              bucketName = backup;
+              storageClassName = "shamrock-bucket";
+            };
+          }
           {
             apiVersion = "cert-manager.io/v1";
             kind = "Certificate";
@@ -586,6 +751,30 @@ in
         ];
       };
     };
+
+  # ── The backup job's OpenBao role and policy (the `openbao` stack,
+  # ../../tofu/openbao/openbao.nix).
+  den.aspects.openbao-backup-config.openbao = {
+    resource.vault_policy.raft_snapshot = {
+      name = "raft-snapshot";
+      policy = ''
+        path "sys/storage/raft/snapshot" {
+          capabilities = ["read"]
+        }
+      '';
+    };
+    resource.vault_kubernetes_auth_backend_role.openbao_backup = {
+      backend = "\${vault_auth_backend.kubernetes.path}";
+      role_name = backup;
+      bound_service_account_names = [ backup ];
+      bound_service_account_namespaces = [ namespace ];
+      audience = tokenAudience;
+      token_policies = [ "\${vault_policy.raft_snapshot.name}" ];
+      token_ttl = 600;
+      token_max_ttl = 600;
+    };
+  };
+  den.schema.flake.includes = [ den.aspects.openbao-backup-config ];
 
   # ── Its name, served by greennet (included there).
   den.aspects.openbao-dns.dns.records =
