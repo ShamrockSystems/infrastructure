@@ -9,7 +9,8 @@
 # for main and for the PR head; the effect takes both from nixbot's API,
 # so nothing is evaluated here. modes.json maps a host to how it gets the
 # change: "ci" (deployed on merge), "chain" (the hellebores, one at a time
-# with the safe switch), anything else is said as is ("manual").
+# with the safe switch), "safe" (on merge with the safe switch: the Pis),
+# anything else is said as is ("manual").
 # $DEPLOY_PLAN_BASE / $DEPLOY_PLAN_HEAD describe the two sides in the header.
 #
 # Per host that changes: how it is deployed, reboot needed (kernel, initrd
@@ -101,7 +102,7 @@ in
         mode="$(jq -r --arg h "$host" '.[$h] // "manual"' "$modes")"
         case "$mode" in
           ci) how="on merge" ;;
-          chain) how="on merge, safe switch" ;;
+          chain | safe) how="on merge, safe switch" ;;
           *) how="**$mode**" ;;
         esac
         if [ -z "$old" ]; then

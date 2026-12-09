@@ -8,8 +8,18 @@
 # The dongle's NIC is a standard usbnet device, autoloaded like any other.
 #
 # Nothing is ever built on one of these -- 512 MB cannot evaluate this flake,
-# let alone build it. Closures are built on helianthus-oci-a1flex4-24-000, the
-# fleet's native aarch64 machine, and pushed (`just pi-switch`, `just pi-image`).
+# let alone build it. CI builds them (emulated on the hellebores) and deploys
+# them on merge; by hand, closures are built on helianthus-oci-a1flex4-24-000,
+# the fleet's native aarch64 machine, and pushed (`just pi-switch`,
+# `just pi-image`).
+#
+# CI's deploy (../ci/effects.nix, deploySafe): nixbot -> wg-deploy ->
+# deploy-jump@greennet -> deploy@<node> (./deploy-target.nix), so the key is
+# accepted only from greennet's shamrock-power address, which is what a node
+# sees whether it is on VLAN 62 or the tunnel. With the safe switch: `try`,
+# then the health checks below twice, then `confirm`, or `rollback` (or the
+# node's own 10-minute timer if CI loses it). A broken tunnel or network
+# config on a Pi in a far corner of the house then undoes itself.
 #
 # Per host, two things: an IPAM entry in shamrock-power, keyed by hostname --
 # under `members` for a node cabled to the Arista on VLAN 62, under `peers`
@@ -25,6 +35,7 @@
 {
   den.aspects.nut-node.includes = [
     den.aspects.agent-ro
+    den.aspects.deploy-target
     (
       { host, ... }:
       {
@@ -291,6 +302,46 @@
             };
 
             time.timeZone = "America/New_York";
+
+            # ── CI deploys ───────────────────────────────────────────────
+            shamrock.deployTarget = {
+              # deploy-jump on greennet connects from its shamrock-power
+              # address, over power62 or wg-power alike.
+              from = [ power.gateway ];
+              healthInputs = with pkgs; [
+                gawk
+                nut
+                systemd
+                wireguard-tools
+              ];
+              # Each check prints ok or FAIL with why; any FAIL fails the lot.
+              # CI reaching the node at all (over greennet, and the tunnel for
+              # a WireGuard node) is checked by asking.
+              healthCheck = ''
+                failed=0
+                check() {
+                  local name="$1" out
+                  shift
+                  if out="$("$@" 2>&1)"; then
+                    echo "ok    $name"
+                  else
+                    echo "FAIL  $name: $(head -c 300 <<<"$out" | tr '\n' ' ')"
+                    failed=1
+                  fi
+                }
+                check "units active" systemctl is-active upsdrv upsd upsmon sshd systemd-networkd
+                check "UPS answers" upsc ${host.ups.name}@localhost ups.status
+                ${lib.optionalString (!viaVlan) ''
+                  handshake() {
+                    local newest
+                    newest="$(wg show ${power.interface} latest-handshakes | awk '{ print $2 }' | sort -n | tail -1)"
+                    [ -n "$newest" ] && [ $(($(date +%s) - newest)) -lt 300 ]
+                  }
+                  check "${power.interface} handshake" handshake
+                ''}
+                exit "$failed"
+              '';
+            };
           };
       }
     )
