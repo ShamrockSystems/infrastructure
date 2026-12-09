@@ -174,7 +174,7 @@ in
         for k in arista-startup-config tofu-cloudflare; do
           if [ "$(path "$base" "$k")" != "$(path "$head" "$k")" ]; then
             case "$k" in
-              arista-startup-config) echo "- **Arista switch config changes**: \`/deploy arista\` (an admin's comment), or \`just arista apply\`." ;;
+              arista-startup-config) echo "- **Arista switch config changes**: \`deploy-arista\` (Run now in nixbot, schedule \`manual\`), or \`just arista apply\`." ;;
               tofu-cloudflare) echo "- **Cloudflare stack changes**: \`tofu apply\` by hand." ;;
             esac
           fi

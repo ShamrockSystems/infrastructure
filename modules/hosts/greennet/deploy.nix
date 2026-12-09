@@ -1,5 +1,5 @@
 # greennet as a CI deploy target (../../aspects/deploy-target.nix), P5/P6 of
-# the plan. Not on merge like the rest: an admin's `/deploy greennet` comment
+# the plan. Not on merge like the rest: an admin's "Run now" in nixbot
 # runs it (deploy-greennet in ../../ci/effects.nix), with the safe switch:
 #   `try` (profile and bootloader untouched, dead-man timer: rollback in
 #   10 minutes unless confirmed), then `health` below twice in a row over
@@ -57,7 +57,7 @@ in
             }
             # Every network the Arista routes is in greennet's BGP routes:
             # sessions up is not the same as routes received (what
-            # `just arista apply` checks by hand, and `/deploy arista` through
+            # `just arista apply` checks by hand, and CI's deploy-arista through
             # this).
             prefixes() {
               vtysh -c 'show ip route bgp json' | jq -e \

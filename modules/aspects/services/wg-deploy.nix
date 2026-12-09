@@ -6,7 +6,7 @@
 #     wg-deploy 172.27.68.2 -> 172.27.68.1:22
 #       deploy@greennet          (deploy-target, once greennet is one)
 #       deploy-jump@greennet -W  <NUT Pi>:22, deploy@<Pi>
-#                                <Arista OOB>:22, nixbot@arista (`/deploy arista`)
+#                                <Arista OOB>:22, nixbot@arista (manual deploy-arista)
 #
 # The wg-herdr pattern (./wg-herdr.nix), as a separate tunnel so greennet's
 # firewall and sshd can tell CI from the agents: plain networkd units, so a
