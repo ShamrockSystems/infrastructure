@@ -23,6 +23,8 @@ spec:
                   value: "true"
                 - name: RCLONE_CONFIG_RGW_FORCE_PATH_STYLE
                   value: "true"
+                - name: RCLONE_CONFIG_RGW_NO_CHECK_BUCKET
+                  value: "true"
                 - name: RCLONE_CONFIG_RGW_PROVIDER
                   value: Ceph
                 - name: RCLONE_CONFIG_RGW_TYPE
