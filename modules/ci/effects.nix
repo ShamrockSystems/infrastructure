@@ -167,14 +167,17 @@ let
   powerNet = ipam.networks.shamrock-power;
   viaJump = name: lib.any (n: n.hostname == name) (powerNet.members ++ powerNet.peers);
 
-  deployable = lib.filterAttrs (
-    _: c:
-    lib.elem c.pkgs.stdenv.hostPlatform.system [
-      "x86_64-linux"
-      "aarch64-linux"
-    ]
-    && c.config.users.users ? deploy
-  ) config.flake.nixosConfigurations;
+  # Inspect the resolved den aspect tree instead of `nixosConfigurations.*.config`
+  # so callers that only need host names or a subset of hosts (deploy-modes,
+  # `onSchedule.manual`) don't force NixOS evaluation for all 16 hosts.
+  deployableHosts =
+    if keys.nixbotDeploy == null then
+      { }
+    else
+      lib.filterAttrs (_: h: h.hasAspect config.den.aspects.deploy-target) (
+        (config.den.hosts.x86_64-linux or { }) // (config.den.hosts.aarch64-linux or { })
+      );
+  deployable = lib.mapAttrs (name: _: config.flake.nixosConfigurations.${name}) deployableHosts;
 
   # Deploy targets CI never deploys on merge, only when an admin presses
   # "Run now" on nixbot (manual deploys below; decided with the operator,

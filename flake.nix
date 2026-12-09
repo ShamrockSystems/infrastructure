@@ -65,6 +65,12 @@
       url = "github:Mic92/nixbot/21b4bfd2c669e576d98c4ebe7587671d1c4c59fc";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Fast Nix evaluator (modules/hosts/nixbot/): runs `iets eval-jobs` with a
+    # persistent IR cache in place of nix-eval-jobs (~5x faster on checks).
+    iets = {
+      url = "github:numtide/iets/v0.4.1";
+      inputs.nixpkgs.follows = "nixpkgs-unstable";
+    };
     # Typed nftables-as-Nix for greennet's ruleset. Pinned: upstream's last
     # activity was 2025-03-23, and it emits JSON that we apply ourselves.
     notnft = {
