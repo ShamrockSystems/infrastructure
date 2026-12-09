@@ -51,7 +51,11 @@
   # the operator's YubiKey 5C through age-plugin-yubikey (`age1yubikey1...`),
   # and a spare YubiKey if there is one. Every recipient can decrypt it alone.
   # `just bao init` and `just bao rekey` refuse to run while this is empty.
-  openbaoShareRecipients = [ ];
+  openbaoShareRecipients = [
+    # YubiKey 5C, serial 20700397, PIV slot 1 "openbao-share5": PIN once per
+    # session, touch cached 15 s (operator, 2026-12-09).
+    "age1yubikey1qtxhq9jrwl3lc7rrkq9d3788rd7svlzgyqr8yc8xss9gs4q7g720u5tchu8"
+  ];
 
   # Each cluster's attic cache signing key (modules/kubernetes/apps/nix-cache.nix).
   # attic generates it when the cache is created and keeps the private half
