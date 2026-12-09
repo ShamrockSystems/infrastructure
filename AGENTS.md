@@ -399,7 +399,7 @@ recorded: `nanokvm-dandelion0` at `10.60.0.20`, `nanokvm-hellebore0` at
 | `helianthus-gcp-e2micro-000` | GCP e2-micro, x86_64 | 1 GB |
 | `helianthus-oci-e2-1micro-000` | OCI E2.1.Micro, x86_64 | 1 GB |
 | `helianthus-oci-e2-1micro-001` | OCI E2.1.Micro, x86_64 | 1 GB |
-| `helianthus-oci-a1flex4-24-000` | OCI A1.Flex 4 OCPU / 24 GB, aarch64 | Transit Tracker API; the fleet's aarch64 builder |
+| `helianthus-oci-a1flex4-24-000` | OCI A1.Flex 4 OCPU / 24 GB, aarch64 | The fleet's aarch64 builder |
 
 ### Networks (from `ipam/default.nix`)
 
@@ -656,7 +656,7 @@ control plane and workloads.
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr/` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | greennet Cloudflare tunnel + WARP routing (`ipam.warp`) | greennet | WARP client enrolled through the `warp` Access app; split tunnel includes only the WARP targets, `lan.*` names resolved by greennet | `services/greennet-tunnel.nix`, `router/firewall.nix` |
-| Transit Tracker API (+ Postgres, Valkey) | helianthus-oci-a1flex4-24-000 | `transit-tracker.greencappuccino.net` via a tunnel | `services/transit-tracker-api.nix` |
+| Transit Tracker API (+ Postgres, Valkey) | hellebore cluster, namespace `transit-tracker` | `transit-tracker.greencappuccino.net` via the `hellebore` tunnel | `modules/kubernetes/apps/transit-tracker.nix` |
 | Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `modules/tofu/cloudflare/_terranix/records/home-assistant-kerria.nix` |
 | Email routing, GitHub Pages, SendGrid, site verification, Minecraft records | Cloudflare | DNS only | `modules/tofu/cloudflare/_terranix/records/*` |
 
