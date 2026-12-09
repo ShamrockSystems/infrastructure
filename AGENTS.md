@@ -38,7 +38,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
 | `modules/ci/` + `nixbot.toml` | What CI builds: the flake's `checks` (every host's system, the nixidy environments, the Arista config, the Cloudflare stack, nixfmt). nixbot (below) builds them on every PR and push to main. |
-| `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. |
+| `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. `openbao/`: the OpenBao stack (provider, auth methods). |
 | `.tofu/<stack>/` | Gitignored OpenTofu workdir: state, provider cache, the symlinked config. Not a source of anything. |
 
 Files and directories under `modules/` whose name starts with `_` are skipped
@@ -75,9 +75,12 @@ Den classes besides `nixos` let one service aspect carry everything it needs:
 - **One class per OpenTofu stack** (`modules/tofu/tofu.nix`). Declaring
   `shamrock.tofu.stacks.<name>` registers `<name>` as a class and a
   flake-scope policy that collects it from the whole tree into one stack,
-  `.#tofu-<name>`. Today there is one, **`cloudflare`**: an aspect included on
+  `.#tofu-<name>`. Today there are two. **`cloudflare`**: an aspect included on
   any host writes `cloudflare.resource...` and its records land in the one
-  account-wide config. A stack per account keeps credentials, state and blast
+  account-wide config. **`openbao`** (`modules/tofu/openbao/`): the cluster's
+  OpenBao, whose roles and policies sit beside what uses them
+  (`openbao.resource.vault_...`, e.g. the backup job's in
+  `apps/openbao.nix`), run with the operator's own `bao login` token. A stack per account keeps credentials, state and blast
   radius apart; adding OCI or GCP is one `stacks.<name>` declaration (provider,
   sops keys) and then `oci.resource...` on the aspects that need it. Aspects
   get zone and account ids from the `cloudflare` module argument.
@@ -611,6 +614,12 @@ control plane and workloads.
   operator's workstation only, never in herdr: agents never see a share or
   a root token. A node whose share stops decrypting (BIOS update, Secure
   Boot keys) needs a `just bao rekey`, then a bump of `unsealGeneration`.
+  Auth methods, roles and policies are the `openbao` OpenTofu stack; pods
+  log in with a projected token of audience `openbao` (`kubernetes` auth),
+  nixbot effects with their ID tokens (`nixbot`), workloads with Keycloak
+  tokens (`keycloak`). A CronJob saves a Raft snapshot daily into the RGW
+  bucket `openbao-backup` (30 days); a snapshot opens only with the shares
+  current when it was taken.
 - **Virtual machines: KubeVirt v1.10 + CDI v1.67**
   (`modules/kubernetes/apps/kubevirt.nix`), day-2, each its upstream
   operator plus the KubeVirt/CDI object Argo keeps (both refuse to
@@ -692,7 +701,7 @@ it.
 | Arista | `just arista diff`, then `just arista apply` (commit timer auto-reverts if verification fails); or CI's manual `deploy-arista` (below) |
 | TL-SG1024DE | `just easysmart diff`, then `just easysmart apply` |
 | CI's manual deploys (greennet, the Arista) | A repository admin in nixbot: "Run now" on the repository's Effects page, schedule `manual`, effect `deploy-greennet` or `deploy-arista`; or `nbo schedule run manual deploy-<name> -f` with an admin API token. Deploys main's head, waits for any running deploy, and the outcome is in the run's log. Agents can't start them. |
-| OpenTofu (Cloudflare) | `just tofu plan cloudflare`, then `just tofu apply cloudflare`. There is deliberately no destroy recipe. |
+| OpenTofu (Cloudflare, OpenBao) | `just tofu plan <cloudflare\|openbao>`, then `just tofu apply <stack>` (openbao: after `bao login -method=oidc`, operator only). There is deliberately no destroy recipe. |
 | Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
 | Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
 | mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |

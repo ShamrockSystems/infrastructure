@@ -1,7 +1,8 @@
 # OpenTofu stacks: `just tofu <recipe> <stack>`. One stack per account, each
-# declared under shamrock.tofu.stacks (see ./tofu.nix); today: cloudflare.
-# Credentials come out of sops at run time and never reach the store; state is
-# local, under .tofu/<stack>/, and gitignored.
+# declared under shamrock.tofu.stacks (see ./tofu.nix); today: cloudflare and
+# openbao. Credentials come out of sops at run time and never reach the store
+# (openbao's is the operator's own `bao login` token); state is local, under
+# .tofu/<stack>/, and gitignored.
 #
 # No destroy recipe on purpose -- for cloudflare it would delete every record
 # in the account. If you genuinely mean it: nix run .#tofu-<stack>.destroy
