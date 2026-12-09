@@ -16,7 +16,7 @@
 #                         address: push its system to attic, copy the
 #                         closure to the host as `deploy`, and switch it
 #                         there through `shamrock-switch`: vm-canary, the
-#                         x86_64 cloud VMs and dandelion0. The hellebores one
+#                         cloud VMs and dandelion0. The hellebores one
 #                         at a time with the safe switch (deployNode below).
 #                         greennet and the Pis need a path through greennet.
 #
@@ -124,7 +124,7 @@ let
   # --- Deploys -------------------------------------------------------------
   # Hosts CI deploys: those whose system has the `deploy` user (the
   # deploy-target aspect, once keys.nixbotDeploy is set) and that nixbot
-  # builds (x86_64 only, until there is an aarch64 builder). Each needs an
+  # builds (x86_64, and aarch64 emulated on the hellebores). Each needs an
   # address below; a deploy target without one fails evaluation rather than
   # being skipped quietly.
   hellebore = ipam.kubernetes.clusters.hellebore;
@@ -155,7 +155,12 @@ let
       throw "effects.nix: ${name} has the deploy-target aspect but no address CI can reach";
 
   deployable = lib.filterAttrs (
-    _: c: c.pkgs.stdenv.hostPlatform.system == "x86_64-linux" && c.config.users.users ? deploy
+    _: c:
+    lib.elem c.pkgs.stdenv.hostPlatform.system [
+      "x86_64-linux"
+      "aarch64-linux"
+    ]
+    && c.config.users.users ? deploy
   ) config.flake.nixosConfigurations;
 
   # Deploy targets CI never deploys on merge, only on an admin's
