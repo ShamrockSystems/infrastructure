@@ -15,8 +15,8 @@
 #   nixfmt              every .nix file formatted (nixfmt, the flake's
 #                       nixpkgs' version).
 #
-# aarch64 hosts (the Pis, the a1flex4) are listed under aarch64-linux but
-# nixbot leaves that system out until it has an aarch64 builder.
+# aarch64 hosts (the Pis, the a1flex4) are under aarch64-linux, which nixbot
+# evaluates itself and builds on the hellebores under qemu (../hosts/nixbot/).
 #
 # Effects (the k8s render, later deploys) are the `herculesCI` output, in
 # ./effects.nix.

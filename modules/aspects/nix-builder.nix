@@ -16,6 +16,16 @@
 # untrusted user and a signing key on nixbot that builders trust, is a
 # follow-up if CI is ever meant to be less trusted than the nodes.
 #
+# aarch64 (the NUT Pis, the a1flex4) is built here too, under qemu-user
+# through binfmt_misc. Slow (5-20x), but nearly all of those systems
+# substitute from cache.nixos.org: what is left to build is configuration
+# files, plus our own nushell (Rust) and sops-install-secrets (Go), checked
+# with a dry run on 2026-12-09. Chosen over the a1flex4 as a builder (its
+# trusted key would have been unpinned on the internet, and it is a free
+# instance that can be taken back) and over cross builds (a different store
+# path for everything, so nothing substitutes and CI's systems wouldn't be
+# the ones `just pi-switch` builds).
+#
 # The daemon is capped so builds can't starve the node: the kubelet
 # reserves only 4 GiB and 2 CPUs for everything outside pods
 # (systemReserved, ../kubernetes/node/kubelet.nix), and OSDs and VMs live
@@ -81,5 +91,9 @@
         IOWeight = 20;
       };
       nix.daemonCPUSchedPolicy = "batch";
+
+      # Registers qemu-user with binfmt_misc and gives the daemon
+      # extra-platforms and the interpreter in its sandbox paths.
+      boot.binfmt.emulatedSystems = [ "aarch64-linux" ];
     };
 }

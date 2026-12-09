@@ -17,6 +17,7 @@
 #   people -> Cloudflare Access (operator policy) -> the same path;
 #             nixbot's own login is Keycloak OIDC (client `nixbot`).
 #   nixbot -> local nix-daemon -> ssh-ng nix-builder@hellebore0-2 (cluster40)
+#                                 (x86_64, and aarch64 under qemu)
 #          -> attic push (http://10.246.0.12, token from sops)
 #
 # Why a VM and not pods: nixbot is one NixOS service with a local Postgres,
@@ -36,8 +37,7 @@
 # can't starve pods or OSDs. Trusted means root-equivalent on the node
 # through the daemon's settings, so this VM holding the key is as trusted
 # as a node; it will hold deploy rights in P5 anyway. aarch64 (the Pis, the
-# a1flex4) is not built yet: evalSystems leaves it out until the a1flex4 is
-# a builder.
+# a1flex4) is built on the same nodes, emulated with qemu-user.
 #
 # Secrets (secrets/hosts/nixbot.yaml, flat keys, declared once the file
 # exists so the host builds before it does):
@@ -188,9 +188,16 @@ in
             clientSecretFile = config.sops.secrets.oidc-client-secret.path;
           };
 
-          # x86_64 only until there is an aarch64 builder (see the header).
-          buildSystems = [ "x86_64-linux" ];
-          evalSystems = [ "x86_64-linux" ];
+          # aarch64 builds go to the hellebores, emulated (buildMachines
+          # below); both are evaluated here.
+          buildSystems = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
+          evalSystems = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
           # A host's evaluation takes 1-2 GB, and a worker is only recycled
           # once it is past evalMaxMemorySize, so one evaluation peaks above
           # workers x that. Two workers of 4 GiB: 8 GiB and change, beside
@@ -289,7 +296,9 @@ in
           };
         };
 
-        # Remote builders: the cluster's nodes on their node network.
+        # Remote builders: the cluster's nodes on their node network, for
+        # x86_64 and (emulated) aarch64. builders-use-substitutes: each
+        # fetches what cache.nixos.org has itself.
         nix = lib.mkIf haveSecrets {
           distributedBuilds = true;
           settings.builders-use-substitutes = true;
@@ -298,7 +307,11 @@ in
             sshUser = "nix-builder";
             protocol = "ssh-ng";
             sshKey = config.sops.secrets.builder-ssh-key.path;
-            systems = [ "x86_64-linux" ];
+            # aarch64 under qemu (../../aspects/nix-builder.nix).
+            systems = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
             maxJobs = 2;
             speedFactor = 1;
             supportedFeatures = [
