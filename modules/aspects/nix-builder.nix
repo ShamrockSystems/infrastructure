@@ -1,19 +1,12 @@
 # nix-builder: a host that nixbot (../hosts/nixbot/) offloads builds to, as
 # a Nix remote builder over ssh-ng. Included by the hellebores
-# (./hellebore-node.nix), x86_64, and by helianthus-oci-a1flex4-24-000, the
-# aarch64 builder (the NUT Pis and the a1flex4 itself).
+# (./hellebore-node.nix).
 #
 # The user `nix-builder` takes only nixbot's key (keys.nixbotBuilder), only
 # from the cluster's pod and node networks (nixbot's VM is a pod; whether
 # Cilium keeps the pod address or masquerades it to the node's on the way
 # to a node address, both are covered), and only to run the Nix daemon
 # protocol: every ssh option is off (`restrict`) and the command is forced.
-# Except on the a1flex4 (`shamrock.nixBuilder.restrictFrom = false`): it is
-# a cloud VM and sees nixbot as the home's dynamic public address after
-# greennet's NAT, so there the key alone decides, as with its deploy key
-# (./deploy-target.nix). Unlike the deploy key this one is trusted (below),
-# so a leaked key is root on the a1flex4; it already is on the hellebores,
-# where only the source pin narrows it.
 #
 # It is a trusted Nix user: ssh-ng needs that to build input-addressed
 # derivations sent from another store, and to import nixbot's unsigned
@@ -23,8 +16,17 @@
 # untrusted user and a signing key on nixbot that builders trust, is a
 # follow-up if CI is ever meant to be less trusted than the nodes.
 #
-# The daemon is capped so builds can't starve the node (the numbers below
-# are the hellebores'; `shamrock.nixBuilder` sets them per host): the kubelet
+# aarch64 (the NUT Pis, the a1flex4) is built here too, under qemu-user
+# through binfmt_misc. Slow (5-20x), but nearly all of those systems
+# substitute from cache.nixos.org: what is left to build is configuration
+# files, plus our own nushell (Rust) and sops-install-secrets (Go), checked
+# with a dry run on 2026-12-09. Chosen over the a1flex4 as a builder (its
+# trusted key would have been unpinned on the internet, and it is a free
+# instance that can be taken back) and over cross builds (a different store
+# path for everything, so nothing substitutes and CI's systems wouldn't be
+# the ones `just pi-switch` builds).
+#
+# The daemon is capped so builds can't starve the node: the kubelet
 # reserves only 4 GiB and 2 CPUs for everything outside pods
 # (systemReserved, ../kubernetes/node/kubelet.nix), and OSDs and VMs live
 # here too. The cap applies to every build on the node, including an
@@ -52,69 +54,46 @@
 { ipam, keys, ... }:
 {
   den.aspects.nix-builder.nixos =
-    { config, lib, ... }:
+    { lib, ... }:
     let
       cluster = ipam.kubernetes.clusters.hellebore;
       nodeNet = ipam.networks.${cluster.networks.node};
-      cfg = config.shamrock.nixBuilder;
-      keyOptions =
-        "restrict"
-        + lib.optionalString cfg.restrictFrom '',from="${lib.concatStringsSep "," cfg.from}"''
-        + '',command="nix-daemon --stdio"'';
+      from = lib.concatStringsSep "," [
+        cluster.pods.ipv4
+        cluster.pods.ipv6
+        nodeNet.ipv4
+        nodeNet.ula
+      ];
     in
-    {
-      options.shamrock.nixBuilder = {
-        restrictFrom = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
-          description = "Accept nixbot's builder key only from the addresses in `from`.";
-        };
-        from = lib.mkOption {
-          type = lib.types.listOf lib.types.str;
-          default = [
-            cluster.pods.ipv4
-            cluster.pods.ipv6
-            nodeNet.ipv4
-            nodeNet.ula
-          ];
-          description = "Where the builder key is accepted from (sshd `from=`): by default the cluster's pod and node networks.";
-        };
-        cores = lib.mkOption {
-          type = lib.types.ints.unsigned;
-          default = 12;
-          description = "Each build's parallelism (nix.settings.cores).";
-        };
-        memoryMax = lib.mkOption {
-          type = lib.types.str;
-          default = "20G";
-          description = "nix-daemon's cgroup memory limit: past it the kernel OOM-kills a build, not the host's own services.";
-        };
+    lib.mkIf (keys.nixbotBuilder != null) {
+      users.users.nix-builder = {
+        isSystemUser = true;
+        group = "nix-builder";
+        # sshd runs the forced command through the login shell.
+        useDefaultShell = true;
+        # Keep logind's user object alive across short-lived ssh-ng build
+        # sessions: switch-to-configuration-ng queries ListUsers and fails
+        # fatally (`Unknown object '/org/freedesktop/login1/user/_<uid>'`) if a
+        # user manager finishes tearing down mid-switch, which rolled back
+        # hellebore0 on 2026-12-08 right after nixbot built its closure there.
+        linger = true;
+        openssh.authorizedKeys.keys = [
+          ''restrict,from="${from}",command="nix-daemon --stdio" ${keys.nixbotBuilder}''
+        ];
       };
+      users.groups.nix-builder = { };
+      nix.settings.trusted-users = [ "nix-builder" ];
 
-      config = lib.mkIf (keys.nixbotBuilder != null) {
-        users.users.nix-builder = {
-          isSystemUser = true;
-          group = "nix-builder";
-          # sshd runs the forced command through the login shell.
-          useDefaultShell = true;
-          # Keep logind's user object alive across short-lived ssh-ng build
-          # sessions: switch-to-configuration-ng queries ListUsers and fails
-          # fatally (`Unknown object '/org/freedesktop/login1/user/_<uid>'`) if a
-          # user manager finishes tearing down mid-switch, which rolled back
-          # hellebore0 on 2026-12-08 right after nixbot built its closure there.
-          linger = true;
-          openssh.authorizedKeys.keys = [ "${keyOptions} ${keys.nixbotBuilder}" ];
-        };
-        users.groups.nix-builder = { };
-        nix.settings.trusted-users = [ "nix-builder" ];
-
-        nix.settings.cores = cfg.cores;
-        systemd.services.nix-daemon.serviceConfig = {
-          MemoryMax = cfg.memoryMax;
-          CPUWeight = 20;
-          IOWeight = 20;
-        };
-        nix.daemonCPUSchedPolicy = "batch";
+      nix.settings.cores = 12;
+      systemd.services.nix-daemon.serviceConfig = {
+        MemoryMax = "20G";
+        CPUWeight = 20;
+        IOWeight = 20;
       };
+      nix.daemonCPUSchedPolicy = "batch";
+
+      # Registers qemu-user with binfmt_misc and gives the daemon
+      # extra-platforms and the interpreter in its sandbox paths.
+      boot.binfmt.emulatedSystems = [ "aarch64-linux" ];
     };
 }

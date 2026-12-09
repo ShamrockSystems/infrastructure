@@ -124,7 +124,7 @@ let
   # --- Deploys -------------------------------------------------------------
   # Hosts CI deploys: those whose system has the `deploy` user (the
   # deploy-target aspect, once keys.nixbotDeploy is set) and that nixbot
-  # builds (x86_64, and aarch64 on the a1flex4). Each needs an
+  # builds (x86_64, and aarch64 emulated on the hellebores). Each needs an
   # address below; a deploy target without one fails evaluation rather than
   # being skipped quietly.
   hellebore = ipam.kubernetes.clusters.hellebore;

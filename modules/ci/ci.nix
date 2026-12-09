@@ -16,7 +16,7 @@
 #                       nixpkgs' version).
 #
 # aarch64 hosts (the Pis, the a1flex4) are under aarch64-linux, which nixbot
-# evaluates itself and builds on the a1flex4 (../hosts/nixbot/).
+# evaluates itself and builds on the hellebores under qemu (../hosts/nixbot/).
 #
 # Effects (the k8s render, later deploys) are the `herculesCI` output, in
 # ./effects.nix.
