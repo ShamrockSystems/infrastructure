@@ -5,7 +5,7 @@
 # ../../kubernetes/apps/nixbot.nix.
 #
 # What it does: on every push to main and every pull request, evaluate the
-# flake's `checks` (../../ci/ci.nix) with nix-eval-jobs, build them, report
+# flake's `checks` (../../ci/ci.nix) with `iets eval-jobs`, build them, report
 # each as a GitHub check run through the "Shamrock CI" GitHub App, and push
 # what it built to the cluster's attic cache. On main only, it then runs the
 # flake's effects (../../ci/effects.nix, P5 of the plan): so far the day-2
@@ -123,6 +123,8 @@ in
           src = inputs.nixbot;
           patches = [ ./nixbot-eval-jobs.patch ];
         };
+        iets = inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        ietsEvalCache = "/var/lib/nixbot/eval-cache";
         wgDeployModule.config =
           lib.mkIf (wgDeploy.greennetPublicKey != null && wgDeploy.peers.nixbot.publicKey != null)
             {
@@ -200,14 +202,34 @@ in
             "x86_64-linux"
             "aarch64-linux"
           ];
-          # A host's evaluation takes 1-2 GB, and a worker is only recycled
-          # once it is past evalMaxMemorySize, so one evaluation peaks above
-          # workers x that. Two workers of 4 GiB: 8 GiB and change, beside
-          # the effects' evaluation (every deploy target's system at once),
-          # the effects themselves and Postgres. Three ran the guest out of
-          # memory with the effects added (2026-12-07).
-          evalWorkerCount = 2;
-          evalMaxMemorySize = 4096;
+          # Evaluator: `iets eval-jobs` with a persistent IR cache instead of
+          # stock nix-eval-jobs (~11.3-12.3s vs ~75.7s on herdr at 3 workers,
+          # ~100s avg on nixbot; byte-identical drvPaths, outputs and cacheStatus
+          # across all 21 checks inside nixbot's bwrap sandbox, 2026-12-09).
+          #
+          # Rejected: `nix-tarmac` (`--eval-store tarmac://...`), checked on
+          # 2026-12-09. nixbot's `nix build` runs without `--eval-store` so
+          # newly-evaluated drvs in tarmac:// fail to build, tarmac:// was
+          # slower than the daemon here (81s warm / 22.7m cold vs 61s / 63s),
+          # and flake_prefetch is already <0.8s. Also checked `iets` for
+          # nixbot_effects (`nix eval --expr` / `nix-instantiate`): iets's pure
+          # mode forbids local `git+file://` `builtins.getFlake` calls, so
+          # effects stay on Nix 2.35.6.
+          #
+          # Three workers at 3 GiB (`max_memory_size * (workers + 1)` = 12 GiB
+          # eval cgroup limit, inside nixbot.service's 14G MemoryMax) leaves
+          # room for up to two concurrent effect evals (~2 GiB each). Under
+          # nix-eval-jobs, two workers at 4 GiB were the limit before three
+          # OOMed with effects running (2026-12-07).
+          evalCommand = [
+            (lib.getExe iets)
+            "eval-jobs"
+            "--cache-dir"
+            ietsEvalCache
+          ];
+          evalWritablePaths = [ ietsEvalCache ];
+          evalWorkerCount = 3;
+          evalMaxMemorySize = 3072;
 
           # Patched (./nixbot-eval-jobs.patch): at most two Nix evaluations
           # at a time for effects (NIXBOT_EFFECTS_EVAL_JOBS, below). Every
@@ -376,9 +398,13 @@ in
             mv ${effectsSecrets}.new ${effectsSecrets}
           '';
         };
-        # The deploys' shared lock file (../../ci/effects.nix, holdDeployLock):
-        # effects see it read-only, which is all flock(1) needs.
+        # The persistent `iets` IR cache (must exist before bwrap --bind mounts
+        # it into eval sandboxes), and the deploys' shared lock file
+        # (../../ci/effects.nix, holdDeployLock): effects see the lock
+        # read-only, which is all flock(1) needs.
         systemd.tmpfiles.rules = [
+          "d /var/lib/nixbot 0700 nixbot nixbot - -"
+          "d ${ietsEvalCache} 0700 nixbot nixbot - -"
           "d /run/nixbot-deploy 0755 root root -"
           "f /run/nixbot-deploy/lock 0644 root root -"
         ];
