@@ -19,8 +19,10 @@
 # (wireguard/deploy/{private,preshared}-key), nixbot's in nixbot.yaml.
 #
 # deploy-jump: a ProxyJump bastion like agent-jump (../agent-access.nix),
-# with the tunnel: nixbot's deploy key (keys.nixbotDeploy), only from
-# 172.27.68.2, no shell, no tty, local forwards to exactly the NUT Pis' and
+# with the tunnel: nixbot's deploy key (keys.nixbotDeploy), or a deploy CA
+# certificate with the principal `deploy-jump` (keys.deployCa,
+# ../../ci/deploy-ca.nix; a `cert-authority` line, so for this user only),
+# only from 172.27.68.2, no shell, no tty, local forwards to exactly the NUT Pis' and
 # the Arista's out-of-band port 22. What they then accept is their own
 # business (a Pi's deploy user; the switch's `nixbot` user, with its own key).
 {
@@ -34,6 +36,8 @@ let
   prefixLen = builtins.elemAt (builtins.split "/" wg.ipv4) 2;
   nixbot = wg.peers.nixbot;
   enabled = wg.greennetPublicKey != null && nixbot.publicKey != null;
+  ca = import ../../ci/_deploy-ca.nix;
+  jumpOptions = ''from="${nixbot.ipAddress}",restrict,port-forwarding'';
   nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
 in
 {
@@ -88,7 +92,7 @@ in
 
   den.aspects.deploy-jump.nixos =
     { lib, pkgs, ... }:
-    lib.mkIf (enabled && keys.nixbotDeploy != null) {
+    lib.mkIf (enabled && (keys.nixbotDeploy != null || keys.deployCa != null)) {
       users.groups.deploy-jump = { };
       users.users.deploy-jump = {
         isSystemUser = true;
@@ -97,9 +101,13 @@ in
         # A real shell, so sshd allows -W; ForceCommand below ends any
         # session that isn't a forward.
         shell = pkgs.bashInteractive;
-        openssh.authorizedKeys.keys = [
-          ''from="${nixbot.ipAddress}",restrict,port-forwarding ${keys.nixbotDeploy}''
-        ];
+        # A certificate needs the permit-port-forwarding extension too (sshd
+        # takes the intersection); the CA's role adds it.
+        openssh.authorizedKeys.keys =
+          lib.optional (
+            keys.deployCa != null
+          ) ''cert-authority,principals="${ca.jumpPrincipal}",${jumpOptions} ${keys.deployCa}''
+          ++ lib.optional (keys.nixbotDeploy != null) "${jumpOptions} ${keys.nixbotDeploy}";
       };
 
       services.openssh.extraConfig = lib.mkAfter ''

@@ -36,9 +36,18 @@
 # It never reboots: when the kernel, initrd or kernel modules differ from the
 # booted system's it says "reboot needed", for CI to report.
 #
-# The key: keys.nixbotDeploy, its private half `deploy-ssh-key` in
-# secrets/hosts/nixbot.yaml. Null means no deploy user anywhere, so the
-# aspect is inert until the operator generates it. Taken only from the
+# Who may log in, on the same terms (`restrict`, the source addresses, the
+# forced command):
+#   - a certificate from OpenBao's deploy SSH CA (keys.deployCa, see
+#     ../ci/deploy-ca.nix) whose principal is this host's own deploy
+#     effect (`default.deploy-<host>` on a push, `deploy-<host>` from Run
+#     now), so one host's certificate is refused by every other host. An
+#     authorized_keys `cert-authority` line, so the CA is trusted for this
+#     user only, never globally (TrustedUserCAKeys) next to the agents' CA.
+#   - keys.nixbotDeploy, the static key (its private half `deploy-ssh-key`
+#     in secrets/hosts/nixbot.yaml), until the move to certificates is
+#     done; then it goes.
+# Both null means no deploy user anywhere: the aspect is inert. Taken only from the
 # cluster's pod and node networks, as nix-builder does (nixbot's VM is a pod,
 # masqueraded or not), and from the nodes' addresses on the service network,
 # which is what a host there (dandelion0) sees after masquerading. Except on the cloud VMs (`restrictFrom = false`, set
@@ -48,7 +57,12 @@
 #
 # What a stolen deploy key gives: re-activating a system for this host that
 # attic already holds (including an older one), nothing else. No shell, no
-# forwarding, no trusted Nix access.
+# forwarding, no trusted Nix access. A stolen certificate: the same, for
+# this one host, for at most 10 minutes.
+#
+# `healthPrincipals`: more certificate principals that may only run
+# `health` (greennet's, for the Arista's deploy, which checks BGP from
+# there): the forced command is the health check itself, whatever is asked.
 { ipam, keys, ... }:
 {
   den.aspects.deploy-target.nixos =
@@ -64,6 +78,15 @@
       serviceNet = ipam.networks.${cluster.networks.service};
       hostName = config.networking.hostName;
       atticKey = keys.nixCache.hellebore;
+      ca = import ../ci/_deploy-ca.nix;
+      enabled = keys.nixbotDeploy != null || keys.deployCa != null;
+      certLine =
+        principals: options:
+        ''cert-authority,principals="${lib.concatStringsSep "," principals}",${options} ${keys.deployCa}'';
+      healthOptions =
+        "restrict"
+        + lib.optionalString cfg.restrictFrom '',from="${lib.concatStringsSep "," cfg.from}"''
+        + '',command="/run/wrappers/bin/sudo -n /run/current-system/sw/bin/shamrock-switch health"'';
 
       defaultFrom = (
         [
@@ -279,9 +302,14 @@
           default = [ ];
           description = "Packages on the health check's PATH.";
         };
+        healthPrincipals = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Deploy CA certificate principals that may only run `health` here (another host's deploy effect that checks this one).";
+        };
       };
 
-      config = lib.mkIf (keys.nixbotDeploy != null) {
+      config = lib.mkIf enabled {
         users.users.deploy = {
           isSystemUser = true;
           group = "deploy";
@@ -291,9 +319,12 @@
           # short `nix copy` or `dry-activate` SSH session tears down ~10s later
           # mid-activation.
           linger = true;
-          openssh.authorizedKeys.keys = [
-            "${keyOptions} ${keys.nixbotDeploy}"
-          ];
+          openssh.authorizedKeys.keys =
+            lib.optional (keys.deployCa != null) (certLine (ca.hostPrincipals hostName) keyOptions)
+            ++ lib.optional (keys.deployCa != null && cfg.healthPrincipals != [ ]) (
+              certLine cfg.healthPrincipals healthOptions
+            )
+            ++ lib.optional (keys.nixbotDeploy != null) "${keyOptions} ${keys.nixbotDeploy}";
         };
         users.groups.deploy = { };
 
