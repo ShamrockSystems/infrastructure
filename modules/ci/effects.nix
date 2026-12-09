@@ -194,11 +194,11 @@ let
     openssh
   ];
 
-  # Shell for every deploy: push the system to attic, write the deploy key,
-  # copy the closure to the host as `deploy`, and define `remote <command>`
-  # for the forced command there (../aspects/deploy-target.nix).
-  copySystem =
-    name: toplevel:
+  # Shell: the deploy key in $key, NIX_SSHOPTS for the host (with the hop
+  # through deploy-jump for the Pis), and `remote <command>` for the forced
+  # command there (../aspects/deploy-target.nix).
+  sshSetup =
+    name:
     let
       jump = viaJump name;
       knownHosts = pkgs.writeText "known_hosts-${name}" (
@@ -206,14 +206,8 @@ let
         + lib.optionalString jump "greennet ${keys.hostKeys.greennet}\n"
       );
       sshOpts = "-i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${knownHosts} -o ConnectTimeout=20 -o ServerAliveInterval=15";
-      # Nothing from cache.nixos.org on the host itself for the Pis: no
-      # internet on shamrock-power, so asking would only wait out timeouts.
-      # Those paths go through nixbot instead, signatures and all.
-      substitute = lib.optionalString (!jump) "--substitute-on-destination";
     in
     ''
-      ${atticPush hellebore toplevel}
-      export NIX_CONFIG="experimental-features = nix-command"
       key="$TMPDIR/deploy-key"
       (umask 077; readSecretString deploy .privateKey >"$key")
       export NIX_SSHOPTS="${sshOpts} -o HostKeyAlias=${name}"
@@ -221,15 +215,31 @@ let
         # Through deploy-jump@greennet, over wg-deploy. A ProxyCommand in a
         # config file: nix splits NIX_SSHOPTS on spaces, so the command
         # can't go there.
-        cat >"$TMPDIR/ssh_config" <<EOF
+        cat >"$TMPDIR/ssh_config-${name}" <<EOF
         Host ${addressOf name}
           ProxyCommand ssh ${sshOpts} -o HostKeyAlias=greennet -W %h:%p deploy-jump@${ipam.deployOverlay.greennet}
         EOF
-        NIX_SSHOPTS="$NIX_SSHOPTS -F $TMPDIR/ssh_config"
+        NIX_SSHOPTS="$NIX_SSHOPTS -F $TMPDIR/ssh_config-${name}"
       ''}
       dest="deploy@${addressOf name}"
       # shellcheck disable=SC2086
       remote() { ssh $NIX_SSHOPTS "$dest" "$@"; }
+    '';
+
+  # Shell for every deploy: push the system to attic, then copy the closure
+  # to the host as `deploy` (sshSetup above).
+  copySystem =
+    name: toplevel:
+    let
+      # Nothing from cache.nixos.org on the host itself for the Pis: no
+      # internet on shamrock-power, so asking would only wait out timeouts.
+      # Those paths go through nixbot instead, signatures and all.
+      substitute = lib.optionalString (!viaJump name) "--substitute-on-destination";
+    in
+    ''
+      ${atticPush hellebore toplevel}
+      export NIX_CONFIG="experimental-features = nix-command"
+      ${sshSetup name}
 
       # The closure, split by where the host can take each path from with a
       # signature it trusts: attic's copy (our builds, and whatever else
@@ -642,6 +652,98 @@ let
       '';
     };
 
+  # --- Reboots --------------------------------------------------------------
+  # Deploys never reboot (../aspects/deploy-target.nix); they print "reboot
+  # needed" into a log nobody reads. After a push's deploys, ask every
+  # deploy target (`status` over the deploy key: read-only, no sudo) and, if
+  # any has a reboot pending, is running a system that isn't its boot
+  # default, or can't be reached, comment on the merged pull request (a
+  # direct push: on the commit), so it lands in the operator's
+  # notifications. A pending reboot is mentioned again on every merge that
+  # changes a system, until someone reboots. Nothing pending: no comment.
+  #   - lock "deploy", and a name that sorts after every deploy's: the
+  #     lock's queue is filled in name order, so this runs after them all.
+  #   - when.changed on every target's system: only when something deployed.
+  #   - checkout = true, for the Shamrock CI app's installation token on
+  #     the clone's `origin` (what nixbot gives push effects to talk to the
+  #     forge); pull requests: write covers the comment.
+  # nixbot itself isn't asked: it is not a deploy target (switched by hand),
+  # and this runs inside it.
+  rebootTargets = lib.attrNames deployable;
+  rebootStatus =
+    assert lib.assertMsg (lib.all (
+      n: "deploy-${n}" < "reboot-status"
+    ) rebootTargets) "effects.nix: reboot-status must sort after every deploy (lock queue order)";
+    mkEffect {
+      name = "reboot-status";
+      lock = deployLock;
+      when.changed.systems = builtins.hashString "sha256" (
+        builtins.unsafeDiscardStringContext (
+          lib.concatMapStringsSep " " (n: "${deployable.${n}.config.system.build.toplevel}") rebootTargets
+        )
+      );
+      checkout = true;
+      secretsMap.deploy = "deploy";
+      inputs = deployInputs ++ [ pkgs.git ];
+      effectScript = ''
+        : >"$TMPDIR/rows"
+        ${lib.concatMapStrings (name: ''
+          echo "--- ${name}"
+          ${sshSetup name}
+          if out="$(remote status 2>&1)"; then
+            echo "$out"
+            if grep -q '^reboot: yes' <<<"$out"; then
+              printf '| `%s` | reboot pending: %s; %s |\n' ${name} \
+                "$(sed -n 's/^reboot: yes (changed: *\(.*\))$/\1/p' <<<"$out")" \
+                "$(sed -n 's/^booted: //p' <<<"$out")" >>"$TMPDIR/rows"
+            fi
+            if grep -q '^unconfirmed: ' <<<"$out"; then
+              printf '| `%s` | %s |\n' ${name} "$(sed -n 's/^unconfirmed: //p' <<<"$out")" >>"$TMPDIR/rows"
+            fi
+          else
+            echo "$out"
+            printf '| `%s` | unreachable: %s |\n' ${name} "$(tail -n 1 <<<"$out" | tr '|' '/')" >>"$TMPDIR/rows"
+          fi
+        '') rebootTargets}
+        rm -f "$key"
+
+        if [ ! -s "$TMPDIR/rows" ]; then
+          echo "--- nothing pending"
+          exit 0
+        fi
+
+        rev="$(git rev-parse HEAD)"
+        origin="$(git remote get-url origin)"
+        token="$(sed -E 's#^https://[^:/]+:([^@]+)@.*#\1#' <<<"$origin")"
+        repo="$(sed -E 's#^https://[^/]+/([^/]+/[^/.]+)(\.git)?$#\1#' <<<"$origin")"
+        gh() {
+          curl -fsS --max-time 60 -H "Authorization: Bearer $token" \
+            -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$repo$1" "''${@:2}"
+        }
+        {
+          echo "### After deploying \`''${rev:0:7}\`"
+          echo
+          echo "Deploys never reboot. Still to do by hand:"
+          echo
+          echo "| Host | |"
+          echo "|---|---|"
+          cat "$TMPDIR/rows"
+          echo
+          echo "<!-- nixbot:reboot-status -->"
+        } >"$TMPDIR/body.md"
+        cat "$TMPDIR/body.md"
+        pr="$(gh "/commits/$rev/pulls" | jq -r '[.[] | select(.merged_at != null)][0].number // empty')"
+        if [ -n "$pr" ]; then
+          jq -n --rawfile b "$TMPDIR/body.md" '{ body: $b }' | gh "/issues/$pr/comments" -X POST --data-binary @- >/dev/null
+          echo "--- commented on #$pr"
+        else
+          jq -n --rawfile b "$TMPDIR/body.md" '{ body: $b }' | gh "/commits/$rev/comments" -X POST --data-binary @- >/dev/null
+          echo "--- commented on $rev"
+        fi
+        unset token
+      '';
+    };
+
   # --- Deploy plan ---------------------------------------------------------
   # P5 step 4: on every pull request that builds green, a comment saying
   # what merging it would deploy (../ci/deploy-plan.nix renders it), edited
@@ -741,6 +843,9 @@ in
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploySafe name c))) (
           lib.filterAttrs (name: _: viaJump name) deployable
         )
+        // {
+          reboot-status = onMain rebootStatus;
+        }
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deployNode name c))) (
           lib.filterAttrs (name: _: lib.elem name nodeNames) deployable
         );

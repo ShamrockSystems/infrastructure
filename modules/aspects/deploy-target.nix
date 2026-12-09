@@ -36,6 +36,11 @@
 # It never reboots: when the kernel, initrd or kernel modules differ from the
 # booted system's it says "reboot needed", for CI to report.
 #
+# `status` (no sudo, read-only, as `deploy` itself): whether a reboot is
+# pending (the same comparison, booted against running), and whether the
+# running system is not the boot default (a `try` not yet confirmed, or a
+# `test` by hand). CI's reboot-status effect asks every host after deploys.
+#
 # The key: keys.nixbotDeploy, its private half `deploy-ssh-key` in
 # secrets/hosts/nixbot.yaml. Null means no deploy user anywhere, so the
 # aspect is inert until the operator generates it. Taken only from the
@@ -231,13 +236,41 @@
         '';
       };
 
-      # sshd's forced command: the two things the deploy key may do.
+      # `status`: one line per finding, the first always `reboot: yes|no`.
+      statusScript = pkgs.writeShellScript "shamrock-status" ''
+        set -eu
+        PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+        booted="$(readlink -f /run/booted-system)"
+        current="$(readlink -f /run/current-system)"
+        profile="$(readlink -f /nix/var/nix/profiles/system)"
+        changed=
+        for f in kernel initrd kernel-modules; do
+          if [ "$(readlink -f "$booted/$f")" != "$(readlink -f "$current/$f")" ]; then
+            changed="$changed $f"
+          fi
+        done
+        if [ -n "$changed" ]; then
+          echo "reboot: yes (changed:$changed)"
+        else
+          echo "reboot: no"
+        fi
+        up="$(cut -d. -f1 /proc/uptime)"
+        echo "booted: $(uname -r) at $(date -u -d "@$(($(date +%s) - up))" +%Y-%m-%dT%H:%MZ)"
+        if [ "$current" != "$profile" ]; then
+          echo "unconfirmed: running $(basename "$current"), boot default $(basename "$profile")"
+        fi
+      '';
+
+      # sshd's forced command: the things the deploy key may do.
       deployCommand = pkgs.writeShellScript "shamrock-deploy-command" ''
         set -eu
         cmd="''${SSH_ORIGINAL_COMMAND:-}"
         case "$cmd" in
           "nix-daemon --stdio")
             exec ${config.nix.package}/bin/nix-daemon --stdio
+            ;;
+          status)
+            exec ${statusScript}
             ;;
           rollback | health)
             exec /run/wrappers/bin/sudo -n /run/current-system/sw/bin/shamrock-switch "$cmd"
