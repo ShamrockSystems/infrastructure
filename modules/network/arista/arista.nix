@@ -26,7 +26,7 @@ in
   # Day-2 config management for the switch: converge it to the generated file
   # above, with a commit timer so a config that cuts our own path self-reverts.
   flake.packages.x86_64-linux.arista-deploy = import ./_deploy.nix {
-    inherit pkgs ipam;
+    inherit pkgs ipam keys;
     startupConfig = inputs.self.packages.x86_64-linux.arista-startup-config;
   };
 }

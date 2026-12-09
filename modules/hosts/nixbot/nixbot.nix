@@ -102,6 +102,8 @@ in
       let
         deployEnabled = keys.nixbotDeploy != null;
         apiTokenEnabled = hasSecret "nixbot-api-token";
+        # The Arista key for `/deploy arista`, once the operator made it.
+        aristaEnabled = keys.nixbotArista != null && hasSecret "arista-ssh-key";
         kubernetesTokenDir = config.shamrock.kubevirt.kubernetesTokenDir;
         effectsSecrets = "/run/nixbot-effects/secrets.json";
         effectsSecretsUnits = [
@@ -282,6 +284,12 @@ in
               sopsFile = nixbotSecrets;
               restartUnits = effectsSecretsUnits;
             };
+          }
+          // lib.optionalAttrs aristaEnabled {
+            arista-ssh-key = {
+              sopsFile = nixbotSecrets;
+              restartUnits = effectsSecretsUnits;
+            };
           };
           # attic reads its token from its config file only.
           templates."attic-config.toml" = {
@@ -332,6 +340,7 @@ in
         # render and deploy effects to push to the cache (no new credential:
         # the uploaders hold it already). `deploy`: the deploy key.
         # `nixbot-api`: nixbot's own API token, for the deploy plan.
+        # `arista`: the switch key (keys.nixbotArista), for `/deploy arista`.
         #
         # Written by jq at boot, not a sops template: a template pastes the
         # value in raw, and an SSH private key's newlines inside a JSON string
@@ -355,9 +364,9 @@ in
           script = ''
             jq -n \
               --rawfile token ${config.sops.secrets.attic-push-token.path} \
-              ${lib.optionalString deployEnabled "--rawfile key ${config.sops.secrets.deploy-ssh-key.path}"}${lib.optionalString apiTokenEnabled " --rawfile api ${config.sops.secrets.nixbot-api-token.path}"} \
+              ${lib.optionalString deployEnabled "--rawfile key ${config.sops.secrets.deploy-ssh-key.path}"}${lib.optionalString apiTokenEnabled " --rawfile api ${config.sops.secrets.nixbot-api-token.path}"}${lib.optionalString aristaEnabled " --rawfile arista ${config.sops.secrets.arista-ssh-key.path}"} \
               '{ attic: { data: { token: ($token | rtrimstr("\n")) } } }
-               ${lib.optionalString deployEnabled "+ { deploy: { data: { privateKey: $key } } }"}${lib.optionalString apiTokenEnabled " + { \"nixbot-api\": { data: { token: ($api | rtrimstr(\"\\n\")) } } }"}' \
+               ${lib.optionalString deployEnabled "+ { deploy: { data: { privateKey: $key } } }"}${lib.optionalString apiTokenEnabled " + { \"nixbot-api\": { data: { token: ($api | rtrimstr(\"\\n\")) } } }"}${lib.optionalString aristaEnabled " + { arista: { data: { privateKey: $arista } } }"}' \
               >${effectsSecrets}.new
             mv ${effectsSecrets}.new ${effectsSecrets}
           '';

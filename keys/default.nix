@@ -34,6 +34,14 @@
   # anywhere and no deploy effects.
   nixbotDeploy = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIc1XcFNB/KQ65r9fqTwB0yttWGx4Qk/sHicxe7DtCp/ nixbot-deploy";
 
+  # nixbot's key for the Arista (EOS user `nixbot`, network-admin:
+  # modules/network/arista/_startup-config.nix), for `/deploy arista`
+  # (modules/ci/effects.nix). Its own key, not nixbotDeploy: on the switch it
+  # is full admin, which EOS can't narrow to config sessions. The private half
+  # is `arista-ssh-key` in secrets/hosts/nixbot.yaml. null means no such user
+  # and no effect.
+  nixbotArista = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJpjXxPtkvC6efHrHNiq1uELepFneysLsn6qBJNmot1E nixbot-arista";
+
   # Each cluster's attic cache signing key (modules/kubernetes/apps/nix-cache.nix).
   # attic generates it when the cache is created and keeps the private half
   # in its database; this is what `attic cache info` printed (2026-12-03).
@@ -67,5 +75,10 @@
     helianthus-oci-e2-1micro-000 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMsIL2kIRcqxZlX+ErEMhag/YyLEW6JDag8Q9MbP+dQa";
     helianthus-oci-e2-1micro-001 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJwM0WVJVb6Gkb3qdaw1Iowu4dx9iQtWjib7c5PZVP0Z";
     helianthus-oci-a1flex4-24-000 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGAGIk+pzGN+TtdXc1Xp89TIgu1tQtjZ8EENKk2vpX/P";
+    # The Arista 7050TX (EOS's sshd), read by ssh-keyscan from greennet over
+    # the out-of-band cable (10.61.0.2) on 2026-12-09. It has no sops
+    # recipient to check against. Pinned by `just arista` and CI
+    # (modules/network/arista/_deploy.nix).
+    arista = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP4pefjVP+ePrXuvx89mf0TNkgqV27rLGxEzNElgYEck";
   };
 }
