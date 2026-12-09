@@ -620,6 +620,10 @@ in
                       # load balancer from inside.
                       RCLONE_CONFIG_RGW_ENDPOINT = "https://${cluster.loadBalancers.addresses.s3.name}";
                       RCLONE_CONFIG_RGW_FORCE_PATH_STYLE = "true";
+                      # The OBC's user owns the bucket but may not create one,
+                      # and rclone otherwise tries to before every upload:
+                      # TooManyBuckets on the first run (2026-12-09).
+                      RCLONE_CONFIG_RGW_NO_CHECK_BUCKET = "true";
                     };
                     resources = {
                       requests = {
