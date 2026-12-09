@@ -447,7 +447,17 @@ in
                   name = "api";
                   image = "nix:0${apiImage}";
                   imagePullPolicy = "IfNotPresent";
-                  env = sharedEnv;
+                  env = sharedEnv ++ [
+                    # cloudflared and ingress-istio both run on the cluster pod
+                    # network: trusting the pod CIDRs makes Express strip those
+                    # two internal hops from X-Forwarded-For and rate-limit per
+                    # client IP appended by Cloudflare without trusting
+                    # client-supplied X-Forwarded-For entries.
+                    {
+                      name = "TRUST_PROXY";
+                      value = "${cluster.pods.ipv4},${cluster.pods.ipv6}";
+                    }
+                  ];
                   ports = [
                     {
                       name = "http";
