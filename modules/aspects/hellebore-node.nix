@@ -118,7 +118,7 @@ in
             # operator copies `transit-tracker/njt-{username,password}` into
             # secrets/clusters/hellebore.yaml; see
             # modules/kubernetes/apps/transit-tracker.nix.
-            # shamrock.kubernetes.transitTracker.secrets = true;
+            shamrock.kubernetes.transitTracker.secrets = true;
 
             time.timeZone = "America/New_York";
             i18n.defaultLocale = "en_US.UTF-8";
