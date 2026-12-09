@@ -20,7 +20,7 @@
 #                         at a time with the safe switch (deployNode below).
 #                         The NUT Pis through greennet (deploy-jump), with
 #                         the safe switch (deploySafe below). greennet on
-#                         an admin's `/deploy greennet` only.
+#                         an admin's "Run now" in nixbot only (manual deploys).
 #
 #   deploy-plan           (onEvent pull_request) a PR comment with what
 #                         merging would deploy, per host and cluster app
@@ -176,10 +176,11 @@ let
     && c.config.users.users ? deploy
   ) config.flake.nixosConfigurations;
 
-  # Deploy targets CI never deploys on merge, only on an admin's
-  # `/deploy <host>` comment (decided with the operator, 2026-12-04):
-  # greennet, which everything else's network goes through.
-  onCommand = [ "greennet" ];
+  # Deploy targets CI never deploys on merge, only when an admin presses
+  # "Run now" on nixbot (manual deploys below; decided with the operator,
+  # 2026-12-04 and 2026-12-09): greennet, which everything else's network
+  # goes through.
+  manualHosts = [ "greennet" ];
 
   substituter = nixCache.substituter hellebore;
   deployInputs = with pkgs; [
@@ -192,7 +193,29 @@ let
     jq
     nix
     openssh
+    util-linux
   ];
+
+  # A lock every deploy holds while it runs, push or manual. nixbot's own
+  # `lock` (deployLock below) orders a push's deploys, but a manual run
+  # (onSchedule, "Run now") takes no part in nixbot's lock queues, so this
+  # is what keeps it from running beside them: flock(1) on one file, bound
+  # read-only into every effect's sandbox (../hosts/nixbot/nixbot.nix,
+  # effects.extraSandboxPaths). Held until the script exits.
+  deployLockFile = "/run/nixbot-deploy/lock";
+  # Without the file (nixbot not yet switched to a system that makes it and
+  # binds it in), deploys go ahead unlocked rather than all failing.
+  holdDeployLock = ''
+    if [ -e ${deployLockFile} ]; then
+      exec 8<${deployLockFile}
+      if ! flock -n 8; then
+        echo "--- another deploy is running (a push's or a manual one); waiting"
+        flock -w 3600 8 || { echo "still busy after an hour; giving up"; exit 1; }
+      fi
+    else
+      echo "--- no ${deployLockFile} in the sandbox (nixbot not switched yet?): not locking"
+    fi
+  '';
 
   # Shell: the deploy key in $key, NIX_SSHOPTS for the host (with the hop
   # through deploy-jump for the Pis), and `remote <command>` for the forced
@@ -298,6 +321,7 @@ let
       };
       inputs = deployInputs;
       effectScript = ''
+        ${holdDeployLock}
         ${copySystem name toplevel}
         remote switch ${toplevel}
         rm -f "$key"
@@ -390,6 +414,7 @@ let
       };
       inputs = deployInputs ++ [ pkgs.kubectl ];
       effectScript = ''
+        ${holdDeployLock}
         export KUBECONFIG=${kubeconfig}
         node=${name}
 
@@ -519,7 +544,7 @@ let
   #   3. `health` over fresh connections, two passes in a row 20 s apart,
   #      within 5 minutes: each pass also proves the path CI comes in on.
   #   4. healthy: `confirm`. Not: `rollback` now. CI gone: the timer.
-  # Used by greennet's `/deploy` and the Pis' deploys on merge.
+  # Used by greennet's manual deploy and the Pis' deploys on merge.
   safeSwitch = name: ''
     echo "--- dry-activate"
     if ! remote dry-activate "$system" | tee "$TMPDIR/dry.log"; then
@@ -602,6 +627,7 @@ let
       };
       inputs = deployInputs;
       effectScript = ''
+        ${holdDeployLock}
         say() { printf '%s\n' "${name}: $1" "''${@:2}"; }
         system=${toplevel}
 
@@ -610,51 +636,47 @@ let
       '';
     };
 
-  # --- Deploys on command --------------------------------------------------
-  # `/deploy <host>` as a pull request comment by a repository admin
-  # (nixbot ignores bots, so the agents' app can't), for the hosts in
-  # onCommand. An event effect: evaluated from main, so it deploys main's
-  # system whatever PR the comment is on; its result goes back as a comment
-  # there. The safe switch (safeSwitch above), with the checks on the host
-  # itself (shamrock.deployTarget.healthCheck, ../hosts/greennet/deploy.nix).
-  deployOnCommand =
+  # --- Manual deploys -----------------------------------------------------
+  # greennet and the Arista deploy only when a repository admin starts them
+  # in nixbot: "Run now" on the repository's Effects page (schedule
+  # `manual`), or `nbo schedule run manual deploy-<name> -f` (an admin API
+  # token). They were `/deploy <name>` PR comments until 2026-12-09, but
+  # nixbot drops comments on closed PRs, and the PR was only ever a place to
+  # type: they always deploy main. Now no PR is involved:
+  #   - onSchedule.manual with `when.hour = [ ]`, a schedule that never
+  #     comes due (nixbot's is_due: the hour must be in the list), so only
+  #     the button runs it. A run takes main's head when pressed.
+  #   - nixbot checks repository admin before running one (api_run_schedule).
+  #   - holdDeployLock: never beside a push's deploys or each other.
+  #   - the outcome is in the run's log on nixbot (no PR to comment on).
+  # greennet: the safe switch (safeSwitch above), with the checks on the
+  # host itself (shamrock.deployTarget.healthCheck,
+  # ../hosts/greennet/deploy.nix).
+  deployManual =
     name: c:
     let
       toplevel = c.config.system.build.toplevel;
     in
     mkEffect {
       name = "deploy-${name}";
-      when = {
-        commands = [ "deploy" ];
-        permission = "admin";
-      };
-      lock = deployLock;
       secretsMap = {
         attic = "attic";
         deploy = "deploy";
       };
       inputs = deployInputs;
       effectScript = ''
-        # nixbot-pr-comment's API, on the loopback (see the deploy plan).
-        export NIXBOT_API_URL=${nixbotLocal}
-        report() { printf '%s\n' "$@" | nixbot-pr-comment || true; }
-        if [ "''${NIXBOT_COMMAND_ARGS:-}" != ${name} ]; then
-          echo "/deploy ''${NIXBOT_COMMAND_ARGS:-}: not for ${name}"
-          exit 0
-        fi
+        ${holdDeployLock}
+        say() { printf '%s\n' "--- ${name}: $1" "''${@:2}"; }
         system=${toplevel}
-
-        # The safe switch's messages go back as a PR comment.
-        say() { report "\`/deploy ${name}\`: $1" "''${@:2}"; }
 
         ${copySystem name toplevel}
         ${safeSwitch name}
       '';
     };
 
-  # --- The Arista on command ----------------------------------------------
-  # `/deploy arista` by a repository admin (decided with the operator,
-  # 2026-12-09): converge the switch to main's generated config with the
+  # --- The Arista, manually ------------------------------------------------
+  # A manual deploy like greennet's (decided with the operator, 2026-12-09):
+  # converge the switch to main's generated config with the
   # same tool as `just arista apply` (../network/arista/_deploy.nix), which
   # commits with the switch's 5-minute auto-revert timer and confirms only
   # once BGP is up and greennet has every shamrock prefix. The path:
@@ -662,29 +684,19 @@ let
   #     --> nixbot@arista (keys.nixbotArista, network-admin on the switch)
   # and greennet's view of the result through its own `health` over the
   # deploy key (the BGP and prefix checks in ../hosts/greennet/deploy.nix),
-  # since CI has no sudo there. The deploy lock: never beside a greennet or
-  # host deploy. The result, with the session's diff, goes back as a PR
-  # comment. Inert until keys.nixbotArista is set.
+  # since CI has no sudo there. holdDeployLock: never beside a greennet or
+  # host deploy. The run's log has the session's diff and the checks.
+  # Inert until keys.nixbotArista is set.
   aristaSwitch = ipam.switches.arista;
   deployArista = mkEffect {
     name = "deploy-arista";
-    when = {
-      commands = [ "deploy" ];
-      permission = "admin";
-    };
-    lock = deployLock;
     secretsMap = {
       deploy = "deploy";
       arista = "arista";
     };
     inputs = deployInputs ++ [ packages.arista-deploy ];
     effectScript = ''
-      export NIXBOT_API_URL=${nixbotLocal}
-      report() { printf '%s\n' "$@" | nixbot-pr-comment || true; }
-      if [ "''${NIXBOT_COMMAND_ARGS:-}" != arista ]; then
-        echo "/deploy ''${NIXBOT_COMMAND_ARGS:-}: not for arista"
-        exit 0
-      fi
+      ${holdDeployLock}
 
       # greennet's deploy user and deploy-jump, over wg-deploy, with the
       # deploy key: $NIX_SSHOPTS carries the key and greennet's pinned host key.
@@ -706,18 +718,15 @@ let
         ARISTA_GREENNET_HEALTH="$TMPDIR/greennet-health"
 
       config=${packages.arista-startup-config}
-      if arista-deploy apply >"$TMPDIR/apply.log" 2>&1; then
-        status="applied \`$(basename "$config")\` and confirmed (saved to startup-config)."
-        rc=0
-      else
-        status="**not confirmed.** A commit that went in reverts by itself when the switch's ${aristaSwitch.commitTimer} timer runs out; \`just arista abort\` reverts now."
-        rc=1
-      fi
-      cat "$TMPDIR/apply.log"
+      echo "--- arista-deploy apply ($(basename "$config"))"
+      rc=0
+      arista-deploy apply || rc=$?
       rm -f "$key" "$aristaKey"
-      report "\`/deploy arista\`: $status" "" \
-        "<details><summary>arista-deploy apply</summary>" "" \
-        '```' "$(tail -n 200 "$TMPDIR/apply.log" | cut -c1-300)" '```' "</details>"
+      if [ "$rc" = 0 ]; then
+        echo "--- applied and confirmed (saved to startup-config)"
+      else
+        echo "--- NOT confirmed: a commit that went in reverts by itself when the switch's ${aristaSwitch.commitTimer} timer runs out; \`just arista abort\` reverts now"
+      fi
       exit "$rc"
     '';
   };
@@ -752,8 +761,8 @@ let
           "chain"
         else if viaJump name then
           "safe"
-        else if lib.elem name onCommand then
-          "/deploy ${name}"
+        else if lib.elem name manualHosts then
+          "manual: Run now in nixbot"
         else
           "ci"
       ) deployable
@@ -816,7 +825,7 @@ in
           name: cluster: lib.nameValuePair "k8s-render-${name}" (onMain (render cluster))
         ) renderable
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) (
-          lib.filterAttrs (name: _: !lib.elem name (nodeNames ++ onCommand) && !viaJump name) deployable
+          lib.filterAttrs (name: _: !lib.elem name (nodeNames ++ manualHosts) && !viaJump name) deployable
         )
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploySafe name c))) (
           lib.filterAttrs (name: _: viaJump name) deployable
@@ -826,10 +835,15 @@ in
         );
 
       onEvent.pull_request.deploy-plan = deployPlan;
-      onEvent.comment =
-        lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (deployOnCommand name c)) (
-          lib.filterAttrs (name: _: lib.elem name onCommand) deployable
-        )
-        // lib.optionalAttrs (keys.nixbotArista != null) { deploy-arista = deployArista; };
+
+      # Manual deploys: a schedule that never comes due (see above).
+      onSchedule.manual = {
+        when.hour = [ ];
+        outputs.effects =
+          lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (deployManual name c)) (
+            lib.filterAttrs (name: _: lib.elem name manualHosts) deployable
+          )
+          // lib.optionalAttrs (keys.nixbotArista != null) { deploy-arista = deployArista; };
+      };
     };
 }

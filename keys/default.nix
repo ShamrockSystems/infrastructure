@@ -35,7 +35,7 @@
   nixbotDeploy = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIc1XcFNB/KQ65r9fqTwB0yttWGx4Qk/sHicxe7DtCp/ nixbot-deploy";
 
   # nixbot's key for the Arista (EOS user `nixbot`, network-admin:
-  # modules/network/arista/_startup-config.nix), for `/deploy arista`
+  # modules/network/arista/_startup-config.nix), for the manual `deploy-arista`
   # (modules/ci/effects.nix). Its own key, not nixbotDeploy: on the switch it
   # is full admin, which EOS can't narrow to config sessions. The private half
   # is `arista-ssh-key` in secrets/hosts/nixbot.yaml. null means no such user

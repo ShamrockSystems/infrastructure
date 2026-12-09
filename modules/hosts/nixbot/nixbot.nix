@@ -102,7 +102,7 @@ in
       let
         deployEnabled = keys.nixbotDeploy != null;
         apiTokenEnabled = hasSecret "nixbot-api-token";
-        # The Arista key for `/deploy arista`, once the operator made it.
+        # The Arista key for the manual `deploy-arista`, once the operator made it.
         aristaEnabled = keys.nixbotArista != null && hasSecret "arista-ssh-key";
         kubernetesTokenDir = config.shamrock.kubevirt.kubernetesTokenDir;
         effectsSecrets = "/run/nixbot-effects/secrets.json";
@@ -233,7 +233,12 @@ in
 
           # Effects (../../ci/effects.nix) run on pushes to main only
           # (../../../nixbot.toml).
-          effects.extraSandboxPaths = [ kubernetesTokenDir ];
+          # The token for the hellebore deploys, and the lock every deploy
+          # holds (deployLockFile in ../../ci/effects.nix; tmpfiles below).
+          effects.extraSandboxPaths = [
+            kubernetesTokenDir
+            "/run/nixbot-deploy"
+          ];
           effects.perRepoSecretFiles = lib.mkIf haveSecrets {
             "github:ShamrockSystems/infrastructure" = effectsSecrets;
           };
@@ -340,7 +345,7 @@ in
         # render and deploy effects to push to the cache (no new credential:
         # the uploaders hold it already). `deploy`: the deploy key.
         # `nixbot-api`: nixbot's own API token, for the deploy plan.
-        # `arista`: the switch key (keys.nixbotArista), for `/deploy arista`.
+        # `arista`: the switch key (keys.nixbotArista), for the manual `deploy-arista`.
         #
         # Written by jq at boot, not a sops template: a template pastes the
         # value in raw, and an SSH private key's newlines inside a JSON string
@@ -371,6 +376,12 @@ in
             mv ${effectsSecrets}.new ${effectsSecrets}
           '';
         };
+        # The deploys' shared lock file (../../ci/effects.nix, holdDeployLock):
+        # effects see it read-only, which is all flock(1) needs.
+        systemd.tmpfiles.rules = [
+          "d /run/nixbot-deploy 0755 root root -"
+          "f /run/nixbot-deploy/lock 0644 root root -"
+        ];
         systemd.services.nixbot = lib.mkMerge [
           # The patched limit on effect evaluations (services.nixbot above).
           { environment.NIXBOT_EFFECTS_EVAL_JOBS = "2"; }
