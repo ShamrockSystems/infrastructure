@@ -61,6 +61,12 @@
         group = "nix-builder";
         # sshd runs the forced command through the login shell.
         useDefaultShell = true;
+        # Keep logind's user object alive across short-lived ssh-ng build
+        # sessions: switch-to-configuration-ng queries ListUsers and fails
+        # fatally (`Unknown object '/org/freedesktop/login1/user/_<uid>'`) if a
+        # user manager finishes tearing down mid-switch, which rolled back
+        # hellebore0 on 2026-12-08 right after nixbot built its closure there.
+        linger = true;
         openssh.authorizedKeys.keys = [
           ''restrict,from="${from}",command="nix-daemon --stdio" ${keys.nixbotBuilder}''
         ];

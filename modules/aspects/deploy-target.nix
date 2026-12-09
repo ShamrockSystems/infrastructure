@@ -287,6 +287,10 @@
           group = "deploy";
           # sshd runs the forced command through the login shell.
           useDefaultShell = true;
+          # Same logind/switch-to-configuration-ng race as nix-builder when a
+          # short `nix copy` or `dry-activate` SSH session tears down ~10s later
+          # mid-activation.
+          linger = true;
           openssh.authorizedKeys.keys = [
             "${keyOptions} ${keys.nixbotDeploy}"
           ];
