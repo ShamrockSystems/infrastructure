@@ -41,7 +41,7 @@ spec:
             - --acme-http01-solver-image=quay.io/jetstack/cert-manager-acmesolver:v1.21.3
             - --max-concurrent-challenges=60
             - --dns01-recursive-nameservers-only=true
-            - --dns01-recursive-nameservers=1.1.1.1:53,1.0.0.1:53
+            - --dns01-recursive-nameservers=https://1.1.1.1/dns-query,https://1.0.0.1/dns-query
           env:
             - name: POD_NAMESPACE
               valueFrom:
