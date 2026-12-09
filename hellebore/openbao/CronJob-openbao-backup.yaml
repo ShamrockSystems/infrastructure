@@ -1,0 +1,74 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openbao-backup
+  namespace: openbao
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          containers:
+            - env:
+                - name: HOME
+                  value: /work
+                - name: RCLONE_CONFIG
+                  value: /work/rclone.conf
+                - name: RCLONE_CONFIG_RGW_ENDPOINT
+                  value: https://s3.shamrock.systems
+                - name: RCLONE_CONFIG_RGW_ENV_AUTH
+                  value: "true"
+                - name: RCLONE_CONFIG_RGW_FORCE_PATH_STYLE
+                  value: "true"
+                - name: RCLONE_CONFIG_RGW_PROVIDER
+                  value: Ceph
+                - name: RCLONE_CONFIG_RGW_TYPE
+                  value: s3
+              envFrom:
+                - secretRef:
+                    name: openbao-backup
+                - configMapRef:
+                    name: openbao-backup
+              image: nix:0/nix/store/y8wxrn8b31pzrv5y8c1960v8m6av92zz-nix-image-openbao-backup.tar
+              name: backup
+              resources:
+                limits:
+                  memory: 512Mi
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+                readOnlyRootFilesystem: true
+              volumeMounts:
+                - mountPath: /var/run/secrets/openbao
+                  name: token
+                  readOnly: true
+                - mountPath: /work
+                  name: work
+          restartPolicy: Never
+          securityContext:
+            runAsGroup: 65532
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          serviceAccountName: openbao-backup
+          volumes:
+            - name: token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: openbao
+                      expirationSeconds: 600
+                      path: token
+            - emptyDir: {}
+              name: work
+  schedule: 23 3 * * *
+  successfulJobsHistoryLimit: 1

@@ -48,8 +48,8 @@ spec:
             - name: BAO_TLS_SERVER_NAME
               value: bao.lan.shamrock.systems
             - name: PATH
-              value: /nix/store/m42rr06fq3h0gcaz37028n4sijildqnf-openbao-2.6.6/bin
-          image: nix:0/nix/store/q456ihj75awlmma5hdx0izjs0d8yd88b-nix-image-openbao.tar
+              value: /nix/store/j465s3i4k9z7dd89mcvmikjx58z4a2mp-openbao-2.6.6/bin
+          image: nix:0/nix/store/g2p2mqm2kcrwx4w27nr5pdy14xl3cd2x-nix-image-openbao.tar
           livenessProbe:
             failureThreshold: 4
             httpGet:
