@@ -742,6 +742,7 @@ in
         age-plugin-yubikey
         coreutils
         curl
+        gnugrep
         jq
         kubectl
         ncurses
@@ -798,13 +799,38 @@ in
         outdir="''${OPENBAO_OUT:-$HOME/.shamrock/openbao}"
         suffix="''${OPENBAO_SSH_SUFFIX:-}"
         pf_pid=
+        # Set between a step that makes shares and the point where they are
+        # safe, so an exit in between says what state it left.
+        init_pending=
+        rekey_pending=
 
-        cleanup() { [ -z "$pf_pid" ] || kill "$pf_pid" 2>/dev/null || true; }
+        stop_forward() { [ -z "$pf_pid" ] || kill "$pf_pid" 2>/dev/null || true; }
+        cleanup() {
+          if [ -n "$rekey_pending" ]; then
+            # Not verified yet, so the old shares are still the valid ones.
+            if api DELETE sys/rekey/init </dev/null >/dev/null 2>&1; then
+              # Its share 5 never took effect; left here it would look newest.
+              rm -f "$outdir/$cluster-gen''${next:-x}-share5.age"
+              echo "openbao-ceremony: rekey cancelled; the old shares are still valid." >&2
+            else
+              echo "openbao-ceremony: could not cancel the rekey; the old shares stay valid until it is verified." >&2
+            fi
+          fi
+          if [ -n "$init_pending" ]; then
+            cat >&2 <<EOF
+        openbao-ceremony: OpenBao was initialised, but its shares were not all stored
+        and are gone with this process. It holds nothing: wipe it and run init again:
+          kubectl -n $ns delete pvc $(printf 'data-%s ' "''${pods[@]}")--wait=false
+          kubectl -n $ns delete pod ''${pods[*]}
+        EOF
+          fi
+          stop_forward
+        }
         trap cleanup EXIT
 
         # ── Talking to one server by port-forward, checked against its name.
         forward() {
-          cleanup
+          stop_forward
           kubectl -n "$ns" port-forward "pod/$1" "$port:${toString ceremonyPort}" >/dev/null 2>&1 &
           pf_pid=$!
           for _ in $(seq 1 30); do
@@ -858,10 +884,26 @@ in
           say "share 5 recipients: ''${recipients[*]}"
         }
 
+        # Before anything that needs it: a plugged-in YubiKey holding one of
+        # the recipients. On 2026-12-09 the key wasn't detected until it was
+        # replugged, and init had already run (the shares were lost).
+        preflight_yubikey() {
+          local ids r
+          ids="$(age-plugin-yubikey --identity)" ||
+            die "age-plugin-yubikey can't list identities: replug the YubiKey (if gpg is running: gpgconf --kill scdaemon)"
+          for r in "''${recipients[@]}"; do
+            if printf '%s\n' "$ids" | grep -qF "Recipient: $r"; then
+              say "YubiKey present: $r"
+              return 0
+            fi
+          done
+          die "no plugged-in YubiKey holds a recipient in keys.openbaoShareRecipients: replug it (if gpg is running: gpgconf --kill scdaemon)"
+        }
+
         # The YubiKey decrypts what's on stdin (PIN and touch).
         yubikey_decrypt() {
           local ids
-          ids="$(age-plugin-yubikey --identity 2>/dev/null)" || die "no YubiKey identity found"
+          ids="$(age-plugin-yubikey --identity)" || die "age-plugin-yubikey can't list identities"
           [ -n "$ids" ] || die "no YubiKey identity found (is it plugged in?)"
           age -d -i <(printf '%s\n' "$ids")
         }
@@ -981,6 +1023,7 @@ in
         case "$command" in
         init)
           preflight_recipients
+          preflight_yubikey
           preflight_nodes
           forward "''${pods[0]}"
           [ "$(api GET sys/init | jq -r .initialized)" = false ] ||
@@ -988,7 +1031,9 @@ in
           say "initialising ''${pods[0]}: 5 shares, threshold 2"
           init="$(jq -n '{secret_shares: 5, secret_threshold: 2}' | api PUT sys/init)" ||
             die "init failed: $init"
+          init_pending=1
           printf '%s' "$init" | distribute "$generation"
+          init_pending=
 
           say "waiting for the nodes to unseal ''${pods[0]} (up to 3 min)"
           for node in "''${nodes[@]}"; do
@@ -1021,20 +1066,37 @@ in
           next=$(( (latest > generation ? latest : generation) + 1 ))
           s5file="$(share5_file)"
           preflight_recipients
+          preflight_yubikey
           preflight_nodes
           forward "''${pods[0]}"
           [ "$(sealed)" = false ] || die "''${pods[0]} is sealed; unseal first"
+          # With verification, the new shares only take over once two of them
+          # come back (below), after they are stored. Until then the old ones
+          # stay valid, and the exit trap cancels the rekey on any failure.
           say "starting a rekey to 5 shares, threshold 2 (generation $next)"
-          nonce="$(jq -n '{secret_shares: 5, secret_threshold: 2}' | api PUT sys/rekey/init | jq -r .nonce)"
+          nonce="$(jq -n '{secret_shares: 5, secret_threshold: 2, require_verification: true}' |
+            api PUT sys/rekey/init | jq -r .nonce)"
+          rekey_pending=1
           say "share 5 from the YubiKey (PIN, then touch)"
           yubikey_decrypt <"$s5file" |
             jq -Rs --arg nonce "$nonce" '{key: ., nonce: $nonce}' |
-            api PUT sys/rekey/update >/dev/null || { api DELETE sys/rekey/init </dev/null || true; die "share 5 rejected"; }
+            api PUT sys/rekey/update >/dev/null || die "share 5 rejected"
           result="$(read_share4 | jq -Rs --arg nonce "$nonce" '{key: ., nonce: $nonce}' |
-            api PUT sys/rekey/update)" || { api DELETE sys/rekey/init </dev/null || true; die "share 4 rejected"; }
-          [ "$(printf '%s' "$result" | jq -r .complete)" = true ] || die "rekey did not complete"
+            api PUT sys/rekey/update)" || die "share 4 rejected"
+          [ "$(printf '%s' "$result" | jq -r .verification_required)" = true ] ||
+            die "rekey did not ask for verification"
           printf '%s' "$result" | distribute "$next"
+          # Verify with the new shares 4 and 5, from memory: this is what
+          # makes them, and the nodes' new files, the valid ones.
+          vnonce="$(printf '%s' "$result" | jq -r .verification_nonce)"
+          for i in 3 4; do
+            done_="$(printf '%s' "$result" | jq -r ".keys_base64[$i]" |
+              jq -Rs --arg nonce "$vnonce" '{key: rtrimstr("\n"), nonce: $nonce}' |
+              api PUT sys/rekey/verify | jq -r .complete)" || die "verification rejected a new share"
+          done
           unset result
+          [ "$done_" = true ] || die "verification did not complete"
+          rekey_pending=
           echo
           echo "Rekeyed. The old shares no longer work. Now set unsealGeneration.$cluster = $next"
           echo "in modules/kubernetes/apps/openbao.nix (a PR) so the nodes use the new files."
@@ -1044,6 +1106,7 @@ in
 
         unseal)
           s5file="$(share5_file)"
+          preflight_yubikey
           # Both shares first, then submitted back to back: a node holding a
           # stale share (between a rekey and its bump) submits every 30 s, and
           # landing between ours would spoil the attempt.
@@ -1074,6 +1137,7 @@ in
 
         root)
           s5file="$(share5_file)"
+          preflight_yubikey
           forward "''${pods[0]}"
           [ "$(sealed)" = false ] || die "''${pods[0]} is sealed; unseal first"
           attempt="$(jq -n '{}' | api PUT sys/generate-root/attempt)"
