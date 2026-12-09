@@ -1,10 +1,20 @@
-# Transit Tracker API on Kubernetes: migrating the NJ TRANSIT departure boards'
-# backend off helianthus-oci-a1flex4-24-000 (../../aspects/services/transit-tracker-api.nix).
+# Transit Tracker API on Kubernetes: the NJ TRANSIT departure boards' backend,
+# migrated off helianthus-oci-a1flex4-24-000 (2026-12-08).
 #
 #   outside -> Cloudflare edge -> tunnel hellebore -> cloudflared ->
 #     ingress-istio.istio-ingress.svc -> HTTPRoute -> transit-tracker-api x2
 #       -> transit-tracker-db (CNPG, 3 instances, ceph-block, PG 18)
 #       -> valkey (1 replica, ceph-block PVC with AOF)
+#
+# Three parts:
+#   transit-tracker         (k8s, Argo CD) the API, Valkey, CNPG cluster, sync
+#                           CronJobs, AuthorizationPolicies, and HTTPRoute.
+#   transit-tracker-node    (nixos, every node) NJ TRANSIT credentials from
+#                           sops into `njt-credentials` via bootstrapSecrets.
+#   transit-tracker-public  (greennet, cloudflare) the public CNAME on the
+#                           hellebore tunnel (./cloudflared.nix), keeping the
+#                           resource name it had when it pointed at a1flex4's
+#                           own tunnel so the cutover updates it in place.
 #
 # Why Valkey persists here even though a1flex4 ran `save = []`:
 # NjTransitTokenStore keeps both the cached NJ TRANSIT access token and the
@@ -35,6 +45,7 @@
 # `njt-credentials` Secret via bootstrapSecrets once the operator sets
 # `shamrock.kubernetes.transitTracker.secrets = true` (../../aspects/hellebore-node.nix).
 {
+  cloudflare,
   inputs,
   secrets,
   ...
@@ -667,5 +678,19 @@ in
           njt-password = config.sops.secrets."transit-tracker/njt-password".path;
         };
       };
+    };
+
+  # ── Cloudflare: the public name, on the hellebore tunnel (./cloudflared.nix).
+  # Included by greennet, like every cluster app's Cloudflare part. The
+  # resource keeps the name it had when it pointed at a1flex4's own tunnel, so
+  # the cutover updates the record in place.
+  den.aspects.transit-tracker-public.cloudflare.resource.cloudflare_dns_record.greencappuccino_net_transit_tracker_cname =
+    {
+      zone_id = cloudflare.zones."greencappuccino.net";
+      name = publicName;
+      type = "CNAME";
+      content = "\${cloudflare_zero_trust_tunnel_cloudflared.hellebore.id}.cfargotunnel.com";
+      proxied = true;
+      ttl = 1;
     };
 }

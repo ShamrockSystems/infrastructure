@@ -28,6 +28,7 @@
       den.aspects.canary-public
       den.aspects.keycloak-public
       den.aspects.nixbot-public
+      den.aspects.transit-tracker-public
       den.aspects.slzb-mr3u
       den.aspects.shamrock-power
       den.aspects.wg-herdr
