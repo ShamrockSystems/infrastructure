@@ -53,7 +53,7 @@ spec:
             - masquerade: {}
               name: default
         memory:
-          guest: 16Gi
+          guest: 24Gi
       networks:
         - name: default
           pod: {}
