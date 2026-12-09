@@ -25,6 +25,13 @@
 # exempts `_acme-challenge.` under every wildcard override
 # (../../aspects/router/dns.nix), which keeps the check working either way.
 #
+# That exemption can't cover names inside a zone greennet serves itself:
+# for OpenBao's bao.lan.shamrock.systems (./openbao.nix) greennet answered
+# the challenge's TXT with NXDOMAIN from its internal lan.shamrock.systems,
+# and the check waited forever with the record already public (2026-12-09).
+# So the check goes to Cloudflare's resolvers over DNS-over-HTTPS: ztunnel
+# only takes port 53, so these queries really leave the cluster.
+#
 # No ACME contact email, like the API certificate's: Let's Encrypt no longer
 # sends expiry mail, and an address here would only be another place it is
 # published.
@@ -72,7 +79,7 @@
               keep = true;
             };
             # See the header.
-            dns01RecursiveNameservers = "1.1.1.1:53,1.0.0.1:53";
+            dns01RecursiveNameservers = "https://1.1.1.1/dns-query,https://1.0.0.1/dns-query";
             dns01RecursiveNameserversOnly = true;
             # A Helm post-install hook that only proves the webhook answers;
             # Argo's health checks already say as much.
