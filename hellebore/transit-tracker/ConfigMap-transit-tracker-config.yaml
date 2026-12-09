@@ -1,0 +1,7 @@
+apiVersion: v1
+data:
+  feeds.json: '{"feeds":{"njtbus":{"description":"New Jersey, USA","gtfs":{"quirks":{"propagateBlockDelays":true},"rtTripUpdates":{"auth":{"api":"bus","passwordFile":"njt-password","provider":"njtransit","usernameFile":"njt-username"},"url":"https://pcsdata.njtransit.com/api/GTFSG2/getTripUpdates"},"static":{"auth":{"api":"bus","passwordFile":"njt-password","provider":"njtransit","usernameFile":"njt-username"},"url":"https://pcsdata.njtransit.com/api/GTFSG2/getGTFS"}},"name":"NJ TRANSIT Bus"},"njtrail":{"description":"New Jersey, USA","gtfs":{"rtTripUpdates":{"auth":{"api":"rail","passwordFile":"njt-password","provider":"njtransit","usernameFile":"njt-username"},"url":"https://raildata.njtransit.com/api/GTFSRT/getTripUpdates"},"static":{"auth":{"api":"rail","passwordFile":"njt-password","provider":"njtransit","usernameFile":"njt-username"},"url":"https://raildata.njtransit.com/api/GTFSRT/getGTFS"}},"name":"NJ TRANSIT Rail"}}}'
+kind: ConfigMap
+metadata:
+  name: transit-tracker-config
+  namespace: transit-tracker

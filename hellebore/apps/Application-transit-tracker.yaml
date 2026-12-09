@@ -1,0 +1,24 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: transit-tracker
+  namespace: argocd
+spec:
+  destination:
+    namespace: transit-tracker
+    server: https://kubernetes.default.svc
+  project: default
+  source:
+    path: ./hellebore/transit-tracker
+    repoURL: git@github.com:ShamrockSystems/infrastructure.git
+    targetRevision: manifests
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 10m
+      limit: 10

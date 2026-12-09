@@ -1,0 +1,19 @@
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: valkey
+  namespace: transit-tracker
+spec:
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/transit-tracker/sa/transit-tracker-api
+      to:
+        - operation:
+            ports:
+              - "6379"
+  selector:
+    matchLabels:
+      app: valkey

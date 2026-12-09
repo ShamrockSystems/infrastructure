@@ -1,0 +1,82 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: transit-tracker-sync
+  namespace: transit-tracker
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 1800
+      backoffLimit: 0
+      template:
+        metadata:
+          annotations:
+            checksum/config: 90c0c514c4f57722972ea27625052d3917655ecedf26a6d00673b5e6e0571309
+        spec:
+          automountServiceAccountToken: false
+          containers:
+            - args:
+                - sync
+              command:
+                - /nix/store/mvqajjyi8xc8d4l581wqdqivn3k91xrx-transit-tracker-api-0.0.1/bin/transit-tracker-api-cli
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      key: uri
+                      name: transit-tracker-db-app
+                - name: REDIS_URL
+                  value: redis://valkey:6379
+                - name: FEEDS_CONFIG
+                  valueFrom:
+                    configMapKeyRef:
+                      key: feeds.json
+                      name: transit-tracker-config
+                - name: CREDENTIALS_DIRECTORY
+                  value: /run/secrets/njt
+                - name: NODE_ENV
+                  value: production
+                - name: LOG_JSON
+                  value: "true"
+                - name: HOME
+                  value: /tmp
+              image: nix:0/nix/store/nx1sg67rk33fcjl3vspf05r43nwb5g5f-nix-image-transit-tracker-api.tar
+              imagePullPolicy: IfNotPresent
+              name: sync
+              resources:
+                limits:
+                  memory: 2Gi
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+                readOnlyRootFilesystem: true
+              volumeMounts:
+                - mountPath: /run/secrets/njt
+                  name: njt-credentials
+                  readOnly: true
+                - mountPath: /tmp
+                  name: tmp
+          restartPolicy: Never
+          securityContext:
+            runAsGroup: 65532
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          serviceAccountName: transit-tracker-api
+          volumes:
+            - name: njt-credentials
+              secret:
+                secretName: njt-credentials
+            - emptyDir: {}
+              name: tmp
+  schedule: 0 4 * * *
+  successfulJobsHistoryLimit: 2
+  suspend: true

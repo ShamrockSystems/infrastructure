@@ -1,0 +1,128 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: transit-tracker-api
+  namespace: transit-tracker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: transit-tracker-api
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      annotations:
+        checksum/config: 90c0c514c4f57722972ea27625052d3917655ecedf26a6d00673b5e6e0571309
+      labels:
+        app: transit-tracker-api
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  key: uri
+                  name: transit-tracker-db-app
+            - name: REDIS_URL
+              value: redis://valkey:6379
+            - name: FEEDS_CONFIG
+              valueFrom:
+                configMapKeyRef:
+                  key: feeds.json
+                  name: transit-tracker-config
+            - name: CREDENTIALS_DIRECTORY
+              value: /run/secrets/njt
+            - name: NODE_ENV
+              value: production
+            - name: LOG_JSON
+              value: "true"
+            - name: HOME
+              value: /tmp
+          image: nix:0/nix/store/nx1sg67rk33fcjl3vspf05r43nwb5g5f-nix-image-transit-tracker-api.tar
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          name: api
+          ports:
+            - containerPort: 3000
+              name: http
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            limits:
+              memory: 1Gi
+            requests:
+              cpu: 50m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /run/secrets/njt
+              name: njt-credentials
+              readOnly: true
+            - mountPath: /tmp
+              name: tmp
+      initContainers:
+        - env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  key: uri
+                  name: transit-tracker-db-app
+            - name: HOME
+              value: /tmp
+          image: nix:0/nix/store/72hqpgjh04liq72zv42hzi4n9qhrg227-nix-image-transit-tracker-migrate.tar
+          imagePullPolicy: IfNotPresent
+          name: migrate
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /tmp
+              name: tmp
+      securityContext:
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: transit-tracker-api
+      topologySpreadConstraints:
+        - labelSelector:
+            matchLabels:
+              app: transit-tracker-api
+          maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+      volumes:
+        - name: njt-credentials
+          secret:
+            secretName: njt-credentials
+        - emptyDir: {}
+          name: tmp

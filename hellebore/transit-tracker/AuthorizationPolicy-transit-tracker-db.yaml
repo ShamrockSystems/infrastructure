@@ -1,0 +1,29 @@
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: transit-tracker-db
+  namespace: transit-tracker
+spec:
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/transit-tracker/sa/transit-tracker-api
+              - cluster.local/ns/transit-tracker/sa/transit-tracker-db
+      to:
+        - operation:
+            ports:
+              - "5432"
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/cnpg-system/sa/cnpg
+              - cluster.local/ns/transit-tracker/sa/transit-tracker-db
+      to:
+        - operation:
+            ports:
+              - "8000"
+  selector:
+    matchLabels:
+      cnpg.io/cluster: transit-tracker-db

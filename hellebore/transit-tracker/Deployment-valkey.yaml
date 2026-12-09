@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: valkey
+  namespace: transit-tracker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: valkey
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: valkey
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - args:
+            - --port
+            - "6379"
+            - --protected-mode
+            - "no"
+            - --dir
+            - /data
+            - --appendonly
+            - "yes"
+            - --appendfsync
+            - everysec
+            - --save
+            - ""
+          image: nix:0/nix/store/3xnm1329wm9dpz4zbg9raqgmrd468fnh-nix-image-valkey.tar
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            exec:
+              command:
+                - /nix/store/was25z2c99w5df2w0vj0sv0cxkyp1iif-valkey-9.1.3/bin/valkey-cli
+                - ping
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          name: valkey
+          ports:
+            - containerPort: 6379
+              name: valkey
+              protocol: TCP
+          readinessProbe:
+            exec:
+              command:
+                - /nix/store/was25z2c99w5df2w0vj0sv0cxkyp1iif-valkey-9.1.3/bin/valkey-cli
+                - ping
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /data
+              name: data
+            - mountPath: /tmp
+              name: tmp
+      securityContext:
+        fsGroup: 65532
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: valkey
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: valkey-data
+        - emptyDir: {}
+          name: tmp
