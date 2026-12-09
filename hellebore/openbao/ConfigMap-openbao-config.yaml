@@ -1,0 +1,53 @@
+apiVersion: v1
+data:
+  config.hcl: |
+    ui = true
+    cluster_name = "hellebore"
+
+    listener "tcp" {
+      address         = "[::]:8200"
+      cluster_address = "[::]:8201"
+      tls_cert_file   = "/tls/tls.crt"
+      tls_key_file    = "/tls/tls.key"
+    }
+
+    # Loopback only: reached by `kubectl port-forward` alone (the header).
+    listener "tcp" {
+      address                                  = "127.0.0.1:8202"
+      tls_cert_file                            = "/tls/tls.crt"
+      tls_key_file                             = "/tls/tls.key"
+      disable_unauthed_rekey_endpoints         = false
+      disable_unauthed_generate_root_endpoints = false
+    }
+
+    storage "raft" {
+      path = "/openbao/data"
+      retry_join {
+        leader_api_addr       = "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200"
+        leader_tls_servername = "bao.lan.shamrock.systems"
+      }
+      retry_join {
+        leader_api_addr       = "https://openbao-1.openbao-internal.openbao.svc.cluster.local:8200"
+        leader_tls_servername = "bao.lan.shamrock.systems"
+      }
+      retry_join {
+        leader_api_addr       = "https://openbao-2.openbao-internal.openbao.svc.cluster.local:8200"
+        leader_tls_servername = "bao.lan.shamrock.systems"
+      }
+    }
+
+    # Labels its own pod openbao-active/-sealed/-initialized; the load
+    # balancer selects on openbao-active.
+    service_registration "kubernetes" {}
+
+    # Every request and response (secrets HMAC'd) in the pod's log.
+    audit "file" "stdout" {
+      description = "Audit log to standard output"
+      options {
+        file_path = "stdout"
+      }
+    }
+kind: ConfigMap
+metadata:
+  name: openbao-config
+  namespace: openbao

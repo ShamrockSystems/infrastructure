@@ -1,0 +1,147 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: openbao
+  namespace: openbao
+spec:
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  podManagementPolicy: Parallel
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openbao
+  serviceName: openbao-internal
+  template:
+    metadata:
+      annotations:
+        checksum/config: 7a8537705dcb728b3606a89191f11ae87b7e07a57787216ca12ebb8d3cae99ba
+      labels:
+        app.kubernetes.io/name: openbao
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: openbao
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - env:
+            - name: BAO_K8S_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: BAO_K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: BAO_RAFT_NODE_ID
+              value: $(BAO_K8S_POD_NAME)
+            - name: BAO_API_ADDR
+              value: https://$(BAO_K8S_POD_NAME).openbao-internal.openbao.svc.cluster.local:8200
+            - name: BAO_CLUSTER_ADDR
+              value: https://$(BAO_K8S_POD_NAME).openbao-internal.openbao.svc.cluster.local:8201
+            - name: BAO_ADDR
+              value: https://127.0.0.1:8200
+            - name: BAO_TLS_SERVER_NAME
+              value: bao.lan.shamrock.systems
+            - name: PATH
+              value: /nix/store/m42rr06fq3h0gcaz37028n4sijildqnf-openbao-2.6.6/bin
+          image: nix:0/nix/store/q456ihj75awlmma5hdx0izjs0d8yd88b-nix-image-openbao.tar
+          livenessProbe:
+            failureThreshold: 4
+            httpGet:
+              path: /v1/sys/health?standbyok=true&sealedcode=204&uninitcode=204
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          name: openbao
+          ports:
+            - containerPort: 8200
+              name: https
+              protocol: TCP
+            - containerPort: 8201
+              name: cluster
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /v1/sys/health?standbyok=true
+              port: https
+              scheme: HTTPS
+            periodSeconds: 5
+          resources:
+            limits:
+              memory: 1Gi
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /etc/openbao
+              name: config
+              readOnly: true
+            - mountPath: /tls
+              name: tls
+              readOnly: true
+            - mountPath: /openbao/data
+              name: data
+            - mountPath: /tmp
+              name: tmp
+        - image: nix:0/nix/store/j22ksvvyq2ab0708k05xdyr29ka1r4bk-nix-image-openbao-tls-reload.tar
+          name: tls-reload
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 5m
+              memory: 16Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /tls
+              name: tls
+              readOnly: true
+      securityContext:
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: openbao
+      shareProcessNamespace: true
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - configMap:
+            name: openbao-config
+          name: config
+        - name: tls
+          secret:
+            secretName: openbao-tls
+        - emptyDir: {}
+          name: tmp
+  updateStrategy:
+    type: RollingUpdate
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+        storageClassName: ceph-block

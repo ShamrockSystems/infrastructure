@@ -1,0 +1,25 @@
+apiVersion: v1.edp.epam.com/v1
+kind: KeycloakClient
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+  name: web-openbao
+  namespace: keycloak
+spec:
+  attributes:
+    pkce.code.challenge.method: S256
+    post.logout.redirect.uris: +
+  clientId: openbao
+  directAccess: false
+  implicitFlowEnabled: false
+  name: OpenBao
+  public: false
+  realmRef:
+    kind: KeycloakRealm
+    name: shamrock
+  redirectUris:
+    - http://localhost:8250/oidc/callback
+    - https://bao.lan.shamrock.systems/ui/vault/auth/oidc/oidc/callback
+  standardFlowEnabled: true
+  webOrigins: []
