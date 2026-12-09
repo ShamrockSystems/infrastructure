@@ -18,7 +18,9 @@
 #                         there through `shamrock-switch`: vm-canary, the
 #                         cloud VMs and dandelion0. The hellebores one
 #                         at a time with the safe switch (deployNode below).
-#                         greennet and the Pis need a path through greennet.
+#                         The NUT Pis through greennet (deploy-jump), with
+#                         the safe switch (deploySafe below). greennet on
+#                         an admin's `/deploy greennet` only.
 #
 #   deploy-plan           (onEvent pull_request) a PR comment with what
 #                         merging would deploy, per host and cluster app
@@ -151,8 +153,19 @@ let
     # (../aspects/services/wg-deploy.nix).
     else if name == "greennet" then
       ipam.deployOverlay.greennet
+    # The NUT Pis, at their shamrock-power address, through greennet's
+    # deploy-jump (viaJump below).
+    else if viaJump name then
+      (ipam.nodeByName powerNet name).ipAddress
     else
       throw "effects.nix: ${name} has the deploy-target aspect but no address CI can reach";
+
+  # Hosts behind greennet's firewall that CI reaches over wg-deploy and
+  # deploy-jump@greennet (../aspects/services/wg-deploy.nix): the NUT Pis.
+  # deploy-jump accepts nixbot's deploy key from nixbot's overlay address
+  # only, and forwards to the Pis' port 22 only.
+  powerNet = ipam.networks.shamrock-power;
+  viaJump = name: lib.any (n: n.hostname == name) (powerNet.members ++ powerNet.peers);
 
   deployable = lib.filterAttrs (
     _: c:
@@ -187,14 +200,33 @@ let
   copySystem =
     name: toplevel:
     let
-      knownHosts = pkgs.writeText "known_hosts-${name}" "${name} ${keys.hostKeys.${name}}\n";
+      jump = viaJump name;
+      knownHosts = pkgs.writeText "known_hosts-${name}" (
+        "${name} ${keys.hostKeys.${name}}\n"
+        + lib.optionalString jump "greennet ${keys.hostKeys.greennet}\n"
+      );
+      sshOpts = "-i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${knownHosts} -o ConnectTimeout=20 -o ServerAliveInterval=15";
+      # Nothing from cache.nixos.org on the host itself for the Pis: no
+      # internet on shamrock-power, so asking would only wait out timeouts.
+      # Those paths go through nixbot instead, signatures and all.
+      substitute = lib.optionalString (!jump) "--substitute-on-destination";
     in
     ''
       ${atticPush hellebore toplevel}
       export NIX_CONFIG="experimental-features = nix-command"
       key="$TMPDIR/deploy-key"
       (umask 077; readSecretString deploy .privateKey >"$key")
-      export NIX_SSHOPTS="-i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${knownHosts} -o HostKeyAlias=${name} -o ConnectTimeout=20 -o ServerAliveInterval=15"
+      export NIX_SSHOPTS="${sshOpts} -o HostKeyAlias=${name}"
+      ${lib.optionalString jump ''
+        # Through deploy-jump@greennet, over wg-deploy. A ProxyCommand in a
+        # config file: nix splits NIX_SSHOPTS on spaces, so the command
+        # can't go there.
+        cat >"$TMPDIR/ssh_config" <<EOF
+        Host ${addressOf name}
+          ProxyCommand ssh ${sshOpts} -o HostKeyAlias=greennet -W %h:%p deploy-jump@${ipam.deployOverlay.greennet}
+        EOF
+        NIX_SSHOPTS="$NIX_SSHOPTS -F $TMPDIR/ssh_config"
+      ''}
       dest="deploy@${addressOf name}"
       # shellcheck disable=SC2086
       remote() { ssh $NIX_SSHOPTS "$dest" "$@"; }
@@ -202,8 +234,9 @@ let
       # The closure, split by where the host can take each path from with a
       # signature it trusts: attic's copy (our builds, and whatever else
       # attic holds), copied over as is; the rest from cache.nixos.org,
-      # which the host substitutes itself (-s). attic can be set to skip
-      # paths cache.nixos.org has, so not everything is in it.
+      # which the host substitutes itself (-s), or for the Pis, nixbot
+      # fetches and copies over. attic can be set to skip paths
+      # cache.nixos.org has, so not everything is in it.
       nix path-info -r ${toplevel} >"$TMPDIR/closure"
       : >"$TMPDIR/attic"
       : >"$TMPDIR/upstream"
@@ -214,10 +247,10 @@ let
         | xargs -P 16 -L 1 sh -c 'if curl -sf -o /dev/null "${substituter}/$0.narinfo"; then echo "$1" >>"$TMPDIR/attic"; else echo "$1" >>"$TMPDIR/upstream"; fi'
       echo "closure: $(wc -l <"$TMPDIR/closure") paths, $(wc -l <"$TMPDIR/attic") from attic, $(wc -l <"$TMPDIR/upstream") from cache.nixos.org"
       if [ -s "$TMPDIR/upstream" ]; then
-        xargs nix copy --substitute-on-destination --from https://cache.nixos.org \
+        xargs nix copy ${substitute} --from https://cache.nixos.org \
           --to "ssh-ng://$dest" <"$TMPDIR/upstream"
       fi
-      xargs nix copy --no-recursive --substitute-on-destination --from ${substituter} \
+      xargs nix copy --no-recursive ${substitute} --from ${substituter} \
         --to "ssh-ng://$dest" <"$TMPDIR/attic"
     '';
 
@@ -466,20 +499,114 @@ let
       '';
     };
 
+  # The safe switch, after the copy (shell; `$system`, `remote` and `$key`
+  # from copySystem, and `say <message> [lines...]` for the outcome):
+  #   1. `dry-activate`: already running it -> say so, done.
+  #   2. `try`, dead-man timer armed on the host (rollback in 10 min). The
+  #      switch may cut its own ssh session (networkd, the firewall, a
+  #      tunnel); then ask again over a fresh one until the new system is
+  #      the running one.
+  #   3. `health` over fresh connections, two passes in a row 20 s apart,
+  #      within 5 minutes: each pass also proves the path CI comes in on.
+  #   4. healthy: `confirm`. Not: `rollback` now. CI gone: the timer.
+  # Used by greennet's `/deploy` and the Pis' deploys on merge.
+  safeSwitch = name: ''
+    echo "--- dry-activate"
+    if ! remote dry-activate "$system" | tee "$TMPDIR/dry.log"; then
+      say "dry run failed, nothing changed. See nixbot's log."
+      exit 1
+    fi
+    if grep -q "is already active" "$TMPDIR/dry.log"; then
+      say "already running main's system (\`$(basename "$system")\`)."
+      rm -f "$key"
+      exit 0
+    fi
+
+    echo "--- try"
+    if ! remote try "$system" | tee "$TMPDIR/try.log"; then
+      echo "--- try's session ended early; asking again"
+      active=
+      for _ in $(seq 18); do
+        sleep 10
+        # Refused while the switch still holds the lock; "already
+        # active" once it is the running system.
+        if out="$(remote dry-activate "$system" 2>&1)"; then
+          grep -q "is already active" <<<"$out" && active=1
+          break
+        fi
+        echo "  $(tail -n 1 <<<"$out")"
+      done
+      if [ -z "$active" ]; then
+        remote rollback || echo "rollback unreachable: ${name}'s timer reverts it"
+        say "the switch failed and was rolled back (or the host's 10-minute timer will). See nixbot's log."
+        exit 1
+      fi
+    fi
+
+    echo "--- health"
+    passes=0
+    for _ in $(seq 15); do
+      if remote health >"$TMPDIR/health.log" 2>&1; then
+        passes=$((passes + 1))
+        [ "$passes" -ge 2 ] && break
+      else
+        passes=0
+      fi
+      cat "$TMPDIR/health.log"
+      sleep 20
+    done
+    cat "$TMPDIR/health.log"
+
+    if [ "$passes" -ge 2 ]; then
+      echo "--- healthy: confirm"
+      remote confirm "$system"
+      rm -f "$key"
+      say "switched to \`$(basename "$system")\` and confirmed." "" \
+        '```' "$(cat "$TMPDIR/health.log")" '```' \
+        "$(grep -h "reboot needed" "$TMPDIR/try.log" || true)"
+    else
+      echo "--- unhealthy after 5 min: rolling back"
+      remote rollback || echo "rollback unreachable: ${name}'s timer reverts it"
+      rm -f "$key"
+      say "**unhealthy, rolled back.** Last checks:" "" \
+        '```' "$(cat "$TMPDIR/health.log")" '```'
+      exit 1
+    fi
+  '';
+
+  # The NUT Pis on merge, with the safe switch (their health checks are in
+  # ../aspects/nut-node.nix): a bad network or tunnel config on a Pi rolls
+  # itself back instead of needing someone at the Pi.
+  deploySafe =
+    name: c:
+    let
+      toplevel = c.config.system.build.toplevel;
+    in
+    mkEffect {
+      name = "deploy-${name}";
+      lock = deployLock;
+      when.changed.system = "${toplevel}";
+      secretsMap = {
+        attic = "attic";
+        deploy = "deploy";
+      };
+      inputs = deployInputs;
+      effectScript = ''
+        say() { printf '%s\n' "${name}: $1" "''${@:2}"; }
+        system=${toplevel}
+
+        ${copySystem name toplevel}
+        ${safeSwitch name}
+      '';
+    };
+
   # --- Deploys on command --------------------------------------------------
   # `/deploy <host>` as a pull request comment by a repository admin
   # (nixbot ignores bots, so the agents' app can't), for the hosts in
   # onCommand. An event effect: evaluated from main, so it deploys main's
   # system whatever PR the comment is on; its result goes back as a comment
-  # there. The safe switch, with the checks on the host itself
-  # (shamrock.deployTarget.healthCheck, ../hosts/greennet/deploy.nix):
-  #   1. copy; `dry-activate`: already running it -> say so, done.
-  #   2. `try`, dead-man timer armed on the host (rollback in 10 min). The
-  #      switch may cut its own ssh session (networkd, the firewall); then
-  #      ask again over a fresh one until the new system is the running one.
-  #   3. `health` over fresh connections, two passes in a row 20 s apart,
-  #      within 5 minutes: each pass also proves the path CI comes in on.
-  #   4. healthy: `confirm`. Not: `rollback` now. CI gone: the timer.
+  # there. The safe switch (safeSwitch above), with the checks on the host
+  # itself (shamrock.deployTarget.healthCheck, ../hosts/greennet/deploy.nix).
   deployOnCommand =
     name: c:
     let
@@ -507,69 +634,11 @@ let
         fi
         system=${toplevel}
 
+        # The safe switch's messages go back as a PR comment.
+        say() { report "\`/deploy ${name}\`: $1" "''${@:2}"; }
+
         ${copySystem name toplevel}
-
-        echo "--- dry-activate"
-        if ! remote dry-activate "$system" | tee "$TMPDIR/dry.log"; then
-          report "\`/deploy ${name}\`: dry run failed, nothing changed. See nixbot's log."
-          exit 1
-        fi
-        if grep -q "is already active" "$TMPDIR/dry.log"; then
-          report "\`/deploy ${name}\`: already running main's system (\`$(basename "$system")\`)."
-          rm -f "$key"
-          exit 0
-        fi
-
-        echo "--- try"
-        if ! remote try "$system" | tee "$TMPDIR/try.log"; then
-          echo "--- try's session ended early; asking again"
-          active=
-          for _ in $(seq 18); do
-            sleep 10
-            # Refused while the switch still holds the lock; "already
-            # active" once it is the running system.
-            if out="$(remote dry-activate "$system" 2>&1)"; then
-              grep -q "is already active" <<<"$out" && active=1
-              break
-            fi
-            echo "  $(tail -n 1 <<<"$out")"
-          done
-          if [ -z "$active" ]; then
-            remote rollback || echo "rollback unreachable: ${name}'s timer reverts it"
-            report "\`/deploy ${name}\`: the switch failed and was rolled back (or the host's 10-minute timer will). See nixbot's log."
-            exit 1
-          fi
-        fi
-
-        echo "--- health"
-        passes=0
-        for _ in $(seq 15); do
-          if remote health >"$TMPDIR/health.log" 2>&1; then
-            passes=$((passes + 1))
-            [ "$passes" -ge 2 ] && break
-          else
-            passes=0
-          fi
-          cat "$TMPDIR/health.log"
-          sleep 20
-        done
-        cat "$TMPDIR/health.log"
-
-        if [ "$passes" -ge 2 ]; then
-          echo "--- healthy: confirm"
-          remote confirm "$system"
-          rm -f "$key"
-          report "\`/deploy ${name}\`: switched to \`$(basename "$system")\` and confirmed." "" \
-            '```' "$(cat "$TMPDIR/health.log")" '```' \
-            "$(grep -h "reboot needed" "$TMPDIR/try.log" || true)"
-        else
-          echo "--- unhealthy after 5 min: rolling back"
-          remote rollback || echo "rollback unreachable: ${name}'s timer reverts it"
-          rm -f "$key"
-          report "\`/deploy ${name}\`: **unhealthy, rolled back.** Last checks:" "" \
-            '```' "$(cat "$TMPDIR/health.log")" '```'
-          exit 1
-        fi
+        ${safeSwitch name}
       '';
     };
 
@@ -601,6 +670,8 @@ let
         name: _:
         if lib.elem name nodeNames then
           "chain"
+        else if viaJump name then
+          "safe"
         else if lib.elem name onCommand then
           "/deploy ${name}"
         else
@@ -665,7 +736,10 @@ in
           name: cluster: lib.nameValuePair "k8s-render-${name}" (onMain (render cluster))
         ) renderable
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) (
-          lib.filterAttrs (name: _: !lib.elem name (nodeNames ++ onCommand)) deployable
+          lib.filterAttrs (name: _: !lib.elem name (nodeNames ++ onCommand) && !viaJump name) deployable
+        )
+        // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploySafe name c))) (
+          lib.filterAttrs (name: _: viaJump name) deployable
         )
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deployNode name c))) (
           lib.filterAttrs (name: _: lib.elem name nodeNames) deployable
