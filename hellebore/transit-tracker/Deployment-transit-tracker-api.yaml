@@ -42,6 +42,8 @@ spec:
               value: "true"
             - name: HOME
               value: /tmp
+            - name: TRUST_PROXY
+              value: 10.244.0.0/16,fd91:c924:a9ee:244::/64
           image: nix:0/nix/store/nx1sg67rk33fcjl3vspf05r43nwb5g5f-nix-image-transit-tracker-api.tar
           imagePullPolicy: IfNotPresent
           livenessProbe:
