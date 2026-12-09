@@ -678,6 +678,7 @@ it.
 | NUT Pis | `just pi-image <h>` (first flash), `just pi-switch <h>` |
 | Arista | `just arista diff`, then `just arista apply` (commit timer auto-reverts if verification fails); or an admin's `/deploy arista` comment (CI) |
 | TL-SG1024DE | `just easysmart diff`, then `just easysmart apply` |
+| CI deploys on command | A repository admin's `/deploy greennet` or `/deploy arista` comment, first line only, **on an open pull request** (nixbot ignores comments on closed or merged ones, and bots' comments). It deploys main's system or config, whatever the PR changes, and answers in the PR. |
 | OpenTofu (Cloudflare) | `just tofu plan cloudflare`, then `just tofu apply cloudflare`. There is deliberately no destroy recipe. |
 | Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
 | Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
