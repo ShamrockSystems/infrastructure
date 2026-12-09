@@ -40,7 +40,7 @@
   # is full admin, which EOS can't narrow to config sessions. The private half
   # is `arista-ssh-key` in secrets/hosts/nixbot.yaml. null means no such user
   # and no effect.
-  nixbotArista = null;
+  nixbotArista = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJpjXxPtkvC6efHrHNiq1uELepFneysLsn6qBJNmot1E nixbot-arista";
 
   # Each cluster's attic cache signing key (modules/kubernetes/apps/nix-cache.nix).
   # attic generates it when the cache is created and keeps the private half
