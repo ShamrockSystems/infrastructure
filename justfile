@@ -11,12 +11,14 @@ aarch64-builder := "helianthus-oci-a1flex4-24-000"
 #   just k8s <pki-init|kubeconfig|...>          Kubernetes PKI and kubeconfigs
 #   just tofu <plan|apply|show> <stack>         OpenTofu stacks (cloudflare)
 #   just mtls <key|p12|list>                    Home Assistant client certs
+#   just bao <init|rekey|unseal|root|bootstrap> OpenBao's unseal shares and login
 # `just --list <module>` lists one; `just --list --list-submodules` all.
 mod arista "modules/network/arista/arista.just"
 mod easysmart "modules/network/easysmart/easysmart.just"
 mod k8s "modules/kubernetes/k8s.just"
 mod tofu "modules/tofu/tofu.just"
 mod mtls "modules/tofu/cloudflare/mtls/mtls.just"
+mod bao "modules/kubernetes/apps/openbao.just"
 
 default:
     @just --list --list-submodules

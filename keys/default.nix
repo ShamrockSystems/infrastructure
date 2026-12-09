@@ -42,6 +42,17 @@
   # and no effect.
   nixbotArista = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJpjXxPtkvC6efHrHNiq1uELepFneysLsn6qBJNmot1E nixbot-arista";
 
+  # The operator's Keycloak user (realm shamrock, `cappy`), by its `sub`, the
+  # one claim that never changes: what nixbot's admin list and OpenBao's
+  # `operator` login role (modules/kubernetes/apps/openbao.nix) match.
+  operatorKeycloakSub = "9e1e8da3-005c-4c65-80ea-19939077e123";
+
+  # Who OpenBao's fifth unseal share is encrypted to (age recipients, public):
+  # the operator's YubiKey 5C through age-plugin-yubikey (`age1yubikey1...`),
+  # and a spare YubiKey if there is one. Every recipient can decrypt it alone.
+  # `just bao init` and `just bao rekey` refuse to run while this is empty.
+  openbaoShareRecipients = [ ];
+
   # Each cluster's attic cache signing key (modules/kubernetes/apps/nix-cache.nix).
   # attic generates it when the cache is created and keeps the private half
   # in its database; this is what `attic cache info` printed (2026-12-03).
