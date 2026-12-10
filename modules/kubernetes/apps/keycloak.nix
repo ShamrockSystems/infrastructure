@@ -184,6 +184,15 @@ let
                 default = null;
                 description = "Realm roles of the client's service account; null leaves them unmanaged.";
               };
+              audiences = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+                description = ''
+                  Extra `aud` values in the client's access tokens, one
+                  audience mapper each, so a relying party can require a
+                  token meant for it (OpenBao's `keycloak` login: "openbao").
+                '';
+              };
             };
           }
         );
@@ -345,6 +354,19 @@ in
             enabled = true;
           }
           // lib.optionalAttrs (w.realmRoles != null) { inherit (w) realmRoles; };
+        }
+        // lib.optionalAttrs (w.audiences != [ ]) {
+          protocolMappers = map (aud: {
+            name = "audience-${aud}";
+            protocol = "openid-connect";
+            protocolMapper = "oidc-audience-mapper";
+            config = {
+              "included.custom.audience" = aud;
+              "access.token.claim" = "true";
+              "id.token.claim" = "false";
+              "introspection.token.claim" = "true";
+            };
+          }) w.audiences;
         };
       };
     in

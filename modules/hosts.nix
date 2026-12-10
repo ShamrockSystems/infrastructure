@@ -193,6 +193,18 @@
               cidr = "${dandelion0.ipAddress}/32";
               tcp = [ 8080 ];
             }
+            # GitHub tokens (modules/kubernetes/apps/openbao-github.nix):
+            # Keycloak's token endpoint, in-cluster, and OpenBao, whose load
+            # balancer address turns into a server pod's on 8200 before
+            # policy.
+            {
+              namespace = "keycloak";
+              tcp = [ 8080 ];
+            }
+            {
+              namespace = "openbao";
+              tcp = [ 8200 ];
+            }
           ];
           ingress.tcp = [ 22 ];
         };

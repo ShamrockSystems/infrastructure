@@ -162,30 +162,39 @@ let
   # ── GitHub App identity ──────────────────────────────────
   #
   # Prints an installation token for the Shamrock Agents app
-  # (shamrock.herdr.githubApp), minted with gh-token from the private key
-  # on the secrets share. Installation tokens last an hour; one
-  # is cached per user in the runtime dir (tmpfs, 0700) and
-  # replaced once it has under 15 minutes left, so a long push or
-  # `gh` session never starts on a token about to expire. flock
-  # keeps parallel agents from minting one each.
+  # (shamrock.herdr.githubApp). Installation tokens last an hour; one is
+  # cached per user in the runtime dir (tmpfs, 0700) and replaced once it
+  # has under 15 minutes left, so a long push or `gh` session never starts
+  # on a token about to expire. flock keeps parallel agents from minting
+  # one each.
   #
-  # Replaced the operator's own `gh auth login` (a PAT with repo,
-  # workflow, gist and read:org scopes) on 2026-12-04: agents now
-  # act as the app, scoped to the repositories it is installed on.
+  # Where the token comes from (since 2026-12-10, B2 of the OpenBao work):
+  # with shamrock.herdr.githubTokens set, from OpenBao, which holds the
+  # app's key (modules/kubernetes/apps/openbao-github.nix):
+  #   the guest's Keycloak workload token --client_credentials--> Keycloak
+  #   access token (aud openbao) --> auth/keycloak/login role herdr -->
+  #   github/token/herdr, a permission set the caller can't widen.
+  # The OpenBao token is never revoked: the GitHub token is a lease of it
+  # and would be revoked at GitHub with it; it expires 5 minutes after the
+  # GitHub token. Secrets stay out of argv (curl reads the assertion from
+  # its file, jq takes the JWT from the environment, the OpenBao token goes
+  # in a 0600 header file).
+  # Until the app key is gone from /run/secrets, an OpenBao failure falls
+  # back to minting with it locally, with a warning: the pre-OpenBao path
+  # (gh-token), which replaced the operator's own `gh auth login` (a PAT
+  # with repo, workflow, gist and read:org scopes) on 2026-12-04.
+  tokens = cfg.githubTokens;
   herdrGhToken = pkgs.writeShellApplication {
     name = "herdr-gh-token";
     runtimeInputs = [
       pkgs.gh-token
       pkgs.jq
+      pkgs.curl
       pkgs.util-linux
       pkgs.coreutils
     ];
     text = ''
       key=/run/secrets/github-app-key
-      if [ ! -r "$key" ]; then
-        echo "herdr-gh-token: $key is not readable" >&2
-        exit 1
-      fi
       dir="''${XDG_RUNTIME_DIR:-/tmp/herdr-gh-token-$(id -u)}"
       [ -d "$dir" ] || mkdir -m 0700 "$dir"
       cache="$dir/herdr-gh-token.json"
@@ -198,10 +207,50 @@ let
         exit 0
       fi
       umask 077
-      gh-token generate \
-        --app-id ${cfg.githubApp.id} \
-        --installation-id ${cfg.githubApp.installationId} \
-        --key "$key" > "$cache.new"
+
+      from_openbao() {
+        ${
+          if tokens == null then
+            "return 1"
+          else
+            ''
+              local hdr="$dir/openbao.hdr" bao
+              JWT="$(curl -fsS --max-time 20 ${lib.escapeShellArg tokens.keycloakTokenUrl} \
+                --data-urlencode grant_type=client_credentials \
+                --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+                --data-urlencode client_assertion@${lib.escapeShellArg tokens.keycloakTokenPath} \
+                | jq -er .access_token)" || { echo "herdr-gh-token: no access token from Keycloak" >&2; return 1; }
+              export JWT
+              bao="$(jq -n '{role: "${tokens.role}", jwt: env.JWT}' \
+                | curl -fsS --max-time 20 -X POST --data @- ${tokens.openbaoUrl}/v1/auth/keycloak/login \
+                | jq -er .auth.client_token)" || { unset JWT; echo "herdr-gh-token: no OpenBao login" >&2; return 1; }
+              unset JWT
+              printf 'X-Vault-Token: %s\n' "$bao" >"$hdr"
+              unset bao
+              if ! curl -fsS --max-time 30 -H @"$hdr" ${tokens.openbaoUrl}/v1/github/token/${tokens.permissionSet} \
+                  | jq -e '{token: .data.token, expires_at: .data.expires_at}' >"$cache.new"; then
+                rm -f "$hdr" "$cache.new"
+                echo "herdr-gh-token: OpenBao minted no GitHub token" >&2
+                return 1
+              fi
+              rm -f "$hdr"
+            ''
+        }
+      }
+
+      if ! from_openbao; then
+        if [ ! -r "$key" ]; then
+          echo "herdr-gh-token: no token from OpenBao, and no app key to fall back on" >&2
+          exit 1
+        fi
+        ${lib.optionalString (
+          tokens != null
+        ) ''echo "herdr-gh-token: falling back to the local app key" >&2''}
+        gh-token generate \
+          --app-id ${cfg.githubApp.id} \
+          --installation-id ${cfg.githubApp.installationId} \
+          --key "$key" > "$cache.new"
+      fi
       mv "$cache.new" "$cache"
       jq -r .token "$cache"
     '';
@@ -288,6 +337,42 @@ in
     # report CI results, edit Actions workflows, or change repository
     # settings. Its private key reaches the guest as
     # /run/secrets/github-app-key. None of these ids is secret.
+    githubTokens = lib.mkOption {
+      description = ''
+        Where herdr-gh-token gets the app's installation tokens: OpenBao's
+        GitHub engine, logging in with the guest's Keycloak workload token.
+        null: minted locally from /run/secrets/github-app-key.
+      '';
+      default = null;
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            openbaoUrl = lib.mkOption {
+              type = lib.types.str;
+              description = "OpenBao's address, https://...";
+            };
+            keycloakTokenUrl = lib.mkOption {
+              type = lib.types.str;
+              description = "Keycloak's token endpoint, for the client_credentials exchange.";
+            };
+            keycloakTokenPath = lib.mkOption {
+              type = lib.types.str;
+              description = "The guest's Keycloak workload-identity token (the client assertion), readable by the agent user.";
+            };
+            role = lib.mkOption {
+              type = lib.types.str;
+              default = "herdr";
+              description = "OpenBao's keycloak login role.";
+            };
+            permissionSet = lib.mkOption {
+              type = lib.types.str;
+              default = "herdr";
+              description = "The GitHub engine's permission set (github/token/<set>).";
+            };
+          };
+        }
+      );
+    };
     githubApp = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       description = "The GitHub App git and gh act as: id, installationId, botUserId, slug.";

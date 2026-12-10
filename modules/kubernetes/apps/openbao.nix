@@ -144,6 +144,9 @@ in
       # Without PKCS#11 (nixpkgs builds it in by default on Linux): we use
       # no HSM, and that build logs that its distribution is discontinued.
       openbao = pkgs.openbao.override { withHsm = false; };
+      # The GitHub secrets engine (./openbao-github.nix), from the image's
+      # plugin_directory.
+      githubPlugin = import ./_openbao-github-plugin.nix { inherit pkgs; };
 
       # ── Backup: `bao operator raft snapshot save`, daily, into an RGW
       # bucket (OBC), 30 days kept. It logs in with its own projected token
@@ -189,8 +192,15 @@ in
             "server"
             "-config=/etc/openbao/config.hcl"
           ];
-          # Raft joins check the leader's Let's Encrypt certificate.
-          env = [ "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" ];
+          # Raft joins check the leader's Let's Encrypt certificate, and
+          # plugins inherit it: the GitHub engine's calls to api.github.com
+          # use it (checked: with no CA bundle in the image's /etc, TLS fails
+          # without it).
+          env = [
+            "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            # Names the directory, which puts it in the image's closure.
+            "SHAMROCK_OPENBAO_PLUGINS=${githubPlugin.directory}"
+          ];
         };
       };
 
@@ -235,6 +245,9 @@ in
       configHcl = ''
         ui = true
         cluster_name = "${cluster.name}"
+        # Plugins are registered by sha256 (the `openbao` stack); the
+        # directory is in the image (SHAMROCK_OPENBAO_PLUGINS).
+        plugin_directory = "${githubPlugin.directory}"
 
         listener "tcp" {
           address         = "[::]:${toString apiPort}"
