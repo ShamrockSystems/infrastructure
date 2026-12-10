@@ -28,11 +28,14 @@
   # null would mean no builder user.
   nixbotBuilder = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIONYERheK5g8tRmv5RTcKS6qhLgYTBvicR85vdHZb7To nixbot-builder";
 
-  # nixbot's key for deploying (`deploy` on hosts with the deploy-target
-  # aspect, modules/aspects/deploy-target.nix); the private half is
-  # `deploy-ssh-key` in secrets/hosts/nixbot.yaml. null means no deploy user
-  # anywhere and no deploy effects.
-  nixbotDeploy = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIc1XcFNB/KQ65r9fqTwB0yttWGx4Qk/sHicxe7DtCp/ nixbot-deploy";
+  # nixbot's static key for deploying (`deploy` on hosts with the
+  # deploy-target aspect, modules/aspects/deploy-target.nix; private half
+  # `deploy-ssh-key` in secrets/hosts/nixbot.yaml). Retired on 2026-12-10:
+  # deploys log in with 10-minute certificates from OpenBao's deploy CA
+  # (deployCa below), each valid on its own host only, which every path
+  # had used in #63's round first. Set it again (and the secret) only to
+  # bring a static key back.
+  nixbotDeploy = null;
 
   # OpenBao's deploy SSH CA (modules/ci/deploy-ca.nix): hosts accept its
   # 10-minute certificates for `deploy` (each only its own deploy effect's)

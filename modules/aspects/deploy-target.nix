@@ -44,9 +44,8 @@
 #     now), so one host's certificate is refused by every other host. An
 #     authorized_keys `cert-authority` line, so the CA is trusted for this
 #     user only, never globally (TrustedUserCAKeys) next to the agents' CA.
-#   - keys.nixbotDeploy, the static key (its private half `deploy-ssh-key`
-#     in secrets/hosts/nixbot.yaml), until the move to certificates is
-#     done; then it goes.
+#   - keys.nixbotDeploy, the static key, when set. Retired on 2026-12-10
+#     (null): certificates only.
 # Both null means no deploy user anywhere: the aspect is inert. Taken only from the
 # cluster's pod and node networks, as nix-builder does (nixbot's VM is a pod,
 # masqueraded or not), and from the nodes' addresses on the service network,

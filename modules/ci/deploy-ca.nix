@@ -47,6 +47,11 @@
 #      certificate and the static key, and say when OpenBao failed them.
 #   2. after a round of deploys has used certificates: keys.nixbotDeploy =
 #      null, and the operator deletes deploy-ssh-key from nixbot.yaml.
+#      Done 2026-12-10, after #63's round, in which every path logged in
+#      with a certificate (sshd: ED25519-CERT on every target and on
+#      deploy-jump for the Pis). Since then a deploy needs OpenBao: when it
+#      is down, deploys fail ("deploy-ssh: no certificate from OpenBao"),
+#      and the operator's own `just switch` is the way in.
 # Break-glass is unchanged: the operator's `just switch` from hawthorn, with
 # their own key, doesn't touch OpenBao.
 { den, ... }:
