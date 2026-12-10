@@ -18,8 +18,22 @@
 # aarch64 hosts (the Pis, the a1flex4) are under aarch64-linux, which nixbot
 # evaluates itself and builds on the hellebores under qemu (../hosts/nixbot/).
 #
-# Effects (the k8s render, later deploys) are the `herculesCI` output, in
-# ./effects.nix.
+# Effects (the k8s render, the deploys, the deploy plan) are the
+# `herculesCI` output, in ./effects.nix. Their dependencies are checks here
+# too:
+#
+#   effect-<name>, effect-manual-<name>, effect-event-<name>
+#                       each push, manual (Run now) and pull_request effect's
+#                       dependency derivation (stdenv's inputDerivation, or
+#                       hercules' `dependencies`): building it builds
+#                       everything the effect would use, without running it.
+#                       What nixbot's own effect checks did, one Nix
+#                       evaluation after another after the build (~1.5
+#                       min for 16); here they are evaluated with the rest
+#                       of the build by iets, in parallel and cached, and
+#                       nixbot's are off (NIXBOT_EFFECT_CHECKS=0,
+#                       ../hosts/nixbot/). Evaluated as main's push: what
+#                       runs after a merge. A failure is red like any check.
 {
   config,
   inputs,
@@ -41,6 +55,20 @@ let
 
   pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
   packages = config.flake.packages.x86_64-linux;
+
+  # The effects as nixbot sees them after a push to main, and the
+  # derivation nixbot's effect checks built for each
+  # (nixbot_effects/eval.py, instantiate_effect_deps).
+  hci = config.flake.herculesCI {
+    primaryRepo = {
+      branch = "main";
+      tag = null;
+    };
+  };
+  effectDeps = e: e.dependencies or (e.run or e).inputDerivation;
+  effectChecks =
+    prefix: effects:
+    lib.mapAttrs' (name: e: lib.nameValuePair "effect-${prefix}${name}" (effectDeps e)) effects;
 in
 {
   imports = [ inputs.den.flakeOutputs.checks ];
@@ -52,6 +80,9 @@ in
     // lib.mapAttrs' (
       name: env: lib.nameValuePair "k8s-${name}" env.environmentPackage
     ) config.flake.nixidyEnvs.x86_64-linux
+    // effectChecks "" hci.onPush.default.outputs.effects
+    // effectChecks "manual-" hci.onSchedule.manual.outputs.effects
+    // effectChecks "event-" hci.onEvent.pull_request
     // {
       inherit (packages) arista-startup-config;
       tofu-cloudflare = packages.tofu-cloudflare.config;

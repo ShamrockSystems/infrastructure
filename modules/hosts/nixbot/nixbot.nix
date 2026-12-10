@@ -121,7 +121,10 @@ in
         patchedNixbot = pkgs.applyPatches {
           name = "nixbot-source-patched";
           src = inputs.nixbot;
-          patches = [ ./nixbot-eval-jobs.patch ];
+          patches = [
+            ./nixbot-eval-jobs.patch
+            ./nixbot-effects-iets.patch
+          ];
         };
         iets = inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.default;
         ietsEvalCache = "/var/lib/nixbot/eval-cache";
@@ -211,10 +214,19 @@ in
           # 2026-12-09. nixbot's `nix build` runs without `--eval-store` so
           # newly-evaluated drvs in tarmac:// fail to build, tarmac:// was
           # slower than the daemon here (81s warm / 22.7m cold vs 61s / 63s),
-          # and flake_prefetch is already <0.8s. Also checked `iets` for
-          # nixbot_effects (`nix eval --expr` / `nix-instantiate`): iets's pure
-          # mode forbids local `git+file://` `builtins.getFlake` calls, so
-          # effects stay on Nix 2.35.6.
+          # and flake_prefetch is already <0.8s.
+          #
+          # Effects evaluate with iets too, since 2026-12-10
+          # (./nixbot-effects-iets.patch, NIXBOT_EFFECTS_IETS below): it was
+          # thought impossible because iets' pure mode refuses the local
+          # `git+file://` getFlake effects use, but `iets eval --impure` and
+          # iets' `nix-instantiate` (impure, like Nix's; writes the .drv
+          # files through the daemon and adds the root) take it. Checked
+          # with nixbot_effects' own functions on main: the push, schedule
+          # and event listings, which effects run, and all 16 effect and
+          # dependency derivations identical to Nix's; listings 51.5 -> 7.8
+          # s, an effect 11-18 -> 2-4 s. An iets failure retries with Nix.
+          # They share the build's IR cache (IETS_CACHE_DIR).
           #
           # Three workers at 2 GiB: an 8 GiB eval cgroup limit
           # (`max_memory_size * (workers + 1)`), inside nixbot.service's 14G
@@ -423,8 +435,19 @@ in
           "f /run/nixbot-deploy/lock 0644 root root -"
         ];
         systemd.services.nixbot = lib.mkMerge [
-          # The patched limit on effect evaluations (services.nixbot above).
-          { environment.NIXBOT_EFFECTS_EVAL_JOBS = "5"; }
+          # The patches (services.nixbot above): at most five effect
+          # evaluations at once, with iets and the build's cache; and no
+          # effect checks from nixbot, as the flake's checks build every
+          # effect's dependencies (effect-* in ../../ci/ci.nix), evaluated
+          # with the rest of the build.
+          {
+            environment = {
+              NIXBOT_EFFECTS_EVAL_JOBS = "5";
+              NIXBOT_EFFECTS_IETS = lib.getExe iets;
+              IETS_CACHE_DIR = ietsEvalCache;
+              NIXBOT_EFFECT_CHECKS = "0";
+            };
+          }
           (lib.mkIf haveSecrets {
             requires = [ "nixbot-effects-secrets.service" ];
             after = [ "nixbot-effects-secrets.service" ];
