@@ -1,0 +1,136 @@
+Effects: evaluate with iets (NIXBOT_EFFECTS_IETS), and let a repository
+turn off the effect checks (NIXBOT_EFFECT_CHECKS=0) when it builds its
+effects' dependencies among its own checks. Applied to the pinned nixbot
+after ./nixbot-eval-jobs.patch by ./nixbot.nix; see the note there.
+
+diff --git nixbot/nixbot/effects_run.py nixbot/nixbot/effects_run.py
+index 9e4063d..5c79377 100644
+--- a/nixbot/nixbot/effects_run.py
++++ b/nixbot/nixbot/effects_run.py
+@@ -11,6 +11,7 @@ from __future__ import annotations
+ import asyncio
+ import json
+ import logging
++import os
+ from contextlib import asynccontextmanager
+ from functools import partial
+ from typing import TYPE_CHECKING
+@@ -93,9 +94,15 @@ async def maybe_run_effects(  # noqa: PLR0913
+         # Dependencies of onEvent effects and of onPush effects that do
+         # not run here are built as checks, so a PR breaking them is red.
+         gated = [] if allowed or effects is None else list(effects)
+-        checks = await effect_checks.discover_checks(
+-            o, event, build, worktree_path, gated
+-        )
++        # NIXBOT_EFFECT_CHECKS=0: the repository builds its effects'
++        # dependencies among its own checks (evaluated with the rest of
++        # the build), so none are queued here.
++        if os.environ.get("NIXBOT_EFFECT_CHECKS") == "0":
++            checks = []
++        else:
++            checks = await effect_checks.discover_checks(
++                o, event, build, worktree_path, gated
++            )
+         await effect_checks.enqueue_checks(o, event, build, checks or [])
+     if effects is None:
+         logger.warning("effects not run: discovery failed", extra=ctx)
+diff --git nixbot_effects/nixbot_effects/eval.py nixbot_effects/nixbot_effects/eval.py
+index 8211f3a..9d88101 100644
+--- a/nixbot_effects/nixbot_effects/eval.py
++++ b/nixbot_effects/nixbot_effects/eval.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ import asyncio
+ import contextlib
+ import json
++import logging
+ import os
+ import tempfile
+ from dataclasses import replace
+@@ -24,6 +25,9 @@ if TYPE_CHECKING:
+     from .proc import LogWrite
+ 
+ 
++logger = logging.getLogger(__name__)
++
++
+ def nix_command(*args: str) -> list[str]:
+     return ["nix", "--extra-experimental-features", "nix-command flakes", *args]
+ 
+@@ -198,14 +202,42 @@ async def _eval_slot() -> AsyncIterator[None]:
+         yield
+ 
+ 
+-async def _nix_eval_json(expr: str, opts: EffectsOptions) -> Any:  # noqa: ANN401
++def _iets() -> str | None:
++    """NIXBOT_EFFECTS_IETS=<path to iets>: evaluate effects with iets
++    (impure: effects getFlake a local git+file:// URL), its caches in
++    IETS_CACHE_DIR, which can be the build evaluation's. Unset: Nix."""
++    return os.environ.get("NIXBOT_EFFECTS_IETS") or None
++
++
++async def _run_eval(
++    iets_cmd: list[str] | None, nix_cmd: list[str], opts: EffectsOptions
++) -> str:
++    """Run iets_cmd if iets is configured, else nix_cmd. An iets failure
++    falls back to Nix: a gap in iets must not stop an effect, and a real
++    evaluation error fails under Nix too, with Nix's message."""
+     async with _eval_slot():
+-        out = await stream_command(
+-            nix_command("eval", "--json", "--expr", expr),
+-            capture_stdout=True,
+-            log=opts.log,
+-            debug=opts.debug,
++        if iets_cmd is not None:
++            try:
++                return await stream_command(
++                    iets_cmd, capture_stdout=True, log=opts.log, debug=opts.debug
++                )
++            except EffectError as e:
++                logger.warning(
++                    "iets evaluation failed, retrying with Nix",
++                    extra={"error": str(e)},
++                )
++        return await stream_command(
++            nix_cmd, capture_stdout=True, log=opts.log, debug=opts.debug
+         )
++
++
++async def _nix_eval_json(expr: str, opts: EffectsOptions) -> Any:  # noqa: ANN401
++    iets = _iets()
++    out = await _run_eval(
++        [iets, "eval", "--impure", "--json", "-E", expr] if iets else None,
++        nix_command("eval", "--json", "--expr", expr),
++        opts,
++    )
+     return json.loads(out)
+ 
+ 
+@@ -316,8 +348,7 @@ async def list_scheduled_effects(opts: EffectsOptions) -> dict[str, Any]:
+ 
+ 
+ async def _instantiate(expr: str, opts: EffectsOptions, gcroot: Path) -> str:
+-    cmd = [
+-        "nix-instantiate",
++    args = [
+         # the expression uses builtins.getFlake
+         "--extra-experimental-features",
+         "flakes",
+@@ -326,10 +357,14 @@ async def _instantiate(expr: str, opts: EffectsOptions, gcroot: Path) -> str:
+         "--expr",
+         expr,
+     ]
+-    async with _eval_slot():
+-        out = await stream_command(
+-            cmd, capture_stdout=True, log=opts.log, debug=opts.debug
+-        )
++    iets = _iets()
++    # iets under the nix-instantiate name: impure like Nix's, writes the
++    # .drv files through the daemon and adds the root.
++    out = await _run_eval(
++        [iets, "nix-instantiate", *args] if iets else None,
++        ["nix-instantiate", *args],
++        opts,
++    )
+     paths = out.split()
+     if not paths:
+         return ""
