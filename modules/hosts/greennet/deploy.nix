@@ -8,7 +8,10 @@
 #   Unhealthy: `rollback` at once. Unreachable: the timer rolls back.
 #
 # The deploy key is accepted only from nixbot's wg-deploy address
-# (ipam.deployOverlay, ../../aspects/services/wg-deploy.nix).
+# (ipam.deployOverlay, ../../aspects/services/wg-deploy.nix). The Arista's
+# manual deploy (deploy-arista) runs `health` here to see BGP from
+# greennet's side: its deploy CA certificate may do that and nothing else
+# (healthPrincipals).
 { den, ipam, ... }:
 let
   t = ipam.transit;
@@ -21,6 +24,7 @@ in
       {
         shamrock.deployTarget = {
           from = [ ipam.deployOverlay.peers.nixbot.ipAddress ];
+          healthPrincipals = [ "deploy-arista" ];
 
           healthInputs = with pkgs; [
             dnsutils

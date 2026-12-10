@@ -259,6 +259,13 @@
               cidr = "${ipam.transit.greennet}/32";
               udp = [ ipam.deployOverlay.listenPort ];
             }
+            # OpenBao, for the deploys' SSH certificates
+            # (modules/ci/deploy-ca.nix): its load balancer address turns
+            # into a server pod's on 8200 before policy.
+            {
+              namespace = "openbao";
+              tcp = [ 8200 ];
+            }
           ];
           ingress.tcp = [ 80 ];
         };

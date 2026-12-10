@@ -171,7 +171,7 @@ let
   # so callers that only need host names or a subset of hosts (deploy-modes,
   # `onSchedule.manual`) don't force NixOS evaluation for all 16 hosts.
   deployableHosts =
-    if keys.nixbotDeploy == null then
+    if keys.nixbotDeploy == null && keys.deployCa == null then
       { }
     else
       lib.filterAttrs (_: h: h.hasAspect config.den.aspects.deploy-target) (
@@ -186,18 +186,111 @@ let
   manualHosts = [ "greennet" ];
 
   substituter = nixCache.substituter hellebore;
-  deployInputs = with pkgs; [
-    attic-client
-    coreutils
-    curl
-    findutils
-    gnugrep
-    gnused
-    jq
-    nix
-    openssh
-    util-linux
-  ];
+
+  # --- The deploy SSH CA ----------------------------------------------------
+  # With keys.deployCa set, deploys log in with a 10-minute certificate from
+  # OpenBao (./deploy-ca.nix) instead of, then beside, the static key:
+  # sshSetup makes a fresh ed25519 key per run, and `ssh` on the effect's
+  # PATH is this wrapper, so every connection (remote, nix copy's, the
+  # ProxyCommand's, arista-deploy's) first renews the certificate when it
+  # is 4 minutes old: nixbot ID token (audience below) -> OpenBao jwt login
+  # -> sign the same public key for this effect's principals. A run's
+  # connections are minutes apart (a hellebore's health wait is 10
+  # minutes), so one certificate can't cover a deploy; an established
+  # connection outlives its certificate.
+  # The token never reaches argv or the log: jq builds request bodies from
+  # the environment and curl reads its header from a 0600 file.
+  # Until the static key goes (keys.nixbotDeploy null), OpenBao failing is
+  # a warning: ssh also offers the static key. A failure is remembered for 4
+  # minutes, so a down OpenBao doesn't delay every connection.
+  deployCa = import ./_deploy-ca.nix;
+  useCa = keys.deployCa != null;
+  useStaticKey = keys.nixbotDeploy != null;
+  openbaoUrl = "https://${hellebore.loadBalancers.addresses.openbao.name}";
+  pushClaim = name: "default.deploy-${name}";
+  scheduleClaim = name: "deploy-${name}";
+  deploySsh = pkgs.writeShellApplication {
+    name = "ssh";
+    runtimeInputs = with pkgs; [
+      coreutils
+      curl
+      jq
+      util-linux
+    ];
+    text = ''
+      sign() {
+        local hdr="$DEPLOY_CERT_KEY.hdr" tok signed
+        JWT="$(nixbot-id-token ${deployCa.audience})" || return 1
+        export JWT
+        tok="$(jq -n '{role: "${deployCa.jwtRole}", jwt: env.JWT}' \
+          | curl -fsS --max-time 20 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+              -X POST --data @- ${openbaoUrl}/v1/auth/nixbot/login \
+          | jq -er .auth.client_token)" || { unset JWT; return 1; }
+        unset JWT
+        (umask 077; printf 'X-Vault-Token: %s\n' "$tok" >"$hdr")
+        unset tok
+        signed="$(jq -n --rawfile k "$DEPLOY_CERT_KEY.pub" --arg p "$DEPLOY_PRINCIPALS" \
+            '{public_key: $k, valid_principals: $p, cert_type: "user"}' \
+          | curl -fsS --max-time 20 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+              -H @"$hdr" -X POST --data @- ${openbaoUrl}/v1/${deployCa.mount}/sign/${deployCa.sshRole} \
+          | jq -er .data.signed_key)" || { rm -f "$hdr"; return 1; }
+        curl -fsS --max-time 10 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+          -H @"$hdr" -X POST ${openbaoUrl}/v1/auth/token/revoke-self >/dev/null || true
+        rm -f "$hdr"
+        printf '%s\n' "$signed" >"$DEPLOY_CERT_KEY-cert.pub.new"
+        mv "$DEPLOY_CERT_KEY-cert.pub.new" "$DEPLOY_CERT_KEY-cert.pub"
+      }
+      # Seconds since a file changed; a missing one is ancient.
+      age() { echo $(($(date +%s) - $(stat -c %Y "$1" 2>/dev/null || echo 0))); }
+
+      if [ -n "''${DEPLOY_CERT_KEY:-}" ]; then
+        exec 7>>"$DEPLOY_CERT_KEY.lock"
+        flock 7
+        if [ "$(age "$DEPLOY_CERT_KEY-cert.pub")" -lt 240 ]; then
+          :
+        elif [ -n "''${DEPLOY_STATIC_KEY:-}" ] && [ "$(age "$DEPLOY_CERT_KEY.failed")" -lt 240 ]; then
+          : # failed moments ago: the static key, without asking again yet
+        else
+          if sign; then
+            rm -f "$DEPLOY_CERT_KEY.failed"
+          else
+            touch "$DEPLOY_CERT_KEY.failed"
+            if [ -n "''${DEPLOY_STATIC_KEY:-}" ]; then
+              echo "deploy-ssh: no certificate from OpenBao; using the static deploy key" >&2
+            else
+              echo "deploy-ssh: no certificate from OpenBao (${openbaoUrl}); can't log in" >&2
+              exit 255
+            fi
+          fi
+        fi
+        exec 7>&-
+      fi
+      exec ${pkgs.openssh}/bin/ssh "$@"
+    '';
+  };
+
+  # What every deploy effect is given: attic's push token, the static key
+  # while there is one, and ID tokens for OpenBao once the CA is in use.
+  deploySecrets = {
+    attic = "attic";
+  }
+  // lib.optionalAttrs useStaticKey { deploy = "deploy"; };
+  deployAudiences = lib.optional useCa deployCa.audience;
+
+  deployInputs =
+    lib.optional useCa deploySsh
+    ++ (with pkgs; [
+      attic-client
+      coreutils
+      curl
+      findutils
+      gnugrep
+      gnused
+      jq
+      nix
+      openssh
+      util-linux
+    ]);
 
   # A lock every deploy holds while it runs, push or manual. nixbot's own
   # `lock` (deployLock below) orders a push's deploys, but a manual run
@@ -220,23 +313,47 @@ let
     fi
   '';
 
-  # Shell: the deploy key in $key, NIX_SSHOPTS for the host (with the hop
-  # through deploy-jump for the Pis), and `remote <command>` for the forced
-  # command there (../aspects/deploy-target.nix).
+  # Shell: the identities (the certificate's key in $certKey, see deploySsh
+  # above, and/or the static key in $key), NIX_SSHOPTS for the host (with
+  # the hop through deploy-jump for the Pis), and `remote <command>` for the
+  # forced command there (../aspects/deploy-target.nix). `claim` is the
+  # effect's name as nixbot's ID tokens carry it (pushClaim, scheduleClaim),
+  # the principal the host accepts; deploy-jump is added where the path
+  # needs it. ssh loads $certKey-cert.pub beside $certKey by itself and
+  # offers it first.
   sshSetup =
-    name:
+    {
+      name,
+      claim,
+      principals ? [ claim ] ++ lib.optional (viaJump name) deployCa.jumpPrincipal,
+    }:
     let
       jump = viaJump name;
       knownHosts = pkgs.writeText "known_hosts-${name}" (
         "${name} ${keys.hostKeys.${name}}\n"
         + lib.optionalString jump "greennet ${keys.hostKeys.greennet}\n"
       );
-      sshOpts = "-i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${knownHosts} -o ConnectTimeout=20 -o ServerAliveInterval=15";
+      identities = lib.concatStringsSep " " (
+        lib.optional useCa "-i $certKey" ++ lib.optional useStaticKey "-i $key"
+      );
+      sshOpts = "${identities} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${knownHosts} -o ConnectTimeout=20 -o ServerAliveInterval=15";
+      # Line by line, so that without the CA the script is what it was.
+      identitySetup =
+        lib.optionalString useStaticKey ''
+          (umask 077; readSecretString deploy .privateKey >"$key")
+        ''
+        + lib.optionalString (useStaticKey && useCa) ''
+          export DEPLOY_STATIC_KEY="$key"
+        ''
+        + lib.optionalString useCa ''
+          certKey="$TMPDIR/deploy-cert-key"
+          [ -e "$certKey" ] || ssh-keygen -q -t ed25519 -N "" -C ${lib.escapeShellArg claim} -f "$certKey"
+          export DEPLOY_CERT_KEY="$certKey" DEPLOY_PRINCIPALS=${lib.escapeShellArg (lib.concatStringsSep "," principals)}
+        '';
     in
     ''
       key="$TMPDIR/deploy-key"
-      (umask 077; readSecretString deploy .privateKey >"$key")
-      export NIX_SSHOPTS="${sshOpts} -o HostKeyAlias=${name}"
+      ${identitySetup}export NIX_SSHOPTS="${sshOpts} -o HostKeyAlias=${name}"
       ${lib.optionalString jump ''
         # Through deploy-jump@greennet, over wg-deploy. A ProxyCommand in a
         # config file: nix splits NIX_SSHOPTS on spaces, so the command
@@ -255,7 +372,7 @@ let
   # Shell for every deploy: push the system to attic, then copy the closure
   # to the host as `deploy` (sshSetup above).
   copySystem =
-    name: toplevel:
+    name: claim: toplevel:
     let
       # Nothing from cache.nixos.org on the host itself for the Pis: no
       # internet on shamrock-power, so asking would only wait out timeouts.
@@ -265,7 +382,7 @@ let
     ''
       ${atticPush hellebore toplevel}
       export NIX_CONFIG="experimental-features = nix-command"
-      ${sshSetup name}
+      ${sshSetup { inherit name claim; }}
 
       # The closure, split by where the host can take each path from with a
       # signature it trusts: attic's copy (our builds, and whatever else
@@ -318,14 +435,12 @@ let
       name = "deploy-${name}";
       lock = deployLock;
       when.changed.system = "${toplevel}";
-      secretsMap = {
-        attic = "attic";
-        deploy = "deploy";
-      };
+      secretsMap = deploySecrets;
+      idTokenAudiences = deployAudiences;
       inputs = deployInputs;
       effectScript = ''
         ${holdDeployLock}
-        ${copySystem name toplevel}
+        ${copySystem name (pushClaim name) toplevel}
         remote switch ${toplevel}
         rm -f "$key"
       '';
@@ -411,10 +526,8 @@ let
         "deploy-${previous}"
       ];
       when.changed.system = "${toplevel}";
-      secretsMap = {
-        attic = "attic";
-        deploy = "deploy";
-      };
+      secretsMap = deploySecrets;
+      idTokenAudiences = deployAudiences;
       inputs = deployInputs ++ [ pkgs.kubectl ];
       effectScript = ''
         ${holdDeployLock}
@@ -447,7 +560,7 @@ let
         running="$(kubectl get vmim -A -o json | jq -r '[.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed")] | length')"
         [ "$running" = 0 ] || { echo "$running VM migration(s) running; not touching $node"; exit 1; }
 
-        ${copySystem name toplevel}
+        ${copySystem name (pushClaim name) toplevel}
 
         # Already running it: nothing to change, so nothing to move or
         # check (the wrapper answers "already active" without activating).
@@ -624,17 +737,15 @@ let
       name = "deploy-${name}";
       lock = deployLock;
       when.changed.system = "${toplevel}";
-      secretsMap = {
-        attic = "attic";
-        deploy = "deploy";
-      };
+      secretsMap = deploySecrets;
+      idTokenAudiences = deployAudiences;
       inputs = deployInputs;
       effectScript = ''
         ${holdDeployLock}
         say() { printf '%s\n' "${name}: $1" "''${@:2}"; }
         system=${toplevel}
 
-        ${copySystem name toplevel}
+        ${copySystem name (pushClaim name) toplevel}
         ${safeSwitch name}
       '';
     };
@@ -662,17 +773,15 @@ let
     in
     mkEffect {
       name = "deploy-${name}";
-      secretsMap = {
-        attic = "attic";
-        deploy = "deploy";
-      };
+      secretsMap = deploySecrets;
+      idTokenAudiences = deployAudiences;
       inputs = deployInputs;
       effectScript = ''
         ${holdDeployLock}
         say() { printf '%s\n' "--- ${name}: $1" "''${@:2}"; }
         system=${toplevel}
 
-        ${copySystem name toplevel}
+        ${copySystem name (scheduleClaim name) toplevel}
         ${safeSwitch name}
       '';
     };
@@ -693,17 +802,24 @@ let
   aristaSwitch = ipam.switches.arista;
   deployArista = mkEffect {
     name = "deploy-arista";
-    secretsMap = {
-      deploy = "deploy";
+    secretsMap = lib.optionalAttrs useStaticKey { deploy = "deploy"; } // {
       arista = "arista";
     };
+    idTokenAudiences = deployAudiences;
     inputs = deployInputs ++ [ packages.arista-deploy ];
     effectScript = ''
       ${holdDeployLock}
 
       # greennet's deploy user and deploy-jump, over wg-deploy, with the
       # deploy key: $NIX_SSHOPTS carries the key and greennet's pinned host key.
-      ${sshSetup "greennet"}
+      ${sshSetup {
+        name = "greennet";
+        claim = "deploy-arista";
+        principals = [
+          "deploy-arista"
+          deployCa.jumpPrincipal
+        ];
+      }}
       cat >"$TMPDIR/greennet-health" <<EOF
       #!${pkgs.runtimeShell}
       exec ssh $NIX_SSHOPTS deploy@${ipam.deployOverlay.greennet} health

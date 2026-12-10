@@ -34,6 +34,13 @@
   # anywhere and no deploy effects.
   nixbotDeploy = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIc1XcFNB/KQ65r9fqTwB0yttWGx4Qk/sHicxe7DtCp/ nixbot-deploy";
 
+  # OpenBao's deploy SSH CA (modules/ci/deploy-ca.nix): hosts accept its
+  # 10-minute certificates for `deploy` (each only its own deploy effect's)
+  # and `deploy-jump`. Generated inside OpenBao by `just tofu apply openbao`;
+  # this is its public key (GET /v1/ssh-deploy/public_key). null: hosts
+  # don't trust it and effects don't ask for certificates.
+  deployCa = null;
+
   # nixbot's key for the Arista (EOS user `nixbot`, network-admin:
   # modules/network/arista/_startup-config.nix), for the manual `deploy-arista`
   # (modules/ci/effects.nix). Its own key, not nixbotDeploy: on the switch it
