@@ -289,9 +289,10 @@ let
       push a topic branch and open a PR (`gh pr create`); never push
       to `main`, merge, or approve. The operator reviews and merges.
     - `git` and `gh` act as the `${cfg.githubApp.slug}[bot]` GitHub App,
-      not as the operator: `herdr-gh-token` mints a one-hour
-      installation token from `/run/secrets/github-app-key` and caches
-      it. The app is installed on `ShamrockSystems/infrastructure` only,
+      not as the operator: `herdr-gh-token` gets a one-hour
+      installation token from OpenBao (logging in with herdr's Keycloak
+      workload identity; the app's key lives in OpenBao) and
+      caches it. The app is installed on `ShamrockSystems/infrastructure` only,
       with contents, pull requests and issues; it cannot touch
       workflows, checks or settings, and `gh` commands that need a
       user (`gh api user`, `gh auth status` details) do not apply.

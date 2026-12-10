@@ -42,6 +42,7 @@ let
   dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
   wg = ipam.agentOverlay;
   herdrSecrets = secrets + "/hosts/herdr.yaml";
+  workloadIdentity = import ../../kubernetes/apps/_workload-identity.nix;
   k8sClusters = builtins.attrValues ipam.kubernetes.clusters;
   guest = import ../../aspects/services/herdr/_guest.nix {
     inherit inputs ipam keys;
@@ -57,9 +58,20 @@ in
       den.aspects.agent-ro
     ];
     nixos =
-      { lib, ... }:
+      { config, lib, ... }:
       {
         imports = [ guest ];
+
+        # GitHub tokens from OpenBao (modules/kubernetes/apps/openbao-github.nix),
+        # logging in with this VM's Keycloak workload identity: the token
+        # virtiofs shares in (kubevirt-guest), readable by its group, which
+        # the agent user joins.
+        shamrock.herdr.githubTokens = {
+          openbaoUrl = "https://${cluster.loadBalancers.addresses.openbao.name}";
+          keycloakTokenUrl = workloadIdentity.tokenUrl;
+          keycloakTokenPath = config.shamrock.kubevirt.keycloakTokenPath;
+        };
+        users.users.shamrock.extraGroups = [ "keycloak-token" ];
 
         shamrock.herdr = {
           llmBaseUrl = "http://${dandelion0.ipAddress}:8080/v1";
