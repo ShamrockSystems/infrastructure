@@ -77,6 +77,13 @@ spec:
         - ports:
             - port: "51823"
               protocol: UDP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openbao
+      toPorts:
+        - ports:
+            - port: "8200"
+              protocol: TCP
   endpointSelector:
     matchLabels:
       kubevirt.io/vm: nixbot
