@@ -47,9 +47,9 @@
 #                          (Secret keycloak/keycloak-client-web-nixbot-secret)
 #   attic-push-token       push and pull on cache `hellebore` only
 #   builder-ssh-key        private half of keys.nixbotBuilder
-#   deploy-ssh-key         private half of keys.nixbotDeploy, for the deploy
-#                          effects (../../aspects/deploy-target.nix); only
-#                          once keys.nixbotDeploy is set
+#   deploy-ssh-key         private half of keys.nixbotDeploy, only while it
+#                          is set (retired 2026-12-10: deploys use OpenBao
+#                          certificates, ../../ci/deploy-ca.nix)
 #   nixbot-api-token       a personal API token of nixbot's own (Settings ->
 #                          API tokens, as the operator), for the deploy-plan
 #                          effect to read builds' output paths
