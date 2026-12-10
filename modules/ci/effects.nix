@@ -203,6 +203,14 @@ let
   # Until the static key goes (keys.nixbotDeploy null), OpenBao failing is
   # a warning: ssh also offers the static key. A failure is remembered for 4
   # minutes, so a down OpenBao doesn't delay every connection.
+  # The ID token comes over the VM's loopback (nixbotLocal, as deploy-plan's
+  # API calls do), not the URL nixbot hands effects: that is the public
+  # one, behind Cloudflare Access, which answered with a login redirect.
+  # The first round on certificates (#60, 2026-12-10) never reached OpenBao
+  # for that reason, and said nothing: its first ssh ran under `nix copy`,
+  # which shows ssh's stderr only when the connection fails, and the
+  # static key carried every login. So sshSetup now fetches the certificate
+  # once up front, where the log shows the outcome (`ssh -G`, no connection).
   deployCa = import ./_deploy-ca.nix;
   useCa = keys.deployCa != null;
   useStaticKey = keys.nixbotDeploy != null;
@@ -214,13 +222,15 @@ let
     runtimeInputs = with pkgs; [
       coreutils
       curl
+      gnused
       jq
       util-linux
     ];
     text = ''
       sign() {
         local hdr="$DEPLOY_CERT_KEY.hdr" tok signed
-        JWT="$(nixbot-id-token ${deployCa.audience})" || return 1
+        JWT="$(NIXBOT_ID_TOKEN_REQUEST_URL=${nixbotLocal}/api/v1/id-token \
+          nixbot-id-token ${deployCa.audience})" || return 1
         export JWT
         tok="$(jq -n '{role: "${deployCa.jwtRole}", jwt: env.JWT}' \
           | curl -fsS --max-time 20 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
@@ -253,6 +263,7 @@ let
         else
           if sign; then
             rm -f "$DEPLOY_CERT_KEY.failed"
+            echo "deploy-ssh: certificate for $DEPLOY_PRINCIPALS, $(${pkgs.openssh}/bin/ssh-keygen -Lf "$DEPLOY_CERT_KEY-cert.pub" | sed -n 's/^ *Valid: //p')" >&2
           else
             touch "$DEPLOY_CERT_KEY.failed"
             if [ -n "''${DEPLOY_STATIC_KEY:-}" ]; then
@@ -367,6 +378,11 @@ let
       dest="deploy@${addressOf name}"
       # shellcheck disable=SC2086
       remote() { ssh $NIX_SSHOPTS "$dest" "$@"; }
+      ${lib.optionalString useCa ''
+        # The certificate now, where its outcome is in the log (see deploySsh).
+        # shellcheck disable=SC2086
+        ssh $NIX_SSHOPTS -T -G "$dest" >/dev/null
+      ''}
     '';
 
   # Shell for every deploy: push the system to attic, then copy the closure
