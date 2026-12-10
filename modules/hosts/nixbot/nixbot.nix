@@ -216,11 +216,19 @@ in
           # mode forbids local `git+file://` `builtins.getFlake` calls, so
           # effects stay on Nix 2.35.6.
           #
-          # Three workers at 3 GiB (`max_memory_size * (workers + 1)` = 12 GiB
-          # eval cgroup limit, inside nixbot.service's 14G MemoryMax) leaves
-          # room for up to two concurrent effect evals (~2 GiB each). Under
-          # nix-eval-jobs, two workers at 4 GiB were the limit before three
-          # OOMed with effects running (2026-12-07).
+          # Three workers at 2 GiB: an 8 GiB eval cgroup limit
+          # (`max_memory_size * (workers + 1)`), inside nixbot.service's 14G
+          # MemoryMax beside up to five effect evals (below). iets' peak
+          # follows the per-worker cap, not the work: workers grow to it and
+          # are replaced. Measured on herdr with nixbot's own select/apply,
+          # main's 21 checks, warm cache, in a cgroup (2026-12-10):
+          #   3 x 3 GiB  8.90 GiB peak  12.2 s  (5 workers spawned; cold 9.41, 15.5 s)
+          #   3 x 2 GiB  5.69 GiB       13.6 s  (7)
+          #   3 x 1.5    5.01 GiB       16.3 s  (12)
+          #   2 x 2 GiB  4.60 GiB       17.3 s  (7)
+          # 2 GiB: 3.2 GiB less for 1.4 s more. Under nix-eval-jobs, two
+          # workers at 4 GiB were the limit before three OOMed with effects
+          # running (2026-12-07).
           evalCommand = [
             (lib.getExe iets)
             "eval-jobs"
@@ -229,17 +237,23 @@ in
           ];
           evalWritablePaths = [ ietsEvalCache ];
           evalWorkerCount = 3;
-          evalMaxMemorySize = 3072;
+          evalMaxMemorySize = 2048;
 
-          # Patched (./nixbot-eval-jobs.patch): at most two Nix evaluations
+          # Patched (./nixbot-eval-jobs.patch): at most five Nix evaluations
           # at a time for effects (NIXBOT_EFFECTS_EVAL_JOBS, below). Every
           # build checks every effect (instantiates it and builds its
           # inputs), and nixbot starts all those checks at once, each in its
           # own queue slot, so the deploys' shared lock doesn't hold them:
           # 11 nix-instantiate of ~1.4-2.1 GiB each OOM-killed three of PR
-          # #36's (2026-12-07). Two take ~4 GiB beside the eval workers'
-          # 8; the rest wait (a few seconds each), far inside nixbot's
-          # 3-hour effect timeout.
+          # #36's (2026-12-07). Effects still evaluate with Nix, not iets
+          # (above), but since #57 each evaluates only its own host: 0.5-1.07
+          # GiB max RSS, 2.4-8.4 s each, the hellebores the largest
+          # (nix-instantiate 2.34.9 on herdr, all 16, 2026-12-10). Five take
+          # ~5.4 GiB; with the eval cgroup at its full 8 GiB and nixbot's own
+          # ~0.3 that is ~13.7 of the 14G. It was two (~4 GiB beside the
+          # workers' 8) and made a PR's 16 checks take ~1.5 minutes. Each
+          # check also fetches the repository first, serialized per project
+          # (gitrepo.py), so that part stays one at a time whatever this is.
           #
           # For upstream (github:Mic92/nixbot, not reported yet): the patch
           # is opt-in and changes nothing unset; as a proper option it
@@ -410,7 +424,7 @@ in
         ];
         systemd.services.nixbot = lib.mkMerge [
           # The patched limit on effect evaluations (services.nixbot above).
-          { environment.NIXBOT_EFFECTS_EVAL_JOBS = "2"; }
+          { environment.NIXBOT_EFFECTS_EVAL_JOBS = "5"; }
           (lib.mkIf haveSecrets {
             requires = [ "nixbot-effects-secrets.service" ];
             after = [ "nixbot-effects-secrets.service" ];
