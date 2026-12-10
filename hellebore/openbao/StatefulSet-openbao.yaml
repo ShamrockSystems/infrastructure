@@ -16,7 +16,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: 7a8537705dcb728b3606a89191f11ae87b7e07a57787216ca12ebb8d3cae99ba
+        checksum/config: 201dd494326b3e508aeffcdc4cfd9cc463ddfbbe1b3ea4f60ab90e842b6db741
       labels:
         app.kubernetes.io/name: openbao
     spec:
@@ -49,7 +49,7 @@ spec:
               value: bao.lan.shamrock.systems
             - name: PATH
               value: /nix/store/j465s3i4k9z7dd89mcvmikjx58z4a2mp-openbao-2.6.6/bin
-          image: nix:0/nix/store/g2p2mqm2kcrwx4w27nr5pdy14xl3cd2x-nix-image-openbao.tar
+          image: nix:0/nix/store/rmdrqfydnrd4avf7qvlhbmw8lg64rsf9-nix-image-openbao.tar
           livenessProbe:
             failureThreshold: 4
             httpGet:

@@ -3,6 +3,9 @@ data:
   config.hcl: |
     ui = true
     cluster_name = "hellebore"
+    # Plugins are registered by sha256 (the `openbao` stack); the
+    # directory is in the image (SHAMROCK_OPENBAO_PLUGINS).
+    plugin_directory = "/nix/store/6s7mi3niv5kl5pzs5097x6xvh15m218b-openbao-plugins"
 
     listener "tcp" {
       address         = "[::]:8200"

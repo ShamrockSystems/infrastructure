@@ -16,6 +16,15 @@ spec:
   description: Workload identity for system:serviceaccount:agents:herdr
   directAccess: false
   implicitFlowEnabled: false
+  protocolMappers:
+    - config:
+        access.token.claim: "true"
+        id.token.claim: "false"
+        included.custom.audience: openbao
+        introspection.token.claim: "true"
+      name: audience-openbao
+      protocol: openid-connect
+      protocolMapper: oidc-audience-mapper
   public: false
   realmRef:
     kind: KeycloakRealm
