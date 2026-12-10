@@ -856,8 +856,16 @@ let
   # in place on each new push. An event effect: always evaluated from main,
   # whatever the PR changes, and it runs nothing from the PR. It reads both
   # sides' output paths from nixbot's own API (the PR's green build and
-  # main's newest green one), so it evaluates nothing itself; a fresh
-  # evaluation of every host would take ~6 GiB twice.
+  # main's newest green one from before it), so it evaluates nothing itself;
+  # a fresh evaluation of every host would take ~6 GiB twice.
+  #
+  # "Before it": the base is main's newest green build numbered below the
+  # PR's build, i.e. main as the PR found it, not main's newest. The effect
+  # can run after the merge (it waits for the build, then in the queue), and
+  # by then main's newest build may be this very PR's: nixbot reuses a
+  # build for an identical tree, so main's push of the merge was build 64,
+  # the PR's own, and PR #60's plan compared build 64 with itself and said
+  # no host changed while every deploy target was switching (2026-12-10).
   #
   # nixbot's API is reached on the VM's loopback, not at its public URL
   # (which effects are given): that is behind Cloudflare Access, and only
@@ -913,8 +921,15 @@ let
 
       prBuild="$(jq -r .build.number "$NIXBOT_EVENT_JSON")"
       prRev="$(jq -r .build.rev "$NIXBOT_EVENT_JSON")"
-      main="$(api "/builds?branch=main&status=succeeded" \
-        | jq -c '[.items[] | select(.pr_number == null)][0]')"
+      main=null
+      for page in 1 2 3 4 5; do
+        resp="$(api "/builds?branch=main&status=succeeded&page=$page")"
+        main="$(jq -c --argjson pb "$prBuild" \
+          '[.items[] | select(.pr_number == null and .number < $pb)][0]' <<<"$resp")"
+        [ "$main" != null ] && break
+        [ "$(jq -r .has_next <<<"$resp")" = true ] || break
+      done
+      [ "$main" != null ] || { echo "no green main build older than build $prBuild" >&2; exit 1; }
       mainBuild="$(jq -r .number <<<"$main")"
       mainRev="$(jq -r .commit_sha <<<"$main")"
       outputs "$mainBuild" >"$TMPDIR/base.json"
