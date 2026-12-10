@@ -392,18 +392,32 @@ in
     # ── Nix & dynamic binary compatibility inside the VM ────────
     nix = {
       settings = {
-        # A default: a den host (KubeVirt) already sets it, as a string,
-        # in ../../base.nix.
-        experimental-features = lib.mkDefault [
+        # nix-ninja, used to build LLVM one compilation unit at a time,
+        # turns each object into a content-addressed dynamic derivation, so
+        # the daemon has to accept those features. mkForce, not the mkDefault
+        # this used to be: ../../base.nix sets the same option fleet-wide as
+        # a plain string, which silently won (herdr reported only
+        # "nix-command flakes").
+        experimental-features = lib.mkForce [
           "nix-command"
           "flakes"
+          "dynamic-derivations"
+          "ca-derivations"
+          "recursive-nix"
         ];
+        # Append the store capability nix-ninja builds each object through
+        # to whatever the platform already advertises. The builder RPC is a
+        # system feature, not an experimental one: without it the daemon
+        # rejects every per-object derivation with "missing system features".
+        system-features = lib.mkAfter [ "builder-rpc-v0" ];
         trusted-users = [
           "root"
           "@wheel"
         ];
         # Cap local build fan-out on an 8-vCPU interactive VM: defaults
         # (`max-jobs = auto`, `cores = 0`) let one build spawn 8×8 jobs.
+        # nix-ninja overrides this per invocation (shamrock is trusted):
+        # one derivation is one compiler, so the cap would serialise a build.
         max-jobs = 2;
         cores = 4;
       };
