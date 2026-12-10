@@ -62,7 +62,26 @@
 }:
 let
   pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
-  inherit (inputs.nixbot.lib.effects { inherit pkgs; }) mkEffect runIf;
+  inherit (inputs.nixbot.lib.effects { inherit pkgs; }) runIf;
+  # Every effect is built on nixbot itself, never a remote builder, and
+  # never looked up in a cache. Nix never builds an effect derivation as
+  # such, but nixbot builds two trivial ones made from it: on every PR, the
+  # effect checks' `inputDerivation-<effect>` (all its inputs, to show the
+  # effect would run), and at run time `nix develop`'s `<effect>-env`. Both
+  # copy the effect's environment, so these two attributes carry over.
+  # Before, each went to a hellebore over ssh-ng with whatever inputs it
+  # lacked (up to 54 paths), after querying both caches for a path no
+  # cache will ever hold: PR #63's 16 checks took 2 minutes, one after
+  # another, 3-14 s each (2026-12-10). nixbot has every input already.
+  mkEffect =
+    args:
+    (inputs.nixbot.lib.effects { inherit pkgs; }).mkEffect (
+      args
+      // {
+        preferLocalBuild = true;
+        allowSubstitutes = false;
+      }
+    );
   nixCache = import ../kubernetes/apps/_nix-cache-client.nix { inherit keys; };
   packages = config.flake.packages.x86_64-linux;
   envs = config.flake.nixidyEnvs.x86_64-linux;
