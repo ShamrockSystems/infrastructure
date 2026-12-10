@@ -322,26 +322,47 @@ let
       util-linux
     ]);
 
-  # A lock every deploy holds while it runs, push or manual. nixbot's own
-  # `lock` (deployLock below) orders a push's deploys, but a manual run
-  # (onSchedule, "Run now") takes no part in nixbot's lock queues, so this
-  # is what keeps it from running beside them: flock(1) on one file, bound
-  # read-only into every effect's sandbox (../hosts/nixbot/nixbot.nix,
-  # effects.extraSandboxPaths). Held until the script exits.
+  # The deploys' lock: flock(1) on one file, bound read-only into every
+  # effect's sandbox (../hosts/nixbot/nixbot.nix, effects.extraSandboxPaths),
+  # held until the script exits. A manual run (onSchedule, "Run now") takes
+  # no part in nixbot's lock queues, so this is what orders it against a
+  # push's deploys. Two modes, as a reader-writer lock:
+  #   exclusive  alone: the cluster's nodes (a node's deploy may
+  #              live-migrate nixbot's VM, which cuts every connection the
+  #              VM has open: build 23 lost the cloud VMs' ssh sessions
+  #              mid-switch that way, 4 s after nixbot moved), and the
+  #              manual deploys of greennet and the Arista, which the other
+  #              deploys' paths go through (the Pis' deploy-jump, the
+  #              cloud VMs' NAT).
+  #   shared     side by side: everything else (dandelion0, the cloud VMs,
+  #              vm-canary, the Pis). One at a time, #63's round took an
+  #              hour, most of it the Pis' 12-19 minutes each (2026-12-10).
+  # flock(1) doesn't queue fairly: a node waits until no shared deploy is
+  # left, which in one round is a few. Up to an hour, then it gives up.
   deployLockFile = "/run/nixbot-deploy/lock";
   # Without the file (nixbot not yet switched to a system that makes it and
   # binds it in), deploys go ahead unlocked rather than all failing.
-  holdDeployLock = ''
-    if [ -e ${deployLockFile} ]; then
-      exec 8<${deployLockFile}
-      if ! flock -n 8; then
-        echo "--- another deploy is running (a push's or a manual one); waiting"
-        flock -w 3600 8 || { echo "still busy after an hour; giving up"; exit 1; }
+  holdDeployLock =
+    mode:
+    let
+      flag =
+        {
+          shared = "-s";
+          exclusive = "-x";
+        }
+        .${mode};
+    in
+    ''
+      if [ -e ${deployLockFile} ]; then
+        exec 8<${deployLockFile}
+        if ! flock ${flag} -n 8; then
+          echo "--- waiting for the deploy lock (${mode})"
+          flock ${flag} -w 3600 8 || { echo "still busy after an hour; giving up"; exit 1; }
+        fi
+      else
+        echo "--- no ${deployLockFile} in the sandbox (nixbot not switched yet?): not locking"
       fi
-    else
-      echo "--- no ${deployLockFile} in the sandbox (nixbot not switched yet?): not locking"
-    fi
-  '';
+    '';
 
   # Shell: the identities (the certificate's key in $certKey, see deploySsh
   # above, and/or the static key in $key), NIX_SSHOPTS for the host (with
@@ -442,23 +463,17 @@ let
         --to "ssh-ng://$dest" <"$TMPDIR/attic"
     '';
 
-  # Every deploy holds this one lock, so they run one at a time, across
-  # builds too (a lock is handed out in build order). Two reasons:
-  #   - a node's deploy may live-migrate nixbot's VM, the very place the
-  #     effects run, and a migration cuts every connection the VM has open
-  #     (its pod IP and node change). Build 23 lost the cloud VMs' ssh
-  #     sessions mid-switch that way, 4 s after nixbot moved.
-  #   - nixbot claims an effect, and only then instantiates it: unlocked,
-  #     seven deploys ran nix-instantiate at once (~2 GiB each) and hit
-  #     nixbot.service's MemoryMax. Waiting on the lock costs nothing.
-  # The render keeps its own lock ("manifests"), so a migration can still cut
-  # one short; it runs first with no dependencies and takes seconds, and a
-  # failed push is simply run again.
-  # Mind the names: a lock's queue is strict FIFO, and nixbot queues one
-  # build's effects in name order. An effect `after` one whose name sorts
-  # later, under the same lock, would wait for it forever while blocking it.
-  # deploy-hellebore0 -> 1 -> 2 sort in their order.
-  deployLock = "deploy";
+  # nixbot's own lock, one per host: a host's deploys go out one at a time
+  # and in build order, so two pushes in quick succession can't switch a
+  # host to the older system last. Deploys of different hosts don't wait
+  # on each other here; the file lock above decides what runs side by side.
+  # Evaluations are bounded on their own (NIXBOT_EFFECTS_EVAL_JOBS,
+  # ../hosts/nixbot/): unbounded, seven deploys once instantiated at once
+  # (~2 GiB each) and hit nixbot.service's MemoryMax.
+  # The render keeps its own lock ("manifests"), so a node's migration of
+  # nixbot can still cut one short; it runs first with no dependencies and
+  # takes seconds, and a failed push is simply run again.
+  deployLock = name: "deploy-${name}";
 
   # Every host but the cluster's nodes: copy, switch.
   deploy =
@@ -468,13 +483,13 @@ let
     in
     mkEffect {
       name = "deploy-${name}";
-      lock = deployLock;
+      lock = deployLock name;
       when.changed.system = "${toplevel}";
       secretsMap = deploySecrets;
       idTokenAudiences = deployAudiences;
       inputs = deployInputs;
       effectScript = ''
-        ${holdDeployLock}
+        ${holdDeployLock "shared"}
         ${copySystem name (pushClaim name) toplevel}
         remote switch ${toplevel}
         rm -f "$key"
@@ -482,7 +497,8 @@ let
     };
 
   # The cluster's nodes, one at a time (decided with the operator,
-  # 2026-12-07). Under the deploy lock, in node order, each `after` the one before:
+  # 2026-12-07). In node order, each `after` the one before, and each with
+  # the deploy lock exclusive (nothing else deploys while a node switches):
   # a failed node skips the rest, an unchanged one passes straight through.
   #   1. gate, before touching anything: every node Ready, Rook's CephCluster
   #      HEALTH_OK, no VM migration running. No `noout`: with three hosts and
@@ -549,13 +565,9 @@ let
         }
       );
     in
-    # The lock queue's name order (deployLock above) must match the chain's.
-    assert lib.assertMsg (
-      previous == null || previous < name
-    ) "effects.nix: deploy-${name} sorts before deploy-${previous}, which it runs after";
     mkEffect {
       name = "deploy-${name}";
-      lock = deployLock;
+      lock = deployLock name;
       after = lib.optional (previous != null) [
         "default"
         "deploy-${previous}"
@@ -565,7 +577,7 @@ let
       idTokenAudiences = deployAudiences;
       inputs = deployInputs ++ [ pkgs.kubectl ];
       effectScript = ''
-        ${holdDeployLock}
+        ${holdDeployLock "exclusive"}
         export KUBECONFIG=${kubeconfig}
         node=${name}
 
@@ -770,13 +782,13 @@ let
     in
     mkEffect {
       name = "deploy-${name}";
-      lock = deployLock;
+      lock = deployLock name;
       when.changed.system = "${toplevel}";
       secretsMap = deploySecrets;
       idTokenAudiences = deployAudiences;
       inputs = deployInputs;
       effectScript = ''
-        ${holdDeployLock}
+        ${holdDeployLock "shared"}
         say() { printf '%s\n' "${name}: $1" "''${@:2}"; }
         system=${toplevel}
 
@@ -796,7 +808,8 @@ let
   #     comes due (nixbot's is_due: the hour must be in the list), so only
   #     the button runs it. A run takes main's head when pressed.
   #   - nixbot checks repository admin before running one (api_run_schedule).
-  #   - holdDeployLock: never beside a push's deploys or each other.
+  #   - holdDeployLock "exclusive": never beside a push's deploys or each
+  #     other.
   #   - the outcome is in the run's log on nixbot (no PR to comment on).
   # greennet: the safe switch (safeSwitch above), with the checks on the
   # host itself (shamrock.deployTarget.healthCheck,
@@ -812,7 +825,7 @@ let
       idTokenAudiences = deployAudiences;
       inputs = deployInputs;
       effectScript = ''
-        ${holdDeployLock}
+        ${holdDeployLock "exclusive"}
         say() { printf '%s\n' "--- ${name}: $1" "''${@:2}"; }
         system=${toplevel}
 
@@ -843,7 +856,7 @@ let
     idTokenAudiences = deployAudiences;
     inputs = deployInputs ++ [ packages.arista-deploy ];
     effectScript = ''
-      ${holdDeployLock}
+      ${holdDeployLock "exclusive"}
 
       # greennet's deploy user and deploy-jump, over wg-deploy, with the
       # deploy key: $NIX_SSHOPTS carries the key and greennet's pinned host key.
