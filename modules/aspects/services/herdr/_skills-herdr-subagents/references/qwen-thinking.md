@@ -26,14 +26,9 @@ Throughput: ~45–58 tok/s single stream. Concurrency: 3 parallel requests of
 1686 tokens finished at 37 s, 73 s and 110 s, so **Strata processes one
 request at a time**.
 
-## Agentic benchmark (pi agents, same task, separate git worktrees)
+## Agentic measurements (pi agents, rackviz free-runs feature, 9 hidden tests)
 
-Task: `references/bench-task.txt` (add `Rack.free_runs()` and a
-`--free --runs` CLI flag to rackviz, document in SPEC.md, add tests).
-Grading: `references/bench-hidden-tests.py` (9 hidden tests, run from the
-worktree root: `python3 path/to/bench-hidden-tests.py`).
-
-The four ran concurrently on the serialised Strata, so wall times are
+Four runs ran concurrently on the serialised Strata, so wall times are
 mostly queueing. Compare tokens and calls.
 
 | thinking | own tests | hidden tests | LLM calls | tool calls | output tokens | first report |
@@ -48,8 +43,3 @@ mostly queueing. Compare tokens and calls.
 Conclusion: `low` is the best default for delegated, well-specified coding.
 `off` compensates for missing reasoning with more tool round-trips. `high`
 costs more for no measurable gain here and has a long-tail risk.
-
-To re-run: create worktrees per level, start
-`spawn.sh q-<level> <worktree> qwen:<level> @references/bench-task.txt`
-**one at a time** for clean wall-clock numbers, then grade with the hidden
-tests.

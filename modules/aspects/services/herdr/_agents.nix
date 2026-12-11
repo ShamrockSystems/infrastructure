@@ -95,6 +95,70 @@ let
           }
         ];
       };
+      # pi.dev's remote catalog can lag behind OpenCode Go's live free list
+      # (and still exposes removed entries like hy4-flash-free / beam-free).
+      # Pin the current non-training Go free models here; built-in
+      # deepseek-v4.1-flash stays intact with its catalog compat settings.
+      providers.opencode-go.models = [
+        {
+          id = "subq-savant-1.4-free";
+          name = "SubQ Savant 1.4 Free";
+          api = "openai-responses";
+          baseUrl = "https://opencode.ai/inference/go/openai/v1";
+          reasoning = true;
+          input = [
+            "text"
+            "image"
+          ];
+          cost = {
+            input = 0;
+            output = 0;
+            cacheRead = 0;
+            cacheWrite = 0;
+          };
+          contextWindow = 4194304;
+          maxTokens = 4194304;
+          thinkingLevelMap = {
+            off = null;
+            minimal = null;
+            low = "low";
+            medium = null;
+            high = "high";
+            xhigh = null;
+            max = "max";
+          };
+          compat.sessionAffinityFormat = "openai-nosession";
+        }
+        {
+          id = "muse-ember-1.1-free";
+          name = "Muse Ember 1.1 Free";
+          api = "openai-responses";
+          baseUrl = "https://opencode.ai/inference/go/openai/v1";
+          reasoning = true;
+          input = [
+            "text"
+            "image"
+          ];
+          cost = {
+            input = 0;
+            output = 0;
+            cacheRead = 0;
+            cacheWrite = 0;
+          };
+          contextWindow = 1048576;
+          maxTokens = 270000;
+          thinkingLevelMap = {
+            off = null;
+            minimal = "minimal";
+            low = "low";
+            medium = "medium";
+            high = "high";
+            xhigh = "xhigh";
+            max = "max";
+          };
+          compat.sessionAffinityFormat = "openai-nosession";
+        }
+      ];
     };
 
   opencode =
@@ -288,24 +352,29 @@ let
     ## 6. Coding Agents & Hosted Models
 
     - CLIs: `pi`, `claude`, `agy` (Antigravity, the Gemini CLI) and
-      `opencode`. `hc` runs any of them as a sub-agent: read the
+      `opencode`. `hc` runs them as sub-agents: read the
       `herdr-subagents` skill (`~/.pi/agent/skills/herdr-subagents/`)
-      for spawning, model choice and benchmark results.
+      for spawning and model choice.
     - pi providers (`pi --list-models`): `dandelion0` (the local
       models above), `claude-bridge` (Claude through Claude Code's
       login, on the operator's Claude Pro quota), `antigravity` (agy's
       Google login) and `opencode-go` (the OpenCode Go subscription:
-      Kimi, DeepSeek, GLM, Qwen, MiniMax, Gemini 4 Argon and others).
+      use only the non-training Go free models — `subq-savant-1.4-free`,
+      `muse-ember-1.1-free` — and `deepseek-v4.1-flash`; do not use
+      other paid OpenCode Go models).
       The bridges are pi packages the operator installed with
       `pi install`, not managed by this flake.
-    - Free models: use only `opencode-go/*-free`. Don't use OpenCode
-      Zen's `opencode/*-free` models (one small shared quota, and several
-      train on request data). Keep Go's "allow endpoints that train on
-      request data" setting off.
+    - Free models: use only non-training `opencode-go` free models
+      (`subq-savant-1.4-free`, `muse-ember-1.1-free`; pinned in
+      `~/.pi/agent/models.json` while `pi.dev` lags behind Go's catalog,
+      ignoring stale `*-free` entries in `pi --list-models` that Go no longer serves).
+      Don't use OpenCode Zen's `opencode/*-free` models (general free
+      tier: small shared quota, several train on request data). Keep
+      Go's "allow endpoints that train on request data" setting off
+      (which blocks `iceman-contributor-free` and `beam-contributor`).
     - Gemini via Antigravity is limited to Hydrogen and 3.8 Flash until
       the operator's bundled Google AI Pro trial becomes paid (around
-      May 2027). Gemini 4 Argon is available now as
-      `opencode-go/gemini-4-argon`.
+      May 2027).
     - Never paste secrets or decrypted `sops` output into a prompt for
       any hosted model.
     - Changes to the operator's repositories go through pull requests:
@@ -499,7 +568,7 @@ in
     json = {
       ".pi/agent/models.json" = {
         defaults."$schema" = piModels."$schema";
-        force.providers.dandelion0 = piModels.providers.dandelion0;
+        force.providers = piModels.providers;
       };
       ".pi/agent/settings.json" = {
         defaults = {
