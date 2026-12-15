@@ -8,8 +8,8 @@
 # flake's `checks` (../../ci/ci.nix) with `iets eval-jobs`, build them, report
 # each as a GitHub check run through the "Shamrock CI" GitHub App, and push
 # what it built to the cluster's attic cache. On main only, it then runs the
-# flake's effects (../../ci/effects.nix, P5 of the plan): so far the day-2
-# render into the `manifests` branch. No effect touches a host yet.
+# flake's effects (../../ci/effects.nix, P5 of the plan): the day-2 render
+# into the `manifests` branch and the hosts' deploys, its own included.
 #
 #   GitHub --webhook--> Cloudflare (Access bypass, /webhooks/github only)
 #     -> hellebore tunnel -> Istio Gateway -> HTTPRoute nixbot.shamrock.systems
@@ -56,8 +56,16 @@
 #                          (../../ci/effects.nix); used once the key is in
 #                          the file
 #
-# Changed with `just k8s vm-switch nixbot`; first installed with
-# `just k8s vm-install nixbot`.
+# Deployed by CI itself since 2026-12-15 (deploy-nixbot, ../../ci/effects.nix):
+# the effect copies the system over the loopback and `schedule`s it
+# (../../aspects/deploy-target.nix, selfSwitch), and this host's own
+# detached unit switches once no build or effect is pending or running
+# (idleCheck below: a switch restarts nixbot.service, and nixbot never
+# resumes an interrupted effect), with the safe switch and the health
+# checks below. Its outcome: `journalctl -u shamrock-self-switch`, and the
+# next deploy-nixbot's log. `just k8s vm-switch nixbot` still works by
+# hand, with the same caveat (wait until no effect runs); first installed
+# with `just k8s vm-install nixbot`.
 {
   den,
   inputs,
@@ -91,6 +99,7 @@ in
     includes = [
       den.aspects.kubevirt-guest
       den.aspects.agent-ro
+      den.aspects.deploy-target
     ];
     nixos =
       {
@@ -168,6 +177,71 @@ in
           inputs.nixbot.nixosModules.nixbot
           wgDeployModule
         ];
+
+        # CI deploying the host it runs on (see the header). Its effects
+        # reach this sshd over the loopback only: nothing else needs the
+        # deploy user here.
+        shamrock.deployTarget = {
+          from = [
+            "127.0.0.1"
+            "::1"
+          ];
+          selfSwitch = {
+            enable = true;
+            idleInputs = [
+              config.services.postgresql.package
+              pkgs.util-linux
+            ];
+            # Idle: nothing pending or running in nixbot's database. Rows
+            # older than 6 hours don't count: one left behind by a crash
+            # must not hold every self-switch off for good.
+            idleCheck = ''
+              busy="$(runuser -u postgres -- psql -d nixbot -tA -c "
+                SELECT (SELECT count(*) FROM effect_runs e LEFT JOIN builds b ON b.id = e.build_id
+                        WHERE e.status IN ('pending', 'running')
+                          AND coalesce(e.started_at, b.created_at, now()) > now() - interval '6 hours')
+                     + (SELECT count(*) FROM builds
+                        WHERE status IN ('pending', 'evaluating', 'building')
+                          AND created_at > now() - interval '6 hours')")"
+              [ "$busy" = 0 ] || { echo "nixbot busy: $busy build(s)/effect(s)"; exit 1; }
+            '';
+          };
+          healthInputs = with pkgs; [
+            curl
+            gawk
+            iproute2
+            systemd
+            wireguard-tools
+          ];
+          healthCheck = ''
+            failed=0
+            check() {
+              local name="$1" out
+              shift
+              if out="$("$@" 2>&1)"; then
+                echo "ok    $name"
+              else
+                echo "FAIL  $name: $(head -c 300 <<<"$out" | tr '\n' ' ')"
+                failed=1
+              fi
+            }
+            handshake() {
+              local newest
+              newest="$(wg show "$1" latest-handshakes | awk '{ print $2 }' | sort -n | tail -1)"
+              [ -n "$newest" ] && [ $(($(date +%s) - newest)) -lt 300 ]
+            }
+
+            check "units active" systemctl is-active nixbot nginx postgresql nix-daemon sshd systemd-networkd
+            check "nixbot answers" curl -fsS --max-time 10 -o /dev/null http://127.0.0.1/health
+            ${lib.optionalString (kubernetesTokenDir != null) ''
+              check "Kubernetes token" test -s ${kubernetesTokenDir}/token
+            ''}
+            if ip link show ${wgDeploy.interface} >/dev/null 2>&1; then
+              check "${wgDeploy.interface} handshake" handshake ${wgDeploy.interface}
+            fi
+            exit "$failed"
+          '';
+        };
 
         services.nixbot = {
           enable = true;

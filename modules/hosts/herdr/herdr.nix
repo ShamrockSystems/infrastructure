@@ -24,8 +24,18 @@
 # back from a backup or re-key herdr.yaml for the new one.
 #
 # Reached as herdr.lan.shamrock.systems (ipam ... loadBalancers.addresses.herdr),
-# from home and over WARP; changed with `just k8s vm-switch herdr`, which
-# doesn't restart it.
+# from home and over WARP. Deployed by CI on every push to main that changes
+# it (deploy-herdr, ../../ci/effects.nix, since 2026-12-15), with the safe
+# switch: `try`, the health checks below twice in a row, `confirm`, or a
+# rollback (by CI, or the host's 10-minute timer). No restart either way:
+# the agents' herdr-core and terminals live under user@1000.service, which
+# a switch never restarts. CI comes in as `deploy` over the ssh Service
+# from nixbot's pod. `just k8s vm-switch herdr` still works by hand.
+#
+# The health checks are what a bad switch here would break: sshd and the
+# network (what the operator and herdr-core come in on), wg-herdr (all
+# fleet access), the cluster's DNS, the Nix cache. Not the LLM gateway or
+# GitHub: their outages say nothing about this system.
 {
   den,
   inputs,
@@ -43,6 +53,7 @@ let
   wg = ipam.agentOverlay;
   herdrSecrets = secrets + "/hosts/herdr.yaml";
   workloadIdentity = import ../../kubernetes/apps/_workload-identity.nix;
+  nixCache = import ../../kubernetes/apps/_nix-cache-client.nix { inherit keys; };
   k8sClusters = builtins.attrValues ipam.kubernetes.clusters;
   guest = import ../../aspects/services/herdr/_guest.nix {
     inherit inputs ipam keys;
@@ -56,11 +67,54 @@ in
     includes = [
       den.aspects.kubevirt-guest
       den.aspects.agent-ro
+      den.aspects.deploy-target
     ];
     nixos =
-      { config, lib, ... }:
+      {
+        config,
+        lib,
+        pkgs,
+        ...
+      }:
       {
         imports = [ guest ];
+
+        # CI's safe switch (see the header). Each check prints ok or FAIL
+        # with why; any FAIL fails the lot.
+        shamrock.deployTarget = {
+          healthInputs = with pkgs; [
+            curl
+            gawk
+            getent
+            systemd
+            wireguard-tools
+          ];
+          healthCheck = ''
+            failed=0
+            check() {
+              local name="$1" out
+              shift
+              if out="$("$@" 2>&1)"; then
+                echo "ok    $name"
+              else
+                echo "FAIL  $name: $(head -c 300 <<<"$out" | tr '\n' ' ')"
+                failed=1
+              fi
+            }
+            # Newest handshake under 5 minutes old (keepalive is 25 s).
+            handshake() {
+              local newest
+              newest="$(wg show "$1" latest-handshakes | awk '{ print $2 }' | sort -n | tail -1)"
+              [ -n "$newest" ] && [ $(($(date +%s) - newest)) -lt 300 ]
+            }
+
+            check "units active" systemctl is-active sshd systemd-networkd nix-daemon user@1000.service
+            check "${wg.interface} handshake" handshake ${wg.interface}
+            check "cluster DNS" getent hosts kubernetes.default.svc.${cluster.domain}
+            check "Nix cache" curl -fsS --max-time 10 -o /dev/null ${nixCache.substituter cluster}/nix-cache-info
+            exit "$failed"
+          '';
+        };
 
         # GitHub tokens from OpenBao (modules/kubernetes/apps/openbao-github.nix),
         # logging in with this VM's Keycloak workload identity: the token

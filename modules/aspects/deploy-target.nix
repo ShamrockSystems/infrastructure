@@ -62,6 +62,32 @@
 # `healthPrincipals`: more certificate principals that may only run
 # `health` (greennet's, for the Arista's deploy, which checks BGP from
 # there): the forced command is the health check itself, whatever is asked.
+#
+# `selfSwitch` (nixbot only, 2026-12-15): for the host CI runs on, which
+# can't switch itself from an effect: the switch restarts nixbot.service,
+# which kills the effect doing it and fails every other effect then running
+# ("interrupted by a service restart"; nixbot resumes interrupted builds,
+# never effects). With it on, the deploy user may also ask for
+#   schedule <toplevel>  the same path and signature checks, then record it
+#                        as the system wanted and start the detached unit
+#                        `shamrock-self-switch` (one at a time: a later
+#                        schedule only replaces what it will switch to).
+#                        Prints the last self-switch's outcome.
+# and the unit, on the host, with no CI involved:
+#   1. waits until `selfSwitch.idleCheck` passes twice in a row 30 s
+#      apart (nixbot: no build or effect pending or running), up to
+#      `selfSwitch.waitHours`, then gives up, saying so (the next deploy
+#      schedules again);
+#   2. the safe switch, run locally: `try` (dead-man timer armed), the
+#      host's `health` twice in a row 20 s apart within 5 minutes, then
+#      `confirm`, or `rollback` now. If the unit itself dies, the timer
+#      rolls back.
+#   3. writes the outcome to /var/lib/shamrock-switch/self-switch.result
+#      (and the journal: `journalctl -u shamrock-self-switch`), which the
+#      next `schedule` prints into CI's log.
+# Off, none of it is in the host's system: the wrapper and forced command
+# are byte for byte what they were, so turning it on for one host
+# redeploys no other.
 { ipam, keys, ... }:
 {
   den.aspects.deploy-target.nixos =
@@ -109,6 +135,14 @@
           if cfg.healthCheck == "" then "echo \"no health checks for ${hostName}\"" else cfg.healthCheck;
       };
       cfg = config.shamrock.deployTarget;
+      self = cfg.selfSwitch.enable;
+      selfState = "/var/lib/shamrock-switch";
+      # `selfSwitch.idleCheck`, as root: exits 0 when the switch may go ahead.
+      idleCheck = pkgs.writeShellApplication {
+        name = "shamrock-idle";
+        runtimeInputs = [ pkgs.coreutils ] ++ cfg.selfSwitch.idleInputs;
+        text = if cfg.selfSwitch.idleCheck == "" then "true" else cfg.selfSwitch.idleCheck;
+      };
       keyOptions =
         "restrict"
         + lib.optionalString cfg.restrictFrom '',from="${lib.concatStringsSep "," cfg.from}"''
@@ -152,7 +186,72 @@
             exec ${lib.getExe healthCheck}
           fi
 
-          if [ "''${1:-}" = rollback ]; then
+          ${lib.optionalString self ''
+            # self-switch: the detached unit `schedule` starts (see the header).
+            if [ "''${1:-}" = self-switch ]; then
+              [ "$#" = 1 ] || usage
+              me="$(readlink -f "$0")"
+              log="$(mktemp)"
+              trap 'rm -f "$log"' EXIT
+              outcome() {
+                printf '%s %s\n' "$(date -Is)" "$*" >${selfState}/self-switch.result.new
+                mv ${selfState}/self-switch.result.new ${selfState}/self-switch.result
+                echo "shamrock-switch: $*"
+              }
+              deadline=$(($(date +%s) + ${toString (cfg.selfSwitch.waitHours * 3600)}))
+              echo "shamrock-switch: waiting until idle (up to ${toString cfg.selfSwitch.waitHours} h)"
+              passes=0
+              while :; do
+                if ${lib.getExe idleCheck}; then
+                  passes=$((passes + 1))
+                  [ "$passes" -ge 2 ] && break
+                else
+                  passes=0
+                fi
+                if [ "$(date +%s)" -ge "$deadline" ]; then
+                  outcome "gave up: not idle within ${toString cfg.selfSwitch.waitHours} h; $(cat ${selfState}/self-switch.request) not switched"
+                  exit 1
+                fi
+                sleep 30
+              done
+
+              # The newest request, read only now: a later schedule replaced it.
+              path="$(cat ${selfState}/self-switch.request)"
+              if [ "$path" = "$(readlink -f /run/current-system)" ]; then
+                outcome "already running $path"
+                exit 0
+              fi
+              if ! "$me" try "$path" 2>&1 | tee "$log"; then
+                "$me" rollback || true
+                outcome "FAILED: try of $path failed; rolled back. $(tail -n 1 "$log")"
+                exit 1
+              fi
+              passes=0
+              for _ in $(seq 15); do
+                if "$me" health >"$log.health" 2>&1; then
+                  passes=$((passes + 1))
+                  [ "$passes" -ge 2 ] && break
+                else
+                  passes=0
+                fi
+                cat "$log.health"
+                sleep 20
+              done
+              cat "$log.health"
+              if [ "$passes" -ge 2 ]; then
+                "$me" confirm "$path"
+                reboot="$(grep -o 'reboot needed.*' "$log" | head -n 1 || true)"
+                outcome "switched to $path and confirmed''${reboot:+; $reboot}"
+              else
+                "$me" rollback || true
+                outcome "UNHEALTHY: $path rolled back: $(grep FAIL "$log.health" | tr '\n' ' ' | head -c 400 || true)"
+                rm -f "$log.health"
+                exit 1
+              fi
+              rm -f "$log.health"
+              exit 0
+            fi
+          ''}if [ "''${1:-}" = rollback ]; then
             [ "$#" = 1 ] || usage
             exec 9>/run/shamrock-switch.lock
             flock -w 1800 9 || { echo "shamrock-switch: lock busy for 30 min" >&2; exit 1; }
@@ -171,7 +270,7 @@
           [ "$#" = 2 ] || usage
           action="$1"; path="$2"
           case "$action" in
-            test|switch|boot|dry-activate|try|confirm) ;;
+            test|switch|boot|dry-activate|try|confirm${lib.optionalString self "|schedule"}) ;;
             *) usage ;;
           esac
           if ! [[ "$path" =~ ^/nix/store/[0-9a-df-np-sv-z]{32}-nixos-system-${hostName}-[A-Za-z0-9._+-]+$ ]]; then
@@ -179,7 +278,38 @@
             exit 1
           fi
 
-          exec 9>/run/shamrock-switch.lock
+          ${lib.optionalString self ''
+            # schedule: checked like any switch, then left to the detached
+            # unit (see the header). Before the lock, which a running
+            # self-switch holds while it tries.
+            if [ "$action" = schedule ]; then
+              nix-store --realise "$path" >/dev/null
+              if ! nix store verify --no-contents --sigs-needed 1 \
+                  --option trusted-public-keys ${lib.escapeShellArg atticKey} "$path"; then
+                echo "shamrock-switch: $path is not signed by the attic cache; refusing" >&2
+                exit 1
+              fi
+              [ -x "$path/bin/switch-to-configuration" ] || { echo "shamrock-switch: no switch-to-configuration in $path" >&2; exit 1; }
+              mkdir -p ${selfState}
+              if [ -s ${selfState}/self-switch.result ]; then
+                echo "shamrock-switch: last self-switch: $(cat ${selfState}/self-switch.result)"
+              fi
+              printf '%s\n' "$path" >${selfState}/self-switch.request.new
+              mv ${selfState}/self-switch.request.new ${selfState}/self-switch.request
+              if [ "$path" = "$(readlink -f /run/current-system)" ]; then
+                echo "shamrock-switch: $path is already active"
+              fi
+              if systemctl is-active --quiet shamrock-self-switch.service; then
+                echo "shamrock-switch: a self-switch is already waiting; it will take $path"
+              else
+                systemctl reset-failed shamrock-self-switch.service 2>/dev/null || true
+                systemd-run --quiet --collect --unit=shamrock-self-switch \
+                  "$(readlink -f "$0")" self-switch
+                echo "shamrock-switch: scheduled $path: switches once idle (journalctl -u shamrock-self-switch)"
+              fi
+              exit 0
+            fi
+          ''}exec 9>/run/shamrock-switch.lock
           flock -n 9 || { echo "shamrock-switch: another switch is running" >&2; exit 1; }
 
           current="$(readlink -f /run/current-system)"
@@ -264,7 +394,7 @@
           rollback | health)
             exec /run/wrappers/bin/sudo -n /run/current-system/sw/bin/shamrock-switch "$cmd"
             ;;
-          "test /nix/store/"* | "switch /nix/store/"* | "boot /nix/store/"* | "dry-activate /nix/store/"* | "try /nix/store/"* | "confirm /nix/store/"*)
+          "test /nix/store/"* | "switch /nix/store/"* | "boot /nix/store/"* | "dry-activate /nix/store/"* | "try /nix/store/"* | "confirm /nix/store/"*${lib.optionalString self ''| "schedule /nix/store/"*''})
             # Two words, no shell: the wrapper validates both.
             set -f
             # shellcheck disable=SC2086
@@ -300,6 +430,24 @@
           type = lib.types.listOf lib.types.package;
           default = [ ];
           description = "Packages on the health check's PATH.";
+        };
+        selfSwitch = {
+          enable = lib.mkEnableOption "`schedule`: a detached safe switch once the host is idle, for the host CI runs on (see deploy-target.nix's header)";
+          idleCheck = lib.mkOption {
+            type = lib.types.lines;
+            default = "";
+            description = "Shell (bash, strict mode) run as root: exits 0 when the host may switch now. Empty: always.";
+          };
+          idleInputs = lib.mkOption {
+            type = lib.types.listOf lib.types.package;
+            default = [ ];
+            description = "Packages on the idle check's PATH.";
+          };
+          waitHours = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 6;
+            description = "How long a scheduled switch waits for the host to be idle before giving up.";
+          };
         };
         healthPrincipals = lib.mkOption {
           type = lib.types.listOf lib.types.str;

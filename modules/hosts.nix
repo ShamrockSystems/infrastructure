@@ -217,7 +217,8 @@
   # modules/kubernetes/apps/nixbot.nix). Egress: the internet (GitHub,
   # Keycloak's public name, cache.nixos.org, the cloud VMs it deploys), the
   # cluster's Nix cache, which it pushes to, ssh to the nodes, its remote
-  # builders, and ssh to the VMs in namespace `vms` it deploys (vm-canary).
+  # builders, and ssh to the VMs it deploys (vm-canary in `vms`, herdr in
+  # `agents`).
   den.hosts.x86_64-linux.nixbot =
     let
       dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
@@ -249,9 +250,15 @@
               nodes = true;
               tcp = [ 22 ];
             }
-            # Deploys (modules/ci/effects.nix): ssh to the VMs CI deploys.
+            # Deploys (modules/ci/effects.nix): ssh to the VMs CI deploys,
+            # vm-canary in `vms` and herdr in `agents` (its own deploy,
+            # nixbot's, is over its loopback).
             {
               namespace = "vms";
+              tcp = [ 22 ];
+            }
+            {
+              namespace = "agents";
               tcp = [ 22 ];
             }
             # The API server, for the hellebore deploys: its ClusterIP turns
