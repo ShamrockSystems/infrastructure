@@ -1,0 +1,457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 15 Dec 2026 16:03:03 -0500
+Subject: [PATCH 2/5] debug: NVTX ranges for Nsight Systems (GGML_NVTX),
+ GGML_SCHED_PROFILE per-backend split timing, LLAMA_MOE_CACHE_SPLIT per-device
+ cache budget
+
+---
+ ggml/CMakeLists.txt         |   2 +
+ ggml/include/ggml-backend.h |   7 ++
+ ggml/src/CMakeLists.txt     |   8 ++
+ ggml/src/ggml-backend.cpp   | 191 ++++++++++++++++++++++++++++++++++++
+ src/llama-context.cpp       |   4 +
+ src/llama-impl.h            |  19 ++++
+ src/llama-moe-cache.cpp     |  22 +++++
+ 7 files changed, 253 insertions(+)
+
+diff --git a/ggml/CMakeLists.txt b/ggml/CMakeLists.txt
+index f466082c1..85a42fb82 100644
+--- a/ggml/CMakeLists.txt
++++ b/ggml/CMakeLists.txt
+@@ -203,6 +203,8 @@ option(GGML_CUDA_FORCE_MMQ                  "ggml: use mmq kernels instead of cu
+ option(GGML_CUDA_FORCE_CUBLAS               "ggml: always use cuBLAS instead of mmq kernels"  OFF)
+ option(GGML_CUDA_NO_PEER_COPY               "ggml: do not use peer to peer copies"            OFF)
+ option(GGML_CUDA_NO_VMM                     "ggml: do not try to use CUDA VMM"                OFF)
++option(GGML_NVTX                            "ggml: NVTX ranges for Nsight Systems (ggml_trace_push)" OFF)
++set(GGML_NVTX_INCLUDE_DIR "" CACHE PATH     "ggml: directory with nvtx3/nvToolsExt.h")
+ option(GGML_CUDA_FA                         "ggml: compile ggml FlashAttention CUDA kernels"  ON)
+ option(GGML_CUDA_FA_ALL_QUANTS              "ggml: compile all quants for FlashAttention"     OFF)
+ set   (GGML_CUDA_FA_QUANTS "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3" CACHE STRING
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index d5f7a9d83..8aec0e04c 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -392,6 +392,13 @@ extern "C" {
+     // Set a callback to be called for each resulting node during graph compute
+     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+ 
++    // Profiling annotations: named ranges on the calling thread, shown by Nsight Systems when ggml is built with GGML_NVTX
++    // (no-ops otherwise). Ranges nest per thread; every push needs a pop on the same thread.
++    GGML_API void ggml_trace_push(const char * name, uint32_t argb);
++    GGML_API void ggml_trace_pushf(uint32_t argb, const char * fmt, ...);
++    GGML_API void ggml_trace_pop(void);
++    GGML_API bool ggml_trace_enabled(void); // true if built with GGML_NVTX
++
+     // Set a callback to be called when the inputs weights of a split are being copied
+     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+ 
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+index 20de5a864..e755366c0 100644
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -211,6 +211,14 @@ configure_file(ggml-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h @ONL
+ 
+ target_include_directories(ggml-base PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+ 
++if (GGML_NVTX)
++    target_compile_definitions(ggml-base PRIVATE GGML_NVTX)
++    if (GGML_NVTX_INCLUDE_DIR)
++        target_include_directories(ggml-base SYSTEM PRIVATE ${GGML_NVTX_INCLUDE_DIR})
++    endif()
++    target_link_libraries(ggml-base PRIVATE ${CMAKE_DL_LIBS})
++endif()
++
+ # icx/icpx default to -fp-model=fast, which contracts and reassociates the reference quantizers, so their output
+ # depends on the compiler; keep ggml-base IEEE-exact so the CPU reference matches gcc/clang builds
+ if (CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM")
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 560dc94d6..75dc586f7 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -23,6 +23,74 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
++#include <chrono>
++#include <string>
++
++#ifdef GGML_NVTX
++#include <nvtx3/nvToolsExt.h>
++#endif
++
++bool ggml_trace_enabled(void) {
++#ifdef GGML_NVTX
++    return true;
++#else
++    return false;
++#endif
++}
++
++void ggml_trace_push(const char * name, uint32_t argb) {
++#ifdef GGML_NVTX
++    nvtxEventAttributes_t a = {};
++    a.version       = NVTX_VERSION;
++    a.size          = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
++    a.colorType     = NVTX_COLOR_ARGB;
++    a.color         = argb;
++    a.messageType   = NVTX_MESSAGE_TYPE_ASCII;
++    a.message.ascii = name;
++    nvtxRangePushEx(&a);
++#else
++    GGML_UNUSED(name);
++    GGML_UNUSED(argb);
++#endif
++}
++
++void ggml_trace_pushf(uint32_t argb, const char * fmt, ...) {
++#ifdef GGML_NVTX
++    char buf[256];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(buf, sizeof(buf), fmt, ap);
++    va_end(ap);
++    ggml_trace_push(buf, argb);
++#else
++    GGML_UNUSED(argb);
++    GGML_UNUSED(fmt);
++#endif
++}
++
++void ggml_trace_pop(void) {
++#ifdef GGML_NVTX
++    nvtxRangePop();
++#endif
++}
++
++// GGML_SCHED_PROFILE=N: synchronize after the input copies and the compute of every split, and every N graphs
++// log the time per backend (copies, compute) and the splits that took the longest, with their first node
++// (digits removed, so the layers add up). The synchronization removes the overlap between backends, if any.
++struct ggml_sched_profile {
++    int    interval = 0;
++    int    n_graphs = 0;
++    double t_graph  = 0.0; // wall time inside compute_splits
++    double t_gap    = 0.0; // wall time between two compute_splits (graph build, inputs, sampling, ...)
++    int64_t t_last_end = 0;
++    struct acc { double t_in = 0.0, t_comp = 0.0; int64_t n = 0; };
++    std::vector<acc> per_backend;
++    std::unordered_map<std::string, acc> per_kind; // "backend:first node"
++
++    static int64_t now_us() {
++        return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++};
+ 
+ #ifdef __APPLE__
+ #include <sys/types.h>
+@@ -1283,6 +1351,8 @@ struct ggml_backend_sched {
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++
++    struct ggml_sched_profile * profile; // GGML_SCHED_PROFILE, NULL if off
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -2350,17 +2420,71 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+     }
+ }
+ 
++static uint32_t ggml_sched_trace_color(int backend_id) {
++    static const uint32_t colors[] = { 0xff4e79a7, 0xfff28e2b, 0xff59a14f, 0xffe15759, 0xff76b7b2, 0xffedc948, 0xffb07aa1, 0xff9c755f };
++    return colors[backend_id % 8];
++}
++
++static void ggml_sched_profile_log(ggml_backend_sched_t sched) {
++    ggml_sched_profile * prof = sched->profile;
++    const double ng = prof->n_graphs;
++    fprintf(stderr, "sched profile: %d graphs: %.2f ms/graph in compute_splits, %.2f ms/graph outside it\n",
++        prof->n_graphs, prof->t_graph/ng, prof->t_gap/ng);
++    for (int b = 0; b < sched->n_backends; b++) {
++        const auto & a = prof->per_backend[b];
++        if (a.n == 0) {
++            continue;
++        }
++        fprintf(stderr, "sched profile:   %-8s inputs %8.2f ms/graph, compute %8.2f ms/graph, %6.1f splits/graph\n",
++            ggml_backend_name(sched->backends[b]), a.t_in/ng, a.t_comp/ng, a.n/ng);
++    }
++    std::vector<std::pair<std::string, ggml_sched_profile::acc>> kinds(prof->per_kind.begin(), prof->per_kind.end());
++    std::sort(kinds.begin(), kinds.end(), [](const auto & x, const auto & y) { return x.second.t_in + x.second.t_comp > y.second.t_in + y.second.t_comp; });
++    for (size_t i = 0; i < kinds.size() && i < 16; i++) {
++        const auto & a = kinds[i].second;
++        fprintf(stderr, "sched profile:     %-40s inputs %8.3f ms/graph, compute %8.3f ms/graph, %6.1f splits/graph\n",
++            kinds[i].first.c_str(), a.t_in/ng, a.t_comp/ng, a.n/ng);
++    }
++    prof->n_graphs = 0;
++    prof->t_graph = prof->t_gap = 0.0;
++    prof->per_backend.assign(sched->n_backends, {});
++    prof->per_kind.clear();
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
+ 
++    ggml_sched_profile * prof = sched->profile;
++    const bool trace = ggml_trace_enabled();
++    const int64_t t_graph0 = prof ? ggml_sched_profile::now_us() : 0;
++    if (prof) {
++        if (prof->t_last_end != 0) {
++            prof->t_gap += (t_graph0 - prof->t_last_end)/1e3;
++        }
++        if ((int) prof->per_backend.size() != sched->n_backends) {
++            prof->per_backend.assign(sched->n_backends, {});
++        }
++    }
++    if (trace) {
++        ggml_trace_pushf(0xff808080, "sched_compute %d splits", sched->n_splits);
++    }
++
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+ 
++        const char * split_name = split->graph.n_nodes > 0 ? split->graph.nodes[0]->name : "";
++        if (trace) {
++            ggml_trace_pushf(ggml_sched_trace_color(split_backend_id), "split %d %s %s (%d nodes, %d inputs)",
++                split_id, ggml_backend_name(split_backend), split_name, split->graph.n_nodes, split->n_inputs);
++            ggml_trace_push("inputs", 0xffbab0ac);
++        }
++        const int64_t t_split0 = prof ? ggml_sched_profile::now_us() : 0;
++
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+@@ -2394,9 +2518,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        int64_t t_split1 = 0;
++        if (prof) {
++            ggml_backend_synchronize(split_backend);
++            t_split1 = ggml_sched_profile::now_us();
++        }
++        if (trace) {
++            ggml_trace_pop();
++            ggml_trace_push("compute", ggml_sched_trace_color(split_backend_id));
++        }
++
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
++                if (trace) {
++                    ggml_trace_pop();
++                    ggml_trace_pop();
++                    ggml_trace_pop();
++                }
+                 return ec;
+             }
+         } else {
+@@ -2419,6 +2558,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                 if (ec != GGML_STATUS_SUCCESS) {
++                    if (trace) {
++                        ggml_trace_pop();
++                        ggml_trace_pop();
++                        ggml_trace_pop();
++                    }
+                     return ec;
+                 }
+ 
+@@ -2438,9 +2582,45 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+         }
+ 
++        if (prof) {
++            ggml_backend_synchronize(split_backend);
++            const int64_t t_split2 = ggml_sched_profile::now_us();
++            const double t_in   = (t_split1 - t_split0)/1e3;
++            const double t_comp = (t_split2 - t_split1)/1e3;
++            auto & ab = prof->per_backend[split_backend_id];
++            ab.t_in += t_in; ab.t_comp += t_comp; ab.n++;
++            std::string kind = std::string(ggml_backend_name(split_backend)) + ":";
++            for (const char * c = split_name; *c; c++) {
++                if (*c >= '0' && *c <= '9') {
++                    if (kind.back() != '#') {
++                        kind += '#';
++                    }
++                } else {
++                    kind += *c;
++                }
++            }
++            auto & ak = prof->per_kind[kind];
++            ak.t_in += t_in; ak.t_comp += t_comp; ak.n++;
++        }
++        if (trace) {
++            ggml_trace_pop(); // compute
++            ggml_trace_pop(); // split
++        }
++
+         prev_backend_id = split_backend_id;
+     }
+ 
++    if (trace) {
++        ggml_trace_pop();
++    }
++    if (prof) {
++        prof->t_last_end = ggml_sched_profile::now_us();
++        prof->t_graph += (prof->t_last_end - t_graph0)/1e3;
++        if (++prof->n_graphs >= prof->interval) {
++            ggml_sched_profile_log(sched);
++        }
++    }
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+@@ -2525,6 +2705,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
+     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
+     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
+ 
++    if (const char * GGML_SCHED_PROFILE = getenv("GGML_SCHED_PROFILE"); GGML_SCHED_PROFILE && atoi(GGML_SCHED_PROFILE) > 0) {
++        sched->profile = new ggml_sched_profile();
++        sched->profile->interval = atoi(GGML_SCHED_PROFILE);
++    }
++
+     sched->debug_realloc = 0;
+ #ifdef GGML_SCHED_NO_REALLOC
+     sched->debug_realloc = 1;
+@@ -2581,6 +2766,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+         }
+         ggml_backend_event_free(sched->prefetch_events[b]);
+     }
++    if (sched->profile) {
++        if (sched->profile->n_graphs > 0) {
++            ggml_sched_profile_log(sched);
++        }
++        delete sched->profile;
++    }
+     ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);
+     ggml_hash_set_free(&sched->hash_set);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index bed8b22cf..4718974a4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1899,6 +1899,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+         //const auto t_start_us = ggml_time_us();
+ 
++        llama_trace_scope trace_build("build_graph+alloc");
+         try {
+             gf = model.build_graph(gparams);
+         } catch (const std::exception & err) {
+@@ -1928,11 +1929,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //const auto t_start_us = ggml_time_us();
+ 
+         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
++        llama_trace_scope trace_inputs("set_inputs");
+         res->set_inputs(&ubatch);
+ 
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    llama_trace_scope trace_compute("graph_compute");
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+@@ -2209,6 +2212,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+ }
+ 
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
++    llama_trace_scope trace_decode("llama_decode", 0xff7f7f7f);
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+         return encode(batch_inp);
+diff --git a/src/llama-impl.h b/src/llama-impl.h
+index 927657ba4..9296b31ab 100644
+--- a/src/llama-impl.h
++++ b/src/llama-impl.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "ggml.h" // for ggml_log_level
++#include "ggml-backend.h" // for ggml_trace_push
+ 
+ #include <string>
+ #include <type_traits>
+@@ -107,3 +108,21 @@ std::string llama_format_tensor_shape(const struct ggml_tensor * t);
+ 
+ // arrays are rendered only until the result is longer than max_len
+ std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, size_t max_len = SIZE_MAX);
++
++// named profiling range (Nsight Systems with GGML_NVTX, see ggml_trace_push)
++struct llama_trace_scope {
++    explicit llama_trace_scope(const char * name, uint32_t argb = 0xff9467bd) {
++        if (ggml_trace_enabled()) {
++            ggml_trace_push(name, argb);
++            active = true;
++        }
++    }
++    ~llama_trace_scope() {
++        if (active) {
++            ggml_trace_pop();
++        }
++    }
++    llama_trace_scope(const llama_trace_scope &) = delete;
++    llama_trace_scope & operator=(const llama_trace_scope &) = delete;
++    bool active = false;
++};
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 4c55b69b9..9d6253adc 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1188,6 +1188,25 @@ struct llama_moe_cache::impl {
+             }
+             split_sum += d.split;
+         }
++        // LLAMA_MOE_CACHE_SPLIT=w0,w1,...: weights of the budget per device (in the order of the model devices), instead of the tensor split
++        if (const char * env_split = getenv("LLAMA_MOE_CACHE_SPLIT"); env_split != nullptr && *env_split != '\0') {
++            std::vector<double> w;
++            std::stringstream ss(env_split);
++            for (std::string tok; std::getline(ss, tok, ',');) {
++                w.push_back(std::stod(tok));
++            }
++            split_sum = 0.0;
++            for (device & d : devices) {
++                if (d.host_bytes == 0) {
++                    continue;
++                }
++                ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
++                const auto it = std::find_if(model.devices.begin(), model.devices.end(), [&](const llama_device & ld) { return ld.dev == dev; });
++                const size_t idx = it - model.devices.begin();
++                d.split = idx < w.size() ? w[idx] : 0.0;
++                split_sum += d.split;
++            }
++        }
+         if (split_sum == 0.0) {
+             // the devices do not report their free memory
+             for (device & d : devices) {
+@@ -1642,6 +1661,7 @@ struct llama_moe_cache::impl {
+ 
+     // copy the state of the cache of group g from the host to the device, if the host changed it
+     void upload(group & g) {
++        llama_trace_scope tscope("moe_cache upload", 0xffff7f0e);
+         if (g.dev.host_newer) {
+             ggml_backend_synchronize(devices[g.id].backend);
+ 
+@@ -1856,6 +1876,7 @@ struct llama_moe_cache::impl {
+         if (it == layer_of.end()) {
+             return false;
+         }
++        llama_trace_scope tscope("moe_cache copy", 0xffff7f0e);
+         const int32_t il      = it->second.first;
+         const bool    has_cpu = it->second.second;
+         layer & l = layers[il];
+@@ -2201,6 +2222,7 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+ 
+ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
+     if (!pimpl->uploads.empty()) {
++        llama_trace_scope tscope("moe_cache flush_uploads (direct I/O)", 0xffff7f0e);
+         pimpl->reader->upload(backend, pimpl->uploads);
+         pimpl->uploads.clear();
+     }

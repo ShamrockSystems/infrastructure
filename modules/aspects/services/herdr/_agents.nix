@@ -261,6 +261,9 @@ let
       512K; one request at a time, so parallel agents queue) and
       `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000). `Inkling-2-Mini-UD-Q4_K_XL`
       runs only when the operator starts it, which stops Strata.
+      `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (all four cards, 128K, ~16
+      tok/s) also runs only when the operator starts it, which stops
+      Strata and the 9B.
 
     ## 6. Coding Agents & Hosted Models
 

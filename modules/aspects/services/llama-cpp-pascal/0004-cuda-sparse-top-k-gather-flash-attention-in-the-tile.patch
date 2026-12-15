@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Tue, 15 Dec 2026 16:03:03 -0500
+Subject: [PATCH 4/5] cuda: sparse (top-k gather) flash attention in the tile
+ kernel on NVIDIA/Pascal (GGML_CUDA_FA_SPARSE=0 disables)
+
+---
+ ggml/src/ggml-cuda/fattn-tile.cu  |  2 +-
+ ggml/src/ggml-cuda/fattn-tile.cuh | 15 ++++++++++-----
+ ggml/src/ggml-cuda/fattn.cu       | 13 +++++++++++--
+ 3 files changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
+index 3f1794b4d..25bc8a699 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cu
++++ b/ggml/src/ggml-cuda/fattn-tile.cu
+@@ -92,7 +92,7 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
+     return !ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
+ #else
+     GGML_UNUSED(cc);
+-    return true;
++    return true; // on NVIDIA the sparse path requires F16 K/V (ggml_cuda_flash_attn_ext_tile_shall_use_sparse)
+ #endif // GGML_USE_HIP
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 850ea96ef..9b059008c 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -426,18 +426,23 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(
+     return (ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
+ }
+ 
+-#ifdef GGML_USE_HIP
+ // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
+ // Sparse attention is only implemented for FP16 data.
+ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
++#ifdef GGML_USE_HIP
+     return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
+            ggml_cuda_fattn_tile_get_config_amd_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
+            ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols2) != 0;
++#else
++    // NVIDIA: the tile kernel only runs on GPUs without the mma kernel (Pascal and older), DeepSeek V4 style top-k attention
++    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ >= 256 && ncols2 > 1 && !use_logit_softcap &&
++           ggml_cuda_fattn_tile_get_config_nvidia_fp16_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
++           ggml_cuda_fattn_tile_get_config_nvidia_fp32_impl(type_K, type_V, DKQ, DV, ncols2) != 0;
++#endif // GGML_USE_HIP
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
+-#endif // GGML_USE_HIP
+ 
+ // Function that performs a single iteration in for the KQ matrix multiplication:
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
+@@ -806,12 +811,12 @@ static __global__ void flash_attn_tile(
+ 
+     // Skip unused kernel variants for faster compilation:
+ 
+-#ifndef GCN
++#if defined(GGML_USE_HIP) && !defined(GCN)
+     if constexpr (use_sparse) {
+         NO_DEVICE_CODE;
+         return;
+     }
+-#endif // GCN
++#endif // defined(GGML_USE_HIP) && !defined(GCN)
+ 
+     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
+ 
+@@ -1190,7 +1195,6 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+ 
+     constexpr size_t nbytes_shared = 0;
+ 
+-#ifdef GGML_USE_HIP
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
+         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
+@@ -1202,6 +1206,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+         }
+     }
+ 
++#ifdef GGML_USE_HIP
+     // Limit indexed bias tile widths to avoid spilling registers on AMD.
+     // TODO: select the tile width in one function.
+     constexpr int max_cols = !bias_indexed ? 64 : DKQ == 64 ? 32 : use_kv_rows ? 16 : 8;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 733fa8a05..0d385d465 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -280,7 +280,6 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+ #endif // !defined(GGML_USE_MUSA)
+ }
+ 
+-#ifdef GGML_USE_HIP
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
+     const ggml_tensor * Q    = dst->src[0];
+     const ggml_tensor * K    = dst->src[1];
+@@ -297,6 +296,16 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+         return false;
+     }
+ 
++#ifndef GGML_USE_HIP
++    // NVIDIA (Pascal and older run the tile kernel): one query column per block gathers its visible rows. Worth it when the
++    // visible rows are a small part of the keys, as with the top-k + window attention of DeepSeek V4 (GGML_CUDA_FA_SPARSE=0 disables).
++    static const bool env_off = [] { const char * e = getenv("GGML_CUDA_FA_SPARSE"); return e != nullptr && atoi(e) == 0; }();
++    const int gqa_ratio_nv = Q->ne[2] / K->ne[2];
++    GGML_UNUSED(DV);
++    // F16 K/V only: the quantized tile path has no sparse variant (ggml_cuda_flash_attn_ext_tile_can_use_quant)
++    return !env_off && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA && K->type == GGML_TYPE_F16 && dst->src[2]->type == GGML_TYPE_F16 &&
++        DKQ >= 256 && gqa_ratio_nv >= 8 && Q->ne[1] > 1 && 2*int64_t(n_kv_max) <= n_kv;
++#else
+     if (GGML_CUDA_CC_IS_GCN(cc)) {
+         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
+         if (n_kv_max > n_kv/4) {
+@@ -342,8 +351,8 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+     }
+ 
+     return false;
+-}
+ #endif // GGML_USE_HIP
++}
+ 
+ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
+ #ifdef GGML_USE_MUSA
