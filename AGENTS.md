@@ -672,7 +672,7 @@ control plane and workloads.
 | Home Assistant OS (VM) | greennet incus | `ha.greencappuccino.net` via a tunnel (connector is an HAOS add-on), RPZ shortcut inside; mTLS client certs | `services/home-assistant/`, `incus.nix`, `modules/tofu/cloudflare/_terranix/mtls.nix` |
 | SLZB-MR3U coordinator tunnel | greennet `wg0` ↔ device | WireGuard; only HA may reach the radios | `services/slzb-mr3u.nix` |
 | UPS monitoring (NUT) | NUT Pis; greennet terminates the network | `shamrock-power`, tcp/3493 from HA and server VLANs | `nut-node.nix`, `services/shamrock-power.nix` |
-| LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
+| LLM inference: LiteLLM in front of llama.cpp DeepSeek-V4.1-Flash (`llama-dsv41`, all four cards, 128K) at boot, plus by-hand Strata (Flash-Next, three P40s, 512K) and llama.cpp units (Qwen3.5-9B on the P4000, Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over port 8081 or the cards and stop DeepSeek | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent VM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`); a MicroVM on dandelion0 until 2026-12 | hellebore cluster, KubeVirt VM in namespace `agents` | `herdr.lan.shamrock.systems` (LB `10.246.0.13`, the operator's `herdr-lan` alias), from home or over WARP; `herdr-desktop` connects over SSH | `modules/hosts/herdr/` (the platform: secrets, home disk, network policy), `services/herdr/` (`_guest.nix` the VM itself) |
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, Istio ambient, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
@@ -888,10 +888,11 @@ hosts):
 
 - OpenAI-compatible endpoint: `http://10.30.0.10:8080/v1`
 - Bearer token file: `/run/secrets/llm-api-key`
-- Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40, 512K,
-  one request at a time) and `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000).
-  `Inkling-2-Mini-UD-Q4_K_XL` is listed but runs only when started by
-  hand, which stops Strata.
+- Models: `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (all four cards, 128K,
+  one request at a time) is up by default.
+  `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40, 512K),
+  `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000) and `Inkling-2-Mini-UD-Q4_K_XL`
+  are listed but run only when started by hand, which stops DeepSeek.
 - Hosted models (Claude, Antigravity, OpenCode Go) and the rules for
   using them are in the global guide's "Coding Agents & Hosted Models"
   section (`herdrGlobalAgentDoc` in `services/herdr/_agents.nix`).

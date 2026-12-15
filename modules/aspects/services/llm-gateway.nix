@@ -16,11 +16,13 @@
 # Behind it, on localhost only:
 #
 #   port   unit                                    starts
-#   8081   strata-flash-next (services/strata-     at boot
-#          server.nix), or whichever manual
-#          llama-* unit was started in its place
-#   8082   llama-9b-p4000 (services/llama-         at boot
-#          server.nix)
+#   8081   llama-dsv41 (services/llama-        at boot
+#          server.nix), or strata-flash-next
+#          (services/strata-server.nix) or
+#          whichever manual llama-* unit was
+#          started in its place
+#   8082   llama-9b-p4000 (services/llama-         by hand (llama-dsv41's
+#          server.nix)                             draft has its card)
 #   8083   llama-inkling-p40 (services/llama-      by hand (stops Strata,
 #          server.nix)                             which has its card)
 #

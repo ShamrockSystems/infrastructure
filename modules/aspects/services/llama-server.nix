@@ -3,25 +3,25 @@
 # (services/llm-gateway.nix: base URL, key, and the port map), by model name.
 #
 #   unit                port   cards            model                        starts
-#   llama-9b-p4000      8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        at boot
+#   llama-dsv41         8081   all four         DeepSeek-V4.1-Flash 1-bit,   at boot
+#                                               128K+DSpark, experts in RAM
+#   llama-9b-p4000      8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        by hand
 #   llama-inkling-p40   8083   CUDA2 (P40)      Inkling-2-Mini 4-bit, 4x64K  by hand
 #   llama-flash-next    8081   all four         Qwen3.8-Flash-Next, 160K+MTP by hand
 #   llama-27b-p40       8081   CUDA3 (P40)      Qwen3.8-27B 4-bit, 262K      by hand
 #   llama-27b-2p40      8081   CUDA1+3 (P40s)   Qwen3.8-27B 8-bit, 262K+MTP  by hand
 #   llama-27b-1m        8081   CUDA1+3 (P40s)   Qwen3.8-27B 5-bit, 1M (YaRN) by hand
-#   llama-dsv41         8081   all four         DeepSeek-V4.1-Flash 1-bit,   by hand
-#                                               128K+DSpark, experts in RAM
 #
 #   sudo systemctl start llama-27b-2p40      # stop / status / journalctl -u ...
 #
 # Each unit conflicts with every other that shares its port or any of its
-# cards, so starting one stops those. The 8081 units also conflict with
-# strata-flash-next (services/strata-server.nix), which holds 8081 from boot:
-# starting one by hand swaps it in for Strata until Strata is started again
-# or the host reboots. llama-flash-next uses the P4000 too, so it stops the
-# 9B as well. Strata holds all three P40s since 2026-12-01, so it also
-# conflicts with llama-inkling-p40 (declared in strata-server.nix, from the
-# cards), which swaps Inkling in for Strata the same way.
+# cards, so starting one stops those. Since 2026-12-15 llama-dsv41 holds 8081
+# and all four cards from boot (its draft runs on the P4000, so the 9B is by
+# hand now): starting any other unit by hand, or strata-flash-next
+# (services/strata-server.nix), swaps it in for DeepSeek until
+# `sudo systemctl start llama-dsv41` or a reboot. The 8081 units also conflict
+# with Strata, and Strata, which holds all three P40s, with every unit on them
+# (declared in strata-server.nix, from the cards).
 #
 # CUDA2 was a Tesla P100 (16 GB) until 2026-11-30, when a third P40 replaced
 # it; the P100's 27B unit went with it. Measurements below that name the P100
@@ -246,8 +246,9 @@
 #
 # ── Qwen3.5-9B ───────────────────────────────────────────────────────────────
 #
-# On the P4000 (8 GB), the one card Strata leaves free, so a small model is
-# always up next to Flash-Next. Unsloth's UD-Q4_K_XL (6.0 GB), their most
+# On the P4000 (8 GB), the one card Strata leaves free, so a small model was
+# always up next to Flash-Next. By hand since DeepSeek-V4.1 became the default
+# (2026-12-15), whose speculative draft needs the P4000. Unsloth's UD-Q4_K_XL (6.0 GB), their most
 # accurate 4-bit, as for the 27B. Like the 27B it is mostly Gated DeltaNet:
 # 8 of its 32 layers keep a KV cache, so context is cheap. Measured
 # 2026-11-16, every layer on the card, q8_0 KV, thinking off:
@@ -434,7 +435,7 @@
           ];
         });
 
-        # The port Strata holds from boot (strata-server.nix), which the big
+        # The port llama-dsv41 holds from boot (Strata's before), which the big
         # by-hand units take over when started. Others bring their own.
         sharedPort = 8081;
 
@@ -612,11 +613,11 @@
 
         # Each becomes systemd unit llama-<name>.
         servers = {
-          # Beside Strata, on the card Strata leaves free.
+          # Beside Strata, on the card Strata leaves free; by hand, as
+          # llama-dsv41's draft runs there.
           "9b-p4000" = {
             devices = [ 0 ];
             port = 8082;
-            autostart = true;
             models = q9b;
             model = "${q9b}/Qwen3.5-9B-UD-Q4_K_XL.gguf";
             alias = "Qwen3.5-9B-UD-Q4_K_XL";
@@ -731,7 +732,8 @@
             ];
           };
 
-          # All four cards, the P4000 for the draft (header). By hand.
+          # All four cards, the P4000 for the draft (header). The default
+          # since 2026-12-15: at boot.
           dsv41 = {
             devices = [
               0
@@ -739,6 +741,7 @@
               2
               3
             ];
+            autostart = true;
             package = llama-cpp-dsv41;
             models = dsv41;
             model = "${dsv41}/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf";

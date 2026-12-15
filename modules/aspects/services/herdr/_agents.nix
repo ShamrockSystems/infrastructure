@@ -23,8 +23,13 @@ let
   k8sDefaultCluster = builtins.head k8sClusters;
   home = "/home/${cfg.home.user}";
 
-  # The Strata model as LiteLLM names it (strata-server.nix).
+  # The Strata model as LiteLLM names it (strata-server.nix); by hand since
+  # 2026-12-15.
   strataModelId = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+  # The default local model since 2026-12-15, llama-dsv41 (llama-server.nix).
+  # Its chat template takes the same enable_thinking / reasoning_effort kwargs
+  # as Qwen's (every effort from none to max), so it shares qwenCompat.
+  dsv41ModelId = "DeepSeek-V4.1-Flash-1214-UD-IQ1_M";
   # Inkling-2-Mini isn't listed: it runs only by hand since Strata took
   # its P40 (llama-server.nix). Its client settings, when it was: a
   # reasoning_effort chat-template kwarg, with "none" for thinking off
@@ -64,8 +69,16 @@ let
         authHeader = true;
         models = [
           {
+            id = dsv41ModelId;
+            name = "DeepSeek V4.1 Flash (dandelion0, 4 cards)";
+            reasoning = true;
+            contextWindow = 131072;
+            maxTokens = 32768;
+            compat = qwenCompat;
+          }
+          {
             id = strataModelId;
-            name = "Qwen3.8 Flash Next (Strata 3xP40)";
+            name = "Qwen3.8 Flash Next (Strata 3xP40, by hand)";
             reasoning = true;
             # YaRN x2 over the trained 256K (strata-server.nix).
             contextWindow = 524288;
@@ -74,7 +87,7 @@ let
           }
           {
             id = "Qwen3.5-9B-UD-Q4_K_XL";
-            name = "Qwen3.5 9B (P4000)";
+            name = "Qwen3.5 9B (P4000, by hand)";
             reasoning = true;
             contextWindow = 98304;
             maxTokens = 16384;
@@ -112,8 +125,16 @@ let
           apiKey = "{file:/run/secrets/llm-api-key}";
         };
         models = {
+          ${dsv41ModelId} = {
+            name = "DeepSeek V4.1 Flash (dandelion0, 4 cards)";
+            limit = {
+              context = 131072;
+              output = 32768;
+            };
+            capabilities = reasoningCaps;
+          };
           ${strataModelId} = {
-            name = "Qwen3.8 Flash Next (Strata 3xP40)";
+            name = "Qwen3.8 Flash Next (Strata 3xP40, by hand)";
             limit = {
               context = 524288;
               output = 32768;
@@ -121,7 +142,7 @@ let
             capabilities = reasoningCaps;
           };
           "Qwen3.5-9B-UD-Q4_K_XL" = {
-            name = "Qwen3.5 9B (P4000)";
+            name = "Qwen3.5 9B (P4000, by hand)";
             limit = {
               context = 98304;
               output = 16384;
@@ -130,7 +151,7 @@ let
           };
         };
       };
-      model = "dandelion0/${strataModelId}";
+      model = "dandelion0/${dsv41ModelId}";
     };
 
   mcpProxyUrl = "http://${wg.greennet}:${toString wg.mcpProxyPort}";
@@ -257,13 +278,12 @@ let
 
     - OpenAI-compatible base URL: `${cfg.llmBaseUrl}`
     - API key file: `/run/secrets/llm-api-key`
-    - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40,
-      512K; one request at a time, so parallel agents queue) and
-      `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000). `Inkling-2-Mini-UD-Q4_K_XL`
-      runs only when the operator starts it, which stops Strata.
-      `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (all four cards, 128K, ~16
-      tok/s) also runs only when the operator starts it, which stops
-      Strata and the 9B.
+    - Models: `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (all four cards,
+      128K, ~16 tok/s; one request at a time, so parallel agents
+      queue) is up by default. `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata`
+      (3× Tesla P40, 512K), `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000)
+      and `Inkling-2-Mini-UD-Q4_K_XL` run only when the operator
+      starts them, which stops DeepSeek.
 
     ## 6. Coding Agents & Hosted Models
 
@@ -370,23 +390,24 @@ let
   # low used the fewest output tokens (8.6k vs 10.7-11.4k) and tool
   # calls (23 vs 25-32). Off made up for it with more tool round-trips,
   # and high once spent 23k reasoning tokens (394 s) on a question that
-  # medium answered in 2.3k. Strata serves one request at a time, so
-  # tokens are wall time.
+  # medium answered in 2.3k (Qwen3.8-Flash-Next on Strata, the default
+  # then). DeepSeek-V4.1 also serves one request at a time, so tokens are
+  # wall time.
   herdrTemplatePi = pkgs.writeText "pi.md" ''
     ---
-    description: Pi coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata), thinking low
-    command: pi --model dandelion0/${strataModelId} --thinking low
+    description: Pi coding agent backed by dandelion0 DeepSeek-V4.1-Flash, thinking low
+    command: pi --model dandelion0/${dsv41ModelId} --thinking low
     ---
-    You are running inside a persistent Herdr terminal in herdr using the local Qwen3.8-Flash-Next model.
+    You are running inside a persistent Herdr terminal in herdr using the local DeepSeek-V4.1-Flash model.
     ${herdrTemplateFooter}
   '';
 
   herdrTemplateOpencode = pkgs.writeText "opencode.md" ''
     ---
-    description: OpenCode coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata)
+    description: OpenCode coding agent backed by dandelion0 DeepSeek-V4.1-Flash
     command: opencode --standalone
     ---
-    You are running inside a persistent Herdr terminal in herdr using the local Qwen3.8-Flash-Next model.
+    You are running inside a persistent Herdr terminal in herdr using the local DeepSeek-V4.1-Flash model.
     ${herdrTemplateFooter}
   '';
 
@@ -483,7 +504,7 @@ in
       ".pi/agent/settings.json" = {
         defaults = {
           defaultProvider = "dandelion0";
-          defaultModel = strataModelId;
+          defaultModel = dsv41ModelId;
         };
         unions = [
           {
