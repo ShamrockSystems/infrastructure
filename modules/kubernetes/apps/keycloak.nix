@@ -243,10 +243,21 @@ in
       ...
     }:
     let
+      # From keycloak/keycloak-k8s-resources, the upstream source of these
+      # manifests (Keycloak's releases don't attach them). Its release tags are
+      # generated commits that upstream re-creates when it rebuilds a release:
+      # 26.8.2 was re-tagged on 2026-12-14, the same release (Keycloak commit
+      # e514445f, Quarkus 3.40.1.1) with a new app.quarkus.io/build-timestamp,
+      # which broke the hash. The timestamp lines are dropped before hashing, so
+      # a rebuild-only re-tag still matches and any other change still fails.
+      # Nothing reads the annotation; the CRDs carry none.
       fetchManifest =
         file: hash:
         pkgs.fetchurl {
           url = "https://raw.githubusercontent.com/keycloak/keycloak-k8s-resources/${keycloakVersion}/kubernetes/${file}";
+          postFetch = ''
+            sed -i '/app\.quarkus\.io\/build-timestamp:/d' "$out"
+          '';
           inherit hash;
         };
 
@@ -255,7 +266,7 @@ in
       operatorObjects = lib.importJSON (
         pkgs.runCommand "keycloak-operator.json" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
           yq eval-all --output-format=json '[select(. != null)]' \
-            ${fetchManifest "kubernetes.yml" "sha256-FRSnJRv9UZaNbfytw/KAek+avHusKLt2sz8VTWrr6sQ="} > $out
+            ${fetchManifest "kubernetes.yml" "sha256-yzjG6iFQOVSLLQUnSnzNOI7w6Scz47TGK8USfOhVDpk="} > $out
         ''
       );
       pinImage =
