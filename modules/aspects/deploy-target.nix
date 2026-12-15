@@ -103,6 +103,7 @@
       serviceNet = ipam.networks.${cluster.networks.service};
       hostName = config.networking.hostName;
       atticKey = keys.nixCache.hellebore;
+      nixCache = import ../kubernetes/apps/_nix-cache-client.nix { inherit keys; };
       ca = import ../ci/_deploy-ca.nix;
       enabled = keys.nixbotDeploy != null || keys.deployCa != null;
       certLine =
@@ -284,6 +285,15 @@
             # self-switch holds while it tries.
             if [ "$action" = schedule ]; then
               nix-store --realise "$path" >/dev/null
+              # The host CI runs on built this system itself, so its copy
+              # is unsigned ("ultimate"): `nix copy` from attic finds it
+              # present and brings nothing, attic's signature included
+              # (deploy-nixbot's first run, 2026-12-15). Take the signature
+              # from attic, which has one only if nixbot pushed the path
+              # there: the same proof as on every other host. As root,
+              # since only a trusted Nix user may add signatures.
+              nix store copy-sigs --substituter ${lib.escapeShellArg (nixCache.substituter cluster)} "$path" \
+                || echo "shamrock-switch: no signatures from attic for $path" >&2
               if ! nix store verify --no-contents --sigs-needed 1 \
                   --option trusted-public-keys ${lib.escapeShellArg atticKey} "$path"; then
                 echo "shamrock-switch: $path is not signed by the attic cache; refusing" >&2
