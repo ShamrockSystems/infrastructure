@@ -162,6 +162,21 @@ in
         # mount at boot only touches the empty mountpoint underneath.
         systemd.tmpfiles.rules = [ "d /data 0775 shamrock users -" ];
 
+        # Models that are read at random (the MoE experts and the Engram table
+        # of DeepSeek-V4.1-Flash, llama-server.nix) live on a 1 TB NVMe (PCIe
+        # 41:00.0, Gen3 x4), added 2026-12-15. It was formatted by hand as a
+        # whole-disk ext4 (mkfs.ext4 -L models-nvme -m 0 /dev/nvme0n1), so it is
+        # mounted by label rather than laid out by disko. Owned by shamrock.
+        fileSystems."/nvme" = {
+          device = "/dev/disk/by-label/models-nvme";
+          fsType = "ext4";
+          options = [
+            "noatime"
+            "nofail"
+            "x-systemd.device-timeout=10s"
+          ];
+        };
+
         # The disk is used; catch it degrading early.
         services.smartd.enable = true;
 

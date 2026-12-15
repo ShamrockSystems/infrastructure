@@ -1,17 +1,16 @@
 # Strata on dandelion0: the inference server for Qwen3.8-Flash-Next, faster
-# than llama.cpp's (services/llama-server.nix). It starts at boot, on
-# localhost:8081, and clients reach it through LiteLLM
-# (services/llm-gateway.nix) by the model name below.
+# than llama.cpp's (services/llama-server.nix). It runs on localhost:8081, and
+# clients reach it through LiteLLM (services/llm-gateway.nix) by the model name
+# below. It started at boot until 2026-12-15; since then llama-dsv41
+# (DeepSeek-V4.1-Flash, services/llama-server.nix) does, and Strata is by hand:
+#
+#   sudo systemctl start strata-flash-next   # stops llama-dsv41
 #
 #   unit                cards              model
 #   strata-flash-next   CUDA1-3 (3 P40s)   Qwen3.8-Flash-Next UD-IQ4_XS, 512K (YaRN x2) + MTP
 #
 # The llama-* units that use port 8081 conflict with it (they declare it;
-# Conflicts= works both ways): starting one of them by hand stops Strata until
-#
-#   sudo systemctl start strata-flash-next
-#
-# or a reboot. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it.
+# Conflicts= works both ways): starting one of them stops Strata. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it.
 # Since 2026-12-01 all three P40s are, so llama-inkling-p40 (CUDA2) is a
 # by-hand unit that stops Strata, like the 8081 ones: the unit conflicts with
 # every llama unit that shares one of its cards (`others` below).
@@ -420,7 +419,8 @@
         mkServer = name: runConfig: {
           description = "Strata server: ${name}";
           after = [ "network.target" ];
-          wantedBy = [ "multi-user.target" ];
+          # By hand since 2026-12-15 (header).
+          wantedBy = [ ];
           conflicts = others name;
 
           environment = {

@@ -3,7 +3,9 @@
 # (services/llm-gateway.nix: base URL, key, and the port map), by model name.
 #
 #   unit                port   cards            model                        starts
-#   llama-9b-p4000      8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        at boot
+#   llama-dsv41         8081   all four         DeepSeek-V4.1-Flash 1-bit,   at boot
+#                                               128K+DSpark, experts in RAM
+#   llama-9b-p4000      8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        by hand
 #   llama-inkling-p40   8083   CUDA2 (P40)      Inkling-2-Mini 4-bit, 4x64K  by hand
 #   llama-flash-next    8081   all four         Qwen3.8-Flash-Next, 160K+MTP by hand
 #   llama-27b-p40       8081   CUDA3 (P40)      Qwen3.8-27B 4-bit, 262K      by hand
@@ -13,13 +15,13 @@
 #   sudo systemctl start llama-27b-2p40      # stop / status / journalctl -u ...
 #
 # Each unit conflicts with every other that shares its port or any of its
-# cards, so starting one stops those. The 8081 units also conflict with
-# strata-flash-next (services/strata-server.nix), which holds 8081 from boot:
-# starting one by hand swaps it in for Strata until Strata is started again
-# or the host reboots. llama-flash-next uses the P4000 too, so it stops the
-# 9B as well. Strata holds all three P40s since 2026-12-01, so it also
-# conflicts with llama-inkling-p40 (declared in strata-server.nix, from the
-# cards), which swaps Inkling in for Strata the same way.
+# cards, so starting one stops those. Since 2026-12-15 llama-dsv41 holds 8081
+# and all four cards from boot (its draft runs on the P4000, so the 9B is by
+# hand now): starting any other unit by hand, or strata-flash-next
+# (services/strata-server.nix), swaps it in for DeepSeek until
+# `sudo systemctl start llama-dsv41` or a reboot. The 8081 units also conflict
+# with Strata, and Strata, which holds all three P40s, with every unit on them
+# (declared in strata-server.nix, from the cards).
 #
 # CUDA2 was a Tesla P100 (16 GB) until 2026-11-30, when a third P40 replaced
 # it; the P100's 27B unit went with it. Measurements below that name the P100
@@ -27,6 +29,57 @@
 #
 # Each unit takes the key LiteLLM presents as --api-key-file. Every unit
 # answers 503 until its model has loaded off the HDD.
+#
+# ── DeepSeek-V4.1-Flash-1214 ─────────────────────────────────────────────────
+#
+# Unsloth's UD-IQ1_M GGUF (140 GB), on the NVMe (/nvme). Its experts (107 GB)
+# don't fit the cards, so they stay in pinned host RAM (--load-mode none) and
+# llama.cpp's MoE cache (docs/moe-cache.md) keeps the most used ones on the
+# cards; a miss is copied over PCIe while its layer waits. The 28 GB Engram
+# table is read from the NVMe on demand (--lazy-mode on). --ple points at the
+# last shard of UD-IQ2_XXS, which carries the same table; UD-IQ1_M's own last
+# shard was never downloaded.
+#
+#   cd /nvme/models/deepseek-v4.1-flash-1214
+#   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
+#     hf download unsloth/DeepSeek-V4.1-Flash-1214-GGUF --local-dir . \
+#       --include 'UD-IQ1_M/*-0000[1-4]-of-00005.gguf' 'UD-IQ2_XXS/*-00006-of-00006.gguf' \
+#         'dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf'
+#
+# The DSpark draft (speculative decoding) runs on the P4000, so the unit stops
+# the 9B. Its experts are requantized from MXFP4 to Q3_K to fit the card's
+# 8 GB (7.4 -> 6.1 GiB), with the unit's own llama-quantize:
+#
+#   llama-quantize --allow-requantize --tensor-type 'ffn_.*_exps=q3_k' \
+#     dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf dspark-DeepSeek-V4.1-Flash-1214-Q8_0-expsQ3K.gguf Q8_0
+#
+# The layout puts the cache misses on the x16 links. The x8 card would copy
+# them at half the rate, so it holds layers whose experts are all resident and
+# caches nothing (LLAMA_MOE_CACHE_SPLIT weighs the cache per --device):
+#
+#   card                link      layers   experts
+#   CUDA0 P4000 0a:00   Gen3 x8   -        (the draft, 6.1 GiB)
+#   CUDA1 P40   0b:00   Gen3 x16  0-12     host, 18 GB cache
+#   CUDA2 P40   42:00   Gen3 x8   13-19    resident
+#   CUDA3 P40   43:00   Gen3 x16  20-39    host, 16.5 GB cache
+#
+# It runs llama-cpp-dsv41: b13304 with the Pascal patches in llama-cpp-pascal/
+# (each says what it does and what it measured). Measured 2026-12-15, decode
+# over six seeded chat answers (code, prose), prompt on unseen text:
+#
+#   step                                          decode tok/s  prompt tok/s
+#   12 layers' experts resident + 21 GB cache     11.0          121 (3.5K)
+#   x8 card resident-only, caches on x16 cards    12.1          120
+#   + DSpark draft on the P4000                   14.9          120
+#   + IQ codebooks in shared memory (0003)        15.5          120
+#   + sparse flash attention (0004)               15.5          154 (3.5K), 155 (15K)
+#   + cache split 1.1:1, CUDA graphs (0005)       16.3          154
+#   this unit (128K, draft ubatch 512)            16.3          154, 163 (48K)
+#
+# Decode is ~19.5 tok/s on code, where the draft is accepted ~80% of the time,
+# and ~14 on prose (~40%); 9 tok/s 48K tokens deep. Without the patches the
+# sparse attention falls back to dense: prompts are ~45% slower at 15K tokens.
+# Perplexity is the same with and without it.
 #
 # ── Qwen3.8-Flash-Next ───────────────────────────────────────────────────────
 #
@@ -193,8 +246,9 @@
 #
 # ── Qwen3.5-9B ───────────────────────────────────────────────────────────────
 #
-# On the P4000 (8 GB), the one card Strata leaves free, so a small model is
-# always up next to Flash-Next. Unsloth's UD-Q4_K_XL (6.0 GB), their most
+# On the P4000 (8 GB), the one card Strata leaves free, so a small model was
+# always up next to Flash-Next. By hand since DeepSeek-V4.1 became the default
+# (2026-12-15), whose speculative draft needs the P4000. Unsloth's UD-Q4_K_XL (6.0 GB), their most
 # accurate 4-bit, as for the 27B. Like the 27B it is mostly Gated DeltaNet:
 # 8 of its 32 layers keep a KV cache, so context is cheap. Measured
 # 2026-11-16, every layer on the card, q8_0 KV, thinking off:
@@ -280,6 +334,7 @@
         flashNext = "/data/models/qwen3.8-flash-next";
         q27b = "/data/models/qwen3.8-27b";
         q9b = "/data/models/qwen3.5-9b";
+        dsv41 = "/nvme/models/deepseek-v4.1-flash-1214";
         inkling = "/data/models/inkling-2-mini";
 
         # qwen4exp needs llama.cpp b10660 or newer; nixpkgs has b9190. Pinned
@@ -352,7 +407,35 @@
           ];
         });
 
-        # The port Strata holds from boot (strata-server.nix), which the big
+        # DeepSeek-V4.1-Flash-1214's build (header): b13304, the release
+        # benchmarked, with the patches in llama-cpp-pascal/, built like
+        # llama-cpp-inkling. nixpkgs builds the CPU backend without AVX2, which
+        # leaves anything the CPU computes on scalar kernels; the 2920X (Zen+)
+        # has AVX2, FMA, F16C and BMI2.
+        llama-cpp-dsv41 = llama-cpp-inkling.overrideAttrs (old: rec {
+          version = "13304";
+          src = pkgs.fetchFromGitHub {
+            owner = "ggml-org";
+            repo = "llama.cpp";
+            tag = "b${version}";
+            hash = "sha256-bZHW/uCfnoaWFWYPIuWWEM3q8RN4aiRLUN7awhHprOw=";
+            leaveDotGit = true;
+            postFetch = ''
+              git -C "$out" rev-parse --short HEAD > $out/COMMIT
+              find "$out" -name .git -print0 | xargs -0 rm -rf
+            '';
+          };
+          patches = (old.patches or [ ]) ++ lib.filesystem.listFilesRecursive ./llama-cpp-pascal;
+          cmakeFlags = old.cmakeFlags ++ [
+            (lib.cmakeBool "GGML_AVX" true)
+            (lib.cmakeBool "GGML_AVX2" true)
+            (lib.cmakeBool "GGML_FMA" true)
+            (lib.cmakeBool "GGML_F16C" true)
+            (lib.cmakeBool "GGML_BMI2" true)
+          ];
+        });
+
+        # The port llama-dsv41 holds from boot (Strata's before), which the big
         # by-hand units take over when started. Others bring their own.
         sharedPort = 8081;
 
@@ -530,11 +613,11 @@
 
         # Each becomes systemd unit llama-<name>.
         servers = {
-          # Beside Strata, on the card Strata leaves free.
+          # Beside Strata, on the card Strata leaves free; by hand, as
+          # llama-dsv41's draft runs there.
           "9b-p4000" = {
             devices = [ 0 ];
             port = 8082;
-            autostart = true;
             models = q9b;
             model = "${q9b}/Qwen3.5-9B-UD-Q4_K_XL.gguf";
             alias = "Qwen3.5-9B-UD-Q4_K_XL";
@@ -646,6 +729,68 @@
               "draft-mtp"
               "--spec-draft-n-max"
               "3"
+            ];
+          };
+
+          # All four cards, the P4000 for the draft (header). The default
+          # since 2026-12-15: at boot.
+          dsv41 = {
+            devices = [
+              0
+              1
+              2
+              3
+            ];
+            autostart = true;
+            package = llama-cpp-dsv41;
+            models = dsv41;
+            model = "${dsv41}/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf";
+            alias = "DeepSeek-V4.1-Flash-1214-UD-IQ1_M";
+            environment = {
+              # The MoE cache budget per --device: none on the x8 card.
+              LLAMA_MOE_CACHE_SPLIT = "1.1,0,1";
+              # Patch 0005; ~4% faster decode.
+              GGML_CUDA_GRAPHS_PRE_VOLTA = "1";
+            };
+            flags = [
+              "--ple"
+              "${dsv41}/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf"
+              "--device"
+              "CUDA1,CUDA2,CUDA3"
+              "--gpu-layers"
+              "all"
+              "--fit"
+              "off"
+              "--load-mode"
+              "none"
+              "--lazy-mode"
+              "on"
+              "--ctx-size"
+              "131072"
+              # Layers 0-12, 13-19 and 20-39 (header).
+              "--tensor-split"
+              "13,6,21"
+              "--override-tensor"
+              "blk\\.(1[3-9])\\.ffn_.*_exps\\.=CUDA2,ffn_.*_exps\\.=CPU"
+              "--moe-cache-mib"
+              "34600"
+              "--ubatch-size"
+              "2048"
+              "--batch-size"
+              "2048"
+              "--no-webui"
+              "--model-draft"
+              "${dsv41}/dspark-DeepSeek-V4.1-Flash-1214-Q8_0-expsQ3K.gguf"
+              "--spec-type"
+              "draft-dspark"
+              "--device-draft"
+              "CUDA0"
+              "--gpu-layers-draft"
+              "all"
+              # The draft also reserves prompt buffers on CUDA3 (it reads the
+              # target's output layer); a 2048 ubatch does not fit there.
+              "--spec-draft-n-ubatch"
+              "512"
             ];
           };
 
