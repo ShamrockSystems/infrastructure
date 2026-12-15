@@ -240,10 +240,15 @@ Hardware facts that aren't obvious from the config:
 - **GPU P2P** works only between the P40s (all three pairs report OK), and
   only with `iommu=pt` (set in `dandelion0.nix`). Units opt in with `GGML_CUDA_P2P=1`. If `iommu=pt` is ever
   removed, P2P corrupts data or hangs.
-- **The third P40 (CUDA2, `41:00.0`) sits in an x8 slot** (6.7 GB/s measured,
-  against 13.2 for the others) and shares a root port with CUDA3. Its ECC is
+- **The third P40 (CUDA2, `42:00.0`; `41:00.0` before the NVMe went in on
+  2026-12-15) sits in an x8 slot** (6.7 GB/s measured, against 13.2 for the
+  others) and shares a root port with CUDA3. The P4000 (`0a:00.0`) links at
+  x8 too. CUDA0/CUDA1 hang off NUMA node 0, CUDA2/CUDA3 and the NVMe off node 1. Its ECC is
   off, like the others'; a P40 with ECC on shows 23040 MiB instead of 24576.
 - llama.cpp on `/data` (SMR): use `-lzm off -lm none`.
+- **`/nvme`** is a 1 TB NVMe (`41:00.0`, Gen3 x4, ~312K random reads/s) for
+  models read at random, like the experts and Engram table of DeepSeek-V4.1
+  (`llama-dsv41`). Mounted by label `models-nvme`, not managed by disko.
 
 ### hellebore0, hellebore1, hellebore2: rack compute nodes
 
