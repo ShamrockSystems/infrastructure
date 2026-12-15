@@ -19,8 +19,11 @@
 #                         cloud VMs and dandelion0. The hellebores one
 #                         at a time with the safe switch (deployNode below).
 #                         The NUT Pis through greennet (deploy-jump), with
-#                         the safe switch (deploySafe below). greennet on
-#                         an admin's "Run now" in nixbot only (manual deploys).
+#                         the safe switch (deploySafe below), and herdr
+#                         the same way. nixbot itself by scheduling a
+#                         switch it makes on its own once CI is idle
+#                         (deploySelf below). greennet on an admin's
+#                         "Run now" in nixbot only (manual deploys).
 #
 #   deploy-plan           (onEvent pull_request) a PR comment with what
 #                         merging would deploy, per host and cluster app
@@ -159,6 +162,10 @@ let
     # builders.
     else if lib.elem name hellebore.nodes then
       (ipam.staticByName ipam.networks.${hellebore.networks.node} name).ipAddress
+    # nixbot itself: the effect's sandbox shares the VM's loopback (as
+    # nixbotLocal does), so its own sshd, with no Service or policy.
+    else if lib.elem name selfHosts then
+      "127.0.0.1"
     # A KubeVirt VM's ssh Service (../kubernetes/apps/kubevirt-vms.nix),
     # by its in-cluster name; nixbot's VM uses the cluster's DNS.
     else if denHosts.${name}.kubevirt.services.ssh or null != null then
@@ -203,6 +210,17 @@ let
   # 2026-12-04 and 2026-12-09): greennet, which everything else's network
   # goes through.
   manualHosts = [ "greennet" ];
+
+  # Deployed on merge with the safe switch (deploySafe below), beside the
+  # Pis: herdr, where the agents work (2026-12-15). A switch there never
+  # touches their sessions (herdr-core lives under user@1000.service, which
+  # NixOS never restarts), so the risk is the network: a bad networkd,
+  # wg-herdr or sshd change would cut the agents and the operator off, and
+  # its health checks (../hosts/herdr/herdr.nix) roll that back by itself.
+  safeHosts = [ "herdr" ];
+
+  # The host CI runs on (deploySelf below).
+  selfHosts = [ "nixbot" ];
 
   substituter = nixCache.substituter hellebore;
 
@@ -797,6 +815,42 @@ let
       '';
     };
 
+  # nixbot, which runs these effects, can't switch itself from one: the
+  # switch restarts nixbot.service (whenever nixbot, its config or one of
+  # its secrets changes), which kills this effect and fails every other
+  # effect then running, for good (nixbot resumes interrupted builds, never
+  # effects). The plan had it manual, `just k8s vm-switch nixbot` (which
+  # does the same damage if effects are running: build 34's chain,
+  # 2026-12-07). So the effect only copies the system and hands it to the
+  # host (`schedule`, ../aspects/deploy-target.nix selfSwitch), whose own
+  # detached unit waits until no build or effect is pending or running,
+  # then makes the safe switch there with nixbot's health checks
+  # (../hosts/nixbot/nixbot.nix). The effect succeeds once it is scheduled;
+  # it prints the previous self-switch's outcome, so a failure shows up in
+  # the next run's log (and `journalctl -u shamrock-self-switch`, agent-ro).
+  # Over the loopback, as deploy@127.0.0.1 with the effect's certificate.
+  # The deploy lock shared: the copy is a few seconds (nixbot built the
+  # system, so its closure is already in its store).
+  deploySelf =
+    name: c:
+    let
+      toplevel = c.config.system.build.toplevel;
+    in
+    mkEffect {
+      name = "deploy-${name}";
+      lock = deployLock name;
+      when.changed.system = "${toplevel}";
+      secretsMap = deploySecrets;
+      idTokenAudiences = deployAudiences;
+      inputs = deployInputs;
+      effectScript = ''
+        ${holdDeployLock "shared"}
+        ${copySystem name (pushClaim name) toplevel}
+        remote schedule ${toplevel}
+        rm -f "$key"
+      '';
+    };
+
   # --- Manual deploys -----------------------------------------------------
   # greennet and the Arista deploy only when a repository admin starts them
   # in nixbot: "Run now" on the repository's Effects page (schedule
@@ -934,8 +988,10 @@ let
         name: _:
         if lib.elem name nodeNames then
           "chain"
-        else if viaJump name then
+        else if viaJump name || lib.elem name safeHosts then
           "safe"
+        else if lib.elem name selfHosts then
+          "self"
         else if lib.elem name manualHosts then
           "manual: Run now in nixbot"
         else
@@ -1007,10 +1063,15 @@ in
           name: cluster: lib.nameValuePair "k8s-render-${name}" (onMain (render cluster))
         ) renderable
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) (
-          lib.filterAttrs (name: _: !lib.elem name (nodeNames ++ manualHosts) && !viaJump name) deployable
+          lib.filterAttrs (
+            name: _: !lib.elem name (nodeNames ++ manualHosts ++ safeHosts ++ selfHosts) && !viaJump name
+          ) deployable
         )
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploySafe name c))) (
-          lib.filterAttrs (name: _: viaJump name) deployable
+          lib.filterAttrs (name: _: viaJump name || lib.elem name safeHosts) deployable
+        )
+        // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploySelf name c))) (
+          lib.filterAttrs (name: _: lib.elem name selfHosts) deployable
         )
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deployNode name c))) (
           lib.filterAttrs (name: _: lib.elem name nodeNames) deployable

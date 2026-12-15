@@ -684,7 +684,7 @@ control plane and workloads.
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.shamrock.systems` (RPZ to the load balancer inside; the `hellebore` tunnel outside, path-style only, no cache, `/admin` blocked); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
 | KubeVirt + CDI (VMs, their disks; Keycloak identity for VMs) | hellebore cluster, namespaces `kubevirt`, `cdi`, VMs in their own | `virtctl` through the API server; VMs exposed by Services | `modules/kubernetes/apps/kubevirt.nix`, `virtctl.nix` |
-| nixbot (CI: builds `checks` on every PR and push to main, reports GitHub check runs as the Shamrock CI app, pushes to attic; on main, effects: the day-2 render into `manifests`, and `deploy-<host>` for hosts with the `deploy-target` aspect (vm-canary, the cloud VMs, dandelion0, the hellebores, the NUT Pis; greennet and the Arista by Run now), logging in with 10-minute OpenBao deploy certificates (`keys.deployCa`; the static `keys.nixbotDeploy` was retired on 2026-12-10, so deploys need OpenBao up)) | hellebore cluster, KubeVirt VM in namespace `ci`; builds offload to hellebore0-2 as `nix-builder` | `nixbot.shamrock.systems` via the `hellebore` tunnel, behind Access (operator), except `/webhooks/github`; login with Keycloak | `modules/hosts/nixbot/`, `modules/kubernetes/apps/nixbot.nix`, `modules/aspects/nix-builder.nix`, `modules/ci/` |
+| nixbot (CI: builds `checks` on every PR and push to main, reports GitHub check runs as the Shamrock CI app, pushes to attic; on main, effects: the day-2 render into `manifests`, and `deploy-<host>` for hosts with the `deploy-target` aspect (vm-canary, the cloud VMs, dandelion0, the hellebores, the NUT Pis, herdr; nixbot itself by a switch it schedules for once CI is idle; greennet and the Arista by Run now), logging in with 10-minute OpenBao deploy certificates (`keys.deployCa`; the static `keys.nixbotDeploy` was retired on 2026-12-10, so deploys need OpenBao up)) | hellebore cluster, KubeVirt VM in namespace `ci`; builds offload to hellebore0-2 as `nix-builder` | `nixbot.shamrock.systems` via the `hellebore` tunnel, behind Access (operator), except `/webhooks/github`; login with Keycloak | `modules/hosts/nixbot/`, `modules/kubernetes/apps/nixbot.nix`, `modules/aspects/nix-builder.nix`, `modules/ci/` |
 | metrics-server (`metrics.k8s.io`, TLS verified both ways: kubelets against the cluster CA, the APIService through cert-manager's cainjector) | hellebore cluster, namespace `kube-system` | `kubectl top`, HPAs (istiod's) | `modules/kubernetes/apps/metrics-server.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr/` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
@@ -930,9 +930,15 @@ With the operator's OK (see the safety rules) and a live Tier 2 grant:
   --build-host <h>-ops --sudo --no-reexec`.
 - **NUT Pis can't be deployed from herdr:** `just pi-switch` builds on
   `helianthus-oci-a1flex4-24-000`, which herdr has no alias or grant for.
-- **herdr itself** is a KubeVirt VM: `just k8s vm-switch herdr`, which
-  doesn't restart it. A dandelion0 switch no longer touches herdr (it was
-  a MicroVM there until 2026-12).
+- **herdr itself** is a KubeVirt VM, deployed by CI on merge with the
+  safe switch (health checks in `modules/hosts/herdr/herdr.nix`); by hand,
+  `just k8s vm-switch herdr`. Neither restarts it or the agents' sessions.
+  A dandelion0 switch no longer touches herdr (it was a MicroVM there
+  until 2026-12).
+- **nixbot** deploys itself: `deploy-nixbot` schedules the switch, and
+  the VM makes it once no build or effect is pending or running
+  (`journalctl -u shamrock-self-switch`). A by-hand `just k8s vm-switch
+  nixbot` while effects run fails them for good.
 - **A detached switch** (when the switch would cut the session driving
   it): realise the system on the host, then
   `sudo systemd-run --unit=<name> --on-active=2min
