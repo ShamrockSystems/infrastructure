@@ -2,7 +2,6 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    app.quarkus.io/build-timestamp: 2026-11-19 - 07:39:51 +0000
     app.quarkus.io/commit-id: e514445f9dcdabc5bdcf67cab56c1e49655de067
     app.quarkus.io/quarkus-version: 3.40.1.1
     app.quarkus.io/vcs-uri: https://github.com/keycloak/keycloak.git
@@ -20,7 +19,6 @@ spec:
   template:
     metadata:
       annotations:
-        app.quarkus.io/build-timestamp: 2026-11-19 - 07:39:51 +0000
         app.quarkus.io/commit-id: e514445f9dcdabc5bdcf67cab56c1e49655de067
         app.quarkus.io/quarkus-version: 3.40.1.1
         app.quarkus.io/vcs-uri: https://github.com/keycloak/keycloak.git
