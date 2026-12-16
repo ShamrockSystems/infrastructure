@@ -266,6 +266,7 @@ func (s *Store) GetActiveSTSSession(ctx context.Context, id string) (model.STSSe
 func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model.Project, error) {
 	q := `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description, p.auto_create_channel,
+		       p.orchestrator_backend, p.orchestrator_prompt,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
@@ -284,6 +285,7 @@ func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model
 	for rows.Next() {
 		var p model.Project
 		if err := rows.Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+			&p.OrchestratorBackend, &p.OrchestratorPrompt,
 			&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID); err != nil {
 			return nil, err
 		}
@@ -296,12 +298,14 @@ func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (model.Projec
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description, p.auto_create_channel,
+		       p.orchestrator_backend, p.orchestrator_prompt,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
 		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active'
 		WHERE p.slug = $1
 	`, slug).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Project{}, ErrNotFound
@@ -309,17 +313,39 @@ func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (model.Projec
 	return p, err
 }
 
-func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc string, autoChan bool, createdBy *string) (model.Project, error) {
+func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc string, autoChan bool, createdBy *string, orchBackend, orchPrompt string) (model.Project, error) {
+	if strings.TrimSpace(orchBackend) == "" {
+		orchBackend = model.DefaultOrchestratorBackend
+	}
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO projects (slug, key_prefix, name, description, auto_create_channel, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id, slug, key_prefix, name, description, auto_create_channel, next_ticket_number, created_by, archived_at, created_at
-	`, strings.ToLower(slug), strings.ToUpper(keyPrefix), name, desc, autoChan, createdBy).Scan(
+		INSERT INTO projects (slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING id, slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, next_ticket_number, created_by, archived_at, created_at
+	`, strings.ToLower(slug), strings.ToUpper(keyPrefix), name, desc, autoChan, orchBackend, orchPrompt, createdBy).Scan(
 		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
 	return p, err
+}
+
+func (s *Store) UpdateProject(ctx context.Context, slug string, name, desc, orchBackend, orchPrompt *string) (model.Project, error) {
+	res, err := s.pool.Exec(ctx, `
+		UPDATE projects
+		SET name = COALESCE($2, name),
+		    description = COALESCE($3, description),
+		    orchestrator_backend = COALESCE($4, orchestrator_backend),
+		    orchestrator_prompt = COALESCE($5, orchestrator_prompt)
+		WHERE slug = $1
+	`, slug, name, desc, orchBackend, orchPrompt)
+	if err != nil {
+		return model.Project{}, err
+	}
+	if res.RowsAffected() == 0 {
+		return model.Project{}, ErrNotFound
+	}
+	return s.GetProjectBySlug(ctx, slug)
 }
 
 func (s *Store) ArchiveProject(ctx context.Context, slug string) (model.Project, error) {
@@ -327,9 +353,10 @@ func (s *Store) ArchiveProject(ctx context.Context, slug string) (model.Project,
 	err := s.pool.QueryRow(ctx, `
 		UPDATE projects SET archived_at = COALESCE(archived_at, now())
 		WHERE slug = $1
-		RETURNING id, slug, key_prefix, name, description, auto_create_channel, next_ticket_number, created_by, archived_at, created_at
+		RETURNING id, slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, next_ticket_number, created_by, archived_at, created_at
 	`, slug).Scan(
 		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {

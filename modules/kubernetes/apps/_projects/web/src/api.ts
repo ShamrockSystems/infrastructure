@@ -50,6 +50,8 @@ export interface RoleBinding {
 export interface MeResponse {
   authenticated: boolean;
   discord_enabled: boolean;
+  default_orchestrator_backend?: string;
+  default_orchestrator_prompt?: string;
   principal?: Principal;
   role?: VirtualRole;
   csrf?: string;
@@ -62,6 +64,8 @@ export interface Project {
   name: string;
   description: string;
   auto_create_channel: boolean;
+  orchestrator_backend: string;
+  orchestrator_prompt: string;
   discord_channel_id?: string;
   archived_at?: string;
 }
@@ -185,8 +189,10 @@ export const api = {
   me: () => req<MeResponse>('/api/v1/me'),
   logout: () => req('/auth/logout', { method: 'POST' }),
   listProjects: () => req<Project[]>('/api/v1/projects'),
-  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; auto_create_channel: boolean }) =>
+  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; auto_create_channel: boolean; orchestrator_backend?: string; orchestrator_prompt?: string }) =>
     req<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
+  updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string }) =>
+    req<Project>(`/api/v1/projects/${slug}`, { method: 'PATCH', body: JSON.stringify(body) }),
   archiveProject: (slug: string) => req<Project>(`/api/v1/projects/${slug}/archive`, { method: 'POST' }),
   createProjectChannel: (slug: string) => req(`/api/v1/projects/${slug}/channel`, { method: 'POST' }),
   listEpics: (slug: string) => req<Epic[]>(`/api/v1/projects/${slug}/epics`),
@@ -210,8 +216,11 @@ export const api = {
   listRuns: (project?: string) => req<AgentRun[]>(`/api/v1/runs${project ? `?project=${encodeURIComponent(project)}` : ''}`),
   createRun: (body: { project: string; ticket_key?: string; assumed_role: string; backend: string; prompt: string }) =>
     req<AgentRun>('/api/v1/runs', { method: 'POST', body: JSON.stringify(body) }),
-  orchestrate: (slug: string, backend = 'qwen:high') =>
-    req<AgentRun>(`/api/v1/projects/${slug}/orchestrate`, { method: 'POST', body: JSON.stringify({ backend }) }),
+  orchestrate: (slug: string, backend?: string, prompt?: string) =>
+    req<AgentRun>(`/api/v1/projects/${slug}/orchestrate`, {
+      method: 'POST',
+      body: JSON.stringify({ ...(backend ? { backend } : {}), ...(prompt ? { prompt } : {}) }),
+    }),
   listSchedules: (project?: string) => req<Schedule[]>(`/api/v1/schedules${project ? `?project=${encodeURIComponent(project)}` : ''}`),
   createSchedule: (body: Record<string, unknown>) =>
     req<Schedule>('/api/v1/schedules', { method: 'POST', body: JSON.stringify(body) }),
