@@ -28,6 +28,8 @@ spec:
               value: operator-grants
             - name: GRANTS_CLIENT_ID
               value: grants
+            - name: GRANTS_DISCORD_WEBHOOK_FILE
+              value: /run/grants-discord/webhook
             - name: GRANTS_ISSUER
               value: https://id.shamrock.systems/realms/shamrock
             - name: GRANTS_K8S_CLUSTER
@@ -58,7 +60,7 @@ spec:
               value: agent-ops
             - name: GRANTS_UI_LISTEN
               value: :8080
-          image: nix:0/nix/store/1jfxws1bk9m3jlpbwsbsy7bhir2x7asn-nix-image-grants.tar
+          image: nix:0/nix/store/z1dq4z1zcr6yfn54d2pqzx055y4g01k7-nix-image-grants.tar
           imagePullPolicy: IfNotPresent
           name: grants
           ports:
@@ -84,6 +86,10 @@ spec:
               drop:
                 - ALL
             readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /run/grants-discord
+              name: discord
+              readOnly: true
       securityContext:
         runAsGroup: 65532
         runAsNonRoot: true
@@ -91,3 +97,8 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: grants
+      volumes:
+        - name: discord
+          secret:
+            optional: true
+            secretName: grants-discord
