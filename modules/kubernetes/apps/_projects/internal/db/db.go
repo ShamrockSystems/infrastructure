@@ -209,8 +209,9 @@ func SeedDefaults(ctx context.Context, pool *pgxpool.Pool, cfg SeedConfig) error
 	if projCount == 0 {
 		var projID string
 		if err := pool.QueryRow(ctx, `
-			INSERT INTO projects (slug, key_prefix, name, description, auto_create_channel)
-			VALUES ('infrastructure', 'INFRA', 'Shamrock Infrastructure', 'Estate NixOS hosts, hellebore cluster, networking, and automation.', true)
+			INSERT INTO projects (slug, key_prefix, name, description, auto_create_channel, repo_url)
+			VALUES ('infrastructure', 'INFRA', 'Shamrock Infrastructure', 'Estate NixOS hosts, hellebore cluster, networking, and automation.', true,
+			        'https://github.com/ShamrockSystems/infrastructure.git')
 			RETURNING id
 		`).Scan(&projID); err != nil {
 			return err

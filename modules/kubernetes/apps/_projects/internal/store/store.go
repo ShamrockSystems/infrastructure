@@ -266,7 +266,7 @@ func (s *Store) GetActiveSTSSession(ctx context.Context, id string) (model.STSSe
 func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model.Project, error) {
 	q := `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description, p.auto_create_channel,
-		       p.orchestrator_backend, p.orchestrator_prompt,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
@@ -285,7 +285,7 @@ func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model
 	for rows.Next() {
 		var p model.Project
 		if err := rows.Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
-			&p.OrchestratorBackend, &p.OrchestratorPrompt,
+			&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
 			&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID); err != nil {
 			return nil, err
 		}
@@ -298,14 +298,14 @@ func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (model.Projec
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description, p.auto_create_channel,
-		       p.orchestrator_backend, p.orchestrator_prompt,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
 		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active'
 		WHERE p.slug = $1
 	`, slug).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Project{}, ErrNotFound
@@ -321,24 +321,33 @@ func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc s
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO projects (slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, created_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING id, slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, next_ticket_number, created_by, archived_at, created_at
+		RETURNING id, slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
 	`, strings.ToLower(slug), strings.ToUpper(keyPrefix), name, desc, autoChan, orchBackend, orchPrompt, createdBy).Scan(
 		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
 	return p, err
 }
 
-func (s *Store) UpdateProject(ctx context.Context, slug string, name, desc, orchBackend, orchPrompt *string) (model.Project, error) {
+// UpdateProjectParams: nil fields are left alone.
+type UpdateProjectParams struct {
+	Name, Description                       *string
+	OrchestratorBackend, OrchestratorPrompt *string
+	RepoURL, BaseBranch                     *string
+}
+
+func (s *Store) UpdateProject(ctx context.Context, slug string, p UpdateProjectParams) (model.Project, error) {
 	res, err := s.pool.Exec(ctx, `
 		UPDATE projects
 		SET name = COALESCE($2, name),
 		    description = COALESCE($3, description),
 		    orchestrator_backend = COALESCE($4, orchestrator_backend),
-		    orchestrator_prompt = COALESCE($5, orchestrator_prompt)
+		    orchestrator_prompt = COALESCE($5, orchestrator_prompt),
+		    repo_url = COALESCE($6, repo_url),
+		    base_branch = COALESCE($7, base_branch)
 		WHERE slug = $1
-	`, slug, name, desc, orchBackend, orchPrompt)
+	`, slug, p.Name, p.Description, p.OrchestratorBackend, p.OrchestratorPrompt, p.RepoURL, p.BaseBranch)
 	if err != nil {
 		return model.Project{}, err
 	}
@@ -353,10 +362,10 @@ func (s *Store) ArchiveProject(ctx context.Context, slug string) (model.Project,
 	err := s.pool.QueryRow(ctx, `
 		UPDATE projects SET archived_at = COALESCE(archived_at, now())
 		WHERE slug = $1
-		RETURNING id, slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, next_ticket_number, created_by, archived_at, created_at
+		RETURNING id, slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
 	`, slug).Scan(
 		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1039,13 +1048,15 @@ func (s *Store) CheckAndTouchPingCooldown(ctx context.Context, ticketID, roleNam
 const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.binding_id, r.schedule_id,
 		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
-		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at`
+		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
+		       p.repo_url, p.base_branch`
 
 func runScanTargets(r *model.AgentRun) []any {
 	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
 		&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
 		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
-		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt}
+		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
+		&r.RepoURL, &r.BaseBranch}
 }
 
 // activeRunStatuses are the statuses of a run that holds (or waits for) a

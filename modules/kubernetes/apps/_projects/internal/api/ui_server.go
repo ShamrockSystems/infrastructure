@@ -14,6 +14,7 @@ import (
 	"shamrock.systems/projects/internal/runner"
 	"shamrock.systems/projects/internal/scheduler"
 	"shamrock.systems/projects/internal/store"
+	"shamrock.systems/projects/internal/workspace"
 	"shamrock.systems/projects/web"
 )
 
@@ -173,8 +174,8 @@ func (s *UIServer) handleMe(w http.ResponseWriter, r *http.Request) {
 	caller, sess, err := s.sessionCaller(r)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"authenticated":               false,
-			"discord_enabled":             s.discord != nil && s.discord.Enabled(),
+			"authenticated":                false,
+			"discord_enabled":              s.discord != nil && s.discord.Enabled(),
 			"default_orchestrator_backend": model.DefaultOrchestratorBackend,
 			"default_orchestrator_prompt":  model.DefaultOrchestratorPrompt,
 		})
@@ -261,6 +262,8 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 		Description         *string `json:"description"`
 		OrchestratorBackend *string `json:"orchestrator_backend"`
 		OrchestratorPrompt  *string `json:"orchestrator_prompt"`
+		RepoURL             *string `json:"repo_url"`
+		BaseBranch          *string `json:"base_branch"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -276,7 +279,30 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 		}
 		req.OrchestratorBackend = &trimmed
 	}
-	proj, err := s.store.UpdateProject(r.Context(), slug, req.Name, req.Description, req.OrchestratorBackend, req.OrchestratorPrompt)
+	if req.RepoURL != nil {
+		u := strings.TrimSpace(*req.RepoURL)
+		if err := workspace.ValidRepoURL(u); u != "" && err != nil {
+			apiErr(w, http.StatusBadRequest, "invalid repo_url: "+err.Error())
+			return
+		}
+		req.RepoURL = &u
+	}
+	if req.BaseBranch != nil {
+		b := strings.TrimSpace(*req.BaseBranch)
+		if !workspace.ValidBranch(b) {
+			apiErr(w, http.StatusBadRequest, "invalid base_branch")
+			return
+		}
+		req.BaseBranch = &b
+	}
+	proj, err := s.store.UpdateProject(r.Context(), slug, store.UpdateProjectParams{
+		Name:                req.Name,
+		Description:         req.Description,
+		OrchestratorBackend: req.OrchestratorBackend,
+		OrchestratorPrompt:  req.OrchestratorPrompt,
+		RepoURL:             req.RepoURL,
+		BaseBranch:          req.BaseBranch,
+	})
 	if err != nil {
 		apiErr(w, http.StatusNotFound, err.Error())
 		return

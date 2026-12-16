@@ -7,6 +7,7 @@ import (
 
 	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/workspace"
 )
 
 func testRunner() *Runner {
@@ -183,8 +184,9 @@ func TestRedact(t *testing.T) {
 }
 
 func TestTaskPromptCarriesContract(t *testing.T) {
-	p := TaskPrompt(model.AgentRun{ID: "b9db94b8aa947580e60a5a85", ProjectSlug: "infrastructure", AssumedRole: "worker", TicketKey: "INFRA-2", Prompt: "Do the thing."})
-	for _, want := range []string{"INFRA-2", "Do the thing.", "finish_run", "project-mcp finish"} {
+	ws := workspace.Workspace{Dir: "/w/infrastructure/wt/INFRA-2", Repo: "https://github.com/ShamrockSystems/infrastructure.git", Branch: "agent/infra-2", Base: "main"}
+	p := TaskPrompt(model.AgentRun{ID: "b9db94b8aa947580e60a5a85", ProjectSlug: "infrastructure", AssumedRole: "worker", TicketKey: "INFRA-2", Prompt: "Do the thing."}, ws)
+	for _, want := range []string{"INFRA-2", "Do the thing.", "finish_run", "project-mcp finish", "/w/infrastructure/wt/INFRA-2", "git push -u origin agent/infra-2", "origin/main"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("prompt lacks %q:\n%s", want, p)
 		}

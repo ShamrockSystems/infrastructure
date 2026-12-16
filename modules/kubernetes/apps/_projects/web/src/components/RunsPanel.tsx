@@ -45,9 +45,18 @@ export function RunsPanel(props: { projectSlug: string; onError: (m: string) => 
                 <td><code>{r.backend}</code></td>
                 <td class="card-key">{r.hc_addr || '-'}</td>
                 <td>
-                  <span class={`pill ${r.status === 'working' || r.status === 'idle' ? 'ok' : r.status === 'failed' || r.status === 'blocked' ? 'foreign' : ''}`}>
+                  <span class={`pill ${r.status === 'working' || r.status === 'idle' ? 'ok' : ['failed', 'blocked', 'lost', 'abandoned'].includes(r.status) ? 'foreign' : ''}`}>
                     {r.status}
                   </span>
+                  <Show when={r.outcome}>
+                    <span class="pill">{r.outcome}</span>
+                  </Show>
+                  <Show when={r.nudge_count > 0}>
+                    <span class="pill warn">nudged {r.nudge_count}×</span>
+                  </Show>
+                  <Show when={r.outcome_summary}>
+                    <div style={{ 'font-size': '12px', color: 'var(--muted)', 'white-space': 'pre-wrap', 'max-width': '520px' }}>{r.outcome_summary}</div>
+                  </Show>
                   <Show when={r.last_error}>
                     <div style={{ color: 'var(--danger)', 'font-size': '12px' }}>{r.last_error}</div>
                   </Show>

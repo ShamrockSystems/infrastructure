@@ -1,0 +1,392 @@
+// Package workspace gives each dispatched run a directory of its own, so
+// parallel agents never share a checkout (until 2026-12-16 every run started
+// in the operator's ~/work/infrastructure, whatever branch it was on).
+//
+// Layout, under Root (~/work/.projects on herdr):
+//
+//	<project>/repo.git        bare clone of the project's repository,
+//	                          fetched before every worktree is made
+//	<project>/wt/<TICKET>     a worker's worktree, on branch agent/<ticket>;
+//	                          one per ticket, kept across runs, so a fix-up
+//	                          after review continues where the last run left
+//	<project>/wt/run-<id8>    the same for a run without a ticket
+//	<project>/scratch/<id8>   orchestrators, and projects without a repo:
+//	                          an empty directory, removed with the run
+//	<project>/salvage/        patches of work that was never pushed, saved
+//	                          before a worktree is removed
+//
+// A dedicated clone rather than worktrees of the operator's checkout: the
+// runner fetching, pruning and deleting branches there would race the
+// operator's own work, and agents' branches would clutter it.
+//
+// Worktrees go when their ticket closes (or its PR merges, which closes it)
+// or after StaleAfter untouched; see Sweep.
+package workspace
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+// StaleAfter: a worktree untouched this long, with no run on it, is
+// removed (salvaging unpushed work) whatever its ticket's state.
+const StaleAfter = 7 * 24 * time.Hour
+
+// Manager prepares and removes workspaces.
+type Manager struct {
+	Root string
+	// Git runs git in dir and returns its stdout; tests replace it.
+	Git func(ctx context.Context, dir string, args ...string) (string, error)
+
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+
+	allowFileURLs bool // tests clone from a local directory
+}
+
+func NewManager(root string) *Manager {
+	return &Manager{Root: root, Git: runGit}
+}
+
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return out.String(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+	}
+	return out.String(), nil
+}
+
+// lock serialises git operations on one project's clone.
+func (m *Manager) lock(project string) func() {
+	m.mu.Lock()
+	if m.locks == nil {
+		m.locks = map[string]*sync.Mutex{}
+	}
+	l := m.locks[project]
+	if l == nil {
+		l = &sync.Mutex{}
+		m.locks[project] = l
+	}
+	m.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// Spec is what a run needs a workspace for.
+type Spec struct {
+	Project    string // slug
+	RepoURL    string // "" for none
+	BaseBranch string
+	TicketKey  string // "" for none
+	RunID      string
+	Role       string
+}
+
+// Workspace is where a run works.
+type Workspace struct {
+	Dir     string
+	Repo    string // RepoURL, "" for scratch
+	Branch  string // "" for scratch
+	Base    string
+	Reused  bool // an earlier run's worktree on the same ticket
+	Scratch bool
+}
+
+var (
+	branchRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+	slugRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	keyRe    = regexp.MustCompile(`^[A-Z0-9]+-[0-9]+$`)
+)
+
+// ValidBranch reports whether b is a plain branch name.
+func ValidBranch(b string) bool {
+	return branchRe.MatchString(b) && !strings.Contains(b, "..") && !strings.HasSuffix(b, "/") && !strings.HasSuffix(b, ".lock")
+}
+
+// ValidRepoURL accepts https URLs (credentials come from git's helper on
+// herdr, never from the URL).
+func ValidRepoURL(u string) error {
+	p, err := url.Parse(u)
+	if err != nil {
+		return err
+	}
+	if p.Scheme != "https" || p.Host == "" || p.User != nil {
+		return errors.New("must be an https URL without credentials")
+	}
+	return nil
+}
+
+// BranchFor is a ticket's (or ticketless run's) agent branch.
+func BranchFor(ticketKey, runID string) string {
+	if ticketKey != "" {
+		return "agent/" + strings.ToLower(ticketKey)
+	}
+	return "agent/run-" + short(runID)
+}
+
+func short(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func (m *Manager) projectDir(project string) string { return filepath.Join(m.Root, project) }
+func (m *Manager) repoDir(project string) string {
+	return filepath.Join(m.projectDir(project), "repo.git")
+}
+
+// Prepare makes (or finds) the workspace for a run.
+func (m *Manager) Prepare(ctx context.Context, s Spec) (Workspace, error) {
+	if !slugRe.MatchString(s.Project) {
+		return Workspace{}, fmt.Errorf("invalid project slug %q", s.Project)
+	}
+	if s.TicketKey != "" && !keyRe.MatchString(s.TicketKey) {
+		return Workspace{}, fmt.Errorf("invalid ticket key %q", s.TicketKey)
+	}
+	if s.RepoURL == "" || s.Role == "orchestrator" {
+		dir := filepath.Join(m.projectDir(s.Project), "scratch", short(s.RunID))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return Workspace{}, err
+		}
+		return Workspace{Dir: dir, Scratch: true, Repo: s.RepoURL, Base: s.BaseBranch}, nil
+	}
+	if err := ValidRepoURL(s.RepoURL); err != nil && !m.allowFileURLs {
+		return Workspace{}, fmt.Errorf("project repo_url: %w", err)
+	}
+	base := s.BaseBranch
+	if base == "" {
+		base = "main"
+	}
+	if !ValidBranch(base) {
+		return Workspace{}, fmt.Errorf("invalid base branch %q", base)
+	}
+
+	unlock := m.lock(s.Project)
+	defer unlock()
+	if err := m.ensureClone(ctx, s.Project, s.RepoURL); err != nil {
+		return Workspace{}, err
+	}
+	repo := m.repoDir(s.Project)
+
+	name := s.TicketKey
+	if name == "" {
+		name = "run-" + short(s.RunID)
+	}
+	dir := filepath.Join(m.projectDir(s.Project), "wt", name)
+	branch := BranchFor(s.TicketKey, s.RunID)
+	ws := Workspace{Dir: dir, Repo: s.RepoURL, Branch: branch, Base: base}
+
+	if _, err := os.Stat(dir); err == nil {
+		if _, err := m.Git(ctx, dir, "rev-parse", "--git-dir"); err == nil {
+			ws.Reused = true
+			return ws, nil
+		}
+		// A directory git no longer knows: keep its contents aside.
+		aside := filepath.Join(m.projectDir(s.Project), "salvage", fmt.Sprintf("%s-broken-%s", name, time.Now().UTC().Format("20060102T150405")))
+		if err := os.MkdirAll(filepath.Dir(aside), 0o755); err != nil {
+			return Workspace{}, err
+		}
+		if err := os.Rename(dir, aside); err != nil {
+			return Workspace{}, err
+		}
+		_, _ = m.Git(ctx, repo, "worktree", "prune")
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return Workspace{}, err
+	}
+	switch {
+	case m.refExists(ctx, repo, "refs/heads/"+branch):
+		_, err := m.Git(ctx, repo, "worktree", "add", dir, branch)
+		if err != nil {
+			return Workspace{}, err
+		}
+		ws.Reused = true
+	case m.refExists(ctx, repo, "refs/remotes/origin/"+branch):
+		if _, err := m.Git(ctx, repo, "worktree", "add", "--track", "-b", branch, dir, "origin/"+branch); err != nil {
+			return Workspace{}, err
+		}
+		ws.Reused = true
+	default:
+		if !m.refExists(ctx, repo, "refs/remotes/origin/"+base) {
+			return Workspace{}, fmt.Errorf("base branch origin/%s not found in %s", base, s.RepoURL)
+		}
+		if _, err := m.Git(ctx, repo, "worktree", "add", "--no-track", "-b", branch, dir, "origin/"+base); err != nil {
+			return Workspace{}, err
+		}
+	}
+	return ws, nil
+}
+
+func (m *Manager) refExists(ctx context.Context, repo, ref string) bool {
+	_, err := m.Git(ctx, repo, "rev-parse", "--verify", "--quiet", ref)
+	return err == nil
+}
+
+// ensureClone makes the project's bare clone and fetches it.
+func (m *Manager) ensureClone(ctx context.Context, project, repoURL string) error {
+	repo := m.repoDir(project)
+	if _, err := os.Stat(filepath.Join(repo, "HEAD")); err != nil {
+		if err := os.MkdirAll(m.projectDir(project), 0o755); err != nil {
+			return err
+		}
+		if _, err := m.Git(ctx, m.projectDir(project), "clone", "--bare", repoURL, repo); err != nil {
+			return err
+		}
+		// A bare clone has no remote-tracking refs; worktrees branch from
+		// origin/<base>, which must be fresh.
+		if _, err := m.Git(ctx, repo, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+			return err
+		}
+	} else if cur, _ := m.Git(ctx, repo, "config", "--get", "remote.origin.url"); strings.TrimSpace(cur) != repoURL {
+		if _, err := m.Git(ctx, repo, "remote", "set-url", "origin", repoURL); err != nil {
+			return err
+		}
+	}
+	_, err := m.Git(ctx, repo, "fetch", "--prune", "origin")
+	return err
+}
+
+// RemoveScratch deletes a run's scratch directory.
+func (m *Manager) RemoveScratch(ws Workspace) error {
+	if !ws.Scratch || !strings.HasPrefix(ws.Dir, m.Root+string(os.PathSeparator)) {
+		return nil
+	}
+	return os.RemoveAll(ws.Dir)
+}
+
+// Worktree is one existing worker worktree, for the sweep.
+type Worktree struct {
+	Project   string
+	Name      string // ticket key, or run-<id8>
+	Dir       string
+	TicketKey string // "" for a run-<id8> worktree
+	Touched   time.Time
+}
+
+// List returns the worker worktrees and scratch directories on disk.
+func (m *Manager) List() (worktrees []Worktree, scratch []string) {
+	projects, _ := os.ReadDir(m.Root)
+	for _, p := range projects {
+		if !p.IsDir() {
+			continue
+		}
+		wts, _ := os.ReadDir(filepath.Join(m.Root, p.Name(), "wt"))
+		for _, w := range wts {
+			if !w.IsDir() {
+				continue
+			}
+			dir := filepath.Join(m.Root, p.Name(), "wt", w.Name())
+			wt := Worktree{Project: p.Name(), Name: w.Name(), Dir: dir, Touched: touched(dir)}
+			if keyRe.MatchString(w.Name()) {
+				wt.TicketKey = w.Name()
+			}
+			worktrees = append(worktrees, wt)
+		}
+		scr, _ := os.ReadDir(filepath.Join(m.Root, p.Name(), "scratch"))
+		for _, d := range scr {
+			if d.IsDir() {
+				scratch = append(scratch, filepath.Join(m.Root, p.Name(), "scratch", d.Name()))
+			}
+		}
+	}
+	return worktrees, scratch
+}
+
+// touched is the latest change to a worktree as git sees it: its index
+// (staging, checkouts, commits) or its directory.
+func touched(dir string) time.Time {
+	var t time.Time
+	for _, p := range []string{dir, filepath.Join(dir, ".git")} {
+		if fi, err := os.Stat(p); err == nil && fi.ModTime().After(t) {
+			t = fi.ModTime()
+		}
+	}
+	// A worktree's .git is a file pointing at its gitdir, whose index moves.
+	if raw, err := os.ReadFile(filepath.Join(dir, ".git")); err == nil {
+		if gd, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir: "); ok {
+			for _, f := range []string{"index", "HEAD", "logs/HEAD"} {
+				if fi, err := os.Stat(filepath.Join(gd, f)); err == nil && fi.ModTime().After(t) {
+					t = fi.ModTime()
+				}
+			}
+		}
+	}
+	return t
+}
+
+// Remove deletes a worktree. Work that exists nowhere else (uncommitted
+// changes, commits on no remote branch) is first committed to the local
+// branch and written to salvage/ as a patch; the local branch is then kept,
+// so `git -C repo.git log agent/<ticket>` still finds it. merged says the
+// branch's PR merged: its commits are then in the base branch (squashed,
+// perhaps, and the remote branch deleted), so only uncommitted changes are
+// salvaged. It returns the salvage file, or "".
+func (m *Manager) Remove(ctx context.Context, wt Worktree, merged bool) (string, error) {
+	if !strings.HasPrefix(wt.Dir, m.Root+string(os.PathSeparator)) {
+		return "", fmt.Errorf("refusing to remove %s: outside %s", wt.Dir, m.Root)
+	}
+	unlock := m.lock(wt.Project)
+	defer unlock()
+	repo := m.repoDir(wt.Project)
+
+	salvage := ""
+	branch, _ := m.Git(ctx, wt.Dir, "rev-parse", "--abbrev-ref", "HEAD")
+	branch = strings.TrimSpace(branch)
+	if status, err := m.Git(ctx, wt.Dir, "status", "--porcelain"); err == nil {
+		dirty := strings.TrimSpace(status) != ""
+		if dirty {
+			_, _ = m.Git(ctx, wt.Dir, "add", "-A")
+			_, _ = m.Git(ctx, wt.Dir, "-c", "user.name=herdr-runner", "-c", "user.email=herdr-runner@localhost",
+				"commit", "--no-verify", "-q", "-m", "salvage: uncommitted work when the worktree was removed")
+		}
+		var patchArgs []string
+		if merged {
+			if dirty {
+				patchArgs = []string{"format-patch", "--stdout", "-1", "HEAD"}
+			}
+		} else if unpushed, _ := m.Git(ctx, wt.Dir, "rev-list", "--count", "HEAD", "--not", "--remotes=origin"); strings.TrimSpace(unpushed) != "" && strings.TrimSpace(unpushed) != "0" {
+			patchArgs = []string{"format-patch", "--stdout", "HEAD", "--not", "--remotes=origin"}
+		}
+		if patchArgs != nil {
+			patch, err := m.Git(ctx, wt.Dir, patchArgs...)
+			if err == nil {
+				dir := filepath.Join(m.projectDir(wt.Project), "salvage")
+				if err := os.MkdirAll(dir, 0o755); err == nil {
+					salvage = filepath.Join(dir, fmt.Sprintf("%s-%s.patch", wt.Name, time.Now().UTC().Format("20060102T150405")))
+					if err := os.WriteFile(salvage, []byte(patch), 0o644); err != nil {
+						salvage = ""
+					}
+				}
+			}
+		}
+	}
+
+	if _, err := m.Git(ctx, repo, "worktree", "remove", "--force", wt.Dir); err != nil {
+		// Not a worktree git knows: remove the directory itself.
+		if err := os.RemoveAll(wt.Dir); err != nil {
+			return salvage, err
+		}
+		_, _ = m.Git(ctx, repo, "worktree", "prune")
+	}
+	if salvage == "" && strings.HasPrefix(branch, "agent/") {
+		_, _ = m.Git(ctx, repo, "branch", "-D", branch)
+	}
+	return salvage, nil
+}

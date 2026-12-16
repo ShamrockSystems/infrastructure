@@ -66,6 +66,8 @@ export interface Project {
   auto_create_channel: boolean;
   orchestrator_backend: string;
   orchestrator_prompt: string;
+  repo_url: string;
+  base_branch: string;
   discord_channel_id?: string;
   archived_at?: string;
 }
@@ -139,7 +141,11 @@ export interface AgentRun {
   status: string;
   turn_count: number;
   last_error?: string;
+  outcome?: string;
+  outcome_summary?: string;
+  nudge_count: number;
   created_at: string;
+  finished_at?: string;
 }
 
 export interface Schedule {
@@ -191,7 +197,7 @@ export const api = {
   listProjects: () => req<Project[]>('/api/v1/projects'),
   createProject: (body: { slug: string; key_prefix: string; name: string; description: string; auto_create_channel: boolean; orchestrator_backend?: string; orchestrator_prompt?: string }) =>
     req<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
-  updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string }) =>
+  updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string; repo_url?: string; base_branch?: string }) =>
     req<Project>(`/api/v1/projects/${slug}`, { method: 'PATCH', body: JSON.stringify(body) }),
   archiveProject: (slug: string) => req<Project>(`/api/v1/projects/${slug}/archive`, { method: 'POST' }),
   createProjectChannel: (slug: string) => req(`/api/v1/projects/${slug}/channel`, { method: 'POST' }),

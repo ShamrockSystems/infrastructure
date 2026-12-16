@@ -119,6 +119,29 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 		t.Fatalf("finish message count: %d", len(msgs))
 	}
 
+	// The worktree sweep found the PR merged: the ticket closes, once.
+	if ok, err := lc.MarkMerged(ctx, t1.Key, "https://github.com/ShamrockSystems/infrastructure/pull/1"); err != nil || ok {
+		t.Fatalf("another PR's merge closed the ticket: %v %v", ok, err)
+	}
+	if ok, err := lc.MarkMerged(ctx, t1.Key, pr); err != nil || !ok {
+		t.Fatalf("merge: %v %v", ok, err)
+	}
+	if tk, _ := st.GetTicketByKey(ctx, t1.Key); tk.Status != model.StatusDone || tk.ClosedAt == nil {
+		t.Fatalf("ticket after merge: %s", tk.Status)
+	}
+	if ok, _ := lc.MarkMerged(ctx, t1.Key, pr); ok {
+		t.Fatal("merged twice")
+	}
+
+	// Projects carry their repository, and runs carry their project's.
+	repo := "https://github.com/ShamrockSystems/infrastructure.git"
+	if _, err := st.UpdateProject(ctx, proj.Slug, store.UpdateProjectParams{RepoURL: &repo}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetRun(ctx, claimed.ID); got.RepoURL != repo || got.BaseBranch != "main" {
+		t.Fatalf("run repo: %q %q", got.RepoURL, got.BaseBranch)
+	}
+
 	// The watchdog closing an unreported run: blocked + needs-triage.
 	t2 := newTicket("worker that goes quiet")
 	r2 := newRun(t2, "go:deepseek-v4.1-flash:high")

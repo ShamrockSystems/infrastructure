@@ -204,6 +204,33 @@ func (s *Service) applyTicket(ctx context.Context, run model.AgentRun, actor Act
 	return "Ticket " + strings.Join(notes, ", ") + "."
 }
 
+// MarkMerged closes a ticket in review whose PR merged (the runner checks
+// with gh when it sweeps worktrees). It does nothing if the ticket moved on
+// or carries another PR.
+func (s *Service) MarkMerged(ctx context.Context, key, prURL string) (bool, error) {
+	t, err := s.store.GetTicketByKey(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	if t.Status != model.StatusInReview || t.PRURL == "" || t.PRURL != prURL {
+		return false, nil
+	}
+	if _, err := s.store.TransitionTicket(ctx, t.ID, t.Status, model.StatusDone, "", nil, "system"); err != nil {
+		return false, err
+	}
+	s.Note(ctx, t, fmt.Sprintf("**PR merged:** %s. %s: in_review → done; its worktree is removed.", prURL, t.Key))
+	if s.discord != nil && s.discord.Enabled() {
+		_ = s.discord.ArchiveChannel(ctx, model.OwnerTicket, t.ID)
+	}
+	return true, nil
+}
+
+// Note posts a system message to a ticket's thread.
+func (s *Service) Note(ctx context.Context, t model.Ticket, content string) {
+	pseudo := model.AgentRun{ProjectID: t.ProjectID, TicketKey: t.Key}
+	s.post(ctx, pseudo, systemActor, content, false)
+}
+
 func (s *Service) post(ctx context.Context, run model.AgentRun, actor Actor, content string, ping bool) {
 	var (
 		ownerType = model.OwnerProject
@@ -224,14 +251,17 @@ func (s *Service) post(ctx context.Context, run model.AgentRun, actor Actor, con
 		}
 		return
 	}
-	runID := run.ID
+	var sessionID *string
+	if run.ID != "" {
+		sessionID = &run.ID
+	}
 	if _, err := s.store.AppendMessage(ctx, model.ChannelMessage{
 		OwnerType:        ownerType,
 		OwnerID:          ownerID,
 		Source:           "system",
 		ActorPrincipalID: actor.PrincipalID,
 		AssumedRole:      actor.Role,
-		SessionID:        &runID,
+		SessionID:        sessionID,
 		AuthorDisplay:    actor.Display,
 		TrustTier:        actor.Trust,
 		Content:          content,

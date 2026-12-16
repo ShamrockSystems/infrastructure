@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,7 @@ type Config struct {
 	ProjectsAPIURL       string
 	KeycloakTokenURL     string
 	KeycloakTokenPath    string
-	HerdrWorkdir         string
+	WorkspaceRoot        string
 	HerdrSpawnScript     string
 	StrataMaxConcurrent  int
 	P4000MaxConcurrent   int
@@ -124,7 +125,7 @@ func LoadRunner() Config {
 		ProjectsAPIURL:       strings.TrimRight(envOr("PROJECTS_API_URL", "http://projects.projects.svc.cluster.local:8081"), "/"),
 		KeycloakTokenURL:     envOr("PROJECTS_KEYCLOAK_TOKEN_URL", "http://keycloak-service.keycloak.svc.cluster.local:8080/realms/shamrock/protocol/openid-connect/token"),
 		KeycloakTokenPath:    envOr("PROJECTS_KEYCLOAK_TOKEN_PATH", "/var/run/secrets/keycloak/token"),
-		HerdrWorkdir:         envOr("PROJECTS_HERDR_WORKDIR", "/home/shamrock/work/infrastructure"),
+		WorkspaceRoot:        envOr("PROJECTS_WORKSPACE_ROOT", filepath.Join(os.Getenv("HOME"), "work", ".projects")),
 		HerdrSpawnScript:     envOr("PROJECTS_HERDR_SPAWN_SCRIPT", "/home/shamrock/.pi/agent/skills/herdr-subagents/scripts/spawn.sh"),
 		StrataMaxConcurrent:  envIntOr("PROJECTS_LANE_STRATA_MAX", 1),
 		P4000MaxConcurrent:   envIntOr("PROJECTS_LANE_P4000_MAX", 1),

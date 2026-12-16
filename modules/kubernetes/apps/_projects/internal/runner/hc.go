@@ -34,6 +34,7 @@ type hcStatus struct {
 	Turn     int
 	StatusAt time.Time
 	Name     string
+	Cwd      string
 }
 
 type hcTerminal struct {
@@ -48,13 +49,14 @@ func parseHCGet(out []byte) (hcStatus, error) {
 		State    string `json:"state"`
 		Turn     int    `json:"turn"`
 		Name     string `json:"name"`
+		Cwd      string `json:"cwd"`
 		Status   any    `json:"status"`
 		StatusMS int64  `json:"status_ms"`
 	}
 	if err := json.Unmarshal(out, &res); err != nil {
 		return hcStatus{}, err
 	}
-	hs := hcStatus{Turn: res.Turn, Name: res.Name}
+	hs := hcStatus{Turn: res.Turn, Name: res.Name, Cwd: res.Cwd}
 	if res.StatusMS > 0 {
 		hs.StatusAt = time.UnixMilli(res.StatusMS)
 	}
