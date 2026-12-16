@@ -110,6 +110,11 @@ in
             # (`attic/token-rs256-secret-base64`, 2026-12-03); see
             # modules/kubernetes/apps/nix-cache.nix.
             shamrock.kubernetes.nixCache.tokenKey = true;
+
+            # The grants service's Discord webhook URL is there too
+            # (`grants/discord-webhook`, 2026-12-15); see
+            # modules/kubernetes/apps/grants.nix.
+            shamrock.kubernetes.grants.discordWebhook = true;
             # The cache exists and its key is in keys/default.nix.
             shamrock.kubernetes.nixCache.substitute = true;
 
