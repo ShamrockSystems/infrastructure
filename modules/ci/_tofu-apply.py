@@ -30,20 +30,21 @@ Tokens, state JSON, and client secrets are never printed.
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
-import re
-import ssl
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from _ci_common import (
+    bao_kv,
+    bao_login,
+    bao_revoke_self,
+    notify_nixbot,
+)
+from _ci_common import request_and_wait_approval as _request_and_wait_approval
 from _tofu_common import (
     PlanError,
     check_s3_resolution,
@@ -51,16 +52,8 @@ from _tofu_common import (
     extract_keycloak_secret,
     render_encryption_config,
     run_cmd,
-    truncate_lines,
 )
 
-USER_AGENT = "shamrock-tofu-apply/1.0"
-MAX_GRANTS_SUMMARY = 500
-MAX_GRANTS_DETAILS = 240 * 1024
-MAX_NOTIFY_SUMMARY = 240
-MAX_NOTIFY_DETAILS = 1800
-ID_TOKEN_REFRESH_SECS = 180.0
-HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 NOISE_UNKNOWN_KEYS = frozenset({"exclude", "policy_id"})
 
 
@@ -70,142 +63,6 @@ class Classification:
     real_changes: list[dict[str, Any]]
     noise_changes: list[dict[str, Any]]
     unsafe_reasons: list[str]
-
-
-def http_json(
-    method: str,
-    url: str,
-    *,
-    headers: dict[str, str] | None = None,
-    body: Any = None,
-    timeout: float = 30.0,
-) -> tuple[int, Any]:
-    req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        req_headers.setdefault("Content-Type", "application/json")
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    ctx = ssl.create_default_context() if url.startswith("https://") else None
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            if not raw.strip():
-                return resp.status, {}
-            try:
-                return resp.status, json.loads(raw)
-            except ValueError as e:
-                raise PlanError(
-                    f"{method} {url} returned non-JSON (HTTP {resp.status}): {raw[:200]!r}"
-                ) from e
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            parsed = {"raw": raw[:300]}
-        return e.code, parsed
-
-
-def fetch_id_token(audience: str) -> tuple[str, dict[str, Any]]:
-    url = os.environ.get("NIXBOT_ID_TOKEN_REQUEST_URL", "").strip()
-    tok = os.environ.get("NIXBOT_ID_TOKEN_REQUEST_TOKEN", "").strip()
-    if not url or not tok:
-        raise PlanError(
-            "NIXBOT_ID_TOKEN_REQUEST_URL/TOKEN not set (missing idTokenAudiences?)"
-        )
-    status, data = http_json(
-        "POST",
-        url,
-        headers={"Authorization": f"Bearer {tok}"},
-        body={"audience": audience},
-    )
-    if status != 200 or not isinstance(data, dict) or not data.get("token"):
-        raise PlanError(f"nixbot id-token ({audience}) failed: HTTP {status}")
-    jwt_str = str(data["token"])
-    claims = decode_jwt_claims(jwt_str)
-    return jwt_str, claims
-
-
-def decode_jwt_claims(raw_jwt: str) -> dict[str, Any]:
-    parts = raw_jwt.split(".")
-    if len(parts) != 3:
-        return {}
-    pad = "=" * (-len(parts[1]) % 4)
-    try:
-        raw = base64.urlsafe_b64decode(parts[1] + pad)
-        parsed = json.loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
-
-
-def bao_login(openbao_url: str, role: str, audience: str) -> tuple[str, dict[str, Any]]:
-    jwt_str, claims = fetch_id_token(audience)
-    url = f"{openbao_url.rstrip('/')}/v1/auth/nixbot/login"
-    status, data = http_json("POST", url, body={"role": role, "jwt": jwt_str})
-    token = (
-        data.get("auth", {}).get("client_token") if isinstance(data, dict) else None
-    )
-    if status != 200 or not isinstance(token, str) or not token:
-        raise PlanError(f"OpenBao login (role={role}) failed: HTTP {status}")
-    return token, claims
-
-
-def bao_kv(openbao_url: str, token: str, path: str) -> dict[str, Any]:
-    url = f"{openbao_url.rstrip('/')}/v1/kv/data/{path.lstrip('/')}"
-    status, data = http_json("GET", url, headers={"X-Vault-Token": token})
-    kv = data.get("data", {}).get("data") if isinstance(data, dict) else None
-    if status != 200 or not isinstance(kv, dict):
-        raise PlanError(f"OpenBao kv/data/{path} failed: HTTP {status}")
-    return kv
-
-
-def bao_revoke_self(openbao_url: str, token: str) -> None:
-    if not token:
-        return
-    url = f"{openbao_url.rstrip('/')}/v1/auth/token/revoke-self"
-    try:
-        http_json("POST", url, headers={"X-Vault-Token": token}, timeout=10.0)
-    except Exception:
-        pass
-
-
-def notify_nixbot(
-    summary: str,
-    *,
-    status: str = "info",
-    title: str | None = None,
-    details: str | None = None,
-) -> None:
-    api_url = os.environ.get("NIXBOT_API_URL", "").strip()
-    api_tok = os.environ.get("NIXBOT_API_TOKEN", "").strip()
-    if not api_url or not api_tok:
-        return
-    payload: dict[str, str] = {
-        "summary": summary[:MAX_NOTIFY_SUMMARY],
-        "status": status,
-    }
-    if title:
-        payload["title"] = title[:180]
-    if details:
-        payload["details"] = truncate_lines(details, MAX_NOTIFY_DETAILS)
-    try:
-        code, _ = http_json(
-            "POST",
-            f"{api_url.rstrip('/')}/api/v1/notify",
-            headers={"Authorization": f"Bearer {api_tok}"},
-            body=payload,
-            timeout=15.0,
-        )
-        if code >= 400:
-            print(
-                f"warning: nixbot /api/v1/notify returned HTTP {code}", file=sys.stderr
-            )
-    except Exception as e:
-        print(
-            f"warning: nixbot /api/v1/notify failed: {type(e).__name__}", file=sys.stderr
-        )
 
 
 def _has_unknown(val: Any) -> bool:
@@ -327,101 +184,10 @@ def action_details_lines(changes: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def request_and_wait_approval(
-    *,
-    grants_url: str,
-    grants_audience: str,
-    stack: str,
-    commit: str,
-    pr_number: int,
-    summary: str,
-    details: str,
-    timeout_secs: float,
-    poll_interval: float,
-) -> str:
-    jwt_str, claims = fetch_id_token(grants_audience)
-    jwt_at = time.monotonic()
-    resolved_commit = str(claims.get("sha") or commit or "").strip().lower()
-    if not HEX_SHA_RE.match(resolved_commit):
-        raise PlanError(
-            f"missing or invalid commit SHA {resolved_commit!r} for grants approval request"
-        )
-
-    req_body: dict[str, Any] = {
-        "kind": "tofu-apply",
-        "target": stack,
-        "commit": resolved_commit,
-        "summary": summary[:MAX_GRANTS_SUMMARY],
-        "details": truncate_lines(details, MAX_GRANTS_DETAILS),
-    }
-    if pr_number > 0:
-        req_body["pr_number"] = pr_number
-
-    create_url = f"{grants_url.rstrip('/')}/v1/requests"
-    code, created = http_json(
-        "POST",
-        create_url,
-        headers={"Authorization": f"Bearer {jwt_str}"},
-        body=req_body,
+def request_and_wait_approval(*, stack: str, **kwargs: Any) -> str:
+    return _request_and_wait_approval(
+        kind="tofu-apply", target=stack, label=f"tofu-apply ({stack})", **kwargs
     )
-    if code not in (200, 201) or not isinstance(created, dict) or not created.get("id"):
-        msg = created.get("error") if isinstance(created, dict) else created
-        raise PlanError(f"grants POST /v1/requests failed (HTTP {code}): {msg}")
-
-    req_id = str(created["id"])
-    approve_url = str(created.get("url") or f"{grants_url.rstrip('/')}/r/{req_id}")
-    print(f"tofu-apply ({stack}): approval required: {approve_url}", flush=True)
-    notify_nixbot(
-        f"{summary} — awaiting approval",
-        status="info",
-        title=f"{stack} (approval required)",
-        details=f"Approve at: {approve_url}",
-    )
-
-    poll_url = f"{grants_url.rstrip('/')}/v1/requests/{req_id}"
-    deadline = time.monotonic() + timeout_secs
-    while True:
-        now = time.monotonic()
-        if now - jwt_at >= ID_TOKEN_REFRESH_SECS:
-            jwt_str, _ = fetch_id_token(grants_audience)
-            jwt_at = now
-        try:
-            code, view = http_json(
-                "GET", poll_url, headers={"Authorization": f"Bearer {jwt_str}"}
-            )
-        except Exception as e:
-            if time.monotonic() >= deadline:
-                raise PlanError(
-                    f"grants approval timed out after polling error: {type(e).__name__}"
-                ) from e
-            time.sleep(poll_interval)
-            continue
-
-        if code == 404:
-            raise PlanError(
-                f"grants request {req_id} vanished (grants service restarted?); rerun effect"
-            )
-        if code >= 500:
-            if time.monotonic() >= deadline:
-                raise PlanError(f"grants poll failed (HTTP {code})")
-            time.sleep(poll_interval)
-            continue
-        if code != 200 or not isinstance(view, dict):
-            raise PlanError(f"grants poll returned HTTP {code}: {view}")
-
-        status = str(view.get("status", ""))
-        cred = str(view.get("credential") or "")
-        if cred:
-            return cred
-        if status in ("denied", "expired", "superseded"):
-            raise PlanError(f"grants approval request {req_id} was {status}")
-        if status == "delivered":
-            raise PlanError(f"grants approval request {req_id} delivered without token")
-        if time.monotonic() >= deadline:
-            raise PlanError(
-                f"timed out after {int(timeout_secs)}s waiting for approval at {approve_url}"
-            )
-        time.sleep(poll_interval)
 
 
 def run_tofu_init_and_plan(

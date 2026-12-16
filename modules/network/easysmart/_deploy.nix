@@ -15,6 +15,10 @@
 #
 # EASYSMART_HOST overrides the switch address -- the bootstrap runs against
 # its old mgmt lease, before it has moved to shamrock-swmgmt.
+#
+# CI does the same through its own path and password (deploy-easysmart in
+# ../../ci/effects.nix: deploy-jump, and the password from OpenBao once the
+# operator approves), running the engine as easysmart-engine (./easysmart.nix).
 {
   pkgs,
   ipam,

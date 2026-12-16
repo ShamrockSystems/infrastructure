@@ -8,9 +8,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-
-class PlanError(RuntimeError):
-    pass
+# One error class for every CI helper: `PlanError` is the name the tofu
+# scripts have always raised and caught.
+from _ci_common import CIError as PlanError
+from _ci_common import truncate_lines  # noqa: F401 (re-exported)
 
 
 def check_s3_resolution(host: str, expected_ipv4: str) -> None:
@@ -101,31 +102,6 @@ def collect_resource_changes(
     if other:
         parts.append(f"{other} other")
     return changes, ", ".join(parts) if parts else "no changes"
-
-
-def truncate_lines(
-    text: str,
-    max_bytes: int,
-    *,
-    suffix_fmt: str = "\n... ({remaining} more line(s); see nixbot effect log for full output)",
-) -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    lines = text.splitlines(keepends=True)
-    kept: list[str] = []
-    used = 0
-    max_marker = suffix_fmt.format(remaining=len(lines))
-    budget = max_bytes - len(max_marker.encode("utf-8"))
-    for i, line in enumerate(lines):
-        b = len(line.encode("utf-8"))
-        if used + b > budget:
-            return "".join(kept).rstrip("\n") + suffix_fmt.format(
-                remaining=len(lines) - i
-            )
-        kept.append(line)
-        used += b
-    return text
 
 
 def run_cmd(

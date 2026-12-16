@@ -22,6 +22,7 @@ assert _spec is not None and _spec.loader is not None
 ta = importlib.util.module_from_spec(_spec)
 sys.modules["_tofu_apply"] = ta
 _spec.loader.exec_module(ta)
+import _ci_common as cc  # noqa: E402
 
 SAFE_TYPES = frozenset({"cloudflare_dns_record", "cloudflare_zone_setting"})
 
@@ -462,8 +463,8 @@ class EndToEndFlowTests(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            with self.assertRaises(ta.PlanError) as ctx:
-                ta.http_json("POST", f"http://127.0.0.1:{srv.server_port}/x", body={})
+            with self.assertRaises(cc.CIError) as ctx:
+                cc.http_json("POST", f"http://127.0.0.1:{srv.server_port}/x", body={})
             self.assertIn("non-JSON", str(ctx.exception))
         finally:
             srv.shutdown()
