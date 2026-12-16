@@ -201,18 +201,28 @@ in
 
   den.schema.flake.includes = [ den.aspects.deploy-plan-config ];
 
-  flake.packages.x86_64-linux.tofu-pr-plan = pkgs.writeShellApplication {
-    name = "tofu-pr-plan";
-    runtimeInputs = with pkgs; [
-      cacert
-      python3Minimal
-    ];
-    text = ''
-      export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-      export NIX_SSL_CERT_FILE="$SSL_CERT_FILE"
-      exec python3 ${./_tofu-pr-plan.py} "$@"
-    '';
-  };
+  flake.packages.x86_64-linux.tofu-pr-plan =
+    let
+      scripts = inputs.nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = inputs.nixpkgs.lib.fileset.unions [
+          ./_tofu_common.py
+          ./_tofu-pr-plan.py
+        ];
+      };
+    in
+    pkgs.writeShellApplication {
+      name = "tofu-pr-plan";
+      runtimeInputs = with pkgs; [
+        cacert
+        python3Minimal
+      ];
+      text = ''
+        export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        export NIX_SSL_CERT_FILE="$SSL_CERT_FILE"
+        exec python3 ${scripts}/_tofu-pr-plan.py "$@"
+      '';
+    };
 
   flake.packages.x86_64-linux.deploy-plan = pkgs.writeShellApplication {
     name = "deploy-plan";
