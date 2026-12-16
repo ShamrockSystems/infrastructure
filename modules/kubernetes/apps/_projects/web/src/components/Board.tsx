@@ -14,13 +14,31 @@ interface Props {
   canDispatch: boolean;
   canCreateChannel: boolean;
   discordEnabled: boolean;
+  defaultOrchBackend: string;
+  defaultOrchPrompt: string;
 }
+
+const ORCH_BACKEND_PRESETS = [
+  'qwen:high',
+  'qwen:low',
+  'qwen4:low',
+  'qwen9b:low',
+  'go:deepseek-v4.1-flash:high',
+  'pi:claude-sonnet-5-5:high',
+  'pi:claude-opus-5-5:medium',
+  'claude:claude-sonnet-5-5',
+  'agy:gemini-4-hydrogen-high',
+];
 
 export function Board(props: Props) {
   const [epicFilter, setEpicFilter] = createSignal('');
   const [showNewProj, setShowNewProj] = createSignal(false);
   const [showNewTicket, setShowNewTicket] = createSignal(false);
   const [showNewEpic, setShowNewEpic] = createSignal(false);
+  const [showOrchSettings, setShowOrchSettings] = createSignal(false);
+
+  const [orchBackend, setOrchBackend] = createSignal('');
+  const [orchPrompt, setOrchPrompt] = createSignal('');
 
   const [projName, setProjName] = createSignal('');
   const [projSlug, setProjSlug] = createSignal('');
@@ -104,7 +122,32 @@ export function Board(props: Props) {
 
   async function triggerOrchestrator() {
     try {
-      await api.orchestrate(props.activeSlug, 'qwen:high');
+      await api.orchestrate(props.activeSlug);
+      await props.onRefresh();
+    } catch (err: any) {
+      props.onError(err.message);
+    }
+  }
+
+  function openOrchSettings() {
+    const p = activeProject();
+    if (!p) return;
+    setOrchBackend(p.orchestrator_backend || props.defaultOrchBackend);
+    setOrchPrompt(p.orchestrator_prompt || props.defaultOrchPrompt);
+    setShowOrchSettings(true);
+  }
+
+  async function saveOrchSettings(runAfter = false) {
+    if (!props.activeSlug) return;
+    try {
+      await api.updateProject(props.activeSlug, {
+        orchestrator_backend: orchBackend().trim(),
+        orchestrator_prompt: orchPrompt(),
+      });
+      if (runAfter) {
+        await api.orchestrate(props.activeSlug);
+      }
+      setShowOrchSettings(false);
       await props.onRefresh();
     } catch (err: any) {
       props.onError(err.message);
@@ -146,7 +189,12 @@ export function Board(props: Props) {
 
         <div class="row">
           <Show when={props.canDispatch}>
-            <button class="btn" onClick={triggerOrchestrator}>Run Orchestrator (Flash-Next)</button>
+            <button class="btn" onClick={triggerOrchestrator}>
+              Run Orchestrator ({activeProject()?.orchestrator_backend || props.defaultOrchBackend})
+            </button>
+          </Show>
+          <Show when={props.canManageProject && activeProject()}>
+            <button class="btn" onClick={openOrchSettings}>Orchestrator Settings</button>
           </Show>
           <button class="btn primary" onClick={() => setShowNewTicket(true)}>+ Ticket</button>
           <button class="btn" onClick={() => setShowNewEpic(true)}>+ Epic</button>
@@ -267,6 +315,71 @@ export function Board(props: Props) {
             </div>
           </form>
         </div>
+      </Show>
+
+      <Show when={showOrchSettings() && activeProject()}>
+        {(proj) => (
+          <div class="modal-backdrop" onClick={() => setShowOrchSettings(false)}>
+            <form
+              class="modal"
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={(e) => {
+                e.preventDefault();
+                void saveOrchSettings(false);
+              }}
+              style={{ display: 'flex', 'flex-direction': 'column', gap: '10px' }}
+            >
+              <div class="row" style={{ 'justify-content': 'space-between' }}>
+                <h3 style={{ margin: 0 }}>Orchestrator Settings ({proj().slug})</h3>
+                <button type="button" class="btn" onClick={() => setShowOrchSettings(false)}>Close</button>
+              </div>
+              <label style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                <span>Backend</span>
+                <input
+                  list="orchestrator-backends"
+                  placeholder={props.defaultOrchBackend}
+                  value={orchBackend()}
+                  onInput={(e) => setOrchBackend(e.currentTarget.value)}
+                  required
+                />
+                <datalist id="orchestrator-backends">
+                  <For each={ORCH_BACKEND_PRESETS}>{(b) => <option value={b} />}</For>
+                </datalist>
+                <span style={{ 'font-size': '12px', color: 'var(--muted)' }}>
+                  Supports <code>qwen:high</code>, <code>qwen:low</code>, <code>qwen4:low</code>, <code>qwen9b:low</code>, <code>go:deepseek-v4.1-flash:high</code>, <code>pi:provider/model:thinking</code>, <code>claude[:model]</code>, <code>agy[:model]</code>.
+                </span>
+              </label>
+              <label style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                <span>Prompt Template</span>
+                <textarea
+                  rows={8}
+                  placeholder={props.defaultOrchPrompt}
+                  value={orchPrompt()}
+                  onInput={(e) => setOrchPrompt(e.currentTarget.value)}
+                />
+              </label>
+              <div class="row" style={{ 'justify-content': 'space-between' }}>
+                <button
+                  type="button"
+                  class="btn"
+                  onClick={() => {
+                    setOrchBackend(props.defaultOrchBackend);
+                    setOrchPrompt(props.defaultOrchPrompt);
+                  }}
+                >
+                  Reset to Default
+                </button>
+                <div class="row">
+                  <button type="button" class="btn" onClick={() => setShowOrchSettings(false)}>Cancel</button>
+                  <button type="submit" class="btn primary">Save</button>
+                  <Show when={props.canDispatch}>
+                    <button type="button" class="btn primary" onClick={() => void saveOrchSettings(true)}>Save &amp; Run</button>
+                  </Show>
+                </div>
+              </div>
+            </form>
+          </div>
+        )}
       </Show>
     </div>
   );

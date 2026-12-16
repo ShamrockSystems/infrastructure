@@ -156,18 +156,25 @@ type STSSession struct {
 	CreatedAt    time.Time  `json:"created_at"`
 }
 
+const (
+	DefaultOrchestratorBackend = "qwen:high"
+	DefaultOrchestratorPrompt  = "Scan project tickets via `get_board` and inspect candidate `ready`/`triage` tickets via `get_ticket`. Select unblocked next work that does not already have an active lease or active run, dispatch worker runs via `dispatch_run`, and post a concise summary via `post_message` before exiting."
+)
+
 type Project struct {
-	ID                string     `json:"id"`
-	Slug              string     `json:"slug"`
-	KeyPrefix         string     `json:"key_prefix"`
-	Name              string     `json:"name"`
-	Description       string     `json:"description"`
-	AutoCreateChannel bool       `json:"auto_create_channel"`
-	NextTicketNumber  int        `json:"next_ticket_number"`
-	CreatedBy         *string    `json:"created_by,omitempty"`
-	ArchivedAt        *time.Time `json:"archived_at,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
-	DiscordChannelID  string     `json:"discord_channel_id,omitempty"`
+	ID                  string     `json:"id"`
+	Slug                string     `json:"slug"`
+	KeyPrefix           string     `json:"key_prefix"`
+	Name                string     `json:"name"`
+	Description         string     `json:"description"`
+	AutoCreateChannel   bool       `json:"auto_create_channel"`
+	OrchestratorBackend string     `json:"orchestrator_backend"`
+	OrchestratorPrompt  string     `json:"orchestrator_prompt"`
+	NextTicketNumber    int        `json:"next_ticket_number"`
+	CreatedBy           *string    `json:"created_by,omitempty"`
+	ArchivedAt          *time.Time `json:"archived_at,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	DiscordChannelID    string     `json:"discord_channel_id,omitempty"`
 }
 
 type Epic struct {

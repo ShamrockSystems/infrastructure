@@ -11,6 +11,7 @@ import (
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/discord"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/runner"
 	"shamrock.systems/projects/internal/scheduler"
 	"shamrock.systems/projects/internal/store"
 	"shamrock.systems/projects/web"
@@ -48,6 +49,7 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/me", s.handleMe)
 	mux.HandleFunc("GET /api/v1/projects", s.requireSession(false, s.handleListProjects))
 	mux.HandleFunc("POST /api/v1/projects", s.requireSession(true, s.handleCreateProject))
+	mux.HandleFunc("PATCH /api/v1/projects/{slug}", s.requireSession(true, s.handleUpdateProject))
 	mux.HandleFunc("POST /api/v1/projects/{slug}/archive", s.requireSession(true, s.handleArchiveProject))
 	mux.HandleFunc("POST /api/v1/projects/{slug}/channel", s.requireSession(true, s.handleCreateProjectChannel))
 	mux.HandleFunc("GET /api/v1/projects/{slug}/epics", s.requireSession(false, s.handleListEpics))
@@ -171,17 +173,21 @@ func (s *UIServer) handleMe(w http.ResponseWriter, r *http.Request) {
 	caller, sess, err := s.sessionCaller(r)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"authenticated":   false,
-			"discord_enabled": s.discord != nil && s.discord.Enabled(),
+			"authenticated":               false,
+			"discord_enabled":             s.discord != nil && s.discord.Enabled(),
+			"default_orchestrator_backend": model.DefaultOrchestratorBackend,
+			"default_orchestrator_prompt":  model.DefaultOrchestratorPrompt,
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated":   true,
-		"principal":       caller.Principal,
-		"role":            caller.Role,
-		"csrf":            sess.CSRF,
-		"discord_enabled": s.discord != nil && s.discord.Enabled(),
+		"authenticated":                true,
+		"principal":                    caller.Principal,
+		"role":                         caller.Role,
+		"csrf":                         sess.CSRF,
+		"discord_enabled":              s.discord != nil && s.discord.Enabled(),
+		"default_orchestrator_backend": model.DefaultOrchestratorBackend,
+		"default_orchestrator_prompt":  model.DefaultOrchestratorPrompt,
 	})
 }
 
@@ -203,11 +209,13 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	var req struct {
-		Slug              string `json:"slug"`
-		KeyPrefix         string `json:"key_prefix"`
-		Name              string `json:"name"`
-		Description       string `json:"description"`
-		AutoCreateChannel *bool  `json:"auto_create_channel"`
+		Slug                string `json:"slug"`
+		KeyPrefix           string `json:"key_prefix"`
+		Name                string `json:"name"`
+		Description         string `json:"description"`
+		AutoCreateChannel   *bool  `json:"auto_create_channel"`
+		OrchestratorBackend string `json:"orchestrator_backend"`
+		OrchestratorPrompt  string `json:"orchestrator_prompt"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -217,12 +225,19 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		apiErr(w, http.StatusBadRequest, "slug, key_prefix, and name are required")
 		return
 	}
+	orchBackend := strings.TrimSpace(req.OrchestratorBackend)
+	if orchBackend != "" {
+		if _, err := runner.ResolveBackendCommand(orchBackend, func(string) (string, error) { return "/bin/true", nil }); err != nil {
+			apiErr(w, http.StatusBadRequest, "invalid orchestrator_backend: "+err.Error())
+			return
+		}
+	}
 	autoChan := true
 	if req.AutoCreateChannel != nil {
 		autoChan = *req.AutoCreateChannel
 	}
 	pid := c.Principal.ID
-	proj, err := s.store.CreateProject(r.Context(), req.Slug, req.KeyPrefix, req.Name, req.Description, autoChan, &pid)
+	proj, err := s.store.CreateProject(r.Context(), req.Slug, req.KeyPrefix, req.Name, req.Description, autoChan, &pid, orchBackend, req.OrchestratorPrompt)
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -233,6 +248,40 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		}
 	}
 	writeJSON(w, http.StatusCreated, proj)
+}
+
+func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	slug := r.PathValue("slug")
+	if err := c.RequireCap(model.CapProjectManage, slug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		Name                *string `json:"name"`
+		Description         *string `json:"description"`
+		OrchestratorBackend *string `json:"orchestrator_backend"`
+		OrchestratorPrompt  *string `json:"orchestrator_prompt"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.OrchestratorBackend != nil {
+		trimmed := strings.TrimSpace(*req.OrchestratorBackend)
+		if trimmed == "" {
+			trimmed = model.DefaultOrchestratorBackend
+		} else if _, err := runner.ResolveBackendCommand(trimmed, func(string) (string, error) { return "/bin/true", nil }); err != nil {
+			apiErr(w, http.StatusBadRequest, "invalid orchestrator_backend: "+err.Error())
+			return
+		}
+		req.OrchestratorBackend = &trimmed
+	}
+	proj, err := s.store.UpdateProject(r.Context(), slug, req.Name, req.Description, req.OrchestratorBackend, req.OrchestratorPrompt)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, proj)
 }
 
 func (s *UIServer) handleArchiveProject(w http.ResponseWriter, r *http.Request, c auth.Caller) {
@@ -695,23 +744,38 @@ func (s *UIServer) handleOrchestrate(w http.ResponseWriter, r *http.Request, c a
 	}
 	var req struct {
 		Backend string `json:"backend"`
+		Prompt  string `json:"prompt"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&req)
-	if req.Backend == "" {
-		req.Backend = "qwen:high"
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req)
+	backend := strings.TrimSpace(req.Backend)
+	if backend == "" {
+		backend = strings.TrimSpace(proj.OrchestratorBackend)
+	}
+	if backend == "" {
+		backend = model.DefaultOrchestratorBackend
+	}
+	if _, err := runner.ResolveBackendCommand(backend, func(string) (string, error) { return "/bin/true", nil }); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid orchestrator backend: "+err.Error())
+		return
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		prompt = strings.TrimSpace(proj.OrchestratorPrompt)
+	}
+	if prompt == "" {
+		prompt = model.DefaultOrchestratorPrompt
 	}
 	var bindingID *string
 	if b, err := s.store.GetActiveBinding(r.Context(), model.OwnerProject, proj.ID); err == nil {
 		bindingID = &b.ID
 	}
 	pid := c.Principal.ID
-	prompt := "Scan project `" + slug + "` via `get_board` (and inspect top `ready`/`triage` tickets via `get_ticket`). Select unblocked tickets that are good next work, ensure none already have an active lease or active run, and call `dispatch_run` (using `qwen:low` for one deep infra ticket at a time, or `go:deepseek-v4.1-flash:high` / `pi:claude-sonnet-5-5:medium` for parallel work). Summarize your dispatch plan via `post_message` and exit."
 	run, err := s.store.CreateRun(r.Context(), model.AgentRun{
 		ProjectID:              proj.ID,
 		BindingID:              bindingID,
 		RequestedByPrincipalID: &pid,
 		AssumedRole:            "orchestrator",
-		Backend:                req.Backend,
+		Backend:                backend,
 		Prompt:                 prompt,
 		Status:                 model.RunQueued,
 	})
