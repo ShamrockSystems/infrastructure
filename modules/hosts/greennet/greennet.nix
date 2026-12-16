@@ -28,6 +28,7 @@
       den.aspects.cloudflared-tunnel
       den.aspects.canary-public
       den.aspects.keycloak-public
+      den.aspects.argocd-public
       den.aspects.nixbot-public
       den.aspects.grants-public
       den.aspects.projects-public

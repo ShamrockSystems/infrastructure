@@ -579,7 +579,8 @@ control plane and workloads.
   `.#nixidyEnvs.x86_64-linux.<cluster>`; on every push to main, nixbot's
   `k8s-render-<cluster>` effect (`modules/ci/effects.nix`) pushes its images
   to attic and commits it to the orphan `manifests` branch (`<cluster>/`) as
-  `shamrock-ci[bot]`, and Argo CD syncs it from there. `just k8s render` does
+  `shamrock-ci[bot]`, and Argo CD syncs it from there, within a second of the
+  push (the webhook below). `just k8s render` does
   the same by hand (CI down, or `--dry-run`).
   An app aspect must be included by the cluster aspect, not a host: a class
   key lands in the scope that includes it.
@@ -590,8 +591,18 @@ control plane and workloads.
   never manages the bootstrap set. The repository is private: Argo reads it
   with a deploy key from `secrets/clusters/<cluster>.yaml`
   (`argocd/repo-key`), enabled by `shamrock.kubernetes.argocd.repoKey`
-  (steps in `modules/kubernetes/node/bootstrap.nix`). No ingress or SSO
-  yet: `kubectl -n argocd port-forward svc/argocd-server 8080:443`.
+  (steps in `modules/kubernetes/node/bootstrap.nix`). No SSO, and the UI and API
+  are not published: the admin path is a port-forward, and since the server runs
+  with `server.insecure` (the webhook's TLS ends at the Gateway) it is
+  `kubectl -n argocd port-forward svc/argocd-server 8080:80` and http. The one
+  public path is the GitHub webhook: `argocd.shamrock.systems/api/webhook`, on
+  the `hellebore` tunnel behind Access with a bypass policy for that path (the
+  `argocd-public` shape is nixbot's), and the HTTPRoute in the app routes
+  **only** that path, which is what keeps `argocd-server` (open in-cluster: dex
+  off) off the internet. Argo checks every delivery's `X-Hub-Signature-256`
+  against `webhook.github.secret`, from sops `argocd/webhook-secret` merged into
+  `argocd-secret` by the bootstrap unit, off until
+  `shamrock.kubernetes.argocd.webhookSecret` is on.
 - **Storage**: Rook v1.21 / Ceph Tentacle (`modules/kubernetes/apps/rook-ceph.nix`),
   day-2 through Argo CD. One OSD per HGST disk, 18 in all, listed by WWN as
   `hellebore.osdDisks` in `modules/hosts.nix`. Host networking with Ceph's public and
@@ -705,7 +716,7 @@ control plane and workloads.
 | PostgreSQL operator (CloudNativePG) | hellebore cluster, namespace `cnpg-system` | CNPG `Cluster` objects in each app's namespace | `modules/kubernetes/apps/cnpg.nix` |
 | Nix binary cache (attic) for day-2 Nix images and CI builds | hellebore cluster, namespace `nix-cache` | nodes, herdr, nixbot: `http://10.246.0.12/hellebore`; pushed by `just k8s render` / `just k8s cache-push` and nixbot | `modules/kubernetes/apps/nix-cache.nix` |
 | Keycloak (IdP: passkey logins behind Access, Kubernetes workload identity) | hellebore cluster, namespace `keycloak` | `id.shamrock.systems` via the `hellebore` tunnel, realm `shamrock` only; workloads use the in-cluster Service | `modules/kubernetes/apps/keycloak.nix`, `_workload-identity.nix` |
-| Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | `kubectl -n argocd port-forward svc/argocd-server 8080:443`; syncs the `manifests` branch | `modules/kubernetes/apps/argocd.nix` |
+| Argo CD (day-2 apps for `hellebore`) | hellebore cluster, namespace `argocd` | syncs the `manifests` branch, on push through `argocd.shamrock.systems/api/webhook` (GitHub, Access bypass, HMAC-verified; the only public path); the UI is port-forward only: `kubectl -n argocd port-forward svc/argocd-server 8080:80` | `modules/kubernetes/apps/argocd.nix` |
 | Ceph (Rook): RBD, CephFS `hellebore` and `dandelion`, object store `shamrock` | hellebore cluster, namespace `rook-ceph`, on the HGST disks over `shamrock-storage` | StorageClasses in the cluster; `/ceph` on dandelion0; `https://s3.shamrock.systems` (RPZ to the load balancer inside; the `hellebore` tunnel outside, path-style only, no cache, `/admin` blocked); dashboard by `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000` | `modules/kubernetes/apps/rook-ceph.nix`, `services/cephfs-dandelion.nix` |
 | cert-manager (`letsencrypt` ClusterIssuer, DNS-01) | hellebore cluster, namespace `cert-manager` | Certificates in the cluster | `modules/kubernetes/apps/cert-manager.nix` |
 | KubeVirt + CDI (VMs, their disks; Keycloak identity for VMs) | hellebore cluster, namespaces `kubevirt`, `cdi`, VMs in their own | `virtctl` through the API server; VMs exposed by Services | `modules/kubernetes/apps/kubevirt.nix`, `virtctl.nix` |
