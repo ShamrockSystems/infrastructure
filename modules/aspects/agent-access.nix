@@ -13,6 +13,8 @@
 #   2. Tier 2 SSH User CA (bundled into `agent-ro` hosts):
 #      Scoped strictly inside `Match User shamrock`: `TrustedUserCAKeys` trusts
 #      `keys.agentCa` (private key stays on the operator workstation) and
+#      `keys.agentCaOpenbao` (OpenBao's, signing what the operator approves
+#      at grants.shamrock.systems: ../kubernetes/apps/grants.nix), and
 #      `AuthorizedPrincipalsFile` accepts ONLY `agent-ops-<hostname>`.
 #      - Certificates can never log in as `root`, `agent-ro`, or `agent-jump`.
 #      - A short-lived cert minted for `dandelion0` (`just agent-grant`) is
@@ -295,8 +297,13 @@ in
             # files under /etc/ssh instead of symlinking into /nix/store
             # (/nix/store is 1775 root:nixbld, which OpenSSH StrictModes
             # rejects for AuthorizedPrincipalsFile).
+            # hawthorn's CA (`just agent-grant`, break-glass) and, once its
+            # key is in keys/, OpenBao's (grants.shamrock.systems,
+            # ../kubernetes/apps/grants.nix).
             environment.etc."ssh/agent-ca.pub" = {
-              text = "${keys.agentCa}\n";
+              text = lib.concatMapStrings (k: "${k}\n") (
+                [ keys.agentCa ] ++ lib.optional (keys.agentCaOpenbao != null) keys.agentCaOpenbao
+              );
               mode = "0644";
             };
             environment.etc."ssh/authorized_principals.d/shamrock" = {

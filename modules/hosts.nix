@@ -205,6 +205,11 @@
               namespace = "openbao";
               tcp = [ 8200 ];
             }
+            # The grants service's agent API (modules/kubernetes/apps/grants.nix).
+            {
+              namespace = "grants";
+              tcp = [ 8081 ];
+            }
           ];
           ingress.tcp = [ 22 ];
         };

@@ -273,9 +273,17 @@ let
       and `ssh <cloud VM>-ops` for each cloud VM above.
     - These use short-lived, single-host SSH certificates at
       `~/.ssh/certs/<host>-cert.pub`. They fail with `Permission denied`
-      until the operator mints a grant from `hawthorn`:
-      `just agent-grant <host> [ttl=30m]` (revoked early with
-      `just agent-revoke <host>`).
+      until you hold a grant. **Ask for one yourself:**
+      `herdr-grant ssh <host> --ttl 30m --reason "<what and why>"`. It
+      prints an `approve at: https://grants.shamrock.systems/r/<id>`
+      link; give the operator that link (and what you'll do), and it
+      waits up to 30 minutes and installs the certificate once they
+      approve. With `--no-wait` it returns at once; `herdr-grant wait
+      <id>` collects it later. Ask for the shortest TTL that fits
+      (1m..12h; the operator may shorten it), one host per request, and
+      say exactly what you'll run. A denied or expired request fails.
+      (The operator can also push one from `hawthorn`: `just agent-grant
+      <host> [ttl=30m]`.)
     - `<host>-ops` logs in as `shamrock` (`wheel`, passwordless `sudo`).
       **Important:** `shamrock`'s login shell is **nushell** (`ls` prints
       a table, not paths; wrap POSIX shell pipelines in `bash -c '...'`).
@@ -378,9 +386,11 @@ let
       reads nearly every kind, logs included, but no Secrets, and no
       exec, attach, port-forward, proxy or VM console. Each points at
       `https://127.0.0.1:6443`.
-    - **Admin is a time-bounded grant**, like Tier 2 SSH: the operator
-      runs `just k8s agent-grant [ttl=30m] [cluster]` on hawthorn, which
-      writes `~/.kube/<cluster>-admin.yaml` (also on `KUBECONFIG`). Use
+    - **Admin is a time-bounded grant**, like Tier 2 SSH: `herdr-grant
+      k8s [cluster] --ttl 30m --reason "<what and why>"` (10m..12h)
+      prints a link for the operator to approve, waits, and writes
+      `~/.kube/<cluster>-admin.yaml` (also on `KUBECONFIG`; the operator
+      can also push one with `just k8s agent-grant` on hawthorn). Use
       it explicitly: `kubectl --context shamrock-agents-admin@<cluster>
       ...`. It stops working at its expiry (`Unauthorized`); ask for a
       grant when a task needs writes, exec or Secrets.
@@ -397,8 +407,6 @@ let
     ${lib.concatMapStringsSep "\n" (
       c: "- `${c.name}`: nodes ${lib.concatStringsSep ", " c.nodes}; API `${c.api.name}`."
     ) k8sClusters}
-    - Admin access is for bootstrapping; it may be replaced by
-      grant-based access once an IdP is set up.
 
     ## 8. Operator-Only Boundaries (`hawthorn`)
 
@@ -416,11 +424,11 @@ let
     Fleet access quick reference (over `${wg.interface}` to `greennet` `${wg.greennet}`):
     - Tier 0 read-only SSH (POSIX bash, `systemd-journal`, `sudo agent-diag <subcommand>`):
       `ssh greennet` | `ssh dandelion0` | `ssh hellebore0` | `ssh hellebore1` | `ssh hellebore2` | `ssh nut-office` | `ssh nut-rack-2200` | `ssh nut-rack-1500`
-    - Tier 2 elevated SSH (`shamrock` / nushell, after operator runs `just agent-grant <host>` on hawthorn):
+    - Tier 2 elevated SSH (`shamrock` / nushell): `herdr-grant ssh <host> --ttl 30m --reason "..."`, pass the printed link to the operator, then
       `ssh <host>-ops`
     - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}` | `nanokvm-hellebore2` `${nanokvmHellebore2McpUrl}`
     - Local LiteLLM gateway: `${cfg.llmBaseUrl}` (key at `/run/secrets/llm-api-key`)
-    - Kubernetes: `kubectl` reads with no setup (`KUBECONFIG` is set; the `k8s-api-forward` user unit holds the API forward); admin after operator runs `just k8s agent-grant` on hawthorn: `kubectl --context shamrock-agents-admin@<cluster>`
+    - Kubernetes: `kubectl` reads with no setup (`KUBECONFIG` is set; the `k8s-api-forward` user unit holds the API forward); admin after `herdr-grant k8s --ttl 30m --reason "..."` is approved: `kubectl --context shamrock-agents-admin@<cluster>`
   '';
 
   herdrTemplateClaude = pkgs.writeText "claude.md" ''
