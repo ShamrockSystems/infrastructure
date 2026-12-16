@@ -44,13 +44,15 @@ in
   den.aspects.hellebore-node.includes = [
     # The node side of cluster apps: Ceph's firewall, kernel modules and
     # mon address (../kubernetes/apps/rook-ceph.nix), cert-manager's DNS
-    # token (../kubernetes/apps/cert-manager.nix), and the public-ingress
-    # tunnel token (../kubernetes/apps/cloudflared.nix), attic's token
+    # token (../kubernetes/apps/cert-manager.nix), the public-ingress
+    # tunnel token (../kubernetes/apps/cloudflared.nix), Argo CD's GitHub
+    # webhook secret (../kubernetes/apps/argocd.nix), attic's token
     # key and the nodes' substituter (../kubernetes/apps/nix-cache.nix), and
     # Keycloak's client secrets (../kubernetes/apps/keycloak.nix).
     den.aspects.rook-ceph-node
     den.aspects.cert-manager-node
     den.aspects.cloudflared-node
+    den.aspects.argocd-node
     den.aspects.nix-cache-node
     den.aspects.keycloak-node
     den.aspects.transit-tracker-node

@@ -43,6 +43,13 @@
 #                                    repository, a read-only GitHub deploy key
 #                                    (`argocd/repo-key` in the cluster's
 #                                    secrets file)
+#   argocd/argocd-secret             merges only: Argo CD's GitHub webhook
+#                                    secret, into the `webhook.github.secret`
+#                                    key the server reads
+#                                    (`argocd/webhook-secret`; ../apps/argocd.nix).
+#                                    argocd-server keeps its own signing key in
+#                                    the same Secret, so this one must not own
+#                                    `data`.
 #   cert-manager/cloudflare-dns-token  cert-manager's DNS-01 token, the same
 #                                    one the API certificate uses
 #                                    (../apps/cert-manager.nix)
@@ -132,6 +139,36 @@ in
                 --field-manager=shamrock-bootstrap -f -
         '';
 
+      # One key merged into a Secret something else writes as well. A JSON
+      # merge patch merges object keys, so it adds its own and leaves the rest
+      # of `data` alone; the apply above owns the whole `data` map (server-side
+      # apply treats it as one atomic field), so using it here would delete the
+      # other writer's keys. The patch goes in on stdin: a value in an argv is
+      # readable by every user on the node through /proc.
+      mergeSecret =
+        secret:
+        let
+          inherit (secret) namespace name;
+          # The key comes from this repo and the value is base64 (no quoting
+          # characters), so the patch needs no escaping beyond the shell's.
+          patch = k: encode: ''
+            echo "merging ${k} into secret ${namespace}/${name}"
+            printf '{"data":{"${k}":"%s"}}' "$(${encode})" \
+              | kubectl -n ${namespace} patch secret ${name} --type=merge \
+                  --patch-file=/dev/stdin
+          '';
+        in
+        lib.concatStringsSep "\n" (
+          (lib.mapAttrsToList (k: path: patch k "base64 -w0 < ${lib.escapeShellArg path}") secret.files)
+          ++ (lib.mapAttrsToList (
+            k: v: patch k "printf '%s' ${lib.escapeShellArg v} | base64 -w0"
+          ) secret.literals)
+        );
+
+      # An entry either applies its own Secret or merges single keys into one
+      # that is already there, per `merge`.
+      secretStage = key: secret: if secret.merge then mergeSecret secret else applySecret key secret;
+
       # Objects the bootstrap set no longer has, as kind/name (cluster-scoped)
       # or namespace:kind/name. Kept until every cluster has had them deleted.
       retired = [
@@ -154,7 +191,12 @@ in
 
       apply = pkgs.writeShellApplication {
         name = "kubernetes-bootstrap";
-        runtimeInputs = [ pkgs.kubectl ];
+        # coreutils for the merge patch's base64: the script must not depend on
+        # the unit's ambient PATH to read a secret.
+        runtimeInputs = [
+          pkgs.coreutils
+          pkgs.kubectl
+        ];
         text = ''
           export KUBECONFIG=${cfg.facts.kubeconfigs}/super-admin.conf
           kubectl get --raw /readyz >/dev/null
@@ -171,7 +213,7 @@ in
               fi
             done
           '') apps}
-          ${lib.concatStringsSep "\n" (lib.mapAttrsToList applySecret cfg.bootstrapSecrets)}
+          ${lib.concatStringsSep "\n" (lib.mapAttrsToList secretStage cfg.bootstrapSecrets)}
           ${lib.optionalString (cfg.nodeAnnotations != { }) ''
             echo "annotating node ${config.networking.hostName}"
             kubectl annotate node ${config.networking.hostName} --overwrite ${annotations}
@@ -219,6 +261,20 @@ in
                   type = lib.types.attrsOf lib.types.str;
                   default = { };
                   description = "Labels on the Secret.";
+                };
+                merge = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = ''
+                    Merge `files` and `literals` into the Secret that is already
+                    there, one key at a time with a JSON merge patch, instead of
+                    applying the whole object. For a Secret something in the
+                    cluster writes too: the apply owns the whole `data` map (a
+                    server-side apply keeps it as one atomic field), so it would
+                    delete whatever the other writer put in it. Requires the
+                    Secret to exist, which it does once the app that declares it
+                    has been applied (every application runs before any secret).
+                  '';
                 };
               };
             }

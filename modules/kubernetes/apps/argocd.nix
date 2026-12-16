@@ -12,19 +12,52 @@
 # the two would fight over fields, and a broken Argo could then take the
 # network down with it.
 #
-# Access: no ingress yet, and no SSO (dex off). From an admin kubeconfig,
-#   kubectl -n argocd port-forward svc/argocd-server 8080:443
+# Access: no SSO (dex off), and the UI and API are not published. From an
+# admin kubeconfig,
+#   kubectl -n argocd port-forward svc/argocd-server 8080:80
 #   kubectl -n argocd get secret argocd-initial-admin-secret \
 #     -o jsonpath='{.data.password}' | base64 -d
+# and open http://localhost:8080. Port 80 and http, not 443 and https: the
+# server runs with `server.insecure` since the webhook's TLS ends at the
+# Gateway (see the HTTPRoute below).
+#
+# The one public path is the GitHub webhook. `argocd-public` (which greennet
+# includes) publishes `argocd.shamrock.systems` on the cluster's tunnel with an
+# Access bypass for `/api/webhook` alone, and the HTTPRoute here routes that one
+# path. So a merge to main reaches Argo in about a second instead of at the end
+# of the three-minute poll. Point the repository webhook at exactly
+#   https://argocd.shamrock.systems/api/webhook
+# content type `application/json`, events: pushes. GitHub signs every delivery
+# (`X-Hub-Signature-256`), and once the secret below is in Argo verifies that
+# signature and refuses anything that is not a correctly signed delivery. Even
+# unsigned, the worst a payload can make Argo do is re-read a repository it
+# already re-reads every three minutes (that is why Argo treats the endpoint as
+# safe to leave unauthenticated); the difference here is only that strangers can
+# knock, so the signature is on and the route is one path.
+#
+# The secret: `argocd/webhook-secret` in the cluster's secrets file, from sops
+# into `argocd-secret`'s `webhook.github.secret` key (../node/bootstrap.nix),
+# off until shamrock.kubernetes.argocd.webhookSecret is on. Delivered that way,
+# not as the chart's `configs.secret.githubSecret`, because that value is
+# base64'd into the rendered manifest: the plaintext would land in the store and
+# on the `manifests` branch.
 #
 # The repository is private. Argo reads it with a read-only deploy key that
 # the nodes turn into Argo's repository Secret from sops, once
 # shamrock.kubernetes.argocd.repoKey is on (../node/bootstrap.nix).
 #
 # Version: chart 10.20.2, Argo CD v3.6.3 (newest on 2026-12-02).
-{ lib, ... }:
+{
+  cloudflare,
+  lib,
+  secrets,
+  ...
+}:
 let
   version = "10.20.2";
+  namespace = "argocd";
+  publicName = "argocd.shamrock.systems";
+  webhookPath = "/api/webhook";
 in
 {
   den.aspects.argocd = {
@@ -52,6 +85,18 @@ in
               # No SSO until there is an IdP for the cluster to trust.
               dex.enabled = false;
               notifications.enabled = false;
+
+              # Plain HTTP on the server's port. `argocd` serves TLS itself by
+              # default, with a certificate it generates in memory at every
+              # start, and an HTTPRoute does not originate TLS to a backend: in
+              # ambient the gateway would put plaintext on a TLS listener and
+              # the webhook would 503 (the Service's port 80 and 443 are both
+              # the one container port, so its name promises nothing). Argo's
+              # own gateway guidance is to turn its TLS off and end it at the
+              # proxy; `server.insecure` changes TLS only, never auth. Nothing
+              # is exposed by it here: TLS ends at Cloudflare, and the
+              # gateway -> pod hop rides the mesh's HBONE mTLS (./istio.nix).
+              configs.params."server.insecure" = "true";
 
               # Health for the official Keycloak operator's kinds, which Argo
               # has no built-in check for (./keycloak.nix). Its sync waves
@@ -100,6 +145,11 @@ in
                   '';
                 in
                 {
+                  # The webhook endpoint is public and, per Argo's docs, has no
+                  # rate limiting of its own. 10 MB is far past anything GitHub
+                  # puts in a delivery of this repository and a fifth of Argo's
+                  # default, so it bounds what one POST can make Argo parse.
+                  "webhook.maxPayloadSizeMB" = "10";
                   "resource.customizations.health.kubevirt.io_KubeVirt" = operatorHealth;
                   "resource.customizations.health.cdi.kubevirt.io_CDI" = operatorHealth;
                   "resource.customizations.health.k8s.keycloak.org_Keycloak" = ''
@@ -174,6 +224,82 @@ in
               }
             ];
           };
+
+          # The webhook's route, and the only path of argocd-server anyone
+          # outside the cluster can reach.
+          #
+          # This route is the security boundary, not Argo: argocd-server has no
+          # auth in this cluster (dex is off, and the admin's first password is
+          # the `argocd-initial-admin-secret` Secret), so its UI, its gRPC API
+          # and its `/api/v1/...` endpoints are all open to whatever can connect
+          # to it. The chart's own NetworkPolicy for the server allows every
+          # source, and NetworkPolicies cannot narrow what another policy
+          # allows, so an in-cluster client can always reach the API. What is
+          # new here is a path from outside, and it is exactly one:
+          # `Exact`, so not `/api/webhook/anything`, not `/api/`, not the rest
+          # of the server. The Gateway's HTTP listener has no other route for
+          # this hostname (./istio.nix, ./cloudflared.nix: one catch-all tunnel
+          # rule, routing by host is the Gateway's job), so every other path on
+          # argocd.shamrock.systems gets the Gateway's own 404. Check that after
+          # the first deploy: the first must be answered by Argo (its own 400 or
+          # 403 for a request it will not accept), the other two must be the
+          # Gateway's 404 and must not be Argo's UI or API:
+          #   curl -so /dev/null -w '%{http_code}\n' \
+          #     https://argocd.shamrock.systems/api/webhook
+          #   curl -so /dev/null -w '%{http_code}\n' \
+          #     https://argocd.shamrock.systems/api/version
+          #   curl -so /dev/null -w '%{http_code}\n' \
+          #     https://argocd.shamrock.systems/applications
+          # and, from a pod inside the mesh, the same two paths on the Service do
+          # answer: that difference is the whole point of the route.
+          #
+          # No new NetworkPolicy: the request arrives from the ingress Gateway,
+          # both namespaces are in the ambient mesh, so it enters a pod on
+          # ztunnel's HBONE port 15008, which `allow-hbone` above already opens
+          # to every pod here (and ztunnel only accepts mTLS from mesh
+          # identities). `allow-ambient-hostprobes` (./istio.nix) is cluster-wide
+          # and about kubelet probes, so it is not what covers this.
+          yamls = [
+            (builtins.toJSON {
+              apiVersion = "gateway.networking.k8s.io/v1";
+              kind = "HTTPRoute";
+              metadata = {
+                name = "argocd-webhook";
+                inherit namespace;
+              };
+              spec = {
+                parentRefs = [
+                  {
+                    name = "ingress";
+                    namespace = "istio-ingress";
+                  }
+                ];
+                hostnames = [ publicName ];
+                rules = [
+                  {
+                    matches = [
+                      {
+                        path = {
+                          type = "Exact";
+                          value = webhookPath;
+                        };
+                      }
+                    ];
+                    # The chart's Service port 80, named http: it is the one
+                    # the route can put plaintext HTTP on, now that the server
+                    # runs with `server.insecure` (both its ports are the same
+                    # container port).
+                    backendRefs = [
+                      {
+                        name = "argocd-server";
+                        port = 80;
+                      }
+                    ];
+                  }
+                ];
+              };
+            })
+          ];
         };
 
         # The root of the app-of-apps: the directory of Application objects
@@ -214,4 +340,105 @@ in
       selfHeal = true;
     };
   };
+
+  # ── Hosts: every node (included by ../../aspects/hellebore-node.nix) writes
+  # the webhook secret into the Secret Argo CD reads it from.
+  #
+  # `argocd-secret` is shared: argocd-server stores the key it signs sessions
+  # with (`server.secretkey`) in the same object, at every start. So the entry
+  # merges its one key rather than applying the Secret: a server-side apply owns
+  # the whole `data` map and would delete that signing key, which invalidates
+  # every Argo session and logs the admin out at the next node switch, and Argo
+  # only writes a new one when its pod restarts (../node/bootstrap.nix, `merge`).
+  #
+  # Argo re-reads the Secret as it changes, so turning this on or rotating the
+  # secret needs no restart. The value must be stored without a trailing
+  # newline (a plain YAML string, not a `|` block): GitHub signs with the exact
+  # bytes, so a stray newline is a signature mismatch forever.
+  den.aspects.argocd-node.nixos =
+    { config, lib, ... }:
+    let
+      cfg = config.shamrock.kubernetes;
+    in
+    {
+      options.shamrock.kubernetes.argocd.webhookSecret = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Give Argo CD the GitHub webhook secret from sops (`argocd/webhook-secret` in the cluster's secrets file), for the signature check on /api/webhook. Turn on once the value is there.";
+      };
+
+      config = lib.mkIf cfg.argocd.webhookSecret {
+        sops.secrets."argocd/webhook-secret" = {
+          sopsFile = secrets + "/clusters/${cfg.cluster.name}.yaml";
+        };
+
+        shamrock.kubernetes.bootstrapSecrets."argocd/argocd-secret" = {
+          merge = true;
+          files."webhook.github.secret" = config.sops.secrets."argocd/webhook-secret".path;
+        };
+      };
+    };
+
+  # ── Cloudflare: the public name, on the hellebore tunnel (./cloudflared.nix),
+  # behind Access with the operator policy except for the webhook path, which a
+  # second, more specific Access application bypasses -- exactly nixbot's shape
+  # (./nixbot.nix), and for the same reason: GitHub cannot log in, and both
+  # services check the delivery's HMAC instead. Included by greennet, like every
+  # cluster app's Cloudflare part.
+  #
+  # Only the path the HTTPRoute serves is public, and the bypass costs nothing
+  # more: the base domain keeps the operator policy, and every path that is not
+  # /api/webhook is a 404 at the Gateway anyway (./argocd.nix). Keeping the
+  # base domain behind Access is what makes the bypass the only hole.
+  den.aspects.argocd-public.cloudflare =
+    let
+      inherit (cloudflare) account;
+      keycloak = "\${cloudflare_zero_trust_access_identity_provider.idp_keycloak.id}";
+    in
+    {
+      resource.cloudflare_dns_record.shamrock_systems_argocd_cname = {
+        zone_id = cloudflare.zones."shamrock.systems";
+        name = publicName;
+        type = "CNAME";
+        content = "\${cloudflare_zero_trust_tunnel_cloudflared.hellebore.id}.cfargotunnel.com";
+        proxied = true;
+        ttl = 1;
+      };
+
+      resource.cloudflare_zero_trust_access_application.argocd = {
+        account_id = account;
+        name = "argocd";
+        type = "self_hosted";
+        domain = publicName;
+        session_duration = "24h";
+        allowed_idps = [ keycloak ];
+        auto_redirect_to_identity = true;
+        policies = [
+          {
+            id = "\${cloudflare_zero_trust_access_policy.operator.id}";
+            precedence = 1;
+          }
+        ];
+      };
+
+      resource.cloudflare_zero_trust_access_policy.argocd_webhooks = {
+        account_id = account;
+        name = "argocd webhooks (GitHub)";
+        decision = "bypass";
+        include = [ { everyone = { }; } ];
+      };
+
+      resource.cloudflare_zero_trust_access_application.argocd_webhooks = {
+        account_id = account;
+        name = "argocd webhooks";
+        type = "self_hosted";
+        domain = "${publicName}${webhookPath}";
+        policies = [
+          {
+            id = "\${cloudflare_zero_trust_access_policy.argocd_webhooks.id}";
+            precedence = 1;
+          }
+        ];
+      };
+    };
 }
