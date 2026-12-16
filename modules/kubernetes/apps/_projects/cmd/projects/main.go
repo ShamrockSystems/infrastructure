@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -16,6 +20,7 @@ import (
 	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/db"
 	"shamrock.systems/projects/internal/discord"
+	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
 	"shamrock.systems/projects/internal/runner"
 	"shamrock.systems/projects/internal/scheduler"
@@ -51,18 +56,14 @@ func main() {
 			os.Exit(1)
 		}
 	case "mcp-stdio":
-		cfg := config.LoadRunner()
-		bridge := &mcp.StdioBridge{
-			ProjectsAPIURL:    cfg.ProjectsAPIURL,
-			KeycloakTokenURL:  cfg.KeycloakTokenURL,
-			KeycloakTokenPath: cfg.KeycloakTokenPath,
-			DefaultRole:       "worker",
-			HTTPClient:        &http.Client{Timeout: 60 * time.Second},
-		}
-		if err := bridge.Run(ctx, os.Stdin, os.Stdout); err != nil {
+		if err := newBridge().Run(ctx, os.Stdin, os.Stdout); err != nil {
 			slog.Error("mcp-stdio failed", "err", err)
 			os.Exit(1)
 		}
+	case "mcp-call":
+		os.Exit(mcpCall(ctx, os.Args[2:]))
+	case "finish-run":
+		os.Exit(finishRun(ctx, os.Args[2:]))
 	default:
 		slog.Error("unknown subcommand", "cmd", subcmd)
 		os.Exit(2)
@@ -141,8 +142,11 @@ func runServe(ctx context.Context) {
 	sched := scheduler.New(st)
 	go sched.Start(ctx)
 
-	mcpSrv := mcp.NewServer(st, bot, cfg.PublicURL)
-	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv)
+	lc := lifecycle.New(st, bot)
+	go lc.Sweep(ctx)
+
+	mcpSrv := mcp.NewServer(st, bot, lc, cfg.PublicURL)
+	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc)
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, cfg.Issuer, cfg.PublicURL)
 
 	errs := make(chan error, 2)
@@ -163,4 +167,74 @@ func runServe(ctx context.Context) {
 		slog.Error("http server exited", "err", err)
 		os.Exit(1)
 	}
+}
+
+func newBridge() *mcp.StdioBridge {
+	cfg := config.LoadRunner()
+	return &mcp.StdioBridge{
+		ProjectsAPIURL:    cfg.ProjectsAPIURL,
+		KeycloakTokenURL:  cfg.KeycloakTokenURL,
+		KeycloakTokenPath: cfg.KeycloakTokenPath,
+		DefaultRole:       "worker",
+		HTTPClient:        &http.Client{Timeout: 60 * time.Second},
+	}
+}
+
+// mcpCall: `projects mcp-call <tool> [json-args | -]`, one tool call from a
+// shell, for agents whose harness can't reach the MCP tools.
+func mcpCall(ctx context.Context, args []string) int {
+	if len(args) < 1 || len(args) > 2 {
+		fmt.Fprintln(os.Stderr, "usage: mcp-call <tool> [json-arguments | - (read stdin)]")
+		return 2
+	}
+	var raw []byte
+	if len(args) == 2 {
+		if args[1] == "-" {
+			b, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			raw = b
+		} else {
+			raw = []byte(args[1])
+		}
+	}
+	if err := newBridge().CallTool(ctx, args[0], raw, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	return 0
+}
+
+// finishRun: `projects finish-run --outcome X [--pr-url U] [--summary S]`,
+// the summary read from stdin when --summary is absent. The shell fallback
+// for the finish_run tool, easier to quote than its JSON.
+func finishRun(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("finish-run", flag.ContinueOnError)
+	outcome := fs.String("outcome", "", "pr_opened | done | no_change | needs_info | blocked | failed")
+	prURL := fs.String("pr-url", "", "pull request URL (required for pr_opened)")
+	summary := fs.String("summary", "", "summary (default: read stdin)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *outcome == "" {
+		fmt.Fprintln(os.Stderr, "usage: finish-run --outcome <outcome> [--pr-url URL] [--summary TEXT | < summary.md]")
+		return 2
+	}
+	text := *summary
+	if text == "" {
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		text = string(b)
+	}
+	raw, _ := json.Marshal(map[string]string{"outcome": *outcome, "summary": text, "pr_url": *prURL})
+	if err := newBridge().CallTool(ctx, "finish_run", raw, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	return 0
 }

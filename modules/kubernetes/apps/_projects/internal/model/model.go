@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -72,7 +73,38 @@ const (
 	RunFinished RunStatus = "finished"
 	RunLost     RunStatus = "lost"
 	RunFailed   RunStatus = "failed"
+	// RunAbandoned: the agent stopped (went idle, exited, or overran its
+	// time) without calling finish_run, and the runner closed it.
+	RunAbandoned RunStatus = "abandoned"
 )
+
+// RunOutcome is what an agent reports through finish_run, or what the
+// runner records for it when it never does (OutcomeUnreported).
+type RunOutcome string
+
+const (
+	OutcomePROpened   RunOutcome = "pr_opened"
+	OutcomeDone       RunOutcome = "done"
+	OutcomeNoChange   RunOutcome = "no_change"
+	OutcomeNeedsInfo  RunOutcome = "needs_info"
+	OutcomeBlocked    RunOutcome = "blocked"
+	OutcomeFailed     RunOutcome = "failed"
+	OutcomeUnreported RunOutcome = "unreported"
+)
+
+// AgentOutcomes are the outcomes an agent may report itself.
+var AgentOutcomes = []RunOutcome{
+	OutcomePROpened, OutcomeDone, OutcomeNoChange, OutcomeNeedsInfo, OutcomeBlocked, OutcomeFailed,
+}
+
+func ValidAgentOutcome(o RunOutcome) bool {
+	for _, v := range AgentOutcomes {
+		if v == o {
+			return true
+		}
+	}
+	return false
+}
 
 func (s RunStatus) IsActive() bool {
 	switch s {
@@ -322,9 +354,29 @@ type AgentRun struct {
 	Status                 RunStatus  `json:"status"`
 	TurnCount              int        `json:"turn_count"`
 	LastError              string     `json:"last_error,omitempty"`
+	Outcome                RunOutcome `json:"outcome,omitempty"`
+	OutcomeSummary         string     `json:"outcome_summary,omitempty"`
+	NudgeCount             int        `json:"nudge_count"`
 	CreatedAt              time.Time  `json:"created_at"`
 	StartedAt              *time.Time `json:"started_at,omitempty"`
 	FinishedAt             *time.Time `json:"finished_at,omitempty"`
+	ReportedAt             *time.Time `json:"reported_at,omitempty"`
+	RunnerSeenAt           *time.Time `json:"runner_seen_at,omitempty"`
+	LastMCPAt              *time.Time `json:"last_mcp_at,omitempty"`
+}
+
+// RunSessionRef is the STS session_ref of a run's agent; the MCP server
+// maps a caller back to its run through it.
+func RunSessionRef(runID string) string { return "run:" + runID }
+
+// RunIDFromSessionRef returns the run ID of a run session_ref, or "".
+// Pre-lifecycle runs used an 8-character prefix, which is not a run ID.
+func RunIDFromSessionRef(ref string) string {
+	id, ok := strings.CutPrefix(ref, "run:")
+	if !ok || len(id) < 16 {
+		return ""
+	}
+	return id
 }
 
 type SteeringMessage struct {

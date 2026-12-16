@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,7 +30,19 @@ type StdioBridge struct {
 }
 
 func (b *StdioBridge) getToken(ctx context.Context) (string, error) {
-	// Spawned sessions receive a pre-scoped PROJECT_MCP_TOKEN from herdr-runner.
+	// Spawned sessions get a run-scoped STS token from herdr-runner: in a
+	// file the runner renews while the run lives (PROJECT_MCP_TOKEN_FILE,
+	// read on every call), or, from runners before renewal, in the
+	// environment.
+	if f := strings.TrimSpace(os.Getenv("PROJECT_MCP_TOKEN_FILE")); f != "" {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			return "", fmt.Errorf("read run token %s: %w (the run has ended, or the runner removed it)", f, err)
+		}
+		if tok := strings.TrimSpace(string(raw)); tok != "" {
+			return tok, nil
+		}
+	}
 	if envTok := strings.TrimSpace(os.Getenv("PROJECT_MCP_TOKEN")); envTok != "" {
 		return envTok, nil
 	}
@@ -214,4 +227,81 @@ func (b *StdioBridge) writeJSONRPCError(mu *sync.Mutex, out io.Writer, rawReq []
 	mu.Lock()
 	_, _ = out.Write(append(resp, '\n'))
 	mu.Unlock()
+}
+
+// CallTool makes one tools/call outside an MCP client: the fallback for an
+// agent whose harness can't reach the MCP tools (`project-mcp call ...`).
+// It prints the tool's text output and fails if the tool reported an error.
+func (b *StdioBridge) CallTool(ctx context.Context, name string, args json.RawMessage, out io.Writer) error {
+	if b.HTTPClient == nil {
+		b.HTTPClient = &http.Client{Timeout: 60 * time.Second}
+	}
+	if len(bytes.TrimSpace(args)) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	if !json.Valid(args) {
+		return fmt.Errorf("arguments are not valid JSON")
+	}
+	reqBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": name, "arguments": args},
+	})
+	tok, err := b.getToken(ctx)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(b.ProjectsAPIURL, "/")+"/mcp", bytes.NewReader(reqBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := b.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var rpc struct {
+		Result *struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(extractJSONPayload(resp.Header.Get("Content-Type"), body), &rpc); err != nil {
+		return fmt.Errorf("unexpected reply: %s", strings.TrimSpace(string(body)))
+	}
+	if rpc.Error != nil {
+		return errors.New(rpc.Error.Message)
+	}
+	if rpc.Result == nil {
+		return fmt.Errorf("no result in reply")
+	}
+	var text []string
+	for _, c := range rpc.Result.Content {
+		if c.Text != "" {
+			text = append(text, c.Text)
+		}
+	}
+	msg := strings.Join(text, "\n")
+	if rpc.Result.IsError {
+		return errors.New(msg)
+	}
+	_, _ = fmt.Fprintln(out, msg)
+	return nil
 }

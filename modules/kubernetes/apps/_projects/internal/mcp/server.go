@@ -12,6 +12,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/discord"
+	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
 )
@@ -19,14 +20,16 @@ import (
 type Server struct {
 	store     *store.Store
 	discord   discord.ChannelManager
+	lifecycle *lifecycle.Service
 	publicURL string
 	sdk       *sdkmcp.Server
 }
 
-func NewServer(st *store.Store, dc discord.ChannelManager, publicURL string) *Server {
+func NewServer(st *store.Store, dc discord.ChannelManager, lc *lifecycle.Service, publicURL string) *Server {
 	s := &Server{
 		store:     st,
 		discord:   dc,
+		lifecycle: lc,
 		publicURL: strings.TrimRight(publicURL, "/"),
 		sdk: sdkmcp.NewServer(&sdkmcp.Implementation{
 			Name:    "shamrock-projects",
@@ -639,6 +642,63 @@ func (s *Server) registerTools() {
 		}
 		return jsonResult(r)
 	})
+
+	type finishArgs struct {
+		Outcome string `json:"outcome" jsonschema:"pr_opened | done | no_change | needs_info | blocked | failed"`
+		Summary string `json:"summary" jsonschema:"What you did, what is left, and anything the operator must decide. Markdown; for needs_info, your numbered questions."`
+		PRURL   string `json:"pr_url,omitempty" jsonschema:"The pull request you opened (required for pr_opened)"`
+	}
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name: "finish_run",
+		Description: "End your dispatched run and report its outcome. Call it exactly once, as your LAST action, whatever happened; " +
+			"a run that stops without it is nudged and then closed as unreported. It posts your summary to the ticket thread, " +
+			"moves your ticket (pr_opened/done/no_change -> in_review; needs_info/blocked/failed -> blocked, labelled), " +
+			"releases your lease, and ends your session. Outcomes: pr_opened (you opened a PR: give pr_url); " +
+			"done (deliverable posted without a PR, e.g. a proposal or an orchestration pass); no_change (nothing needed doing: say why); " +
+			"needs_info (requirements unclear: put numbered questions in summary; the operator is paged); " +
+			"blocked (an external blocker such as a grant or another ticket); failed (you could not complete it: say what you tried).",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args finishArgs) (*sdkmcp.CallToolResult, any, error) {
+		c, err := requireCaller(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		runID := model.RunIDFromSessionRef(c.SessionRef)
+		if runID == "" {
+			return errResult("finish_run is only for sessions dispatched as runs (session_ref run:<id>); this session is " + c.SessionRef)
+		}
+		run, err := s.store.GetRun(ctx, runID)
+		if err != nil {
+			return errResult("run not found")
+		}
+		pid := c.Principal.ID
+		actor := lifecycle.Actor{
+			PrincipalID: &pid,
+			Role:        c.Role.Name,
+			Display:     fmt.Sprintf("%s [%s · run %s]", c.Principal.DisplayName, c.Role.Name, shortID(run.ID)),
+			Trust:       c.Principal.TrustTier,
+		}
+		closed, note, err := s.lifecycle.Finish(ctx, run, actor, model.RunOutcome(args.Outcome), args.Summary, args.PRURL)
+		if errors.Is(err, lifecycle.ErrAlreadyClosed) {
+			return errResult(fmt.Sprintf("run %s already ended (status %s); nothing more to do, stop here", shortID(run.ID), run.Status))
+		}
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(map[string]any{
+			"run_id":  closed.ID,
+			"status":  closed.Status,
+			"outcome": closed.Outcome,
+			"ticket":  note,
+			"next":    "Your run is closed and your session will be ended. Do not call any more tools.",
+		})
+	})
+}
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }
 
 func (s *Server) resolveMessageTarget(ctx context.Context, rawType, rawID string) (model.ChannelOwnerType, string, string, model.ChannelBinding, error) {

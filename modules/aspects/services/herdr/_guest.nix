@@ -444,7 +444,20 @@ let
       }}"
       export PROJECTS_KEYCLOAK_TOKEN_URL="''${PROJECTS_KEYCLOAK_TOKEN_URL:-${lib.escapeShellArg tokens.keycloakTokenUrl}}"
       export PROJECTS_KEYCLOAK_TOKEN_PATH="''${PROJECTS_KEYCLOAK_TOKEN_PATH:-${lib.escapeShellArg tokens.keycloakTokenPath}}"
-      exec ${lib.getExe projectsCli} mcp-stdio
+      # No arguments: the stdio MCP server the agents' configs start. With
+      # one, a shell fallback for a session whose harness can't reach the
+      # MCP tools (the runner's task prompt and nudges point at it):
+      #   project-mcp call <tool> '<json arguments>'   (or - for stdin)
+      #   project-mcp finish --outcome <o> [--pr-url <u>] < summary.md
+      case "''${1:-}" in
+        "") exec ${lib.getExe projectsCli} mcp-stdio ;;
+        call) shift; exec ${lib.getExe projectsCli} mcp-call "$@" ;;
+        finish) shift; exec ${lib.getExe projectsCli} finish-run "$@" ;;
+        *)
+          echo "usage: project-mcp [call <tool> [json|-] | finish --outcome <o> [--pr-url <u>] [--summary <s>]]" >&2
+          exit 2
+          ;;
+      esac
     '';
   };
 

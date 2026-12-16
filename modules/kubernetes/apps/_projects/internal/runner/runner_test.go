@@ -8,15 +8,15 @@ import (
 
 func TestClassifyLane(t *testing.T) {
 	cases := map[string]Lane{
-		"qwen:low":                     LaneStrata,
-		"qwen:high":                    LaneStrata,
-		"local:low":                    LaneStrata,
-		"qwen4:low":                    LaneP4000,
-		"qwen9b:low":                   LaneP4000,
-		"go:muse-ember-1.1-free:high":  LaneCloud,
-		"go:deepseek-v4.1-flash:high":  LaneCloud,
-		"pi:claude-sonnet-5-5:medium":  LaneCloud,
-		"claude:claude-sonnet-5-5":     LaneCloud,
+		"qwen:low":                    LaneStrata,
+		"qwen:high":                   LaneStrata,
+		"local:low":                   LaneStrata,
+		"qwen4:low":                   LaneP4000,
+		"qwen9b:low":                  LaneP4000,
+		"go:muse-ember-1.1-free:high": LaneCloud,
+		"go:deepseek-v4.1-flash:high": LaneCloud,
+		"pi:claude-sonnet-5-5:medium": LaneCloud,
+		"claude:claude-sonnet-5-5":    LaneCloud,
 	}
 	for in, want := range cases {
 		if got := ClassifyLane(in); got != want {

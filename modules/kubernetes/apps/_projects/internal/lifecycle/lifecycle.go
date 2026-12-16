@@ -1,0 +1,286 @@
+// Package lifecycle ends agent runs and applies what their outcome means for
+// the ticket, the same way whichever side ends them: the agent itself
+// (finish_run over MCP), the herdr runner's watchdog (an agent that went
+// idle, exited or overran without reporting), or the stale-run sweeper here
+// (a runner that stopped reporting at all).
+//
+// The ticket effects are fixed by the server, not by the agent's role rules:
+// a worker can't move a ticket to in_review without a PR by itself, but a
+// worker that delivered a written proposal (OutcomeDone) still needs the
+// operator to look at it, so finishing puts it there. Labels say why a
+// ticket stopped, so the orchestrator and the operator can find it:
+// needs-info (a question for the operator), agent-blocked, agent-failed,
+// needs-triage (the agent never said).
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"shamrock.systems/projects/internal/discord"
+	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/store"
+)
+
+type Service struct {
+	store   *store.Store
+	discord discord.ChannelManager
+}
+
+func New(st *store.Store, dc discord.ChannelManager) *Service {
+	return &Service{store: st, discord: dc}
+}
+
+// Actor is who closes a run, for the audit trail and the message author.
+type Actor struct {
+	PrincipalID *string
+	Role        string
+	Display     string
+	Trust       model.TrustTier
+}
+
+var systemActor = Actor{Role: "system", Display: "herdr-runner [watchdog]", Trust: model.TrustInternal}
+
+// ErrAlreadyClosed means the run had already ended (or reported) when a
+// second closer arrived.
+var ErrAlreadyClosed = errors.New("run already ended")
+
+// ticketEffect is what an outcome does to a worker's ticket.
+type ticketEffect struct {
+	to    model.TicketStatus
+	label string
+}
+
+func effectFor(o model.RunOutcome) ticketEffect {
+	switch o {
+	case model.OutcomePROpened, model.OutcomeDone, model.OutcomeNoChange:
+		return ticketEffect{to: model.StatusInReview}
+	case model.OutcomeNeedsInfo:
+		return ticketEffect{to: model.StatusBlocked, label: "needs-info"}
+	case model.OutcomeBlocked:
+		return ticketEffect{to: model.StatusBlocked, label: "agent-blocked"}
+	case model.OutcomeFailed:
+		return ticketEffect{to: model.StatusBlocked, label: "agent-failed"}
+	default: // unreported
+		return ticketEffect{to: model.StatusBlocked, label: "needs-triage"}
+	}
+}
+
+// movableFrom are the statuses a worker's outcome may move a ticket out of.
+// A ticket already in review or closed (by the operator, or a second run)
+// keeps its status; the outcome is still recorded and posted.
+func movableFrom(s model.TicketStatus) bool {
+	switch s {
+	case model.StatusTriage, model.StatusBacklog, model.StatusReady, model.StatusInProgress, model.StatusBlocked:
+		return true
+	}
+	return false
+}
+
+// ValidPRURL accepts a GitHub pull request URL.
+func ValidPRURL(u string) bool {
+	return strings.HasPrefix(u, "https://github.com/") && strings.Contains(u, "/pull/")
+}
+
+// Finish records an agent's own report and applies it.
+func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, outcome model.RunOutcome, summary, prURL string) (model.AgentRun, string, error) {
+	if !model.ValidAgentOutcome(outcome) {
+		return model.AgentRun{}, "", fmt.Errorf("invalid outcome %q", outcome)
+	}
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return model.AgentRun{}, "", errors.New("summary is required: say what you did, what is left, and anything the operator must decide")
+	}
+	prURL = strings.TrimSpace(prURL)
+	if outcome == model.OutcomePROpened && !ValidPRURL(prURL) {
+		return model.AgentRun{}, "", errors.New("pr_opened needs pr_url, a https://github.com/<owner>/<repo>/pull/<n> link")
+	}
+	if prURL != "" && !ValidPRURL(prURL) {
+		return model.AgentRun{}, "", errors.New("pr_url must be a https://github.com/<owner>/<repo>/pull/<n> link")
+	}
+	closed, err := s.store.CloseRun(ctx, run.ID, model.RunFinished, outcome, summary, "")
+	if errors.Is(err, store.ErrConflict) {
+		return model.AgentRun{}, "", ErrAlreadyClosed
+	}
+	if err != nil {
+		return model.AgentRun{}, "", err
+	}
+	ticketNote := s.applyTicket(ctx, closed, actor, outcome, prURL)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Run finished: %s** (`%s`, run `%s`)\n%s", outcome, closed.Backend, short(closed.ID), summary)
+	if prURL != "" {
+		fmt.Fprintf(&b, "\nPR: %s", prURL)
+	}
+	if ticketNote != "" {
+		fmt.Fprintf(&b, "\n%s", ticketNote)
+	}
+	s.post(ctx, closed, actor, b.String(), outcome == model.OutcomeNeedsInfo)
+	return closed, ticketNote, nil
+}
+
+// Abandon closes a run whose agent never reported: status is RunAbandoned,
+// RunFailed or RunLost; tail is the end of its terminal (already redacted
+// by the runner), possibly empty.
+func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.RunStatus, reason, tail string) (model.AgentRun, error) {
+	if status != model.RunAbandoned && status != model.RunFailed && status != model.RunLost {
+		return model.AgentRun{}, fmt.Errorf("invalid abandon status %q", status)
+	}
+	closed, err := s.store.CloseRun(ctx, run.ID, status, model.OutcomeUnreported, "", reason)
+	if errors.Is(err, store.ErrConflict) {
+		return model.AgentRun{}, ErrAlreadyClosed
+	}
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	ticketNote := s.applyTicket(ctx, closed, systemActor, model.OutcomeUnreported, "")
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Run %s without reporting:** %s (`%s`, run `%s`", status, reason, closed.Backend, short(closed.ID))
+	if closed.NudgeCount > 0 {
+		fmt.Fprintf(&b, ", nudged %d×", closed.NudgeCount)
+	}
+	b.WriteString(")")
+	if ticketNote != "" {
+		fmt.Fprintf(&b, "\n%s", ticketNote)
+	}
+	if tail = strings.TrimSpace(tail); tail != "" {
+		if len(tail) > 1500 {
+			tail = "…" + tail[len(tail)-1500:]
+		}
+		fmt.Fprintf(&b, "\nLast terminal output:\n```\n%s\n```", strings.ReplaceAll(tail, "```", "'''"))
+	}
+	s.post(ctx, closed, systemActor, b.String(), false)
+	return closed, nil
+}
+
+// applyTicket moves a worker run's ticket and labels it, and releases the
+// run's lease. It returns a line for the message, or "".
+func (s *Service) applyTicket(ctx context.Context, run model.AgentRun, actor Actor, outcome model.RunOutcome, prURL string) string {
+	if run.TicketID == nil || run.TicketKey == "" {
+		return ""
+	}
+	t, err := s.store.GetTicketByKey(ctx, run.TicketKey)
+	if err != nil {
+		return ""
+	}
+	// Drop the lease the run's agent took: claim_ticket labels it with the
+	// run's session_ref; the agent finishing may also hold it under its
+	// principal.
+	if l, err := s.store.GetActiveLease(ctx, t.ID); err == nil {
+		mine := strings.Contains(l.HolderLabel, model.RunSessionRef(run.ID))
+		if mine || (actor.PrincipalID != nil && l.HolderPrincipalID == *actor.PrincipalID) {
+			_ = s.store.ReleaseLease(ctx, t.ID, "", true)
+		}
+	}
+	if run.AssumedRole != "worker" {
+		return ""
+	}
+	eff := effectFor(outcome)
+	var notes []string
+	if eff.label != "" && !contains(t.Labels, eff.label) {
+		labels := append(append([]string{}, t.Labels...), eff.label)
+		if _, err := s.store.UpdateTicket(ctx, t.ID, store.UpdateTicketParams{Labels: labels, HasLabels: true}, actor.PrincipalID, actor.Role); err == nil {
+			notes = append(notes, "labelled `"+eff.label+"`")
+		}
+	}
+	if movableFrom(t.Status) && t.Status != eff.to {
+		if _, err := s.store.TransitionTicket(ctx, t.ID, t.Status, eff.to, prURL, actor.PrincipalID, actor.Role); err == nil {
+			notes = append(notes, fmt.Sprintf("%s: %s → %s", t.Key, t.Status, eff.to))
+		} else {
+			slog.Warn("lifecycle: ticket transition failed", "ticket", t.Key, "err", err)
+		}
+	} else if prURL != "" && t.PRURL != prURL {
+		pr := prURL
+		_, _ = s.store.UpdateTicket(ctx, t.ID, store.UpdateTicketParams{PRURL: &pr}, actor.PrincipalID, actor.Role)
+	}
+	if len(notes) == 0 {
+		return ""
+	}
+	return "Ticket " + strings.Join(notes, ", ") + "."
+}
+
+func (s *Service) post(ctx context.Context, run model.AgentRun, actor Actor, content string, ping bool) {
+	var (
+		ownerType = model.OwnerProject
+		ownerID   = run.ProjectID
+		binding   model.ChannelBinding
+	)
+	if run.TicketKey != "" {
+		if t, err := s.store.GetTicketByKey(ctx, run.TicketKey); err == nil {
+			ownerType, ownerID = model.OwnerTicket, t.ID
+			binding, _, _, _ = s.store.ResolveChannelForTicket(ctx, t)
+		}
+	} else {
+		binding, _ = s.store.GetActiveBinding(ctx, model.OwnerProject, run.ProjectID)
+	}
+	if s.discord != nil {
+		if _, err := s.discord.PostToChannel(ctx, binding, ownerType, ownerID, actor.PrincipalID, actor.Role, run.ID, actor.Display, actor.Trust, content, ping, nil); err != nil {
+			slog.Warn("lifecycle: post failed", "run", run.ID, "err", err)
+		}
+		return
+	}
+	runID := run.ID
+	if _, err := s.store.AppendMessage(ctx, model.ChannelMessage{
+		OwnerType:        ownerType,
+		OwnerID:          ownerID,
+		Source:           "system",
+		ActorPrincipalID: actor.PrincipalID,
+		AssumedRole:      actor.Role,
+		SessionID:        &runID,
+		AuthorDisplay:    actor.Display,
+		TrustTier:        actor.Trust,
+		Content:          content,
+	}); err != nil {
+		slog.Warn("lifecycle: append message failed", "run", run.ID, "err", err)
+	}
+}
+
+// StaleAfter is how long a launched run may go without the runner
+// reporting on it before the sweeper marks it lost. A runner restart (a
+// deploy) takes seconds; ten minutes is a runner that is down.
+const StaleAfter = 10 * time.Minute
+
+// Sweep marks launched runs the runner stopped reporting on as lost, once a
+// minute. The runner kills their terminals if it comes back.
+func (s *Service) Sweep(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		runs, err := s.store.ListStaleRuns(ctx, time.Now().Add(-StaleAfter))
+		if err != nil {
+			slog.Warn("lifecycle: stale sweep failed", "err", err)
+			continue
+		}
+		for _, r := range runs {
+			if _, err := s.Abandon(ctx, r, model.RunLost, fmt.Sprintf("the herdr runner stopped reporting on it for %s", StaleAfter), ""); err != nil && !errors.Is(err, ErrAlreadyClosed) {
+				slog.Warn("lifecycle: mark lost failed", "run", r.ID, "err", err)
+			}
+		}
+	}
+}
+
+func short(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func contains(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
+}

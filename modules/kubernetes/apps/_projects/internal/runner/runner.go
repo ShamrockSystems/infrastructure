@@ -161,30 +161,107 @@ func ResolveBackendCommand(backend string, lookup func(string) (string, error)) 
 	}
 }
 
+// PrefixesWithCapacity drops the prefixes of lanes that are already full,
+// counting the launched runs' backends.
+func PrefixesWithCapacity(prefixes, launchedBackends []string, limits map[Lane]int) []string {
+	counts := map[Lane]int{}
+	for _, b := range launchedBackends {
+		counts[ClassifyLane(b)]++
+	}
+	var out []string
+	for _, p := range prefixes {
+		l := ClassifyLane(p)
+		if lim, ok := limits[l]; ok && counts[l] >= lim {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// BackendAllowed reports whether a queued run's backend may be claimed with
+// these prefixes. A prefix only admits backends of its own lane: "qwen" is
+// a prefix of "qwen4:low" too, which runs on the P4000.
+func BackendAllowed(backend string, prefixes []string) bool {
+	lane := ClassifyLane(backend)
+	for _, p := range prefixes {
+		if strings.HasPrefix(backend, p) && ClassifyLane(p) == lane {
+			return true
+		}
+	}
+	return false
+}
+
+// ── Run lifecycle ────────────────────────────────────────────────────────
+//
+// The runner owns each run's hc terminal from launch to removal. The
+// database owns the run's status: the runner reconciles with it at start
+// (adopting the runs a restart left behind, killing orphaned terminals) and
+// every heartbeat (dropping runs that ended server-side, e.g. by
+// finish_run). Its own view only drives the watchdog, which nudges an agent
+// that went idle without calling finish_run and, failing that, closes the
+// run as unreported with the tail of its terminal.
+
+// heartbeatEvery is how often the runner reports its runs. The server marks
+// a run lost after lifecycle.StaleAfter without one.
+const heartbeatEvery = 10 * time.Second
+
+// endGrace is how long a run that ended server-side may keep working (its
+// agent wrapping up after finish_run) before its terminal is killed.
+const endGrace = 2 * time.Minute
+
+// lostAfter consecutive failed `hc get`s mark a terminal lost.
+const lostAfter = 3
+
+// tokenRenewBefore: renew a run's STS token when less than this is left.
+const tokenRenewBefore = 20 * time.Minute
+
 type activeRun struct {
 	run    model.AgentRun
 	lane   Lane
 	hcAddr string
-	state  model.RunStatus
-	turns  int
+	hcName string
+
+	launched bool // prompt delivered (or adopted): the watchdog applies
+	state    model.RunStatus
+	turns    int
+
+	lostStreak int
+	idleSince  time.Time
+	lastNudge  time.Time
+	nudges     int
+	overtimeAt time.Time
+	adopted    bool // re-adopted after a restart, not yet evaluated
+
+	ended   bool // ended server-side; kill once quiet or after endGrace
+	endedAt time.Time
+
+	tokenFile string
+	tokenExp  time.Time
 }
 
 type Runner struct {
 	cfg        config.Config
 	httpClient *http.Client
+	hc         hcClient
+	now        func() time.Time
 
 	tokMu     sync.Mutex
 	kcToken   string
 	kcTokenAt time.Time
 
-	mu     sync.Mutex
-	active map[string]*activeRun
+	mu            sync.Mutex
+	active        map[string]*activeRun
+	reconciled    bool
+	lastHeartbeat time.Time
 }
 
 func New(cfg config.Config) *Runner {
 	return &Runner{
 		cfg:        cfg,
 		httpClient: &http.Client{Timeout: 30 * time.Second},
+		hc:         execHC{},
+		now:        time.Now,
 		active:     make(map[string]*activeRun),
 	}
 }
@@ -257,7 +334,18 @@ func (r *Runner) apiPost(ctx context.Context, path string, payload any, dst any)
 			return resp.StatusCode, err
 		}
 	}
+	if resp.StatusCode >= 400 {
+		return resp.StatusCode, fmt.Errorf("%s: HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
 	return resp.StatusCode, nil
+}
+
+func (r *Runner) laneLimits() map[Lane]int {
+	return map[Lane]int{
+		LaneStrata: r.cfg.StrataMaxConcurrent,
+		LaneP4000:  r.cfg.P4000MaxConcurrent,
+		LaneCloud:  r.cfg.CloudMaxConcurrent,
+	}
 }
 
 func (r *Runner) availablePrefixes() []string {
@@ -268,14 +356,10 @@ func (r *Runner) availablePrefixes() []string {
 		counts[a.lane]++
 	}
 	var prefixes []string
-	if counts[LaneStrata] < r.cfg.StrataMaxConcurrent {
-		prefixes = append(prefixes, PrefixesForLane(LaneStrata)...)
-	}
-	if counts[LaneP4000] < r.cfg.P4000MaxConcurrent {
-		prefixes = append(prefixes, PrefixesForLane(LaneP4000)...)
-	}
-	if counts[LaneCloud] < r.cfg.CloudMaxConcurrent {
-		prefixes = append(prefixes, PrefixesForLane(LaneCloud)...)
+	for _, l := range []Lane{LaneStrata, LaneP4000, LaneCloud} {
+		if counts[l] < r.laneLimits()[l] {
+			prefixes = append(prefixes, PrefixesForLane(l)...)
+		}
 	}
 	return prefixes
 }
@@ -300,19 +384,40 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 func (r *Runner) step(ctx context.Context) {
-	// 1. Poll status of active hc terminals.
+	// 0. After a start, take back the runs a previous runner left, before
+	//    claiming anything (lane counts depend on them).
+	if !r.reconciled {
+		if err := r.reconcile(ctx); err != nil {
+			slog.Warn("runner: reconcile failed", "err", err)
+			return
+		}
+		r.reconciled = true
+	}
+
+	// 1. Poll the terminals and run the watchdog.
 	r.syncActiveRuns(ctx)
 
-	// 2. Deliver pending steering messages.
-	r.processSteering(ctx)
+	// 2. Report to the server and learn which runs ended there.
+	if r.now().Sub(r.lastHeartbeat) >= heartbeatEvery {
+		if err := r.heartbeat(ctx); err != nil {
+			slog.Warn("runner: heartbeat failed", "err", err)
+		}
+	}
 
-	// 3. Claim a new queued run if a GPU/cloud lane has capacity.
+	// 3. Deliver pending steering messages; keep run tokens fresh.
+	r.processSteering(ctx)
+	r.renewTokens(ctx)
+
+	// 4. Claim a new queued run if a GPU/cloud lane has capacity.
 	prefixes := r.availablePrefixes()
 	if len(prefixes) == 0 {
 		return
 	}
 	var run model.AgentRun
-	code, err := r.apiPost(ctx, "/v1/runner/claim", map[string]any{"allowed_prefixes": prefixes}, &run)
+	code, err := r.apiPost(ctx, "/v1/runner/claim", map[string]any{
+		"allowed_prefixes": prefixes,
+		"lane_limits":      r.laneLimits(),
+	}, &run)
 	if err != nil {
 		slog.Warn("runner: claim failed", "err", err)
 		return
@@ -320,13 +425,82 @@ func (r *Runner) step(ctx context.Context) {
 	if code == http.StatusNoContent || run.ID == "" {
 		return
 	}
-	lane := ClassifyLane(run.Backend)
-	ar := &activeRun{run: run, lane: lane, state: model.RunBooting}
+	ar := &activeRun{
+		run:       run,
+		lane:      ClassifyLane(run.Backend),
+		state:     model.RunBooting,
+		tokenFile: r.tokenPath(run.ID),
+	}
 	r.mu.Lock()
 	r.active[run.ID] = ar
 	r.mu.Unlock()
+	slog.Info("runner: claimed run", "run_id", run.ID, "backend", run.Backend, "role", run.AssumedRole, "ticket", run.TicketKey)
 
 	go r.launchRun(ctx, ar)
+}
+
+func (r *Runner) runtimeDir() string {
+	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+	if runtimeDir == "" {
+		runtimeDir = fmt.Sprintf("/tmp/projects-runner-%d", os.Getuid())
+	}
+	return filepath.Join(runtimeDir, "projects-runner")
+}
+
+func (r *Runner) tokenPath(runID string) string {
+	return filepath.Join(r.runtimeDir(), runID+".token")
+}
+
+// assumeRunToken mints the run's STS token and writes it to its token file
+// (atomically: the agent's MCP bridge reads it on every call).
+func (r *Runner) assumeRunToken(ctx context.Context, ar *activeRun) error {
+	var out struct {
+		Token     string `json:"token"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	code, err := r.apiPost(ctx, "/v1/sts/assume", map[string]any{
+		"role":        ar.run.AssumedRole,
+		"projects":    []string{ar.run.ProjectSlug},
+		"session_ref": model.RunSessionRef(ar.run.ID),
+		"ttl":         "4h",
+	}, &out)
+	if err != nil || code != http.StatusOK || out.Token == "" {
+		return fmt.Errorf("sts assume failed (http %d, err=%v)", code, err)
+	}
+	if err := os.MkdirAll(r.runtimeDir(), 0o700); err != nil {
+		return err
+	}
+	tmp := ar.tokenFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(out.Token+"\n"), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, ar.tokenFile); err != nil {
+		return err
+	}
+	exp, err := time.Parse(time.RFC3339, out.ExpiresAt)
+	if err != nil {
+		exp = r.now().Add(30 * time.Minute)
+	}
+	r.mu.Lock()
+	ar.tokenExp = exp
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *Runner) renewTokens(ctx context.Context) {
+	r.mu.Lock()
+	var due []*activeRun
+	for _, a := range r.active {
+		if a.launched && !a.ended && (a.tokenExp.IsZero() || a.tokenExp.Sub(r.now()) < tokenRenewBefore) {
+			due = append(due, a)
+		}
+	}
+	r.mu.Unlock()
+	for _, a := range due {
+		if err := r.assumeRunToken(ctx, a); err != nil {
+			slog.Warn("runner: token renewal failed", "run_id", a.run.ID, "err", err)
+		}
+	}
 }
 
 func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
@@ -337,23 +511,10 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 			"status":     model.RunFailed,
 			"last_error": msg,
 		}, nil)
+		_ = os.Remove(ar.tokenFile)
 		r.mu.Lock()
 		delete(r.active, run.ID)
 		r.mu.Unlock()
-	}
-
-	var stsOut struct {
-		Token string `json:"token"`
-	}
-	code, err := r.apiPost(ctx, "/v1/sts/assume", map[string]any{
-		"role":        run.AssumedRole,
-		"projects":    []string{run.ProjectSlug},
-		"session_ref": "run:" + run.ID[:8],
-		"ttl":         "4h",
-	}, &stsOut)
-	if err != nil || code != http.StatusOK || stsOut.Token == "" {
-		fail(fmt.Sprintf("sts assume failed (http %d, err=%v)", code, err))
-		return
 	}
 
 	argv, err := ResolveBackendCommand(run.Backend, exec.LookPath)
@@ -361,19 +522,14 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 		fail(err.Error())
 		return
 	}
-
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = fmt.Sprintf("/tmp/projects-runner-%d", os.Getuid())
-	}
-	envDir := filepath.Join(runtimeDir, "projects-runner")
-	if err := os.MkdirAll(envDir, 0o700); err != nil {
+	if err := r.assumeRunToken(ctx, ar); err != nil {
 		fail(err.Error())
 		return
 	}
-	envFile := filepath.Join(envDir, run.ID+".env")
-	envBody := fmt.Sprintf("PROJECT_MCP_TOKEN=%q\nPROJECT_RUN_ID=%q\nPROJECT_TICKET_KEY=%q\nPROJECT_ASSUME_ROLE=%q\n",
-		stsOut.Token, run.ID, run.TicketKey, run.AssumedRole)
+
+	envFile := filepath.Join(r.runtimeDir(), run.ID+".env")
+	envBody := fmt.Sprintf("PROJECT_MCP_TOKEN_FILE=%q\nPROJECT_RUN_ID=%q\nPROJECT_TICKET_KEY=%q\nPROJECT_ASSUME_ROLE=%q\n",
+		ar.tokenFile, run.ID, run.TicketKey, run.AssumedRole)
 	if err := os.WriteFile(envFile, []byte(envBody), 0o600); err != nil {
 		fail(err.Error())
 		return
@@ -389,7 +545,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	}
 	hcArgs = append(hcArgs, argv...)
 
-	out, err := exec.CommandContext(ctx, "hc", hcArgs...).CombinedOutput()
+	out, err := r.hc.RunBG(ctx, hcArgs)
 	if err != nil {
 		_ = os.Remove(envFile)
 		fail(fmt.Sprintf("hc run: %v (%s)", err, strings.TrimSpace(string(out))))
@@ -402,7 +558,10 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 		fail("hc run returned unexpected json: " + string(out))
 		return
 	}
+	r.mu.Lock()
 	ar.hcAddr = hcRes.Address
+	ar.hcName = hcName
+	r.mu.Unlock()
 	_, _ = r.apiPost(ctx, "/v1/runner/runs/"+run.ID+"/status", map[string]any{
 		"status":  model.RunBooting,
 		"hc_addr": hcRes.Address,
@@ -410,117 +569,393 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	}, nil)
 
 	// Wait for agent readiness (mirrors spawn.sh).
-	_ = exec.CommandContext(ctx, "hc", "wait", hcRes.Address, "--timeout", "90").Run()
-	st, _, turn0 := queryHCStatus(ctx, hcRes.Address)
-	if st == "blocked" {
-		_, _ = r.apiPost(ctx, "/v1/runner/runs/"+run.ID+"/status", map[string]any{
-			"status":     model.RunBlocked,
-			"last_error": "agent blocked on interactive dialog",
-		}, nil)
-		return
+	_ = r.hc.Wait(ctx, hcRes.Address, 90)
+	st0, _ := r.hc.Get(ctx, hcRes.Address)
+	if st0.State == "blocked" {
+		// Leave it to the watchdog: blocked past BlockedTimeout is closed.
+		slog.Warn("runner: agent blocked on a dialog at start", "run_id", run.ID)
 	}
 
-	taskPrompt := fmt.Sprintf("Project: %s\nAssumed virtual role: %s (via PROJECT_MCP_TOKEN)\nRun ID: %s\n", run.ProjectSlug, run.AssumedRole, run.ID)
-	if run.TicketKey != "" {
-		taskPrompt += fmt.Sprintf("Assigned Ticket: %s\n", run.TicketKey)
-	}
-	taskPrompt += "\n" + run.Prompt + "\n\nUse the shamrock-projects MCP tools (`whoami`, `get_board`, `get_ticket`, `claim_ticket`, `post_message`, `page_operator`, `transition_ticket`) to coordinate and record outcomes."
-
-	if err := exec.CommandContext(ctx, "hc", "send", hcRes.Address, taskPrompt).Run(); err != nil {
+	if err := r.hc.Send(ctx, hcRes.Address, TaskPrompt(run)); err != nil {
 		fail("hc send failed: " + err.Error())
+		_ = r.hc.Kill(ctx, hcRes.Address)
 		return
 	}
 
 	for i := 1; i <= 15; i++ {
-		curSt, _, curTurn := queryHCStatus(ctx, hcRes.Address)
-		if curSt == "working" || curSt == "error" || curTurn > turn0 {
+		cur, _ := r.hc.Get(ctx, hcRes.Address)
+		if cur.State == "working" || cur.State == "error" || cur.Turn > st0.Turn {
 			break
 		}
 		if i == 5 || i == 10 {
-			_ = exec.CommandContext(ctx, "hc", "keys", hcRes.Address, "enter").Run()
+			_ = r.hc.Keys(ctx, hcRes.Address, "enter")
 		}
 		time.Sleep(1 * time.Second)
 	}
+	r.mu.Lock()
+	ar.launched = true
+	r.mu.Unlock()
 }
 
-func queryHCStatus(ctx context.Context, addr string) (string, string, int) {
-	out, err := exec.CommandContext(ctx, "hc", "get", "--json", addr).Output()
-	if err != nil {
-		return "lost", "", 0
+// TaskPrompt is the first message a run's agent gets: who it is, its task,
+// and the reporting contract the watchdog enforces.
+func TaskPrompt(run model.AgentRun) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Project: %s\nAssumed virtual role: %s\nRun ID: %s\n", run.ProjectSlug, run.AssumedRole, run.ID)
+	if run.TicketKey != "" {
+		fmt.Fprintf(&b, "Assigned ticket: %s\n", run.TicketKey)
 	}
-	var res struct {
-		State  string `json:"state"`
-		Turn   int    `json:"turn"`
-		Status any    `json:"status"`
+	b.WriteString("\n")
+	b.WriteString(strings.TrimSpace(run.Prompt))
+	b.WriteString("\n\n" + reportingContract)
+	return b.String()
+}
+
+const reportingContract = `## Reporting (required)
+- Nobody reads this terminal. Anything you only say here is lost: record progress, questions and results with the shamrock-projects MCP tools (whoami, get_ticket, claim_ticket, post_message, transition_ticket, page_operator, finish_run).
+- End the run by calling finish_run exactly once, as your last action, whatever happened. outcome: pr_opened (give pr_url) | done (deliverable posted without a PR) | no_change (nothing needed doing) | needs_info (numbered questions for the operator in the summary) | blocked (an external blocker) | failed (say what you tried). summary: what you did, what is left, and what the operator must decide.
+- finish_run moves the ticket and releases your lease; you don't need transition_ticket or release_ticket at the end.
+- If the MCP tools aren't available in this session, use the shell: ` + "`project-mcp call <tool> '<json arguments>'`" + `, and to finish: ` + "`project-mcp finish --outcome <outcome> [--pr-url <url>] <<'EOF'`" + ` with the summary on the following lines and EOF on the last.
+- A session that goes idle without finish_run is reminded, then closed as unreported and its ticket set aside for triage.`
+
+// nudgeMessage is the watchdog's reminder, sent into the agent's session.
+func nudgeMessage(n, max int, interval time.Duration) string {
+	if n < max {
+		return "[herdr-runner] Your session went idle without calling finish_run. If your work is done, call finish_run now with an outcome and a summary of what you did and what is left. If you need the operator, call finish_run with outcome needs_info and your questions in the summary. If you are not done, carry on working. Don't answer with a plain message: nobody reads this terminal. (If the MCP tools aren't available: `project-mcp finish --outcome <outcome> [--pr-url <url>] <<'EOF'` ... `EOF`.)"
 	}
-	if json.Unmarshal(out, &res) != nil {
-		return "lost", "", 0
+	return fmt.Sprintf("[herdr-runner] Last reminder: this run will be closed as unreported in %s. Call finish_run now (outcome pr_opened, done, no_change, needs_info, blocked or failed, with a summary), or `project-mcp finish --outcome <outcome> <<'EOF'` ... `EOF` from the shell.", interval.Round(time.Minute))
+}
+
+func overtimeMessage(limit, interval time.Duration) string {
+	return fmt.Sprintf("[herdr-runner] This run has reached its %s time limit. Stop here: commit and push what is worth keeping, then call finish_run within %s (failed or blocked if it isn't finished, with what is left in the summary).", limit, interval.Round(time.Minute))
+}
+
+// ── hc status and the watchdog ───────────────────────────────────────────
+
+// mapHCState maps an hc status to a run status. pi reports "done" at the
+// end of a turn: that is idle, waiting for input that no one will send.
+func mapHCState(s string) model.RunStatus {
+	switch s {
+	case "working":
+		return model.RunWorking
+	case "blocked":
+		return model.RunBlocked
+	case "error":
+		return model.RunFailed
+	case "finished":
+		return model.RunFinished
+	case "lost":
+		return model.RunLost
+	default: // idle, done, ""
+		return model.RunIdle
 	}
-	if res.State == "finished" {
-		return "finished", "", res.Turn
+}
+
+type action int
+
+const (
+	actNone action = iota
+	actNudge
+	actOvertime
+	actAbandon
+)
+
+type decision struct {
+	act    action
+	status model.RunStatus // for actAbandon
+	reason string          // for actAbandon
+}
+
+func (r *Runner) maxRuntime(role string) time.Duration {
+	if role == "orchestrator" {
+		return r.cfg.OrchestratorMaxRuntime
 	}
-	if m, ok := res.Status.(map[string]any); ok {
-		st, _ := m["state"].(string)
-		msg, _ := m["msg"].(string)
-		if st != "" {
-			return st, msg, res.Turn
+	return r.cfg.WorkerMaxRuntime
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// decide is the watchdog: what to do about a launched run whose terminal
+// is in state st (idleSince already updated), at now.
+func (r *Runner) decide(ar *activeRun, st model.RunStatus, errMsg string, now time.Time) decision {
+	abandon := func(status model.RunStatus, reason string) decision {
+		return decision{act: actAbandon, status: status, reason: reason}
+	}
+	switch st {
+	case model.RunFinished:
+		return abandon(model.RunAbandoned, "the agent's process exited without calling finish_run")
+	case model.RunFailed:
+		if errMsg == "" {
+			errMsg = "unknown error"
+		}
+		return abandon(model.RunFailed, "the agent's terminal reported an error: "+errMsg)
+	case model.RunLost:
+		if ar.lostStreak >= lostAfter {
+			return abandon(model.RunLost, "its hc terminal disappeared")
+		}
+		return decision{}
+	}
+
+	if ar.adopted && st == model.RunIdle && !ar.idleSince.IsZero() && now.Sub(ar.idleSince) >= r.cfg.StaleAdoptIdle {
+		return abandon(model.RunAbandoned, fmt.Sprintf("it had been idle for %s without calling finish_run when the runner restarted", now.Sub(ar.idleSince).Round(time.Minute)))
+	}
+
+	if limit := r.maxRuntime(ar.run.AssumedRole); limit > 0 && ar.run.StartedAt != nil && now.Sub(*ar.run.StartedAt) > limit {
+		if ar.overtimeAt.IsZero() {
+			return decision{act: actOvertime}
+		}
+		if now.Sub(ar.overtimeAt) >= r.cfg.NudgeInterval {
+			return abandon(model.RunAbandoned, fmt.Sprintf("it ran past its %s time limit", limit))
 		}
 	}
-	if st, ok := res.Status.(string); ok && st != "" {
-		return st, "", res.Turn
+
+	switch st {
+	case model.RunIdle:
+		if ar.idleSince.IsZero() {
+			return decision{}
+		}
+		threshold := r.cfg.IdleNudgeAfter
+		if ar.nudges > 0 {
+			threshold = r.cfg.NudgeInterval
+		}
+		if now.Sub(later(ar.idleSince, ar.lastNudge)) < threshold {
+			return decision{}
+		}
+		if ar.nudges < r.cfg.MaxNudges {
+			return decision{act: actNudge}
+		}
+		return abandon(model.RunAbandoned, fmt.Sprintf("it went idle without calling finish_run, and %d reminders did not help", ar.nudges))
+	case model.RunBlocked:
+		if !ar.idleSince.IsZero() && now.Sub(ar.idleSince) >= r.cfg.BlockedTimeout {
+			return abandon(model.RunAbandoned, fmt.Sprintf("it sat on an interactive dialog for %s", r.cfg.BlockedTimeout))
+		}
 	}
-	return "idle", "", res.Turn
+	return decision{}
 }
 
 func (r *Runner) syncActiveRuns(ctx context.Context) {
 	r.mu.Lock()
 	list := make([]*activeRun, 0, len(r.active))
 	for _, a := range r.active {
-		if a.hcAddr != "" {
+		if a.launched && a.hcAddr != "" {
 			list = append(list, a)
 		}
 	}
 	r.mu.Unlock()
 
 	for _, a := range list {
-		st, errMsg, turns := queryHCStatus(ctx, a.hcAddr)
-		var mapped model.RunStatus
+		now := r.now()
+		hs, err := r.hc.Get(ctx, a.hcAddr)
+		var st model.RunStatus
+		if err != nil {
+			a.lostStreak++
+			st = model.RunLost
+		} else {
+			a.lostStreak = 0
+			st = mapHCState(hs.State)
+		}
+
 		switch st {
-		case "working":
-			mapped = model.RunWorking
-		case "blocked":
-			mapped = model.RunBlocked
-		case "error":
-			mapped = model.RunFailed
-		case "finished":
-			mapped = model.RunFinished
-		case "lost":
-			mapped = model.RunLost
-		default:
-			mapped = model.RunIdle
+		case model.RunIdle, model.RunBlocked:
+			if a.idleSince.IsZero() || a.state != st {
+				a.idleSince = now
+			}
+		case model.RunWorking:
+			a.idleSince = time.Time{}
 		}
-		if mapped != a.state || turns != a.turns || (mapped == model.RunFailed && errMsg != "") {
-			a.state = mapped
-			a.turns = turns
-			payload := map[string]any{
-				"status":     mapped,
-				"turn_count": turns,
+
+		if a.ended {
+			if st != model.RunWorking || now.Sub(a.endedAt) >= endGrace {
+				r.cleanup(ctx, a, true)
 			}
-			if errMsg != "" {
-				payload["last_error"] = errMsg
-			}
-			_, _ = r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", payload, nil)
+			continue
 		}
-		if !mapped.IsActive() {
-			if mapped == model.RunFailed {
-				_ = exec.CommandContext(ctx, "hc", "kill", a.hcAddr).Run()
+
+		// Report live states; ended ones go through the abandon path.
+		if (st == model.RunWorking || st == model.RunIdle || st == model.RunBlocked) && (st != a.state || hs.Turn != a.turns) {
+			a.state = st
+			a.turns = hs.Turn
+			_, _ = r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", map[string]any{
+				"status":      st,
+				"turn_count":  hs.Turn,
+				"nudge_count": a.nudges,
+			}, nil)
+		}
+
+		d := r.decide(a, st, hs.Msg, now)
+		a.adopted = false
+		switch d.act {
+		case actNudge:
+			a.nudges++
+			a.lastNudge = now
+			slog.Info("runner: nudging idle run", "run_id", a.run.ID, "nudge", a.nudges)
+			if err := r.hc.Send(ctx, a.hcAddr, nudgeMessage(a.nudges, r.cfg.MaxNudges, r.cfg.NudgeInterval)); err != nil {
+				slog.Warn("runner: nudge failed", "run_id", a.run.ID, "err", err)
 			}
-			_ = exec.CommandContext(ctx, "hc", "rm", a.hcAddr).Run()
-			r.mu.Lock()
-			delete(r.active, a.run.ID)
-			r.mu.Unlock()
+			_, _ = r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", map[string]any{
+				"status":      st,
+				"turn_count":  hs.Turn,
+				"nudge_count": a.nudges,
+			}, nil)
+		case actOvertime:
+			a.overtimeAt = now
+			limit := r.maxRuntime(a.run.AssumedRole)
+			slog.Info("runner: run over time", "run_id", a.run.ID, "limit", limit)
+			_ = r.hc.Interrupt(ctx, a.hcAddr)
+			_ = r.hc.Wait(ctx, a.hcAddr, 15)
+			_ = r.hc.Send(ctx, a.hcAddr, overtimeMessage(limit, r.cfg.NudgeInterval))
+		case actAbandon:
+			r.abandon(ctx, a, d.status, d.reason)
 		}
 	}
+}
+
+// abandon closes a run its agent never reported on, posting the tail of
+// its terminal, and removes the terminal.
+func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStatus, reason string) {
+	slog.Info("runner: closing unreported run", "run_id", a.run.ID, "status", status, "reason", reason)
+	tail, _ := r.hc.Read(ctx, a.hcAddr, 80)
+	_, err := r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/abandon", map[string]any{
+		"status":          status,
+		"reason":          reason,
+		"transcript_tail": Redact(lastLines(tail, 60)),
+		"nudge_count":     a.nudges,
+	}, nil)
+	if err != nil {
+		// Leave it tracked: the next pass tries again.
+		slog.Warn("runner: abandon failed", "run_id", a.run.ID, "err", err)
+		return
+	}
+	r.cleanup(ctx, a, status != model.RunLost)
+}
+
+// cleanup kills and removes a run's terminal and forgets the run.
+func (r *Runner) cleanup(ctx context.Context, a *activeRun, kill bool) {
+	if a.hcAddr != "" {
+		if kill {
+			_ = r.hc.Kill(ctx, a.hcAddr)
+		}
+		_ = r.hc.Rm(ctx, a.hcAddr)
+	}
+	_ = os.Remove(a.tokenFile)
+	r.mu.Lock()
+	delete(r.active, a.run.ID)
+	r.mu.Unlock()
+}
+
+// heartbeat reports the tracked runs and marks those that ended
+// server-side.
+func (r *Runner) heartbeat(ctx context.Context) error {
+	r.mu.Lock()
+	ids := make([]string, 0, len(r.active))
+	for id := range r.active {
+		ids = append(ids, id)
+	}
+	r.mu.Unlock()
+
+	var out struct {
+		Runs []model.AgentRun `json:"runs"`
+	}
+	if _, err := r.apiPost(ctx, "/v1/runner/heartbeat", map[string]any{"run_ids": ids}, &out); err != nil {
+		return err
+	}
+	r.lastHeartbeat = r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, run := range out.Runs {
+		a := r.active[run.ID]
+		if a == nil || a.ended || run.Status.IsActive() {
+			continue
+		}
+		a.ended = true
+		a.endedAt = r.now()
+		slog.Info("runner: run ended server-side", "run_id", run.ID, "status", run.Status, "outcome", run.Outcome)
+	}
+	return nil
+}
+
+// reconcile runs once at start: adopt the launched runs whose terminals are
+// still alive, close those whose terminals are gone, and remove proj-*
+// terminals no run owns.
+func (r *Runner) reconcile(ctx context.Context) error {
+	var out struct {
+		Runs []model.AgentRun `json:"runs"`
+	}
+	if _, err := r.apiPost(ctx, "/v1/runner/heartbeat", map[string]any{"run_ids": []string{}}, &out); err != nil {
+		return err
+	}
+	terms, err := r.hc.List(ctx)
+	if err != nil {
+		return fmt.Errorf("hc ls: %w", err)
+	}
+	byAddr := map[string]hcTerminal{}
+	for _, t := range terms {
+		byAddr[t.Address] = t
+	}
+	owned := map[string]bool{}
+	now := r.now()
+
+	for _, run := range out.Runs {
+		if !run.Status.IsActive() {
+			continue
+		}
+		a := &activeRun{
+			run:       run,
+			lane:      ClassifyLane(run.Backend),
+			hcAddr:    run.HCAddr,
+			hcName:    run.HCName,
+			state:     run.Status,
+			turns:     run.TurnCount,
+			nudges:    run.NudgeCount,
+			launched:  true,
+			adopted:   true,
+			tokenFile: r.tokenPath(run.ID),
+		}
+		t, ok := byAddr[run.HCAddr]
+		if run.HCAddr == "" || !ok || (run.HCName != "" && t.Name != run.HCName) {
+			reason := "its hc terminal was gone when the runner restarted"
+			if run.HCAddr == "" {
+				reason = "the runner restarted while launching it"
+			}
+			if _, err := r.apiPost(ctx, "/v1/runner/runs/"+run.ID+"/abandon", map[string]any{
+				"status": model.RunLost, "reason": reason,
+			}, nil); err != nil {
+				slog.Warn("runner: closing orphaned run failed", "run_id", run.ID, "err", err)
+			}
+			continue
+		}
+		owned[t.Address] = true
+		if hs, err := r.hc.Get(ctx, t.Address); err == nil {
+			st := mapHCState(hs.State)
+			if (st == model.RunIdle || st == model.RunBlocked) && !hs.StatusAt.IsZero() {
+				a.idleSince = hs.StatusAt
+			} else if st == model.RunIdle || st == model.RunBlocked {
+				a.idleSince = now
+			}
+		}
+		r.mu.Lock()
+		r.active[run.ID] = a
+		r.mu.Unlock()
+		slog.Info("runner: adopted run", "run_id", run.ID, "hc", t.Address, "status", run.Status)
+	}
+
+	for _, t := range terms {
+		if !strings.HasPrefix(t.Name, "proj-") || owned[t.Address] {
+			continue
+		}
+		slog.Info("runner: removing orphaned terminal", "hc", t.Address, "name", t.Name, "state", t.State)
+		if t.State != "finished" {
+			_ = r.hc.Kill(ctx, t.Address)
+		}
+		_ = r.hc.Rm(ctx, t.Address)
+	}
+	r.lastHeartbeat = now
+	return nil
 }
 
 func (r *Runner) processSteering(ctx context.Context) {
@@ -528,7 +963,7 @@ func (r *Runner) processSteering(ctx context.Context) {
 	var runIDs []string
 	byID := map[string]*activeRun{}
 	for id, a := range r.active {
-		if a.hcAddr != "" {
+		if a.hcAddr != "" && !a.ended {
 			runIDs = append(runIDs, id)
 			byID[id] = a
 		}
@@ -550,12 +985,11 @@ func (r *Runner) processSteering(ctx context.Context) {
 		}
 		switch m.Message {
 		case "__interrupt__":
-			err := exec.CommandContext(ctx, "hc", "interrupt", ar.hcAddr).Run()
-			r.ackSteering(ctx, m.ID, err)
+			r.ackSteering(ctx, m.ID, r.hc.Interrupt(ctx, ar.hcAddr))
 			continue
 		case "__kill__":
-			err := exec.CommandContext(ctx, "hc", "kill", ar.hcAddr).Run()
-			r.ackSteering(ctx, m.ID, err)
+			r.ackSteering(ctx, m.ID, nil)
+			r.abandon(ctx, ar, model.RunAbandoned, "the operator stopped it")
 			continue
 		}
 
@@ -565,16 +999,13 @@ func (r *Runner) processSteering(ctx context.Context) {
 				// Leave pending until the current turn finishes.
 				continue
 			}
-			err := exec.CommandContext(ctx, "hc", "send", ar.hcAddr, m.Message).Run()
-			r.ackSteering(ctx, m.ID, err)
+			r.ackSteering(ctx, m.ID, r.hc.Send(ctx, ar.hcAddr, m.Message))
 		case model.SteerInterrupt:
-			_ = exec.CommandContext(ctx, "hc", "interrupt", ar.hcAddr).Run()
-			_ = exec.CommandContext(ctx, "hc", "wait", ar.hcAddr, "--timeout", "15").Run()
-			err := exec.CommandContext(ctx, "hc", "send", ar.hcAddr, m.Message).Run()
-			r.ackSteering(ctx, m.ID, err)
+			_ = r.hc.Interrupt(ctx, ar.hcAddr)
+			_ = r.hc.Wait(ctx, ar.hcAddr, 15)
+			r.ackSteering(ctx, m.ID, r.hc.Send(ctx, ar.hcAddr, m.Message))
 		default:
-			err := exec.CommandContext(ctx, "hc", "send", ar.hcAddr, m.Message).Run()
-			r.ackSteering(ctx, m.ID, err)
+			r.ackSteering(ctx, m.ID, r.hc.Send(ctx, ar.hcAddr, m.Message))
 		}
 	}
 }
