@@ -1,0 +1,1344 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"shamrock.systems/projects/internal/model"
+)
+
+var (
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("conflict")
+)
+
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+func New(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool}
+}
+
+func (s *Store) Pool() *pgxpool.Pool { return s.pool }
+
+// ── Principals & Roles ───────────────────────────────────────────────────────
+
+func (s *Store) ResolveWorkloadPrincipal(ctx context.Context, issuer, subject, azp string) (model.Principal, error) {
+	var p model.Principal
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, kind, issuer, subject, azp, discord_actor_id, display_name, trust_tier, created_at
+		FROM principals
+		WHERE issuer = $1 AND kind = 'workload' AND (subject = $2 OR ($3 <> '' AND azp = $3))
+		ORDER BY (subject = $2) DESC
+		LIMIT 1
+	`, issuer, subject, azp).Scan(&p.ID, &p.Kind, &p.Issuer, &p.Subject, &p.Azp, &p.DiscordActorID, &p.DisplayName, &p.TrustTier, &p.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Principal{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) GetPrincipalByID(ctx context.Context, id string) (model.Principal, error) {
+	var p model.Principal
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, kind, issuer, subject, azp, discord_actor_id, display_name, trust_tier, created_at
+		FROM principals WHERE id = $1
+	`, id).Scan(&p.ID, &p.Kind, &p.Issuer, &p.Subject, &p.Azp, &p.DiscordActorID, &p.DisplayName, &p.TrustTier, &p.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Principal{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) GetPrincipalByDiscordID(ctx context.Context, discordID string) (model.Principal, error) {
+	var p model.Principal
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, kind, issuer, subject, azp, discord_actor_id, display_name, trust_tier, created_at
+		FROM principals WHERE discord_actor_id = $1 LIMIT 1
+	`, discordID).Scan(&p.ID, &p.Kind, &p.Issuer, &p.Subject, &p.Azp, &p.DiscordActorID, &p.DisplayName, &p.TrustTier, &p.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Principal{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) UpsertHumanPrincipal(ctx context.Context, issuer, subject, displayName string) (model.Principal, error) {
+	var p model.Principal
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO principals (kind, issuer, subject, display_name, trust_tier)
+		VALUES ('human', $1, $2, $3, 'internal')
+		ON CONFLICT (issuer, subject) DO UPDATE SET
+			display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE principals.display_name END
+		RETURNING id, kind, issuer, subject, azp, discord_actor_id, display_name, trust_tier, created_at
+	`, issuer, subject, displayName).Scan(&p.ID, &p.Kind, &p.Issuer, &p.Subject, &p.Azp, &p.DiscordActorID, &p.DisplayName, &p.TrustTier, &p.CreatedAt)
+	return p, err
+}
+
+func (s *Store) ListPrincipals(ctx context.Context) ([]model.Principal, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, kind, issuer, subject, azp, discord_actor_id, display_name, trust_tier, created_at
+		FROM principals ORDER BY trust_tier, display_name
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Principal
+	for rows.Next() {
+		var p model.Principal
+		if err := rows.Scan(&p.ID, &p.Kind, &p.Issuer, &p.Subject, &p.Azp, &p.DiscordActorID, &p.DisplayName, &p.TrustTier, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreatePrincipal(ctx context.Context, p model.Principal) (model.Principal, error) {
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO principals (kind, issuer, subject, azp, discord_actor_id, display_name, trust_tier)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, created_at
+	`, p.Kind, p.Issuer, p.Subject, p.Azp, p.DiscordActorID, p.DisplayName, p.TrustTier).Scan(&p.ID, &p.CreatedAt)
+	return p, err
+}
+
+func (s *Store) BindPrincipalRole(ctx context.Context, principalID, roleName string, projectID *string) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO principal_role_bindings (principal_id, role_name, project_id)
+		VALUES ($1, $2, $3)
+		ON CONFLICT DO NOTHING
+	`, principalID, roleName, projectID)
+	return err
+}
+
+func (s *Store) ListRoleBindings(ctx context.Context) ([]model.PrincipalRoleBinding, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, principal_id, role_name, project_id, created_at FROM principal_role_bindings ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.PrincipalRoleBinding
+	for rows.Next() {
+		var b model.PrincipalRoleBinding
+		if err := rows.Scan(&b.ID, &b.PrincipalID, &b.RoleName, &b.ProjectID, &b.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetVirtualRole(ctx context.Context, name string) (model.VirtualRole, error) {
+	var r model.VirtualRole
+	var caps, createSt, trans []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT name, description, capabilities, allowed_create_statuses, allowed_transitions,
+		       require_swarm_eligible, require_pr_for_review, max_ttl_seconds, ping_cooldown_seconds
+		FROM virtual_roles WHERE name = $1
+	`, name).Scan(&r.Name, &r.Description, &caps, &createSt, &trans,
+		&r.RequireSwarmEligible, &r.RequirePRForReview, &r.MaxTTLSeconds, &r.PingCooldownSeconds)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.VirtualRole{}, ErrNotFound
+	}
+	if err != nil {
+		return model.VirtualRole{}, err
+	}
+	_ = json.Unmarshal(caps, &r.Capabilities)
+	_ = json.Unmarshal(createSt, &r.AllowedCreateStatuses)
+	_ = json.Unmarshal(trans, &r.AllowedTransitions)
+	return r, nil
+}
+
+func (s *Store) ListVirtualRoles(ctx context.Context) ([]model.VirtualRole, error) {
+	rows, err := s.pool.Query(ctx, `SELECT name FROM virtual_roles ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		names = append(names, n)
+	}
+	var out []model.VirtualRole
+	for _, n := range names {
+		r, err := s.GetVirtualRole(ctx, n)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (s *Store) CanAssumeRole(ctx context.Context, principalID, roleName string, projectSlugs []string) (bool, error) {
+	var global bool
+	if err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM principal_role_bindings
+			WHERE principal_id = $1 AND role_name = $2 AND project_id IS NULL
+		)
+	`, principalID, roleName).Scan(&global); err != nil {
+		return false, err
+	}
+	if global {
+		return true, nil
+	}
+	if len(projectSlugs) == 0 {
+		return false, nil
+	}
+	var count int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT count(DISTINCT p.slug)
+		FROM principal_role_bindings b
+		JOIN projects p ON p.id = b.project_id
+		WHERE b.principal_id = $1 AND b.role_name = $2 AND p.slug = ANY($3)
+	`, principalID, roleName, projectSlugs).Scan(&count); err != nil {
+		return false, err
+	}
+	return count == len(projectSlugs), nil
+}
+
+func (s *Store) HighestHumanRole(ctx context.Context, principalID string) (model.VirtualRole, error) {
+	var roleName string
+	err := s.pool.QueryRow(ctx, `
+		SELECT b.role_name
+		FROM principal_role_bindings b
+		WHERE b.principal_id = $1 AND b.project_id IS NULL
+		ORDER BY CASE b.role_name
+			WHEN 'operator' THEN 1
+			WHEN 'orchestrator' THEN 2
+			WHEN 'worker' THEN 3
+			ELSE 10
+		END
+		LIMIT 1
+	`, principalID).Scan(&roleName)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.VirtualRole{}, ErrNotFound
+	}
+	if err != nil {
+		return model.VirtualRole{}, err
+	}
+	return s.GetVirtualRole(ctx, roleName)
+}
+
+func (s *Store) CreateSTSSession(ctx context.Context, sess model.STSSession) (model.STSSession, error) {
+	scopeJSON, _ := json.Marshal(sess.ProjectScope)
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO sts_sessions (principal_id, assumed_role, project_scope, session_ref, expires_at)
+		VALUES ($1, $2, $3::jsonb, $4, $5)
+		RETURNING id, created_at
+	`, sess.PrincipalID, sess.AssumedRole, string(scopeJSON), sess.SessionRef, sess.ExpiresAt).Scan(&sess.ID, &sess.CreatedAt)
+	return sess, err
+}
+
+func (s *Store) GetActiveSTSSession(ctx context.Context, id string) (model.STSSession, error) {
+	var sess model.STSSession
+	var scope []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, principal_id, assumed_role, project_scope, session_ref, expires_at, revoked_at, created_at
+		FROM sts_sessions
+		WHERE id = $1 AND revoked_at IS NULL AND expires_at > now()
+	`, id).Scan(&sess.ID, &sess.PrincipalID, &sess.AssumedRole, &scope, &sess.SessionRef, &sess.ExpiresAt, &sess.RevokedAt, &sess.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.STSSession{}, ErrNotFound
+	}
+	if err != nil {
+		return model.STSSession{}, err
+	}
+	_ = json.Unmarshal(scope, &sess.ProjectScope)
+	return sess, nil
+}
+
+// ── Projects & Epics ─────────────────────────────────────────────────────────
+
+func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model.Project, error) {
+	q := `
+		SELECT p.id, p.slug, p.key_prefix, p.name, p.description, p.auto_create_channel,
+		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
+		       COALESCE(cb.discord_channel_id, '')
+		FROM projects p
+		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active'
+	`
+	if !includeArchived {
+		q += ` WHERE p.archived_at IS NULL `
+	}
+	q += ` ORDER BY p.created_at ASC`
+	rows, err := s.pool.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Project
+	for rows.Next() {
+		var p model.Project
+		if err := rows.Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+			&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (model.Project, error) {
+	var p model.Project
+	err := s.pool.QueryRow(ctx, `
+		SELECT p.id, p.slug, p.key_prefix, p.name, p.description, p.auto_create_channel,
+		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
+		       COALESCE(cb.discord_channel_id, '')
+		FROM projects p
+		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active'
+		WHERE p.slug = $1
+	`, slug).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Project{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc string, autoChan bool, createdBy *string) (model.Project, error) {
+	var p model.Project
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO projects (slug, key_prefix, name, description, auto_create_channel, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id, slug, key_prefix, name, description, auto_create_channel, next_ticket_number, created_by, archived_at, created_at
+	`, strings.ToLower(slug), strings.ToUpper(keyPrefix), name, desc, autoChan, createdBy).Scan(
+		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
+	)
+	return p, err
+}
+
+func (s *Store) ArchiveProject(ctx context.Context, slug string) (model.Project, error) {
+	var p model.Project
+	err := s.pool.QueryRow(ctx, `
+		UPDATE projects SET archived_at = COALESCE(archived_at, now())
+		WHERE slug = $1
+		RETURNING id, slug, key_prefix, name, description, auto_create_channel, next_ticket_number, created_by, archived_at, created_at
+	`, slug).Scan(
+		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Project{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) ListEpics(ctx context.Context, projectID string) ([]model.Epic, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT e.id, e.project_id, e.slug, e.title, e.description, e.status, e.created_by, e.closed_at, e.created_at,
+		       COALESCE(cb.discord_channel_id, '')
+		FROM epics e
+		LEFT JOIN channel_bindings cb ON cb.owner_type='epic' AND cb.owner_id=e.id AND cb.state='active'
+		WHERE e.project_id = $1
+		ORDER BY e.created_at DESC
+	`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Epic
+	for rows.Next() {
+		var e model.Epic
+		if err := rows.Scan(&e.ID, &e.ProjectID, &e.Slug, &e.Title, &e.Description, &e.Status, &e.CreatedBy, &e.ClosedAt, &e.CreatedAt, &e.DiscordChannelID); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetEpic(ctx context.Context, id string) (model.Epic, error) {
+	var e model.Epic
+	err := s.pool.QueryRow(ctx, `
+		SELECT e.id, e.project_id, e.slug, e.title, e.description, e.status, e.created_by, e.closed_at, e.created_at,
+		       COALESCE(cb.discord_channel_id, '')
+		FROM epics e
+		LEFT JOIN channel_bindings cb ON cb.owner_type='epic' AND cb.owner_id=e.id AND cb.state='active'
+		WHERE e.id = $1
+	`, id).Scan(&e.ID, &e.ProjectID, &e.Slug, &e.Title, &e.Description, &e.Status, &e.CreatedBy, &e.ClosedAt, &e.CreatedAt, &e.DiscordChannelID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Epic{}, ErrNotFound
+	}
+	return e, err
+}
+
+func (s *Store) CreateEpic(ctx context.Context, projectID, slug, title, desc string, createdBy *string) (model.Epic, error) {
+	var e model.Epic
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO epics (project_id, slug, title, description, created_by)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, project_id, slug, title, description, status, created_by, closed_at, created_at
+	`, projectID, strings.ToLower(slug), title, desc, createdBy).Scan(
+		&e.ID, &e.ProjectID, &e.Slug, &e.Title, &e.Description, &e.Status, &e.CreatedBy, &e.ClosedAt, &e.CreatedAt,
+	)
+	return e, err
+}
+
+func (s *Store) CloseEpic(ctx context.Context, epicID string) (model.Epic, error) {
+	var e model.Epic
+	err := s.pool.QueryRow(ctx, `
+		UPDATE epics SET status = 'closed', closed_at = COALESCE(closed_at, now())
+		WHERE id = $1
+		RETURNING id, project_id, slug, title, description, status, created_by, closed_at, created_at
+	`, epicID).Scan(
+		&e.ID, &e.ProjectID, &e.Slug, &e.Title, &e.Description, &e.Status, &e.CreatedBy, &e.ClosedAt, &e.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Epic{}, ErrNotFound
+	}
+	return e, err
+}
+
+// ── Tickets & Leases ─────────────────────────────────────────────────────────
+
+type CreateTicketParams struct {
+	ProjectID   string
+	EpicID      *string
+	Title       string
+	BodyMD      string
+	Status      model.TicketStatus
+	Priority    string
+	Labels      []string
+	SourceTrust model.TrustTier
+	CreatedBy   *string
+	AssumedRole string
+}
+
+func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.Ticket, error) {
+	if p.Priority == "" {
+		p.Priority = "medium"
+	}
+	if p.Status == "" {
+		p.Status = model.StatusTriage
+	}
+	if p.Labels == nil {
+		p.Labels = []string{}
+	}
+	labelsJSON, _ := json.Marshal(p.Labels)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var num int
+	var prefix, slug string
+	if err := tx.QueryRow(ctx, `
+		UPDATE projects
+		SET next_ticket_number = next_ticket_number + 1
+		WHERE id = $1
+		RETURNING next_ticket_number - 1, key_prefix, slug
+	`, p.ProjectID).Scan(&num, &prefix, &slug); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.Ticket{}, ErrNotFound
+		}
+		return model.Ticket{}, err
+	}
+	key := fmt.Sprintf("%s-%d", prefix, num)
+
+	var t model.Ticket
+	var gotLabels []byte
+	err = tx.QueryRow(ctx, `
+		INSERT INTO tickets (project_id, epic_id, number, key, title, body_md, status, priority, labels, source_trust, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)
+		RETURNING id, project_id, epic_id, number, key, title, body_md, status, priority, labels,
+		          assignee_principal_id, assignee_role, pr_url, commit_sha, source_trust, created_by, created_at, updated_at, closed_at
+	`, p.ProjectID, p.EpicID, num, key, p.Title, p.BodyMD, string(p.Status), p.Priority, string(labelsJSON), string(p.SourceTrust), p.CreatedBy).Scan(
+		&t.ID, &t.ProjectID, &t.EpicID, &t.Number, &t.Key, &t.Title, &t.BodyMD, &t.Status, &t.Priority, &gotLabels,
+		&t.AssigneePrincipalID, &t.AssigneeRole, &t.PRURL, &t.CommitSHA, &t.SourceTrust, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+	)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	t.ProjectSlug = slug
+	_ = json.Unmarshal(gotLabels, &t.Labels)
+
+	evPayload, _ := json.Marshal(map[string]any{"status": t.Status, "title": t.Title})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ticket_events (ticket_id, actor_principal_id, assumed_role, kind, payload)
+		VALUES ($1, $2, $3, 'created', $4::jsonb)
+	`, t.ID, p.CreatedBy, p.AssumedRole, string(evPayload)); err != nil {
+		return model.Ticket{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return model.Ticket{}, err
+	}
+	return t, nil
+}
+
+func (s *Store) GetTicketByKey(ctx context.Context, key string) (model.Ticket, error) {
+	var t model.Ticket
+	var labels []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT t.id, t.project_id, p.slug, t.epic_id, t.number, t.key, t.title, t.body_md, t.status, t.priority, t.labels,
+		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at,
+		       COALESCE(cb.discord_channel_id, ''),
+		       (SELECT count(*) FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN ('queued','booting','working','idle','blocked'))
+		FROM tickets t
+		JOIN projects p ON p.id = t.project_id
+		LEFT JOIN channel_bindings cb ON cb.owner_type='ticket' AND cb.owner_id=t.id AND cb.state='active'
+		WHERE upper(t.key) = upper($1)
+	`, key).Scan(
+		&t.ID, &t.ProjectID, &t.ProjectSlug, &t.EpicID, &t.Number, &t.Key, &t.Title, &t.BodyMD, &t.Status, &t.Priority, &labels,
+		&t.AssigneePrincipalID, &t.AssigneeRole, &t.PRURL, &t.CommitSHA, &t.SourceTrust, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+		&t.DiscordChannelID, &t.ActiveRunCount,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Ticket{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	_ = json.Unmarshal(labels, &t.Labels)
+	lease, err := s.GetActiveLease(ctx, t.ID)
+	if err == nil {
+		t.Lease = &lease
+	}
+	return t, nil
+}
+
+func (s *Store) ListTickets(ctx context.Context, projectSlug, status, label, query string, includeClosed bool) ([]model.Ticket, error) {
+	var args []any
+	var conds []string
+	idx := 1
+	if projectSlug != "" {
+		conds = append(conds, fmt.Sprintf("p.slug = $%d", idx))
+		args = append(args, projectSlug)
+		idx++
+	}
+	if status != "" {
+		conds = append(conds, fmt.Sprintf("t.status = $%d", idx))
+		args = append(args, status)
+		idx++
+	} else if !includeClosed {
+		conds = append(conds, "t.status NOT IN ('done', 'wontfix')")
+	}
+	if label != "" {
+		b, _ := json.Marshal([]string{label})
+		conds = append(conds, fmt.Sprintf("t.labels @> $%d::jsonb", idx))
+		args = append(args, string(b))
+		idx++
+	}
+	if query != "" {
+		conds = append(conds, fmt.Sprintf("(t.key ILIKE $%d OR t.title ILIKE $%d OR t.body_md ILIKE $%d)", idx, idx, idx))
+		args = append(args, "%"+query+"%")
+		idx++
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = "WHERE " + strings.Join(conds, " AND ")
+	}
+	sql := fmt.Sprintf(`
+		SELECT t.id, t.project_id, p.slug, t.epic_id, t.number, t.key, t.title, t.body_md, t.status, t.priority, t.labels,
+		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at,
+		       COALESCE(cb.discord_channel_id, ''),
+		       (SELECT count(*) FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN ('queued','booting','working','idle','blocked')),
+		       COALESCE(l.holder_label, '')
+		FROM tickets t
+		JOIN projects p ON p.id = t.project_id
+		LEFT JOIN channel_bindings cb ON cb.owner_type='ticket' AND cb.owner_id=t.id AND cb.state='active'
+		LEFT JOIN ticket_leases l ON l.ticket_id = t.id AND l.expires_at > now()
+		%s
+		ORDER BY CASE t.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, t.created_at DESC
+	`, where)
+
+	rows, err := s.pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Ticket
+	for rows.Next() {
+		var t model.Ticket
+		var labels []byte
+		var leaseHolder string
+		if err := rows.Scan(
+			&t.ID, &t.ProjectID, &t.ProjectSlug, &t.EpicID, &t.Number, &t.Key, &t.Title, &t.BodyMD, &t.Status, &t.Priority, &labels,
+			&t.AssigneePrincipalID, &t.AssigneeRole, &t.PRURL, &t.CommitSHA, &t.SourceTrust, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
+			&t.DiscordChannelID, &t.ActiveRunCount, &leaseHolder,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(labels, &t.Labels)
+		if leaseHolder != "" {
+			t.Lease = &model.TicketLease{TicketID: t.ID, HolderLabel: leaseHolder}
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+type UpdateTicketParams struct {
+	Title       *string
+	BodyMD      *string
+	Priority    *string
+	Labels      []string
+	HasLabels   bool
+	EpicID      *string
+	ClearEpic   bool
+	PRURL       *string
+	CommitSHA   *string
+	AssigneeRol *string
+}
+
+func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicketParams, actorID *string, assumedRole string) (model.Ticket, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var cur model.Ticket
+	var curLabels []byte
+	err = tx.QueryRow(ctx, `
+		SELECT t.id, t.project_id, pr.slug, t.epic_id, t.number, t.key, t.title, t.body_md, t.status, t.priority, t.labels,
+		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at
+		FROM tickets t JOIN projects pr ON pr.id = t.project_id
+		WHERE t.id = $1 FOR UPDATE
+	`, ticketID).Scan(
+		&cur.ID, &cur.ProjectID, &cur.ProjectSlug, &cur.EpicID, &cur.Number, &cur.Key, &cur.Title, &cur.BodyMD, &cur.Status, &cur.Priority, &curLabels,
+		&cur.AssigneePrincipalID, &cur.AssigneeRole, &cur.PRURL, &cur.CommitSHA, &cur.SourceTrust, &cur.CreatedBy, &cur.CreatedAt, &cur.UpdatedAt, &cur.ClosedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Ticket{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	_ = json.Unmarshal(curLabels, &cur.Labels)
+
+	if p.Title != nil {
+		cur.Title = *p.Title
+	}
+	if p.BodyMD != nil {
+		cur.BodyMD = *p.BodyMD
+	}
+	if p.Priority != nil {
+		cur.Priority = *p.Priority
+	}
+	if p.HasLabels {
+		if p.Labels == nil {
+			p.Labels = []string{}
+		}
+		cur.Labels = p.Labels
+	}
+	if p.ClearEpic {
+		cur.EpicID = nil
+	} else if p.EpicID != nil {
+		cur.EpicID = p.EpicID
+	}
+	if p.PRURL != nil {
+		cur.PRURL = *p.PRURL
+	}
+	if p.CommitSHA != nil {
+		cur.CommitSHA = *p.CommitSHA
+	}
+	if p.AssigneeRol != nil {
+		cur.AssigneeRole = *p.AssigneeRol
+	}
+
+	lblBytes, _ := json.Marshal(cur.Labels)
+	err = tx.QueryRow(ctx, `
+		UPDATE tickets
+		SET title=$2, body_md=$3, priority=$4, labels=$5::jsonb, epic_id=$6, pr_url=$7, commit_sha=$8, assignee_role=$9, updated_at=now()
+		WHERE id=$1
+		RETURNING updated_at
+	`, cur.ID, cur.Title, cur.BodyMD, cur.Priority, string(lblBytes), cur.EpicID, cur.PRURL, cur.CommitSHA, cur.AssigneeRole).Scan(&cur.UpdatedAt)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+
+	ev, _ := json.Marshal(map[string]any{"title": cur.Title, "priority": cur.Priority, "pr_url": cur.PRURL})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ticket_events (ticket_id, actor_principal_id, assumed_role, kind, payload)
+		VALUES ($1, $2, $3, 'updated', $4::jsonb)
+	`, cur.ID, actorID, assumedRole, string(ev)); err != nil {
+		return model.Ticket{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return model.Ticket{}, err
+	}
+	return cur, nil
+}
+
+func (s *Store) TransitionTicket(ctx context.Context, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var closedExpr string
+	if to == model.StatusDone || to == model.StatusWontFix {
+		closedExpr = "COALESCE(closed_at, now())"
+	} else {
+		closedExpr = "NULL"
+	}
+
+	var cur model.Ticket
+	var labels []byte
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
+		UPDATE tickets
+		SET status = $2,
+		    pr_url = CASE WHEN $4 <> '' THEN $4 ELSE pr_url END,
+		    updated_at = now(),
+		    closed_at = %s
+		WHERE id = $1 AND status = $3
+		RETURNING id, project_id, epic_id, number, key, title, body_md, status, priority, labels,
+		          assignee_principal_id, assignee_role, pr_url, commit_sha, source_trust, created_by, created_at, updated_at, closed_at
+	`, closedExpr), ticketID, string(to), string(from), prURL).Scan(
+		&cur.ID, &cur.ProjectID, &cur.EpicID, &cur.Number, &cur.Key, &cur.Title, &cur.BodyMD, &cur.Status, &cur.Priority, &labels,
+		&cur.AssigneePrincipalID, &cur.AssigneeRole, &cur.PRURL, &cur.CommitSHA, &cur.SourceTrust, &cur.CreatedBy, &cur.CreatedAt, &cur.UpdatedAt, &cur.ClosedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Ticket{}, ErrConflict
+	}
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	_ = json.Unmarshal(labels, &cur.Labels)
+
+	ev, _ := json.Marshal(map[string]any{"from": from, "to": to, "pr_url": cur.PRURL})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ticket_events (ticket_id, actor_principal_id, assumed_role, kind, payload)
+		VALUES ($1, $2, $3, 'transition', $4::jsonb)
+	`, cur.ID, actorID, assumedRole, string(ev)); err != nil {
+		return model.Ticket{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return model.Ticket{}, err
+	}
+	return cur, nil
+}
+
+func (s *Store) GetActiveLease(ctx context.Context, ticketID string) (model.TicketLease, error) {
+	var l model.TicketLease
+	err := s.pool.QueryRow(ctx, `
+		SELECT ticket_id, sts_session_id, holder_principal_id, holder_label, expires_at, updated_at
+		FROM ticket_leases WHERE ticket_id = $1 AND expires_at > now()
+	`, ticketID).Scan(&l.TicketID, &l.STSSessionID, &l.HolderPrincipalID, &l.HolderLabel, &l.ExpiresAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.TicketLease{}, ErrNotFound
+	}
+	return l, err
+}
+
+func (s *Store) ClaimLease(ctx context.Context, ticketID string, stsSessionID *string, principalID, label string, ttl time.Duration) (model.TicketLease, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.TicketLease{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var existingPrincipal string
+	var existingExp time.Time
+	err = tx.QueryRow(ctx, `SELECT holder_principal_id, expires_at FROM ticket_leases WHERE ticket_id = $1 FOR UPDATE`, ticketID).Scan(&existingPrincipal, &existingExp)
+	if err == nil && existingExp.After(time.Now()) && existingPrincipal != principalID {
+		return model.TicketLease{}, ErrConflict
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return model.TicketLease{}, err
+	}
+
+	var l model.TicketLease
+	exp := time.Now().Add(ttl)
+	err = tx.QueryRow(ctx, `
+		INSERT INTO ticket_leases (ticket_id, sts_session_id, holder_principal_id, holder_label, expires_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, now())
+		ON CONFLICT (ticket_id) DO UPDATE SET
+			sts_session_id = EXCLUDED.sts_session_id,
+			holder_principal_id = EXCLUDED.holder_principal_id,
+			holder_label = EXCLUDED.holder_label,
+			expires_at = EXCLUDED.expires_at,
+			updated_at = now()
+		RETURNING ticket_id, sts_session_id, holder_principal_id, holder_label, expires_at, updated_at
+	`, ticketID, stsSessionID, principalID, label, exp).Scan(&l.TicketID, &l.STSSessionID, &l.HolderPrincipalID, &l.HolderLabel, &l.ExpiresAt, &l.UpdatedAt)
+	if err != nil {
+		return model.TicketLease{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.TicketLease{}, err
+	}
+	return l, nil
+}
+
+func (s *Store) ReleaseLease(ctx context.Context, ticketID, principalID string, force bool) error {
+	if force {
+		_, err := s.pool.Exec(ctx, `DELETE FROM ticket_leases WHERE ticket_id = $1`, ticketID)
+		return err
+	}
+	tag, err := s.pool.Exec(ctx, `DELETE FROM ticket_leases WHERE ticket_id = $1 AND holder_principal_id = $2`, ticketID, principalID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) ListTicketEvents(ctx context.Context, ticketID string) ([]model.TicketEvent, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT e.id, e.ticket_id, e.actor_principal_id, COALESCE(p.display_name, ''), e.assumed_role, e.kind, e.payload, e.created_at
+		FROM ticket_events e
+		LEFT JOIN principals p ON p.id = e.actor_principal_id
+		WHERE e.ticket_id = $1
+		ORDER BY e.created_at ASC
+	`, ticketID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.TicketEvent
+	for rows.Next() {
+		var ev model.TicketEvent
+		if err := rows.Scan(&ev.ID, &ev.TicketID, &ev.ActorPrincipalID, &ev.ActorDisplay, &ev.AssumedRole, &ev.Kind, &ev.Payload, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// ── Channel Bindings & Durable History ───────────────────────────────────────
+
+func (s *Store) GetActiveBinding(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string) (model.ChannelBinding, error) {
+	var b model.ChannelBinding
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, state, managed, slug, created_at, archived_at
+		FROM channel_bindings
+		WHERE owner_type = $1 AND owner_id = $2 AND state = 'active'
+	`, string(ownerType), ownerID).Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.DiscordGuildID, &b.DiscordChannelID, &b.DiscordCategoryID, &b.State, &b.Managed, &b.Slug, &b.CreatedAt, &b.ArchivedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.ChannelBinding{}, ErrNotFound
+	}
+	return b, err
+}
+
+func (s *Store) GetBindingByChannelID(ctx context.Context, discordChannelID string) (model.ChannelBinding, error) {
+	var b model.ChannelBinding
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, state, managed, slug, created_at, archived_at
+		FROM channel_bindings
+		WHERE discord_channel_id = $1
+	`, discordChannelID).Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.DiscordGuildID, &b.DiscordChannelID, &b.DiscordCategoryID, &b.State, &b.Managed, &b.Slug, &b.CreatedAt, &b.ArchivedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.ChannelBinding{}, ErrNotFound
+	}
+	return b, err
+}
+
+func (s *Store) CreateChannelBinding(ctx context.Context, b model.ChannelBinding) (model.ChannelBinding, error) {
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO channel_bindings (owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, state, managed, slug)
+		VALUES ($1, $2, $3, $4, $5, 'active', true, $6)
+		RETURNING id, state, managed, created_at
+	`, string(b.OwnerType), b.OwnerID, b.DiscordGuildID, b.DiscordChannelID, b.DiscordCategoryID, b.Slug).Scan(&b.ID, &b.State, &b.Managed, &b.CreatedAt)
+	return b, err
+}
+
+func (s *Store) MarkBindingArchived(ctx context.Context, bindingID, graveyardCategoryID, deadSlug string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE channel_bindings
+		SET state = 'archived', managed = false, discord_category_id = $2, slug = $3, archived_at = COALESCE(archived_at, now())
+		WHERE id = $1
+	`, bindingID, graveyardCategoryID, deadSlug)
+	return err
+}
+
+func (s *Store) MarkBindingDetachedByChannelID(ctx context.Context, discordChannelID, state string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE channel_bindings SET state = $2, managed = false, archived_at = COALESCE(archived_at, now())
+		WHERE discord_channel_id = $1
+	`, discordChannelID, state)
+	return err
+}
+
+func (s *Store) ListArchivedBindings(ctx context.Context, graveyardCategoryID string) ([]model.ChannelBinding, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, state, managed, slug, created_at, archived_at
+		FROM channel_bindings
+		WHERE state = 'archived' AND discord_category_id = $1
+		ORDER BY archived_at ASC NULLS FIRST, created_at ASC
+	`, graveyardCategoryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.ChannelBinding
+	for rows.Next() {
+		var b model.ChannelBinding
+		if err := rows.Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.DiscordGuildID, &b.DiscordChannelID, &b.DiscordCategoryID, &b.State, &b.Managed, &b.Slug, &b.CreatedAt, &b.ArchivedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// ResolveChannelForTicket walks ticket -> epic -> project to find an active Discord channel binding.
+func (s *Store) ResolveChannelForTicket(ctx context.Context, ticket model.Ticket) (model.ChannelBinding, model.ChannelOwnerType, string, error) {
+	if b, err := s.GetActiveBinding(ctx, model.OwnerTicket, ticket.ID); err == nil {
+		return b, model.OwnerTicket, ticket.ID, nil
+	}
+	if ticket.EpicID != nil {
+		if b, err := s.GetActiveBinding(ctx, model.OwnerEpic, *ticket.EpicID); err == nil {
+			return b, model.OwnerEpic, *ticket.EpicID, nil
+		}
+	}
+	if b, err := s.GetActiveBinding(ctx, model.OwnerProject, ticket.ProjectID); err == nil {
+		return b, model.OwnerProject, ticket.ProjectID, nil
+	}
+	return model.ChannelBinding{}, model.OwnerTicket, ticket.ID, ErrNotFound
+}
+
+func (s *Store) AppendMessage(ctx context.Context, m model.ChannelMessage) (model.ChannelMessage, error) {
+	if len(m.Attachments) == 0 {
+		m.Attachments = json.RawMessage(`[]`)
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO channel_messages (
+			binding_id, owner_type, owner_id, source, discord_message_id,
+			actor_principal_id, assumed_role, session_id, author_display, trust_tier, content, attachments
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
+		ON CONFLICT (discord_message_id) DO UPDATE SET content = EXCLUDED.content
+		RETURNING id, created_at
+	`, m.BindingID, string(m.OwnerType), m.OwnerID, m.Source, m.DiscordMessageID,
+		m.ActorPrincipalID, m.AssumedRole, m.SessionID, m.AuthorDisplay, string(m.TrustTier), m.Content, string(m.Attachments)).Scan(&m.ID, &m.CreatedAt)
+	return m, err
+}
+
+func (s *Store) UpdateMessageByDiscordID(ctx context.Context, discordMsgID, content string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE channel_messages SET content = $2, edited_at = now() WHERE discord_message_id = $1`, discordMsgID, content)
+	return err
+}
+
+func (s *Store) SoftDeleteMessageByDiscordID(ctx context.Context, discordMsgID string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE channel_messages SET deleted_at = now() WHERE discord_message_id = $1`, discordMsgID)
+	return err
+}
+
+func (s *Store) ListMessages(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string, limit int) ([]model.ChannelMessage, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, binding_id, owner_type, owner_id, source, discord_message_id,
+		       actor_principal_id, assumed_role, session_id, author_display, trust_tier, content, attachments,
+		       created_at, edited_at, deleted_at
+		FROM channel_messages
+		WHERE owner_type = $1 AND owner_id = $2 AND deleted_at IS NULL
+		ORDER BY created_at DESC
+		LIMIT $3
+	`, string(ownerType), ownerID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var rev []model.ChannelMessage
+	for rows.Next() {
+		var m model.ChannelMessage
+		if err := rows.Scan(&m.ID, &m.BindingID, &m.OwnerType, &m.OwnerID, &m.Source, &m.DiscordMessageID,
+			&m.ActorPrincipalID, &m.AssumedRole, &m.SessionID, &m.AuthorDisplay, &m.TrustTier, &m.Content, &m.Attachments,
+			&m.CreatedAt, &m.EditedAt, &m.DeletedAt); err != nil {
+			return nil, err
+		}
+		rev = append(rev, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Reverse to chronological order.
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev, nil
+}
+
+func (s *Store) CheckAndTouchPingCooldown(ctx context.Context, ticketID, roleName string, cooldown time.Duration) (bool, error) {
+	if cooldown <= 0 {
+		return true, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var last time.Time
+	err = tx.QueryRow(ctx, `SELECT last_ping_at FROM ping_cooldowns WHERE ticket_id=$1 AND role_name=$2 FOR UPDATE`, ticketID, roleName).Scan(&last)
+	if err == nil && time.Since(last) < cooldown {
+		return false, nil
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ping_cooldowns (ticket_id, role_name, last_ping_at)
+		VALUES ($1, $2, now())
+		ON CONFLICT (ticket_id, role_name) DO UPDATE SET last_ping_at = now()
+	`, ticketID, roleName); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ── Runs, Steering & Schedules ───────────────────────────────────────────────
+
+func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun, error) {
+	if r.Status == "" {
+		r.Status = model.RunQueued
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO agent_runs (project_id, ticket_id, binding_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, created_at
+	`, r.ProjectID, r.TicketID, r.BindingID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status)).Scan(&r.ID, &r.CreatedAt)
+	return r, err
+}
+
+func (s *Store) GetRun(ctx context.Context, id string) (model.AgentRun, error) {
+	var r model.AgentRun
+	err := s.pool.QueryRow(ctx, `
+		SELECT r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.binding_id, r.schedule_id,
+		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
+		       r.status, r.turn_count, r.last_error, r.created_at, r.started_at, r.finished_at
+		FROM agent_runs r
+		JOIN projects p ON p.id = r.project_id
+		LEFT JOIN tickets t ON t.id = r.ticket_id
+		WHERE r.id = $1
+	`, id).Scan(&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
+		&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
+		&r.Status, &r.TurnCount, &r.LastError, &r.CreatedAt, &r.StartedAt, &r.FinishedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.AgentRun{}, ErrNotFound
+	}
+	return r, err
+}
+
+func (s *Store) ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var conds []string
+	var args []any
+	idx := 1
+	if projectSlug != "" {
+		conds = append(conds, fmt.Sprintf("p.slug = $%d", idx))
+		args = append(args, projectSlug)
+		idx++
+	}
+	if activeOnly {
+		conds = append(conds, "r.status IN ('queued','booting','working','idle','blocked')")
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = "WHERE " + strings.Join(conds, " AND ")
+	}
+	args = append(args, limit)
+	q := fmt.Sprintf(`
+		SELECT r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.binding_id, r.schedule_id,
+		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
+		       r.status, r.turn_count, r.last_error, r.created_at, r.started_at, r.finished_at
+		FROM agent_runs r
+		JOIN projects p ON p.id = r.project_id
+		LEFT JOIN tickets t ON t.id = r.ticket_id
+		%s
+		ORDER BY r.created_at DESC
+		LIMIT $%d
+	`, where, idx)
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.AgentRun
+	for rows.Next() {
+		var r model.AgentRun
+		if err := rows.Scan(&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
+			&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
+			&r.Status, &r.TurnCount, &r.LastError, &r.CreatedAt, &r.StartedAt, &r.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListActiveRunsForBinding(ctx context.Context, bindingID string) ([]model.AgentRun, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.binding_id, r.schedule_id,
+		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
+		       r.status, r.turn_count, r.last_error, r.created_at, r.started_at, r.finished_at
+		FROM agent_runs r
+		JOIN projects p ON p.id = r.project_id
+		LEFT JOIN tickets t ON t.id = r.ticket_id
+		WHERE r.binding_id = $1 AND r.status IN ('queued','booting','working','idle','blocked')
+		ORDER BY r.created_at ASC
+	`, bindingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.AgentRun
+	for rows.Next() {
+		var r model.AgentRun
+		if err := rows.Scan(&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
+			&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
+			&r.Status, &r.TurnCount, &r.LastError, &r.CreatedAt, &r.StartedAt, &r.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ClaimNextQueuedRun atomically claims one queued run whose backend matches one of the available lanes.
+func (s *Store) ClaimNextQueuedRun(ctx context.Context, allowedPrefixes []string) (model.AgentRun, error) {
+	if len(allowedPrefixes) == 0 {
+		return model.AgentRun{}, ErrNotFound
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, backend FROM agent_runs
+		WHERE status = 'queued'
+		ORDER BY created_at ASC
+		FOR UPDATE SKIP LOCKED
+		LIMIT 20
+	`)
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	var chosenID string
+	for rows.Next() {
+		var id, backend string
+		if err := rows.Scan(&id, &backend); err != nil {
+			rows.Close()
+			return model.AgentRun{}, err
+		}
+		for _, pref := range allowedPrefixes {
+			if strings.HasPrefix(backend, pref) {
+				chosenID = id
+				break
+			}
+		}
+		if chosenID != "" {
+			break
+		}
+	}
+	rows.Close()
+	if chosenID == "" {
+		return model.AgentRun{}, ErrNotFound
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE agent_runs SET status = 'booting', started_at = now() WHERE id = $1
+	`, chosenID); err != nil {
+		return model.AgentRun{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.AgentRun{}, err
+	}
+	return s.GetRun(ctx, chosenID)
+}
+
+func (s *Store) UpdateRunStatus(ctx context.Context, runID string, status model.RunStatus, hcAddr, hcName string, turnCount int, lastErr string) error {
+	finishedSQL := "finished_at"
+	if !status.IsActive() {
+		finishedSQL = "COALESCE(finished_at, now())"
+	}
+	_, err := s.pool.Exec(ctx, fmt.Sprintf(`
+		UPDATE agent_runs
+		SET status = $2,
+		    hc_addr = CASE WHEN $3 <> '' THEN $3 ELSE hc_addr END,
+		    hc_name = CASE WHEN $4 <> '' THEN $4 ELSE hc_name END,
+		    turn_count = CASE WHEN $5 > 0 THEN $5 ELSE turn_count END,
+		    last_error = CASE WHEN $6 <> '' THEN $6 ELSE last_error END,
+		    finished_at = %s
+		WHERE id = $1
+	`, finishedSQL), runID, string(status), hcAddr, hcName, turnCount, lastErr)
+	return err
+}
+
+func (s *Store) EnqueueSteering(ctx context.Context, runID, senderDiscordID string, mode model.SteeringMode, message string) (model.SteeringMessage, error) {
+	var m model.SteeringMessage
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO steering_queue (run_id, sender_discord_id, mode, message)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id, run_id, sender_discord_id, mode, message, status, error, created_at, delivered_at
+	`, runID, senderDiscordID, string(mode), message).Scan(&m.ID, &m.RunID, &m.SenderDiscordID, &m.Mode, &m.Message, &m.Status, &m.Error, &m.CreatedAt, &m.DeliveredAt)
+	return m, err
+}
+
+func (s *Store) ListPendingSteering(ctx context.Context, runIDs []string) ([]model.SteeringMessage, error) {
+	if len(runIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, run_id, sender_discord_id, mode, message, status, error, created_at, delivered_at
+		FROM steering_queue
+		WHERE status = 'pending' AND run_id = ANY($1)
+		ORDER BY created_at ASC
+	`, runIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.SteeringMessage
+	for rows.Next() {
+		var m model.SteeringMessage
+		if err := rows.Scan(&m.ID, &m.RunID, &m.SenderDiscordID, &m.Mode, &m.Message, &m.Status, &m.Error, &m.CreatedAt, &m.DeliveredAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkSteeringDone(ctx context.Context, id, status, errMsg string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE steering_queue
+		SET status = $2, error = $3, delivered_at = CASE WHEN $2='delivered' THEN now() ELSE delivered_at END
+		WHERE id = $1
+	`, id, status, errMsg)
+	return err
+}
+
+// ── Schedules ────────────────────────────────────────────────────────────────
+
+func (s *Store) ListSchedules(ctx context.Context, projectSlug string) ([]model.Schedule, error) {
+	q := `
+		SELECT sc.id, sc.project_id, p.slug, sc.name, sc.cron_expr, sc.nth_weekday, sc.timezone,
+		       sc.target_kind, sc.assumed_role, sc.backend, sc.prompt_template, sc.overlap_policy,
+		       sc.enabled, sc.last_run_at, sc.next_run_at, sc.created_at
+		FROM schedules sc
+		JOIN projects p ON p.id = sc.project_id
+	`
+	var args []any
+	if projectSlug != "" {
+		q += ` WHERE p.slug = $1 `
+		args = append(args, projectSlug)
+	}
+	q += ` ORDER BY sc.created_at ASC`
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Schedule
+	for rows.Next() {
+		var sc model.Schedule
+		var nth []byte
+		if err := rows.Scan(&sc.ID, &sc.ProjectID, &sc.ProjectSlug, &sc.Name, &sc.CronExpr, &nth, &sc.Timezone,
+			&sc.TargetKind, &sc.AssumedRole, &sc.Backend, &sc.PromptTemplate, &sc.OverlapPolicy,
+			&sc.Enabled, &sc.LastRunAt, &sc.NextRunAt, &sc.CreatedAt); err != nil {
+			return nil, err
+		}
+		if len(nth) > 0 {
+			var nw model.NthWeekday
+			if json.Unmarshal(nth, &nw) == nil && nw.Nth > 0 {
+				sc.NthWeekday = &nw
+			}
+		}
+		out = append(out, sc)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetSchedule(ctx context.Context, id string) (model.Schedule, error) {
+	var sc model.Schedule
+	var nth []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT sc.id, sc.project_id, p.slug, sc.name, sc.cron_expr, sc.nth_weekday, sc.timezone,
+		       sc.target_kind, sc.assumed_role, sc.backend, sc.prompt_template, sc.overlap_policy,
+		       sc.enabled, sc.last_run_at, sc.next_run_at, sc.created_at
+		FROM schedules sc
+		JOIN projects p ON p.id = sc.project_id
+		WHERE sc.id = $1
+	`, id).Scan(&sc.ID, &sc.ProjectID, &sc.ProjectSlug, &sc.Name, &sc.CronExpr, &nth, &sc.Timezone,
+		&sc.TargetKind, &sc.AssumedRole, &sc.Backend, &sc.PromptTemplate, &sc.OverlapPolicy,
+		&sc.Enabled, &sc.LastRunAt, &sc.NextRunAt, &sc.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Schedule{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Schedule{}, err
+	}
+	if len(nth) > 0 {
+		var nw model.NthWeekday
+		if json.Unmarshal(nth, &nw) == nil && nw.Nth > 0 {
+			sc.NthWeekday = &nw
+		}
+	}
+	return sc, nil
+}
+
+func (s *Store) CreateSchedule(ctx context.Context, sc model.Schedule) (model.Schedule, error) {
+	var nthParam any
+	if sc.NthWeekday != nil {
+		b, _ := json.Marshal(sc.NthWeekday)
+		nthParam = string(b)
+	}
+	if sc.Timezone == "" {
+		sc.Timezone = "America/New_York"
+	}
+	if sc.OverlapPolicy == "" {
+		sc.OverlapPolicy = "forbid"
+	}
+	if sc.TargetKind == "" {
+		sc.TargetKind = "herdr_run"
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO schedules (project_id, name, cron_expr, nth_weekday, timezone, target_kind, assumed_role, backend, prompt_template, overlap_policy, enabled, next_run_at)
+		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12)
+		RETURNING id, created_at
+	`, sc.ProjectID, sc.Name, sc.CronExpr, nthParam, sc.Timezone, sc.TargetKind, sc.AssumedRole, sc.Backend, sc.PromptTemplate, sc.OverlapPolicy, sc.Enabled, sc.NextRunAt).Scan(&sc.ID, &sc.CreatedAt)
+	return sc, err
+}
+
+func (s *Store) SetScheduleEnabled(ctx context.Context, id string, enabled bool, nextRun *time.Time) error {
+	_, err := s.pool.Exec(ctx, `UPDATE schedules SET enabled = $2, next_run_at = $3 WHERE id = $1`, id, enabled, nextRun)
+	return err
+}
+
+func (s *Store) UpdateScheduleTimes(ctx context.Context, id string, lastRun *time.Time, nextRun *time.Time) error {
+	_, err := s.pool.Exec(ctx, `UPDATE schedules SET last_run_at = COALESCE($2, last_run_at), next_run_at = $3 WHERE id = $1`, id, lastRun, nextRun)
+	return err
+}
+
+func (s *Store) HasActiveRunForSchedule(ctx context.Context, scheduleID string) (bool, error) {
+	var exists bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM agent_runs
+			WHERE schedule_id = $1 AND status IN ('queued','booting','working','idle','blocked')
+		)
+	`, scheduleID).Scan(&exists)
+	return exists, err
+}

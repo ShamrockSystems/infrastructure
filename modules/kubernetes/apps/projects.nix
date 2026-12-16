@@ -1,0 +1,610 @@
+# Shamrock Projects (`https://project.shamrock.systems`): Kanban project
+# management, write-gated RBAC with STS virtual assumed roles, Streamable
+# HTTP MCP server, herdr session queue & hybrid scheduler, and Discord
+# bot interface.
+#
+#   outside -> Cloudflare -> hellebore tunnel -> Istio Gateway
+#     -> HTTPRoute (project.shamrock.systems) -> projects:8080 (Go + SolidJS)
+#   herdr / pods -> projects.projects.svc:8081 (/v1/sts/assume, /mcp, /v1/runner/*)
+#
+# Four parts:
+#   projects         (k8s, Argo CD) Go + embedded SolidJS deployment, CNPG
+#                    projects-db (3 instances, ceph-block), AuthorizationPolicy,
+#                    Keycloak confidential webClient + Kyverno GeneratingPolicy
+#                    syncing keycloak/keycloak-client-web-projects-secret into
+#                    projects/, HTTPRoute, and isolated cve-scanner CronJob.
+#   projects-node    (nixos, every node) optional Discord bot token from sops
+#                    (`projects/discord-bot-token` -> projects/projects-discord)
+#                    behind shamrock.kubernetes.projects.discordBot.
+#   projects-public  (greennet, cloudflare) proxied CNAME on the hellebore
+#                    tunnel (./cloudflared.nix).
+{
+  cloudflare,
+  keys,
+  secrets,
+  ...
+}:
+let
+  namespace = "projects";
+  app = "projects";
+  publicName = "project.shamrock.systems";
+  wi = import ./_workload-identity.nix;
+
+  uiPort = 8080;
+  apiPort = 8081;
+
+  oidcSecretName = "keycloak-client-web-projects-secret";
+  oidcDir = "/run/oidc";
+  discordSecret = "projects-discord";
+  discordDir = "/run/projects-discord";
+
+  postgresImage = "ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f";
+
+  # Non-secret Discord identifiers provided by the operator (2026-12-16).
+  discordConfig = {
+    appId = "1582674648691114139";
+    publicKey = "161fa32ea87e709a6fbd9a94a16b2bc6d35d2aea5c851e93ea7dbfe69ae60d96";
+    guildId = "1090406981153591307";
+    activeCategoryId = "1582630696546082856";
+    graveyardCategoryId = "1582672610964283422";
+    operatorRoleId = "1582681391366152343";
+    graveyardMax = "8";
+  };
+
+  principal = ns: sa: "cluster.local/ns/${ns}/sa/${sa}";
+in
+{
+  den.aspects.projects.k8s =
+    { pkgs, nix-snapshotter, ... }:
+    let
+      inherit (import ./_nix-image.nix { inherit pkgs nix-snapshotter; }) buildNixImage;
+
+      projectsPkg = import ./_projects/package.nix {
+        inherit pkgs;
+        withFrontend = true;
+      };
+
+      image = buildNixImage {
+        name = app;
+        config = {
+          entrypoint = [ "${pkgs.lib.getExe projectsPkg}" ];
+          env = [ "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" ];
+        };
+      };
+
+      cveScannerScript = pkgs.writeShellApplication {
+        name = "projects-cve-scan";
+        runtimeInputs = [
+          pkgs.curl
+          pkgs.jq
+          pkgs.coreutils
+        ];
+        text = ''
+          set -euo pipefail
+          API="http://${app}.${namespace}.svc.cluster.local:${toString apiPort}"
+
+          kc_tok="$(curl -fsS --max-time 20 "${wi.tokenUrl}" \
+            --data-urlencode grant_type=client_credentials \
+            --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+            --data-urlencode "client_assertion@${wi.tokenPath}" \
+            | jq -er .access_token)"
+
+          sts_tok="$(jq -nc '{role:"cve-triage",projects:["infrastructure"],session_ref:"cron:cve-scanner",ttl:"30m"}' \
+            | curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $kc_tok" -H 'Content-Type: application/json' --data @- "$API/v1/sts/assume" \
+            | jq -er .token)"
+
+          mcp_call() {
+            local name=$1 args=$2
+            jq -nc --arg n "$name" --argjson a "$args" \
+              '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$n,arguments:$a}}' \
+              | curl -fsS --max-time 30 -X POST \
+                  -H "Authorization: Bearer $sts_tok" \
+                  -H 'Content-Type: application/json' \
+                  -H 'Accept: application/json, text/event-stream' \
+                  --data @- "$API/mcp" \
+              | jq -er '.result.content[0].text | fromjson'
+          }
+
+          existing="$(mcp_call search_tickets '{"project":"infrastructure","label":"cve"}')"
+
+          advisories="$(curl -fsS --max-time 30 \
+            -H 'Accept: application/vnd.github+json' \
+            'https://api.github.com/advisories?severity=critical,high&per_page=25')"
+
+          # Filter advisories mentioning core estate components.
+          echo "$advisories" | jq -c '.[] | select(.summary + " " + (.description // "") | test("keycloak|istio|cilium|kyverno|kubernetes|openbao|kubevirt|cloudnative-pg|postgresql|golang|containerd"; "i"))' \
+          | while IFS= read -r adv; do
+              ghsa="$(jq -r '.ghsa_id' <<<"$adv")"
+              cve="$(jq -r '.cve_id // empty' <<<"$adv")"
+              id="''${cve:-$ghsa}"
+              summary="$(jq -r '.summary' <<<"$adv")"
+              sev="$(jq -r '.severity' <<<"$adv")"
+              url="$(jq -r '.html_url' <<<"$adv")"
+
+              if echo "$existing" | jq -e --arg id "$id" 'any(.[]; (.title | contains($id)) or (.body_md | contains($id)))' >/dev/null; then
+                continue
+              fi
+
+              prio="high"
+              [ "$sev" = "critical" ] && prio="urgent"
+              body="Automated CVE scan match for **$id** ($ghsa, severity: $sev).\n\nSource: $url\n\n$summary"
+              args="$(jq -nc --arg t "[$id] $summary" --arg b "$body" --arg p "$prio" \
+                '{project:"infrastructure",title:($t[0:140]),body_md:$b,status:"triage",priority:$p,labels:["cve","security"]}')"
+              mcp_call create_ticket "$args" >/dev/null
+              echo "created CVE ticket for $id"
+            done
+        '';
+      };
+
+      cveImage = buildNixImage {
+        name = "projects-cve-scanner";
+        config = {
+          entrypoint = [ (pkgs.lib.getExe cveScannerScript) ];
+          env = [ "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" ];
+        };
+      };
+
+      labels.app = app;
+      uid = 65532;
+    in
+    {
+      # Confidential OIDC PKCE web client; Kyverno clones its generated Secret
+      # (`keycloak/keycloak-client-web-projects-secret`) into `projects`.
+      shamrock.keycloak.webClients.${app} = {
+        name = "Shamrock Projects";
+        redirectUris = [ "https://${publicName}/auth/callback" ];
+        public = false;
+      };
+
+      shamrock.keycloak.workloads.herdr.audiences = [ app ];
+      shamrock.keycloak.workloads.cve-scanner = {
+        inherit namespace;
+        serviceAccount = "cve-scanner";
+        audiences = [ app ];
+      };
+
+      applications.${app} = {
+        inherit namespace;
+        createNamespace = true;
+        syncPolicy.retry = {
+          limit = 10;
+          backoff = {
+            duration = "15s";
+            factor = 2;
+            maxDuration = "5m";
+          };
+        };
+
+        resources = {
+          namespaces.${namespace}.metadata.labels."istio.io/dataplane-mode" = "ambient";
+
+          serviceAccounts.${app}.automountServiceAccountToken = false;
+          serviceAccounts.cve-scanner.automountServiceAccountToken = false;
+
+          deployments.${app}.spec = {
+            # Single replica while Discord gateway runs in-process.
+            replicas = 1;
+            strategy.type = "Recreate";
+            selector.matchLabels = labels;
+            template = {
+              metadata.labels = labels;
+              spec = {
+                serviceAccountName = app;
+                automountServiceAccountToken = false;
+                securityContext = {
+                  runAsNonRoot = true;
+                  runAsUser = uid;
+                  runAsGroup = uid;
+                  seccompProfile.type = "RuntimeDefault";
+                };
+                containers = [
+                  {
+                    name = app;
+                    image = "nix:0${image}";
+                    imagePullPolicy = "IfNotPresent";
+                    args = [ "serve" ];
+                    env = [
+                      {
+                        name = "DATABASE_URL";
+                        valueFrom.secretKeyRef = {
+                          name = "projects-db-app";
+                          key = "uri";
+                        };
+                      }
+                    ]
+                    ++ pkgs.lib.mapAttrsToList (name: value: { inherit name value; }) {
+                      PROJECTS_UI_LISTEN = ":${toString uiPort}";
+                      PROJECTS_API_LISTEN = ":${toString apiPort}";
+                      PROJECTS_PUBLIC_URL = "https://${publicName}";
+                      PROJECTS_ISSUER = wi.issuer;
+                      PROJECTS_KEYCLOAK_INTERNAL = wi.serviceUrl;
+                      PROJECTS_CLIENT_ID = app;
+                      PROJECTS_CLIENT_SECRET_FILE = "${oidcDir}/clientSecret";
+                      PROJECTS_OPERATOR_SUB = keys.operatorKeycloakSub;
+                      PROJECTS_DISCORD_BOT_TOKEN_FILE = "${discordDir}/bot-token";
+                      PROJECTS_DISCORD_APP_ID = discordConfig.appId;
+                      PROJECTS_DISCORD_GUILD_ID = discordConfig.guildId;
+                      PROJECTS_DISCORD_ACTIVE_CATEGORY_ID = discordConfig.activeCategoryId;
+                      PROJECTS_DISCORD_GRAVEYARD_CATEGORY_ID = discordConfig.graveyardCategoryId;
+                      PROJECTS_DISCORD_GRAVEYARD_MAX = discordConfig.graveyardMax;
+                      PROJECTS_DISCORD_OPERATOR_ROLE_ID = discordConfig.operatorRoleId;
+                      PROJECTS_DISCORD_OPERATOR_IDS = keys.operatorDiscordId or "";
+                    };
+                    ports = [
+                      {
+                        name = "ui";
+                        containerPort = uiPort;
+                        protocol = "TCP";
+                      }
+                      {
+                        name = "api";
+                        containerPort = apiPort;
+                        protocol = "TCP";
+                      }
+                    ];
+                    readinessProbe.httpGet = {
+                      path = "/healthz";
+                      port = uiPort;
+                    };
+                    livenessProbe.httpGet = {
+                      path = "/healthz";
+                      port = uiPort;
+                    };
+                    resources = {
+                      requests = {
+                        cpu = "20m";
+                        memory = "64Mi";
+                      };
+                      limits.memory = "512Mi";
+                    };
+                    securityContext = {
+                      allowPrivilegeEscalation = false;
+                      capabilities.drop = [ "ALL" ];
+                      readOnlyRootFilesystem = true;
+                    };
+                    volumeMounts = [
+                      {
+                        name = "oidc";
+                        mountPath = oidcDir;
+                        readOnly = true;
+                      }
+                      {
+                        name = "discord";
+                        mountPath = discordDir;
+                        readOnly = true;
+                      }
+                    ];
+                  }
+                ];
+                volumes = [
+                  {
+                    name = "oidc";
+                    secret = {
+                      secretName = oidcSecretName;
+                      optional = true;
+                    };
+                  }
+                  {
+                    name = "discord";
+                    secret = {
+                      secretName = discordSecret;
+                      optional = true;
+                    };
+                  }
+                ];
+              };
+            };
+          };
+
+          services.${app}.spec = {
+            selector = labels;
+            ports = [
+              {
+                name = "ui";
+                port = 80;
+                targetPort = "ui";
+              }
+              {
+                name = "api";
+                port = apiPort;
+                targetPort = "api";
+              }
+            ];
+          };
+
+          cronJobs.cve-scanner.spec = {
+            schedule = "0 8 * * *";
+            concurrencyPolicy = "Forbid";
+            successfulJobsHistoryLimit = 3;
+            failedJobsHistoryLimit = 3;
+            jobTemplate.spec.template.spec = {
+              serviceAccountName = "cve-scanner";
+              automountServiceAccountToken = false;
+              restartPolicy = "OnFailure";
+              securityContext = {
+                runAsNonRoot = true;
+                runAsUser = uid;
+                runAsGroup = uid;
+                seccompProfile.type = "RuntimeDefault";
+              };
+              containers = [
+                {
+                  name = "cve-scanner";
+                  image = "nix:0${cveImage}";
+                  imagePullPolicy = "IfNotPresent";
+                  volumeMounts = [ wi.volumeMount ];
+                  securityContext = {
+                    allowPrivilegeEscalation = false;
+                    capabilities.drop = [ "ALL" ];
+                    readOnlyRootFilesystem = true;
+                  };
+                  resources = {
+                    requests = {
+                      cpu = "10m";
+                      memory = "32Mi";
+                    };
+                    limits.memory = "128Mi";
+                  };
+                }
+              ];
+              volumes = [ wi.volume ];
+            };
+          };
+        };
+
+        yamls = map builtins.toJSON [
+          {
+            apiVersion = "postgresql.cnpg.io/v1";
+            kind = "Cluster";
+            metadata = {
+              name = "projects-db";
+              inherit namespace;
+            };
+            spec = {
+              instances = 3;
+              imageName = postgresImage;
+              smartShutdownTimeout = 15;
+              bootstrap.initdb = {
+                database = app;
+                owner = app;
+              };
+              storage = {
+                size = "10Gi";
+                storageClass = "ceph-block";
+              };
+              resources = {
+                requests = {
+                  cpu = "50m";
+                  memory = "256Mi";
+                };
+                limits.memory = "1Gi";
+              };
+            };
+          }
+          {
+            apiVersion = "security.istio.io/v1";
+            kind = "AuthorizationPolicy";
+            metadata = {
+              name = "projects-db";
+              inherit namespace;
+            };
+            spec = {
+              selector.matchLabels."cnpg.io/cluster" = "projects-db";
+              action = "ALLOW";
+              rules = [
+                {
+                  from = [
+                    {
+                      source.principals = [
+                        (principal namespace app)
+                        (principal namespace "projects-db")
+                      ];
+                    }
+                  ];
+                  to = [ { operation.ports = [ "5432" ]; } ];
+                }
+                {
+                  from = [
+                    {
+                      source.principals = [
+                        (principal "cnpg-system" "cnpg")
+                        (principal namespace "projects-db")
+                      ];
+                    }
+                  ];
+                  to = [ { operation.ports = [ "8000" ]; } ];
+                }
+              ];
+            };
+          }
+          # Scoped RBAC for Kyverno background-controller to clone only this
+          # Keycloak web client's generated secret into `projects`.
+          {
+            apiVersion = "rbac.authorization.k8s.io/v1";
+            kind = "Role";
+            metadata = {
+              name = "kyverno-sync-projects-oidc-src";
+              namespace = wi.namespace;
+            };
+            rules = [
+              {
+                apiGroups = [ "" ];
+                resources = [ "secrets" ];
+                resourceNames = [ oidcSecretName ];
+                verbs = [ "get" ];
+              }
+            ];
+          }
+          {
+            apiVersion = "rbac.authorization.k8s.io/v1";
+            kind = "RoleBinding";
+            metadata = {
+              name = "kyverno-sync-projects-oidc-src";
+              namespace = wi.namespace;
+            };
+            roleRef = {
+              apiGroup = "rbac.authorization.k8s.io";
+              kind = "Role";
+              name = "kyverno-sync-projects-oidc-src";
+            };
+            subjects = [
+              {
+                kind = "ServiceAccount";
+                name = "kyverno-background-controller";
+                namespace = "kyverno";
+              }
+            ];
+          }
+          {
+            apiVersion = "rbac.authorization.k8s.io/v1";
+            kind = "Role";
+            metadata = {
+              name = "kyverno-sync-projects-oidc-dst";
+              inherit namespace;
+            };
+            rules = [
+              {
+                apiGroups = [ "" ];
+                resources = [ "secrets" ];
+                resourceNames = [ oidcSecretName ];
+                verbs = [
+                  "get"
+                  "update"
+                  "patch"
+                  "delete"
+                ];
+              }
+              {
+                apiGroups = [ "" ];
+                resources = [ "secrets" ];
+                verbs = [ "create" ];
+              }
+            ];
+          }
+          {
+            apiVersion = "rbac.authorization.k8s.io/v1";
+            kind = "RoleBinding";
+            metadata = {
+              name = "kyverno-sync-projects-oidc-dst";
+              inherit namespace;
+            };
+            roleRef = {
+              apiGroup = "rbac.authorization.k8s.io";
+              kind = "Role";
+              name = "kyverno-sync-projects-oidc-dst";
+            };
+            subjects = [
+              {
+                kind = "ServiceAccount";
+                name = "kyverno-background-controller";
+                namespace = "kyverno";
+              }
+            ];
+          }
+          {
+            apiVersion = "policies.kyverno.io/v1";
+            kind = "GeneratingPolicy";
+            metadata = {
+              name = "sync-projects-oidc-secret";
+              annotations = {
+                "argocd.argoproj.io/sync-wave" = "1";
+                "argocd.argoproj.io/sync-options" = "SkipDryRunOnMissingResource=true";
+              };
+            };
+            spec = {
+              evaluation = {
+                generateExisting.enabled = true;
+                synchronize.enabled = true;
+              };
+              failurePolicy = "Ignore";
+              matchConstraints.resourceRules = [
+                {
+                  apiGroups = [ "" ];
+                  apiVersions = [ "v1" ];
+                  operations = [
+                    "CREATE"
+                    "UPDATE"
+                  ];
+                  resources = [ "secrets" ];
+                  resourceNames = [ oidcSecretName ];
+                }
+              ];
+              matchConditions = [
+                {
+                  name = "only-keycloak-namespace";
+                  expression = "object.metadata.namespace == '${wi.namespace}'";
+                }
+              ];
+              generate = [
+                {
+                  expression = ''generator.Apply("${namespace}", [object])'';
+                }
+              ];
+            };
+          }
+          {
+            apiVersion = "gateway.networking.k8s.io/v1";
+            kind = "HTTPRoute";
+            metadata = {
+              name = app;
+              inherit namespace;
+            };
+            spec = {
+              parentRefs = [
+                {
+                  name = "ingress";
+                  namespace = "istio-ingress";
+                }
+              ];
+              hostnames = [ publicName ];
+              rules = [
+                {
+                  backendRefs = [
+                    {
+                      name = app;
+                      port = 80;
+                    }
+                  ];
+                }
+              ];
+            };
+          }
+        ];
+      };
+    };
+
+  # ── Nodes: optional Discord bot token from sops -> Secret projects/projects-discord
+  den.aspects.projects-node.nixos =
+    { config, lib, ... }:
+    let
+      cfg = config.shamrock.kubernetes;
+    in
+    {
+      options.shamrock.kubernetes.projects.discordBot = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Give the projects service its Discord bot token from sops (`projects/discord-bot-token` in the cluster's secrets file). Turn on once it is there.";
+      };
+
+      config = lib.mkIf cfg.projects.discordBot {
+        sops.secrets."projects/discord-bot-token" = {
+          sopsFile = secrets + "/clusters/${cfg.cluster.name}.yaml";
+        };
+        shamrock.kubernetes.bootstrapSecrets."${namespace}/${discordSecret}".files.bot-token =
+          config.sops.secrets."projects/discord-bot-token".path;
+      };
+    };
+
+  # ── Cloudflare: public UI hostname on the hellebore tunnel.
+  # Kept open at Cloudflare (no single-operator Access policy) so Keycloak
+  # passkeys + app-level RBAC can admit non-operator users/swarms when added.
+  den.aspects.projects-public.cloudflare.resource.cloudflare_dns_record.shamrock_systems_project_cname =
+    {
+      zone_id = cloudflare.zones."shamrock.systems";
+      name = publicName;
+      type = "CNAME";
+      content = "\${cloudflare_zero_trust_tunnel_cloudflared.hellebore.id}.cfargotunnel.com";
+      proxied = true;
+      ttl = 1;
+    };
+}

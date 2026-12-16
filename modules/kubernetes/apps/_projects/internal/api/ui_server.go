@@ -1,0 +1,852 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net/http"
+	"strings"
+	"time"
+
+	"shamrock.systems/projects/internal/auth"
+	"shamrock.systems/projects/internal/discord"
+	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/scheduler"
+	"shamrock.systems/projects/internal/store"
+	"shamrock.systems/projects/web"
+)
+
+type UIServer struct {
+	store     *store.Store
+	oidc      *auth.OIDCWeb
+	discord   discord.ChannelManager
+	scheduler *scheduler.Scheduler
+	issuer    string
+	publicURL string
+}
+
+func NewUIServer(st *store.Store, oidcWeb *auth.OIDCWeb, dc discord.ChannelManager, sched *scheduler.Scheduler, issuer, publicURL string) *UIServer {
+	return &UIServer{
+		store:     st,
+		oidc:      oidcWeb,
+		discord:   dc,
+		scheduler: sched,
+		issuer:    issuer,
+		publicURL: strings.TrimRight(publicURL, "/"),
+	}
+}
+
+func (s *UIServer) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /auth/login", s.oidc.StartLogin)
+	mux.HandleFunc("GET /auth/callback", s.handleCallback)
+	mux.HandleFunc("POST /auth/logout", s.handleLogout)
+
+	mux.HandleFunc("GET /api/v1/me", s.handleMe)
+	mux.HandleFunc("GET /api/v1/projects", s.requireSession(false, s.handleListProjects))
+	mux.HandleFunc("POST /api/v1/projects", s.requireSession(true, s.handleCreateProject))
+	mux.HandleFunc("POST /api/v1/projects/{slug}/archive", s.requireSession(true, s.handleArchiveProject))
+	mux.HandleFunc("GET /api/v1/projects/{slug}/epics", s.requireSession(false, s.handleListEpics))
+	mux.HandleFunc("POST /api/v1/projects/{slug}/epics", s.requireSession(true, s.handleCreateEpic))
+	mux.HandleFunc("POST /api/v1/epics/{id}/close", s.requireSession(true, s.handleCloseEpic))
+	mux.HandleFunc("POST /api/v1/epics/{id}/channel", s.requireSession(true, s.handleCreateEpicChannel))
+	mux.HandleFunc("GET /api/v1/projects/{slug}/tickets", s.requireSession(false, s.handleListTickets))
+	mux.HandleFunc("POST /api/v1/projects/{slug}/tickets", s.requireSession(true, s.handleCreateTicket))
+	mux.HandleFunc("POST /api/v1/projects/{slug}/orchestrate", s.requireSession(true, s.handleOrchestrate))
+
+	mux.HandleFunc("GET /api/v1/tickets/{key}", s.requireSession(false, s.handleGetTicket))
+	mux.HandleFunc("PATCH /api/v1/tickets/{key}", s.requireSession(true, s.handleUpdateTicket))
+	mux.HandleFunc("POST /api/v1/tickets/{key}/transition", s.requireSession(true, s.handleTransitionTicket))
+	mux.HandleFunc("POST /api/v1/tickets/{key}/channel", s.requireSession(true, s.handleCreateTicketChannel))
+
+	mux.HandleFunc("GET /api/v1/messages", s.requireSession(false, s.handleListMessages))
+	mux.HandleFunc("POST /api/v1/messages", s.requireSession(true, s.handlePostMessage))
+
+	mux.HandleFunc("GET /api/v1/runs", s.requireSession(false, s.handleListRuns))
+	mux.HandleFunc("POST /api/v1/runs", s.requireSession(true, s.handleCreateRun))
+
+	mux.HandleFunc("GET /api/v1/schedules", s.requireSession(false, s.handleListSchedules))
+	mux.HandleFunc("POST /api/v1/schedules", s.requireSession(true, s.handleCreateSchedule))
+	mux.HandleFunc("POST /api/v1/schedules/{id}/toggle", s.requireSession(true, s.handleToggleSchedule))
+	mux.HandleFunc("POST /api/v1/schedules/{id}/run-now", s.requireSession(true, s.handleRunScheduleNow))
+
+	mux.HandleFunc("GET /api/v1/admin/rbac", s.requireSession(false, s.handleGetRBAC))
+	mux.HandleFunc("POST /api/v1/admin/principals", s.requireSession(true, s.handleCreatePrincipal))
+	mux.HandleFunc("POST /api/v1/admin/bindings", s.requireSession(true, s.handleCreateBinding))
+
+	// Embedded SolidJS SPA fallback.
+	distFS, err := fs.Sub(web.DistFS, "dist")
+	if err == nil {
+		fileSrv := http.FileServer(http.FS(distFS))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/auth/") {
+				http.NotFound(w, r)
+				return
+			}
+			clean := strings.TrimPrefix(r.URL.Path, "/")
+			if clean == "" {
+				clean = "index.html"
+			}
+			if _, statErr := fs.Stat(distFS, clean); statErr == nil {
+				fileSrv.ServeHTTP(w, r)
+				return
+			}
+			b, readErr := fs.ReadFile(distFS, "index.html")
+			if readErr != nil {
+				http.Error(w, "UI assets not built", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(b)
+		})
+	}
+	return mux
+}
+
+func (s *UIServer) handleCallback(w http.ResponseWriter, r *http.Request) {
+	res, err := s.oidc.HandleCallback(r)
+	if err != nil {
+		http.Error(w, "login failed: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+	p, err := s.store.UpsertHumanPrincipal(r.Context(), s.issuer, res.Subject, res.DisplayName)
+	if err != nil {
+		http.Error(w, "failed to record user: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := s.oidc.IssueCookie(w, r, p.ID, s.issuer, res.Subject, res.DisplayName); err != nil {
+		http.Error(w, "failed to create session", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, res.ReturnTo, http.StatusFound)
+}
+
+func (s *UIServer) handleLogout(w http.ResponseWriter, r *http.Request) {
+	s.oidc.ClearCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
+}
+
+func (s *UIServer) sessionCaller(r *http.Request) (auth.Caller, auth.WebSessionClaims, error) {
+	sess, err := s.oidc.ReadCookie(r)
+	if err != nil {
+		return auth.Caller{}, auth.WebSessionClaims{}, err
+	}
+	p, err := s.store.GetPrincipalByID(r.Context(), sess.PrincipalID)
+	if err != nil {
+		return auth.Caller{}, auth.WebSessionClaims{}, err
+	}
+	role, err := s.store.HighestHumanRole(r.Context(), p.ID)
+	if err != nil {
+		// Authenticated human with no write binding gets read-only role.
+		role = model.VirtualRole{Name: "viewer"}
+	}
+	return auth.Caller{Principal: p, Role: role, SessionRef: "web"}, sess, nil
+}
+
+func (s *UIServer) requireSession(checkCSRF bool, next func(http.ResponseWriter, *http.Request, auth.Caller)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		caller, sess, err := s.sessionCaller(r)
+		if err != nil {
+			apiErr(w, http.StatusUnauthorized, "login required")
+			return
+		}
+		if checkCSRF {
+			got := r.Header.Get("X-CSRF-Token")
+			if got == "" || got != sess.CSRF {
+				apiErr(w, http.StatusForbidden, "invalid csrf token")
+				return
+			}
+		}
+		next(w, r, caller)
+	}
+}
+
+func (s *UIServer) handleMe(w http.ResponseWriter, r *http.Request) {
+	caller, sess, err := s.sessionCaller(r)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated":   false,
+			"discord_enabled": s.discord != nil && s.discord.Enabled(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated":   true,
+		"principal":       caller.Principal,
+		"role":            caller.Role,
+		"csrf":            sess.CSRF,
+		"discord_enabled": s.discord != nil && s.discord.Enabled(),
+	})
+}
+
+func (s *UIServer) handleListProjects(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	list, err := s.store.ListProjects(r.Context(), r.URL.Query().Get("archived") == "1")
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []model.Project{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	if err := c.RequireCap(model.CapProjectManage, ""); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		Slug              string `json:"slug"`
+		KeyPrefix         string `json:"key_prefix"`
+		Name              string `json:"name"`
+		Description       string `json:"description"`
+		AutoCreateChannel *bool  `json:"auto_create_channel"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Slug == "" || req.KeyPrefix == "" || req.Name == "" {
+		apiErr(w, http.StatusBadRequest, "slug, key_prefix, and name are required")
+		return
+	}
+	autoChan := true
+	if req.AutoCreateChannel != nil {
+		autoChan = *req.AutoCreateChannel
+	}
+	pid := c.Principal.ID
+	proj, err := s.store.CreateProject(r.Context(), req.Slug, req.KeyPrefix, req.Name, req.Description, autoChan, &pid)
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if autoChan && s.discord != nil && s.discord.Enabled() {
+		if b, err := s.discord.EnsureChannel(r.Context(), model.OwnerProject, proj.ID, proj.Slug, s.publicURL+"/projects/"+proj.Slug); err == nil {
+			proj.DiscordChannelID = b.DiscordChannelID
+		}
+	}
+	writeJSON(w, http.StatusCreated, proj)
+}
+
+func (s *UIServer) handleArchiveProject(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	slug := r.PathValue("slug")
+	if err := c.RequireCap(model.CapProjectManage, slug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	proj, err := s.store.ArchiveProject(r.Context(), slug)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if s.discord != nil && s.discord.Enabled() {
+		_ = s.discord.ArchiveChannel(r.Context(), model.OwnerProject, proj.ID)
+	}
+	writeJSON(w, http.StatusOK, proj)
+}
+
+func (s *UIServer) handleListEpics(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	proj, err := s.store.GetProjectBySlug(r.Context(), r.PathValue("slug"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	epics, err := s.store.ListEpics(r.Context(), proj.ID)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if epics == nil {
+		epics = []model.Epic{}
+	}
+	writeJSON(w, http.StatusOK, epics)
+}
+
+func (s *UIServer) handleCreateEpic(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	slug := r.PathValue("slug")
+	if err := c.RequireCap(model.CapEpicManage, slug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	proj, err := s.store.GetProjectBySlug(r.Context(), slug)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	var req struct {
+		Slug          string `json:"slug"`
+		Title         string `json:"title"`
+		Description   string `json:"description"`
+		CreateChannel bool   `json:"create_channel"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	pid := c.Principal.ID
+	ep, err := s.store.CreateEpic(r.Context(), proj.ID, req.Slug, req.Title, req.Description, &pid)
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.CreateChannel && s.discord != nil && s.discord.Enabled() {
+		if b, err := s.discord.EnsureChannel(r.Context(), model.OwnerEpic, ep.ID, proj.Slug+"-"+ep.Slug, ep.Title); err == nil {
+			ep.DiscordChannelID = b.DiscordChannelID
+		}
+	}
+	writeJSON(w, http.StatusCreated, ep)
+}
+
+func (s *UIServer) handleCloseEpic(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	if err := c.RequireCap(model.CapEpicManage, ""); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	ep, err := s.store.CloseEpic(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if s.discord != nil && s.discord.Enabled() {
+		_ = s.discord.ArchiveChannel(r.Context(), model.OwnerEpic, ep.ID)
+	}
+	writeJSON(w, http.StatusOK, ep)
+}
+
+func (s *UIServer) handleCreateEpicChannel(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	if err := c.RequireCap(model.CapDiscordCreateChan, ""); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	ep, err := s.store.GetEpic(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "epic not found")
+		return
+	}
+	if s.discord == nil || !s.discord.Enabled() {
+		apiErr(w, http.StatusServiceUnavailable, "discord bot not connected")
+		return
+	}
+	b, err := s.discord.EnsureChannel(r.Context(), model.OwnerEpic, ep.ID, ep.Slug, ep.Title)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
+}
+
+func (s *UIServer) handleListTickets(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	q := r.URL.Query()
+	list, err := s.store.ListTickets(r.Context(), r.PathValue("slug"), q.Get("status"), q.Get("label"), q.Get("q"), q.Get("include_closed") != "0")
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []model.Ticket{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *UIServer) handleCreateTicket(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	slug := r.PathValue("slug")
+	var req struct {
+		EpicID        *string  `json:"epic_id"`
+		Title         string   `json:"title"`
+		BodyMD        string   `json:"body_md"`
+		Status        string   `json:"status"`
+		Priority      string   `json:"priority"`
+		Labels        []string `json:"labels"`
+		CreateChannel bool     `json:"create_channel"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	st := model.TicketStatus(req.Status)
+	if st == "" {
+		st = model.StatusBacklog
+	}
+	if err := c.ValidateCreateTicket(slug, st); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	proj, err := s.store.GetProjectBySlug(r.Context(), slug)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	pid := c.Principal.ID
+	t, err := s.store.CreateTicket(r.Context(), store.CreateTicketParams{
+		ProjectID:   proj.ID,
+		EpicID:      req.EpicID,
+		Title:       req.Title,
+		BodyMD:      req.BodyMD,
+		Status:      st,
+		Priority:    req.Priority,
+		Labels:      req.Labels,
+		SourceTrust: c.Principal.TrustTier,
+		CreatedBy:   &pid,
+		AssumedRole: c.Role.Name,
+	})
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.CreateChannel && s.discord != nil && s.discord.Enabled() {
+		if b, err := s.discord.EnsureChannel(r.Context(), model.OwnerTicket, t.ID, t.Key+"-"+t.Title, t.Title); err == nil {
+			t.DiscordChannelID = b.DiscordChannelID
+		}
+	}
+	writeJSON(w, http.StatusCreated, t)
+}
+
+func (s *UIServer) handleGetTicket(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "ticket not found")
+		return
+	}
+	events, _ := s.store.ListTicketEvents(r.Context(), t.ID)
+	msgs, _ := s.store.ListMessages(r.Context(), model.OwnerTicket, t.ID, 100)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ticket":   t,
+		"events":   events,
+		"messages": msgs,
+	})
+}
+
+func (s *UIServer) handleUpdateTicket(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "ticket not found")
+		return
+	}
+	if err := c.ValidateEditTicket(t.ProjectSlug, t); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		Title        *string  `json:"title"`
+		BodyMD       *string  `json:"body_md"`
+		Priority     *string  `json:"priority"`
+		Labels       []string `json:"labels"`
+		HasLabels    bool     `json:"set_labels"`
+		PRURL        *string  `json:"pr_url"`
+		CommitSHA    *string  `json:"commit_sha"`
+		AssigneeRole *string  `json:"assignee_role"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	pid := c.Principal.ID
+	updated, err := s.store.UpdateTicket(r.Context(), t.ID, store.UpdateTicketParams{
+		Title:       req.Title,
+		BodyMD:      req.BodyMD,
+		Priority:    req.Priority,
+		Labels:      req.Labels,
+		HasLabels:   req.HasLabels || req.Labels != nil,
+		PRURL:       req.PRURL,
+		CommitSHA:   req.CommitSHA,
+		AssigneeRol: req.AssigneeRole,
+	}, &pid, c.Role.Name)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *UIServer) handleTransitionTicket(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "ticket not found")
+		return
+	}
+	var req struct {
+		ToStatus string `json:"to_status"`
+		PRURL    string `json:"pr_url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	to := model.TicketStatus(req.ToStatus)
+	if err := c.ValidateTransition(t.ProjectSlug, t, to, req.PRURL); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	pid := c.Principal.ID
+	updated, err := s.store.TransitionTicket(r.Context(), t.ID, t.Status, to, req.PRURL, &pid, c.Role.Name)
+	if errors.Is(err, store.ErrConflict) {
+		apiErr(w, http.StatusConflict, "ticket moved concurrently; refresh")
+		return
+	}
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if (to == model.StatusDone || to == model.StatusWontFix) && s.discord != nil && s.discord.Enabled() {
+		_ = s.discord.ArchiveChannel(r.Context(), model.OwnerTicket, t.ID)
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *UIServer) handleCreateTicketChannel(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "ticket not found")
+		return
+	}
+	if err := c.RequireCap(model.CapDiscordCreateChan, t.ProjectSlug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if s.discord == nil || !s.discord.Enabled() {
+		apiErr(w, http.StatusServiceUnavailable, "discord bot not connected")
+		return
+	}
+	b, err := s.discord.EnsureChannel(r.Context(), model.OwnerTicket, t.ID, t.Key+"-"+t.Title, t.Title)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
+}
+
+func (s *UIServer) handleListMessages(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	q := r.URL.Query()
+	ot := model.ChannelOwnerType(q.Get("owner_type"))
+	oid := q.Get("owner_id")
+	if ot == "" || oid == "" {
+		apiErr(w, http.StatusBadRequest, "owner_type and owner_id required")
+		return
+	}
+	msgs, err := s.store.ListMessages(r.Context(), ot, oid, 100)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if msgs == nil {
+		msgs = []model.ChannelMessage{}
+	}
+	writeJSON(w, http.StatusOK, msgs)
+}
+
+func (s *UIServer) handlePostMessage(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	if err := c.RequireCap(model.CapDiscordPost, ""); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		OwnerType model.ChannelOwnerType `json:"owner_type"`
+		OwnerID   string                 `json:"owner_id"`
+		Content   string                 `json:"content"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Content == "" {
+		apiErr(w, http.StatusBadRequest, "content required")
+		return
+	}
+	b, _ := s.store.GetActiveBinding(r.Context(), req.OwnerType, req.OwnerID)
+	pid := c.Principal.ID
+	if s.discord != nil {
+		msg, err := s.discord.PostToChannel(r.Context(), b, req.OwnerType, req.OwnerID, &pid, c.Role.Name, "", c.Principal.DisplayName, c.Principal.TrustTier, req.Content, false, nil)
+		if err != nil {
+			apiErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, msg)
+		return
+	}
+	msg, err := s.store.AppendMessage(r.Context(), model.ChannelMessage{
+		OwnerType:        req.OwnerType,
+		OwnerID:          req.OwnerID,
+		Source:           "web",
+		ActorPrincipalID: &pid,
+		AssumedRole:      c.Role.Name,
+		AuthorDisplay:    c.Principal.DisplayName,
+		TrustTier:        c.Principal.TrustTier,
+		Content:          req.Content,
+	})
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, msg)
+}
+
+func (s *UIServer) handleListRuns(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	q := r.URL.Query()
+	list, err := s.store.ListRuns(r.Context(), q.Get("project"), q.Get("active") == "1", 50)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []model.AgentRun{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	var req struct {
+		ProjectSlug string `json:"project"`
+		TicketKey   string `json:"ticket_key"`
+		AssumedRole string `json:"assumed_role"`
+		Backend     string `json:"backend"`
+		Prompt      string `json:"prompt"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := c.RequireCap(model.CapRunDispatch, req.ProjectSlug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	proj, err := s.store.GetProjectBySlug(r.Context(), req.ProjectSlug)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	if req.AssumedRole == "" {
+		req.AssumedRole = "worker"
+	}
+	if req.Backend == "" {
+		req.Backend = "qwen:low"
+	}
+	var ticketID, bindingID *string
+	if req.TicketKey != "" {
+		t, err := s.store.GetTicketByKey(r.Context(), req.TicketKey)
+		if err != nil {
+			apiErr(w, http.StatusNotFound, "ticket not found")
+			return
+		}
+		ticketID = &t.ID
+		if b, _, _, err := s.store.ResolveChannelForTicket(r.Context(), t); err == nil {
+			bindingID = &b.ID
+		}
+	} else if b, err := s.store.GetActiveBinding(r.Context(), model.OwnerProject, proj.ID); err == nil {
+		bindingID = &b.ID
+	}
+	pid := c.Principal.ID
+	run, err := s.store.CreateRun(r.Context(), model.AgentRun{
+		ProjectID:              proj.ID,
+		TicketID:               ticketID,
+		BindingID:              bindingID,
+		RequestedByPrincipalID: &pid,
+		AssumedRole:            req.AssumedRole,
+		Backend:                req.Backend,
+		Prompt:                 req.Prompt,
+		Status:                 model.RunQueued,
+	})
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, run)
+}
+
+func (s *UIServer) handleOrchestrate(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	slug := r.PathValue("slug")
+	if err := c.RequireCap(model.CapRunDispatch, slug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	proj, err := s.store.GetProjectBySlug(r.Context(), slug)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	var req struct {
+		Backend string `json:"backend"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&req)
+	if req.Backend == "" {
+		req.Backend = "qwen4:low"
+	}
+	var bindingID *string
+	if b, err := s.store.GetActiveBinding(r.Context(), model.OwnerProject, proj.ID); err == nil {
+		bindingID = &b.ID
+	}
+	pid := c.Principal.ID
+	prompt := "Scan project `" + slug + "` via `get_board` (and inspect top `ready`/`triage` tickets via `get_ticket`). Select unblocked tickets that are good next work, ensure none already have an active lease or active run, and call `dispatch_run` (using `qwen:low` for one deep infra ticket at a time, or `go:muse-ember-1.1-free:high` for parallel work). Summarize your dispatch plan via `post_message` and exit."
+	run, err := s.store.CreateRun(r.Context(), model.AgentRun{
+		ProjectID:              proj.ID,
+		BindingID:              bindingID,
+		RequestedByPrincipalID: &pid,
+		AssumedRole:            "orchestrator",
+		Backend:                req.Backend,
+		Prompt:                 prompt,
+		Status:                 model.RunQueued,
+	})
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, run)
+}
+
+func (s *UIServer) handleListSchedules(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	list, err := s.store.ListSchedules(r.Context(), r.URL.Query().Get("project"))
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []model.Schedule{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *UIServer) handleCreateSchedule(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	var req struct {
+		ProjectSlug    string            `json:"project"`
+		Name           string            `json:"name"`
+		CronExpr       string            `json:"cron_expr"`
+		NthWeekday     *model.NthWeekday `json:"nth_weekday"`
+		Timezone       string            `json:"timezone"`
+		AssumedRole    string            `json:"assumed_role"`
+		Backend        string            `json:"backend"`
+		PromptTemplate string            `json:"prompt_template"`
+		OverlapPolicy  string            `json:"overlap_policy"`
+		Enabled        bool              `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := c.RequireCap(model.CapScheduleManage, req.ProjectSlug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	proj, err := s.store.GetProjectBySlug(r.Context(), req.ProjectSlug)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	next, err := scheduler.NextAfter(req.CronExpr, req.NthWeekday, req.Timezone, time.Now().UTC())
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid cron: "+err.Error())
+		return
+	}
+	sc, err := s.store.CreateSchedule(r.Context(), model.Schedule{
+		ProjectID:      proj.ID,
+		Name:           req.Name,
+		CronExpr:       req.CronExpr,
+		NthWeekday:     req.NthWeekday,
+		Timezone:       req.Timezone,
+		AssumedRole:    req.AssumedRole,
+		Backend:        req.Backend,
+		PromptTemplate: req.PromptTemplate,
+		OverlapPolicy:  req.OverlapPolicy,
+		Enabled:        req.Enabled,
+		NextRunAt:      &next,
+	})
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, sc)
+}
+
+func (s *UIServer) handleToggleSchedule(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	if err := c.RequireCap(model.CapScheduleManage, ""); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	sc, err := s.store.GetSchedule(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "schedule not found")
+		return
+	}
+	var nextPtr *time.Time
+	if !sc.Enabled {
+		if next, err := scheduler.NextAfter(sc.CronExpr, sc.NthWeekday, sc.Timezone, time.Now().UTC()); err == nil {
+			nextPtr = &next
+		}
+	}
+	if err := s.store.SetScheduleEnabled(r.Context(), sc.ID, !sc.Enabled, nextPtr); err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": !sc.Enabled})
+}
+
+func (s *UIServer) handleRunScheduleNow(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	if err := c.RequireCap(model.CapScheduleManage, ""); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	sc, err := s.store.GetSchedule(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "schedule not found")
+		return
+	}
+	pid := c.Principal.ID
+	run, err := s.scheduler.Trigger(r.Context(), sc, &pid)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, run)
+}
+
+func (s *UIServer) handleGetRBAC(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	principals, _ := s.store.ListPrincipals(r.Context())
+	roles, _ := s.store.ListVirtualRoles(r.Context())
+	bindings, _ := s.store.ListRoleBindings(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"principals": principals,
+		"roles":      roles,
+		"bindings":   bindings,
+	})
+}
+
+func (s *UIServer) handleCreatePrincipal(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	if err := c.RequireCap(model.CapProjectManage, ""); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req model.Principal
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	p, err := s.store.CreatePrincipal(r.Context(), req)
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, p)
+}
+
+func (s *UIServer) handleCreateBinding(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	if err := c.RequireCap(model.CapProjectManage, ""); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		PrincipalID string  `json:"principal_id"`
+		RoleName    string  `json:"role_name"`
+		ProjectID   *string `json:"project_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.BindPrincipalRole(r.Context(), req.PrincipalID, req.RoleName, req.ProjectID); err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"status": "bound"})
+}

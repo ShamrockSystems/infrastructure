@@ -116,6 +116,11 @@ let
     "ceph.rook.io"
     "csi.ceph.io"
     "objectbucket.io"
+    # Kyverno
+    "kyverno.io"
+    "policies.kyverno.io"
+    "reports.kyverno.io"
+    "wgpolicyk8s.io"
     # KubeVirt, CDI (not their aggregated subresource APIs, above)
     "kubevirt.io"
     "backup.kubevirt.io"

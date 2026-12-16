@@ -1,0 +1,116 @@
+package scheduler
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/store"
+)
+
+const advisoryLockID int64 = 7482910451
+
+type Scheduler struct {
+	store *store.Store
+}
+
+func New(st *store.Store) *Scheduler {
+	return &Scheduler{store: st}
+}
+
+func (s *Scheduler) Start(ctx context.Context) {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+
+	s.tick(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.tick(ctx)
+		}
+	}
+}
+
+func (s *Scheduler) tick(ctx context.Context) {
+	var acquired bool
+	if err := s.store.Pool().QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, advisoryLockID).Scan(&acquired); err != nil {
+		slog.Warn("scheduler: advisory lock error", "err", err)
+		return
+	}
+	if !acquired {
+		return
+	}
+	defer func() {
+		_, _ = s.store.Pool().Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, advisoryLockID)
+	}()
+
+	schedules, err := s.store.ListSchedules(ctx, "")
+	if err != nil {
+		slog.Warn("scheduler: list schedules failed", "err", err)
+		return
+	}
+	now := time.Now().UTC()
+	for _, sc := range schedules {
+		if !sc.Enabled {
+			continue
+		}
+		if sc.NextRunAt == nil {
+			next, err := NextAfter(sc.CronExpr, sc.NthWeekday, sc.Timezone, now)
+			if err != nil {
+				slog.Warn("scheduler: bad cron", "schedule", sc.Name, "err", err)
+				continue
+			}
+			_ = s.store.UpdateScheduleTimes(ctx, sc.ID, nil, &next)
+			continue
+		}
+		if sc.NextRunAt.After(now) {
+			continue
+		}
+		if _, err := s.Trigger(ctx, sc, nil); err != nil {
+			slog.Warn("scheduler: trigger failed", "schedule", sc.Name, "err", err)
+		}
+	}
+}
+
+func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy *string) (model.AgentRun, error) {
+	now := time.Now().UTC()
+	next, err := NextAfter(sc.CronExpr, sc.NthWeekday, sc.Timezone, now)
+	if err == nil {
+		_ = s.store.UpdateScheduleTimes(ctx, sc.ID, &now, &next)
+	}
+
+	if sc.OverlapPolicy == "forbid" {
+		active, err := s.store.HasActiveRunForSchedule(ctx, sc.ID)
+		if err != nil {
+			return model.AgentRun{}, err
+		}
+		if active {
+			slog.Info("scheduler: skipping overlapping run", "schedule", sc.Name)
+			return model.AgentRun{}, nil
+		}
+	}
+
+	var bindingID *string
+	if b, err := s.store.GetActiveBinding(ctx, model.OwnerProject, sc.ProjectID); err == nil {
+		bindingID = &b.ID
+	}
+
+	run, err := s.store.CreateRun(ctx, model.AgentRun{
+		ProjectID:              sc.ProjectID,
+		BindingID:              bindingID,
+		ScheduleID:             &sc.ID,
+		RequestedByPrincipalID: requestedBy,
+		AssumedRole:            sc.AssumedRole,
+		Backend:                sc.Backend,
+		Prompt:                 sc.PromptTemplate,
+		Status:                 model.RunQueued,
+	})
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	slog.Info("scheduler: queued run", "schedule", sc.Name, "run_id", run.ID, "backend", run.Backend)
+	return run, nil
+}
