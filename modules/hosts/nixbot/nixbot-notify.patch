@@ -1,0 +1,1871 @@
+Out-of-band notification hook for nixbot (`NIXBOT_NOTIFY_WEBHOOK_FILE`,
+`NIXBOT_NOTIFY_WEBHOOK_URL`, `NIXBOT_NOTIFY_COMMAND`) plus `POST /api/v1/notify`
+and `nixbot-notify` for effects. Applied to the pinned nixbot after
+./nixbot-effects-iets.patch by ./nixbot.nix; see the note there.
+
+diff --git a/herculesCI/effects-lib.nix b/herculesCI/effects-lib.nix
+index b16f1bd..91d144f 100644
+--- a/herculesCI/effects-lib.nix
++++ b/herculesCI/effects-lib.nix
+@@ -16,6 +16,10 @@ let
+   prCommentScript = pkgs.writers.writePython3Bin "nixbot-pr-comment" { } (
+     builtins.readFile ./nixbot-pr-comment.py
+   );
++  # Emits a notification through nixbot's notification hook.
++  notifyScript = pkgs.writers.writePython3Bin "nixbot-notify" { } (
++    builtins.readFile ./nixbot-notify.py
++  );
+   # hercules-ci-effects' shell functions (readSecretString, writeSSHKey,
+   # getStateFile, ...). Same derivation name as upstream's.
+   setupHook = pkgs.runCommand "hercules-ci-effect-sh" { } ''
+@@ -104,6 +108,7 @@ lib.fix (effects: {
+           pkgs.curl
+           pkgs.jq
+           prCommentScript
++          notifyScript
+         ]
+         ++ (if idTokenAudiences != [ ] then [ idTokenScript ] else [ ])
+         ++ inputs;
+diff --git a/herculesCI/nixbot-notify.py b/herculesCI/nixbot-notify.py
+new file mode 100644
+index 0000000..ba9879f
+--- /dev/null
++++ b/herculesCI/nixbot-notify.py
+@@ -0,0 +1,65 @@
++import argparse
++import json
++import os
++import sys
++import urllib.error
++import urllib.request
++
++USER_AGENT = "nixbot-notify (+https://github.com/Mic92/nixbot)"
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(
++        description="Send a notification through nixbot's notification hook"
++    )
++    parser.add_argument(
++        "--status",
++        choices=("info", "succeeded", "failed"),
++        default="info",
++        help="notification status (default: info)",
++    )
++    parser.add_argument("--title", help="optional title override")
++    parser.add_argument(
++        "--details-stdin",
++        action="store_true",
++        help="read extra details from stdin",
++    )
++    parser.add_argument("summary", help="short notification summary")
++    args = parser.parse_args()
++
++    url = os.environ.get("NIXBOT_API_URL")
++    token = os.environ.get("NIXBOT_API_TOKEN")
++    details = sys.stdin.read() if args.details_stdin else None
++    if not url or not token:
++        print(
++            f"nixbot-notify (not under nixbot) [{args.status}]: {args.summary}",
++            file=sys.stderr,
++        )
++        if details:
++            print(details, file=sys.stderr)
++        return
++
++    payload: dict[str, str] = {"summary": args.summary, "status": args.status}
++    if args.title:
++        payload["title"] = args.title
++    if details:
++        payload["details"] = details
++
++    request = urllib.request.Request(
++        f"{url.rstrip('/')}/api/v1/notify",
++        data=json.dumps(payload).encode(),
++        headers={
++            "Authorization": f"Bearer {token}",
++            "Content-Type": "application/json",
++            "User-Agent": USER_AGENT,
++        },
++    )
++    try:
++        with urllib.request.urlopen(request, timeout=30):
++            pass
++    except urllib.error.HTTPError as e:
++        detail = e.read().decode(errors="replace")
++        sys.exit(f"nixbot-notify: {e}: {detail}")
++
++
++main()
+diff --git a/nixbot/nixbot/after_build.py b/nixbot/nixbot/after_build.py
+index 0ac43de..0ac9ad2 100644
+--- a/nixbot/nixbot/after_build.py
++++ b/nixbot/nixbot/after_build.py
+@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
+ 
+ from .db import BuildStatus
+ from .db_gen import builds as q
++from .db_gen import events as ev_q
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Awaitable
+@@ -46,6 +47,7 @@ async def after_build(  # noqa: PLR0913
+             )
+         await _step("schedules", build, o.refresh_schedules(event))
+     await _step("deliveries", build, _deliveries(o, event, build, reused))
++    await _step("notify", build, _notify_build(o, event, build, status, reused))
+ 
+ 
+ async def _step(name: str, build: BuildRecord, step: Awaitable[None]) -> None:
+@@ -88,3 +90,46 @@ async def _deliveries(
+         # often a PR. A branch push needs its own.
+         finished = not reused or (event.pr_number is None and event.tag is None)
+         await o.deliver_events(event, refreshed, finished=finished)
++
++
++async def _notify_build(
++    o: Orchestrator,
++    event: ChangeEvent,
++    build: BuildRecord,
++    status: str,
++    reused: bool,
++) -> None:
++    if o.notifier is None or not o.notifier.enabled:
++        return
++    if reused and (event.pr_number is not None or event.tag is not None):
++        return
++    if not o.notifier.wants_branch(event.repo, event.branch, event.pr_number):
++        return
++    refreshed = await q.get_build(o.pool, id_=build.id_)
++    if refreshed is None:
++        return
++    if event.pr_number is None:
++        previous = await o.pool.fetchval(
++            "SELECT status FROM builds WHERE project_id = $1 AND branch = $2 "
++            "AND pr_number IS NULL AND id <> $3 "
++            "AND status IN ('succeeded', 'failed') "
++            "ORDER BY finished_at DESC NULLS LAST, number DESC LIMIT 1",
++            event.repo.id,
++            event.branch,
++            build.id_,
++        )
++    else:
++        previous = await ev_q.previous_finished_status(o.pool, build_id=build.id_)
++    failed_attrs = (
++        list(await ev_q.failed_attr_names(o.pool, build_id=build.id_))
++        if status == BuildStatus.FAILED
++        else []
++    )
++    o.notifier.notify_build_finished(
++        event,
++        refreshed,
++        status=status,
++        previous_status=previous,
++        failed_attrs=failed_attrs,
++        has_effects=refreshed.effects_started,
++    )
+diff --git a/nixbot/nixbot/bootstrap.py b/nixbot/nixbot/bootstrap.py
+index 14b710b..20c47d3 100644
+--- a/nixbot/nixbot/bootstrap.py
++++ b/nixbot/nixbot/bootstrap.py
+@@ -52,6 +52,7 @@ from .gitrepo import (
+ from .hook_secrets import WebhookSecrets
+ from .migrations import apply_migrations
+ from .nix_eval import CgroupLimiter, EvalRunner
++from .notify import Notifier
+ from .orchestrator import Orchestrator
+ from .polling import PolledRepository, PollingService
+ from .repos import RepoStore
+@@ -295,6 +296,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
+             issuer=identity_issuer,
+         ),
+     )
++    notifier = Notifier.from_env(base_url=config.url)
+     orchestrator = Orchestrator(
+         config=config,
+         pool=pool,
+@@ -302,11 +304,14 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
+         eval_runner=EvalRunner(limiter=CgroupLimiter.create()),
+         executor=executor,
+         identity_issuer=identity_issuer,
++        notifier=notifier if notifier.enabled else None,
+         uploaders=[Uploader.create(c, pool) for c in config.uploaders],
+         failed_build_cache=lambda project_id: PostgresFailedBuildCache(
+             pool, project_id
+         ),
+     )
++    if not notifier.enabled:
++        await notifier.aclose()
+     service = CIService(
+         config=config,
+         pool=pool,
+@@ -333,6 +338,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
+         identity_issuer=identity_issuer,
+     )
+     ctx = app.state.web_context
++    ctx.notifier = orchestrator.notifier
+     authz = AuthzConfig(
+         admins=config.admins,
+         allow_unauthenticated_control=config.allow_unauthenticated_control,
+@@ -509,6 +515,9 @@ async def run_service(config: Config) -> None:
+     # that a running dispatcher legitimately claimed in the meantime.
+     await WorkQueue(service.pool).settle_interrupted()
+ 
++    if service.orchestrator.notifier is not None:
++        service.orchestrator.notifier.start()
++
+     # Startup can take minutes. It must not keep uvicorn from binding.
+     tasks = [
+         *await start_uploaders(service.orchestrator.uploaders, service.pool),
+diff --git a/nixbot/nixbot/build_run.py b/nixbot/nixbot/build_run.py
+index 9bc9bec..477c0a9 100644
+--- a/nixbot/nixbot/build_run.py
++++ b/nixbot/nixbot/build_run.py
+@@ -245,6 +245,8 @@ async def _settle_aborted(
+     await o.reporter.build_finished(
+         event, build, BuildResult(status, build.status_generation, [])
+     )
++    if status == BuildStatus.FAILED and o.notifier is not None:
++        o.notifier.notify_eval_failed(event, build, error)
+     await o.finish_linked(
+         build,
+         BuildResult(status, build.status_generation, []),
+diff --git a/nixbot/nixbot/effects_run.py b/nixbot/nixbot/effects_run.py
+index 5c79377..d17c8b9 100644
+--- a/nixbot/nixbot/effects_run.py
++++ b/nixbot/nixbot/effects_run.py
+@@ -365,9 +365,12 @@ async def _claimed_effect_item(
+         event = effects_event_for_build(info, build)
+         await _skip_effect(o, event, build, name, failed_dep)
+         await post_effects_summary(o, event, build)
++        await maybe_notify_effects_finished(o, event, build)
+         return
+     if await _reuse_last_success(o, effects_event_for_build(info, build), build, name):
+-        await post_effects_summary(o, effects_event_for_build(info, build), build)
++        ev = effects_event_for_build(info, build)
++        await post_effects_summary(o, ev, build)
++        await maybe_notify_effects_finished(o, ev, build)
+         return
+     async with o.rerun_worktree(info, build, "effect", credentials) as (
+         worktree_event,
+@@ -400,6 +403,7 @@ async def _claimed_effect_item(
+                 )
+                 await _run_one_effect(o, event, ctx, build, name)
+             await post_effects_summary(o, event, build)
++            await maybe_notify_effects_finished(o, event, build)
+         finally:
+             o.task_tokens.revoke(task_token)
+ 
+@@ -417,6 +421,36 @@ async def post_effects_summary(
+     )
+ 
+ 
++async def maybe_notify_effects_finished(
++    o: Orchestrator, event: ChangeEvent, build: BuildRecord
++) -> None:
++    """Emit one summary notification once all onPush effects settle."""
++    if o.notifier is None or not o.notifier.enabled:
++        return
++    rows = await builds_q.effects_for_build(o.pool, build_id=build.id_)
++    push_rows = [r for r in rows if r.kind == "push"]
++    if not push_rows or any(r.status in ("pending", "running") for r in push_rows):
++        return
++    failed = [r.name for r in push_rows if r.status in ("failed", "dependency_failed")]
++    ran = [
++        r.name
++        for r in push_rows
++        if r.status == "succeeded" and r.reused_from is None
++    ]
++    unchanged = sum(
++        1
++        for r in push_rows
++        if r.status == "succeeded" and r.reused_from is not None
++    )
++    o.notifier.notify_effects_finished(
++        event,
++        build,
++        failed_effects=failed,
++        ran_effects=ran,
++        unchanged_count=unchanged,
++    )
++
++
+ async def _run_one_effect(
+     o: Orchestrator,
+     event: ChangeEvent,
+@@ -430,6 +464,8 @@ async def _run_one_effect(
+     )
+     if run_id is None:  # deleted by a restart since the item was claimed
+         return
++    if ctx.task_token is not None:
++        o.task_tokens.set_run_id(ctx.task_token, run_id)
+     # A green commit status on a failed deploy hides the failure. Report
+     # per-effect status so the forge reflects the real outcome.
+     await o.reporter.effect_started(event, build, name)
+@@ -461,3 +497,7 @@ async def _run_one_effect(
+         log_truncated=writer.truncated,
+     )
+     await o.reporter.effect_finished(event, build, name, success=success, error=error)
++    if not success and o.notifier is not None:
++        o.notifier.notify_effect_failed(
++            event, build, name, kind="push", run_id=run_id, error=error
++        )
+diff --git a/nixbot/nixbot/effects_state.py b/nixbot/nixbot/effects_state.py
+index 5ffa539..f73182d 100644
+--- a/nixbot/nixbot/effects_state.py
++++ b/nixbot/nixbot/effects_state.py
+@@ -29,8 +29,10 @@ class TaskClaim:
+     project_id: int
+     # None for discovery-phase runs: they must not mint ID tokens.
+     identity: EffectIdentity | None = None
++    run_id: int | None = None
+     # ID tokens minted so far, for the per-run rate limit.
+     id_tokens_issued: int = 0
++    notifies_sent: int = 0
+ 
+ 
+ class TaskTokens:
+@@ -40,11 +42,24 @@ class TaskTokens:
+     def __init__(self) -> None:
+         self._tokens: dict[str, TaskClaim] = {}
+ 
+-    def issue(self, project_id: int, identity: EffectIdentity | None = None) -> str:
++    def issue(
++        self,
++        project_id: int,
++        identity: EffectIdentity | None = None,
++        *,
++        run_id: int | None = None,
++    ) -> str:
+         token = secrets.token_urlsafe(32)
+-        self._tokens[token] = TaskClaim(project_id=project_id, identity=identity)
++        self._tokens[token] = TaskClaim(
++            project_id=project_id, identity=identity, run_id=run_id
++        )
+         return token
+ 
++    def set_run_id(self, token: str, run_id: int) -> None:
++        claim = self._tokens.get(token)
++        if claim is not None:
++            claim.run_id = run_id
++
+     def revoke(self, token: str) -> None:
+         self._tokens.pop(token, None)
+ 
+diff --git a/nixbot/nixbot/event_effects.py b/nixbot/nixbot/event_effects.py
+index fc21e3c..40b0897 100644
+--- a/nixbot/nixbot/event_effects.py
++++ b/nixbot/nixbot/event_effects.py
+@@ -22,6 +22,7 @@ from .db_gen import maintenance as q
+ from .db_gen import work_queue as wq
+ from .deliver import TAG_KIND, event_dedup_key, is_tag_run
+ from .effects import effect_push_url, effects_context
++from .events import ChangeEvent
+ from .executor import failure_excerpt
+ from .gitrepo import GitError, pr_refspec
+ from .rerun_exec import cancel_running
+@@ -183,6 +184,7 @@ async def _run(
+                         actor=row.actor,
+                         tag=tag,
+                     ),
++                    run_id=row.id_,
+                 )
+                 stack.callback(o.task_tokens.revoke, task_token)
+                 ctx = effects_context(
+@@ -223,3 +225,15 @@ async def _run(
+         log_size=writer.bytes_seen,
+         log_truncated=writer.truncated,
+     )
++    if not success and o.notifier is not None:
++        notify_ev = ChangeEvent(
++            repo=info,
++            branch=tag or branch or info.default_branch,
++            commit_sha=row.code_rev,
++            pr_number=pr["number"] if pr else None,
++            actor=row.actor,
++            tag=tag,
++        )
++        o.notifier.notify_effect_failed(
++            notify_ev, build, row.name, kind=row.kind, run_id=row.id_, error=error
++        )
+diff --git a/nixbot/nixbot/notify.py b/nixbot/nixbot/notify.py
+new file mode 100644
+index 0000000..2cfb00f
+--- /dev/null
++++ b/nixbot/nixbot/notify.py
+@@ -0,0 +1,747 @@
++"""Out-of-band notifications (webhooks, Discord embeds, command hooks).
++
++Configured from environment variables (or passed explicitly in tests) so
++downstream nixbot deployments can wire credentials through systemd
++LoadCredential without modifying the NixOS module. Dispatches through a
++bounded async queue so slow or unavailable endpoints never block builds,
++effects, or forge check reporting.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import logging
++import os
++import shlex
++from collections import OrderedDict
++from dataclasses import asdict, dataclass, field
++from datetime import UTC, datetime
++from fnmatch import fnmatch
++from pathlib import Path
++from typing import TYPE_CHECKING, Any
++from urllib.parse import urlsplit
++
++import httpx
++
++from .ansi import strip_ansi
++from .config import resolve_credential_path
++
++if TYPE_CHECKING:
++    from .db import BuildRecord
++    from .events import ChangeEvent, RepoInfo
++    from .schedules import DueEffect
++    from .workload_identity import EffectIdentity
++
++logger = logging.getLogger(__name__)
++
++QUEUE_MAX = 256
++DEDUP_MAX = 1024
++HTTP_TIMEOUT = 15.0
++COMMAND_TIMEOUT = 15.0
++MAX_DISCORD_ATTEMPTS = 3
++MAX_RETRY_AFTER = 30.0
++MAX_TITLE = 250
++MAX_DESC = 3800
++MAX_DETAILS = 1400
++
++_DISCORD_PREFIXES = (
++    "https://discord.com/api/webhooks/",
++    "https://discordapp.com/api/webhooks/",
++)
++
++_COLOURS = {
++    "succeeded": 0x1A7F37,
++    "failed": 0xCF222E,
++    "info": 0x0969DA,
++}
++
++
++def _now_iso() -> str:
++    return datetime.now(tz=UTC).isoformat()
++
++
++def _clip(text: str, limit: int) -> str:
++    if len(text) <= limit:
++        return text
++    if limit <= 1:
++        return text[:limit]
++    return text[: limit - 1] + "…"
++
++
++def _fence(text: str) -> str:
++    clean = strip_ansi(text).strip()
++    if not clean:
++        return ""
++    fence = "````" if "```" in clean else "```"
++    return f"{fence}\n{clean}\n{fence}"
++
++
++def _tail_excerpt(text: str, limit: int = MAX_DETAILS) -> str:
++    clean = strip_ansi(text).strip()
++    if len(clean) <= limit:
++        return clean
++    return "…\n" + clean[-(limit - 2) :]
++
++
++def _repo_web_base(repo: RepoInfo) -> str | None:
++    parts = urlsplit(repo.clone_url)
++    if parts.scheme in ("http", "https") and parts.netloc:
++        path = parts.path.rstrip("/").removesuffix(".git")
++        return f"{parts.scheme}://{parts.netloc}{path}"
++    if repo.forge == "github":
++        return f"https://github.com/{repo.name}"
++    return None
++
++
++def _commit_url(repo: RepoInfo, sha: str) -> str | None:
++    base = _repo_web_base(repo)
++    return f"{base}/commit/{sha}" if base else None
++
++
++def _pr_url(repo: RepoInfo, pr_number: int) -> str | None:
++    base = _repo_web_base(repo)
++    if base is None:
++        return None
++    segment = "merge_requests" if repo.forge == "gitlab" else "pull"
++    return f"{base}/{segment}/{pr_number}"
++
++
++def _is_discord_url(url: str) -> bool:
++    return url.startswith(_DISCORD_PREFIXES)
++
++
++def _redacted_target(url: str) -> str:
++    parts = urlsplit(url)
++    return f"{parts.scheme}://{parts.netloc}" if parts.netloc else url
++
++
++@dataclass(frozen=True)
++class NotifyConfig:
++    webhook_file: Path | None = None
++    webhook_url: str | None = None
++    format: str = "auto"  # "auto" | "discord" | "json"
++    command: tuple[str, ...] = ()
++    branches: str = "default"
++    events: frozenset[str] | None = None  # None = all
++
++    @property
++    def enabled(self) -> bool:
++        return bool(self.webhook_file or self.webhook_url or self.command)
++
++    @classmethod
++    def from_env(cls) -> NotifyConfig:
++        raw_file = os.environ.get("NIXBOT_NOTIFY_WEBHOOK_FILE", "").strip()
++        webhook_file = resolve_credential_path(Path(raw_file)) if raw_file else None
++        webhook_url = os.environ.get("NIXBOT_NOTIFY_WEBHOOK_URL", "").strip() or None
++        fmt = os.environ.get("NIXBOT_NOTIFY_FORMAT", "auto").strip().lower() or "auto"
++        if fmt not in ("auto", "discord", "json"):
++            logger.warning(
++                "invalid NIXBOT_NOTIFY_FORMAT, falling back to auto",
++                extra={"format": fmt},
++            )
++            fmt = "auto"
++
++        raw_cmd = os.environ.get("NIXBOT_NOTIFY_COMMAND", "").strip()
++        command: tuple[str, ...] = ()
++        if raw_cmd:
++            try:
++                command = tuple(shlex.split(raw_cmd))
++            except ValueError:
++                logger.warning("invalid NIXBOT_NOTIFY_COMMAND shell syntax; ignoring")
++
++        branches = os.environ.get("NIXBOT_NOTIFY_BRANCHES", "default").strip() or "default"
++        raw_events = os.environ.get("NIXBOT_NOTIFY_EVENTS", "").strip()
++        events: frozenset[str] | None = None
++        if raw_events and raw_events != "*":
++            parsed = frozenset(p.strip() for p in raw_events.split(",") if p.strip())
++            if parsed:
++                events = parsed
++
++        return cls(
++            webhook_file=webhook_file,
++            webhook_url=webhook_url,
++            format=fmt,
++            command=command,
++            branches=branches,
++            events=events,
++        )
++
++
++@dataclass(frozen=True)
++class Notification:
++    event: str
++    status: str  # "failed" | "succeeded" | "info"
++    repo: str
++    forge: str
++    branch: str | None = None
++    commit_sha: str | None = None
++    commit_url: str | None = None
++    pr_number: int | None = None
++    pr_url: str | None = None
++    build_number: int | None = None
++    effect: str | None = None
++    effect_kind: str | None = None
++    schedule: str | None = None
++    url: str = ""
++    title: str | None = None
++    summary: str = ""
++    details: str | None = None
++    actor: str | None = None
++    failed_attrs: tuple[str, ...] = ()
++    ran_effects: tuple[str, ...] = ()
++    unchanged_effects: int = 0
++    failed_effects: tuple[str, ...] = ()
++    timestamp: str = field(default_factory=_now_iso)
++
++    def to_dict(self) -> dict[str, Any]:
++        return {k: v for k, v in asdict(self).items() if v not in (None, "", (), 0)}
++
++
++def _ref_label(n: Notification) -> str:
++    if n.pr_number is not None:
++        return f"PR #{n.pr_number}"
++    if n.branch:
++        return n.branch
++    if n.schedule:
++        return "manual" if n.schedule == "manual" else f"schedule:{n.schedule}"
++    return "ci"
++
++
++def _discord_title(n: Notification) -> str:
++    ref = _ref_label(n)
++    b = f"build #{n.build_number}" if n.build_number is not None else "build"
++    match n.event:
++        case "eval_failed":
++            head = f"{ref} eval failed ({b})"
++        case "build_failed":
++            head = f"{ref} {b} failed"
++        case "build_fixed":
++            head = f"{ref} {b} fixed"
++        case "build_succeeded":
++            head = f"{ref} {b} succeeded"
++        case "effect_failed" | "event_effect_failed":
++            kind_prefix = f"{n.effect_kind}/" if n.effect_kind not in (None, "push") else ""
++            pr_prefix = f"PR #{n.pr_number} " if n.pr_number is not None else ""
++            head = f"{pr_prefix}{kind_prefix}{n.effect or 'effect'} failed"
++        case "effects_finished":
++            head = f"{ref}: {n.summary or ('effects failed' if n.status == 'failed' else 'effects succeeded')}"
++        case "schedule_finished":
++            sched = "manual" if n.schedule == "manual" else f"schedule:{n.schedule or '?'}"
++            head = f"{sched} {n.effect or 'effect'} {n.status}"
++        case "effect_notice":
++            subject = n.title or n.effect or "effect"
++            head = f"{subject}: {n.summary}" if n.summary else subject
++        case _:
++            head = n.title or n.summary or n.event
++    return _clip(f"[{n.repo}] {head}", MAX_TITLE)
++
++
++def discord_payload(n: Notification) -> dict[str, Any]:
++    meta: list[str] = []
++    if n.commit_sha:
++        short = n.commit_sha[:7]
++        meta.append(f"[`{short}`]({n.commit_url})" if n.commit_url else f"`{short}`")
++    if n.branch:
++        meta.append(f"`{n.branch}`")
++    if n.pr_number is not None:
++        pr_str = f"[PR #{n.pr_number}]({n.pr_url})" if n.pr_url else f"PR #{n.pr_number}"
++        meta.append(pr_str)
++    if n.actor:
++        meta.append(f"by `{n.actor}`")
++
++    lines: list[str] = []
++    if meta:
++        lines.append(" · ".join(meta))
++
++    if n.summary and n.event != "effects_finished":
++        lines.append(n.summary)
++
++    if n.failed_attrs:
++        shown = ", ".join(f"`{a}`" for a in n.failed_attrs[:12])
++        more = len(n.failed_attrs) - 12
++        if more > 0:
++            shown += f", … (+{more} more)"
++        lines.append(f"**Failed:** {shown}")
++
++    if n.failed_effects:
++        shown = ", ".join(f"`{e}`" for e in n.failed_effects[:12])
++        lines.append(f"**Failed effects:** {shown}")
++    if n.ran_effects:
++        shown = ", ".join(f"`{e}`" for e in n.ran_effects[:12])
++        more = len(n.ran_effects) - 12
++        if more > 0:
++            shown += f", … (+{more} more)"
++        lines.append(f"**Ran:** {shown}")
++
++    if n.details:
++        fenced = _fence(_tail_excerpt(n.details))
++        if fenced:
++            lines.append(fenced)
++
++    description = _clip("\n\n".join(lines), MAX_DESC)
++    embed: dict[str, Any] = {
++        "title": _discord_title(n),
++        "color": _COLOURS.get(n.status, _COLOURS["info"]),
++        "timestamp": n.timestamp,
++    }
++    if description:
++        embed["description"] = description
++    if n.url.startswith(("http://", "https://")):
++        embed["url"] = n.url
++    return {
++        "allowed_mentions": {"parse": []},
++        "embeds": [embed],
++    }
++
++
++def _retry_after_seconds(resp: httpx.Response) -> float:
++    hdr = resp.headers.get("retry-after") or resp.headers.get("x-ratelimit-reset-after")
++    if hdr:
++        try:
++            return max(0.5, min(float(hdr), MAX_RETRY_AFTER))
++        except ValueError:
++            pass
++    try:
++        val = resp.json().get("retry_after")
++        if isinstance(val, (int, float)):
++            return max(0.5, min(float(val), MAX_RETRY_AFTER))
++    except ValueError:
++        pass
++    return 1.0
++
++
++class Notifier:
++    """Async notification dispatcher with deduplication and rate-limit handling."""
++
++    def __init__(
++        self,
++        config: NotifyConfig,
++        *,
++        base_url: str = "",
++        http: httpx.AsyncClient | None = None,
++    ) -> None:
++        self.config = config
++        self.base_url = base_url.rstrip("/")
++        self._owns_http = http is None
++        self._http = http or httpx.AsyncClient(timeout=HTTP_TIMEOUT)
++        self._queue: asyncio.Queue[Notification | None] = asyncio.Queue(
++            maxsize=QUEUE_MAX
++        )
++        self._dedup: OrderedDict[str, None] = OrderedDict()
++        self._worker: asyncio.Task[None] | None = None
++
++    @classmethod
++    def from_env(
++        cls, *, base_url: str = "", http: httpx.AsyncClient | None = None
++    ) -> Notifier:
++        return cls(NotifyConfig.from_env(), base_url=base_url, http=http)
++
++    @property
++    def enabled(self) -> bool:
++        return self.config.enabled
++
++    def wants_branch(
++        self, repo: RepoInfo, branch: str | None, pr_number: int | None
++    ) -> bool:
++        rule = self.config.branches
++        if rule == "*":
++            return True
++        if pr_number is not None:
++            return False
++        if branch is None:
++            return True
++        if rule == "default":
++            return branch == repo.default_branch
++        patterns = [p.strip() for p in rule.split(",") if p.strip()]
++        return any(fnmatch(branch, pat) for pat in patterns)
++
++    def start(self) -> None:
++        if not self.enabled or self._worker is not None:
++            return
++        self._worker = asyncio.create_task(self._run_worker())
++
++    async def aclose(self) -> None:
++        if self._worker is not None:
++            try:
++                self._queue.put_nowait(None)
++            except asyncio.QueueFull:
++                self._worker.cancel()
++            try:
++                await asyncio.wait_for(self._worker, timeout=5.0)
++            except (TimeoutError, asyncio.CancelledError):
++                self._worker.cancel()
++                await asyncio.gather(self._worker, return_exceptions=True)
++            self._worker = None
++        if self._owns_http:
++            await self._http.aclose()
++
++    def build_url(self, repo: RepoInfo, build_number: int) -> str:
++        if not self.base_url:
++            return ""
++        return f"{self.base_url}/repos/{repo.forge}/{repo.name}/builds/{build_number}"
++
++    def run_url(self, repo: RepoInfo, run_id: int) -> str:
++        if not self.base_url:
++            return ""
++        return f"{self.base_url}/repos/{repo.forge}/{repo.name}/effects/runs/{run_id}"
++
++    def emit(self, n: Notification, *, dedup_key: str | None = None) -> bool:
++        if not self.enabled:
++            return False
++        if self.config.events is not None and n.event not in self.config.events:
++            return False
++        if dedup_key is not None:
++            if dedup_key in self._dedup:
++                return False
++            self._dedup[dedup_key] = None
++            while len(self._dedup) > DEDUP_MAX:
++                self._dedup.popitem(last=False)
++        self.start()
++        try:
++            self._queue.put_nowait(n)
++        except asyncio.QueueFull:
++            logger.warning(
++                "notification dropped: queue full",
++                extra={"event": n.event, "repo": n.repo},
++            )
++            return False
++        return True
++
++    def notify_eval_failed(
++        self, event: ChangeEvent, build: BuildRecord, error: str | None = None
++    ) -> bool:
++        if not self.wants_branch(event.repo, event.branch, event.pr_number):
++            return False
++        return self.emit(
++            Notification(
++                event="eval_failed",
++                status="failed",
++                repo=event.repo.name,
++                forge=event.repo.forge,
++                branch=event.branch,
++                commit_sha=event.commit_sha,
++                commit_url=_commit_url(event.repo, event.commit_sha),
++                pr_number=event.pr_number,
++                pr_url=_pr_url(event.repo, event.pr_number)
++                if event.pr_number is not None
++                else None,
++                build_number=build.number,
++                url=self.build_url(event.repo, build.number),
++                details=error,
++                actor=event.actor,
++            ),
++            dedup_key=f"eval-failed:{build.id_}",
++        )
++
++    def notify_build_finished(
++        self,
++        event: ChangeEvent,
++        build: BuildRecord,
++        *,
++        status: str,
++        previous_status: str | None,
++        failed_attrs: list[str],
++        has_effects: bool,
++    ) -> bool:
++        if not self.wants_branch(event.repo, event.branch, event.pr_number):
++            return False
++        if status == "failed":
++            notif_event = "build_failed"
++            summary = (
++                f"{len(failed_attrs)} failed attribute(s)"
++                if failed_attrs
++                else (build.error or "build failed")
++            )
++        elif status == "succeeded":
++            if previous_status == "failed":
++                notif_event = "build_fixed"
++                summary = "build recovered"
++            elif not has_effects:
++                notif_event = "build_succeeded"
++                summary = "build succeeded"
++            else:
++                return False
++        else:
++            return False
++
++        return self.emit(
++            Notification(
++                event=notif_event,
++                status="failed" if status == "failed" else "succeeded",
++                repo=event.repo.name,
++                forge=event.repo.forge,
++                branch=event.branch,
++                commit_sha=event.commit_sha,
++                commit_url=_commit_url(event.repo, event.commit_sha),
++                pr_number=event.pr_number,
++                pr_url=_pr_url(event.repo, event.pr_number)
++                if event.pr_number is not None
++                else None,
++                build_number=build.number,
++                url=self.build_url(event.repo, build.number),
++                summary=summary,
++                failed_attrs=tuple(failed_attrs),
++                actor=event.actor,
++            ),
++            dedup_key=f"build:{build.id_}:{notif_event}:{event.branch}:{event.commit_sha}",
++        )
++
++    def notify_effect_failed(
++        self,
++        event: ChangeEvent,
++        build: BuildRecord,
++        name: str,
++        *,
++        kind: str = "push",
++        run_id: int | None = None,
++        error: str | None = None,
++    ) -> bool:
++        is_on_event = kind not in ("push", "tag") and not kind.startswith("tag:")
++        notif_event = "event_effect_failed" if is_on_event else "effect_failed"
++        url = (
++            self.run_url(event.repo, run_id)
++            if run_id is not None
++            else self.build_url(event.repo, build.number)
++        )
++        return self.emit(
++            Notification(
++                event=notif_event,
++                status="failed",
++                repo=event.repo.name,
++                forge=event.repo.forge,
++                branch=event.branch,
++                commit_sha=event.commit_sha,
++                commit_url=_commit_url(event.repo, event.commit_sha),
++                pr_number=event.pr_number,
++                pr_url=_pr_url(event.repo, event.pr_number)
++                if event.pr_number is not None
++                else None,
++                build_number=build.number,
++                effect=name,
++                effect_kind=kind,
++                url=url,
++                details=error,
++                actor=event.actor,
++            ),
++            dedup_key=f"effect-failed:{build.id_}:{kind}:{name}",
++        )
++
++    def notify_effects_finished(
++        self,
++        event: ChangeEvent,
++        build: BuildRecord,
++        *,
++        failed_effects: list[str],
++        ran_effects: list[str],
++        unchanged_count: int,
++    ) -> bool:
++        total = len(failed_effects) + len(ran_effects) + unchanged_count
++        if total == 0:
++            return False
++        if failed_effects:
++            summary = f"{len(failed_effects)} of {total} effects failed"
++            status = "failed"
++        elif ran_effects:
++            parts = [f"{len(ran_effects)} ran"]
++            if unchanged_count:
++                parts.append(f"{unchanged_count} unchanged")
++            summary = ", ".join(parts)
++            status = "succeeded"
++        else:
++            summary = f"{total} effects unchanged"
++            status = "succeeded"
++        return self.emit(
++            Notification(
++                event="effects_finished",
++                status=status,
++                repo=event.repo.name,
++                forge=event.repo.forge,
++                branch=event.branch,
++                commit_sha=event.commit_sha,
++                commit_url=_commit_url(event.repo, event.commit_sha),
++                build_number=build.number,
++                url=self.build_url(event.repo, build.number),
++                summary=summary,
++                ran_effects=tuple(ran_effects),
++                unchanged_effects=unchanged_count,
++                failed_effects=tuple(failed_effects),
++                actor=event.actor,
++            ),
++            dedup_key=f"effects-finished:{build.id_}:{event.branch}:{event.commit_sha}",
++        )
++
++    def notify_schedule_finished(
++        self,
++        repo: RepoInfo,
++        due: DueEffect,
++        *,
++        run_id: int | None,
++        rev: str | None = None,
++        success: bool,
++        error: str | None = None,
++    ) -> bool:
++        return self.emit(
++            Notification(
++                event="schedule_finished",
++                status="succeeded" if success else "failed",
++                repo=repo.name,
++                forge=repo.forge,
++                branch=repo.default_branch,
++                commit_sha=rev,
++                commit_url=_commit_url(repo, rev) if rev else None,
++                effect=due.effect,
++                effect_kind="schedule",
++                schedule=due.schedule_name,
++                url=self.run_url(repo, run_id) if run_id is not None else "",
++                details=error if not success else None,
++            ),
++            dedup_key=f"schedule:{run_id}" if run_id is not None else None,
++        )
++
++    def notify_effect_notice(
++        self,
++        repo: RepoInfo,
++        identity: EffectIdentity,
++        *,
++        summary: str,
++        status: str = "info",
++        title: str | None = None,
++        details: str | None = None,
++        run_id: int | None = None,
++        build_number: int | None = None,
++    ) -> bool:
++        if run_id is not None:
++            url = self.run_url(repo, run_id)
++        elif build_number is not None:
++            url = self.build_url(repo, build_number)
++        else:
++            url = ""
++        return self.emit(
++            Notification(
++                event="effect_notice",
++                status=status,
++                repo=repo.name,
++                forge=repo.forge,
++                branch=identity.branch,
++                commit_sha=identity.sha,
++                commit_url=_commit_url(repo, identity.sha) if identity.sha else None,
++                pr_number=identity.pr_number,
++                pr_url=_pr_url(repo, identity.pr_number)
++                if identity.pr_number is not None
++                else None,
++                build_number=build_number,
++                effect=identity.effect,
++                effect_kind=identity.event,
++                schedule=identity.schedule,
++                url=url,
++                title=title,
++                summary=summary,
++                details=details,
++                actor=identity.actor,
++            )
++        )
++
++    def _read_webhook_urls(self) -> list[str]:
++        urls: list[str] = []
++        if self.config.webhook_file is not None:
++            try:
++                raw = self.config.webhook_file.read_text(encoding="utf-8")
++            except OSError as e:
++                logger.warning(
++                    "failed to read notify webhook file",
++                    extra={"err": type(e).__name__},
++                )
++            else:
++                for line in raw.splitlines():
++                    stripped = line.strip()
++                    if stripped and not stripped.startswith("#"):
++                        urls.append(stripped)
++        if self.config.webhook_url:
++            urls.append(self.config.webhook_url)
++        valid: list[str] = []
++        for u in urls:
++            if u.startswith(("http://", "https://")):
++                valid.append(u)
++            else:
++                logger.warning("ignoring non-http notify webhook URL")
++        return valid
++
++    async def _run_worker(self) -> None:
++        while True:
++            item = await self._queue.get()
++            try:
++                if item is None:
++                    return
++                await self._deliver(item)
++            except Exception:
++                logger.exception("notification delivery failed")
++            finally:
++                self._queue.task_done()
++
++    async def _deliver(self, n: Notification) -> None:
++        for url in self._read_webhook_urls():
++            use_discord = self.config.format == "discord" or (
++                self.config.format == "auto" and _is_discord_url(url)
++            )
++            payload = discord_payload(n) if use_discord else n.to_dict()
++            await self._post_webhook(url, payload, is_discord=use_discord)
++        if self.config.command:
++            await self._run_command(n)
++
++    async def _post_webhook(
++        self, url: str, payload: dict[str, Any], *, is_discord: bool
++    ) -> None:
++        target = _redacted_target(url)
++        for attempt in range(MAX_DISCORD_ATTEMPTS):
++            try:
++                resp = await self._http.post(url, json=payload)
++            except httpx.HTTPError as e:
++                logger.warning(
++                    "notify webhook request error",
++                    extra={"target": target, "err": type(e).__name__},
++                )
++                if attempt == 0:
++                    await asyncio.sleep(2.0)
++                    continue
++                return
++            if is_discord and resp.status_code == httpx.codes.TOO_MANY_REQUESTS:
++                if attempt + 1 < MAX_DISCORD_ATTEMPTS:
++                    await asyncio.sleep(_retry_after_seconds(resp))
++                    continue
++            if resp.status_code >= httpx.codes.INTERNAL_SERVER_ERROR and attempt == 0:
++                await asyncio.sleep(2.0)
++                continue
++            if resp.status_code >= httpx.codes.BAD_REQUEST:
++                logger.warning(
++                    "notify webhook returned error",
++                    extra={"target": target, "status": resp.status_code},
++                )
++            return
++
++    async def _run_command(self, n: Notification) -> None:
++        body = json.dumps(n.to_dict()).encode("utf-8")
++        try:
++            proc = await asyncio.create_subprocess_exec(
++                *self.config.command,
++                stdin=asyncio.subprocess.PIPE,
++                stdout=asyncio.subprocess.DEVNULL,
++                stderr=asyncio.subprocess.PIPE,
++            )
++            _, stderr = await asyncio.wait_for(
++                proc.communicate(body), timeout=COMMAND_TIMEOUT
++            )
++            if proc.returncode != 0:
++                logger.warning(
++                    "notify command exited non-zero",
++                    extra={
++                        "returncode": proc.returncode,
++                        "stderr": stderr.decode(errors="replace")[:200],
++                    },
++                )
++        except TimeoutError:
++            logger.warning("notify command timed out")
++        except OSError as e:
++            logger.warning(
++                "notify command failed to launch", extra={"err": type(e).__name__}
++            )
+diff --git a/nixbot/nixbot/orchestrator.py b/nixbot/nixbot/orchestrator.py
+index d772ffb..d2dfda7 100644
+--- a/nixbot/nixbot/orchestrator.py
++++ b/nixbot/nixbot/orchestrator.py
+@@ -71,6 +71,7 @@ if TYPE_CHECKING:
+     from .db import BuildRecord
+     from .gitrepo import FetchCredentials, RepoManager
+     from .models import NixEvalJobSuccess
++    from .notify import Notifier
+     from .nix_eval import (
+         EvalResult,
+         EvalSettings,
+@@ -132,6 +133,7 @@ class Orchestrator:
+     # Mints the eval's build store tokens.
+     identity_issuer: IdentityIssuer | None = None
+     reporter: StatusReporter = field(default_factory=NullStatusReporter)
++    notifier: Notifier | None = None
+     uploaders: list[Uploader] = field(default_factory=list)
+     # Project id -> cache. Scoped so one project's failures cannot
+     # affect another's builds.
+diff --git a/nixbot/nixbot/schedule_runner.py b/nixbot/nixbot/schedule_runner.py
+index e3f57ea..70b423e 100644
+--- a/nixbot/nixbot/schedule_runner.py
++++ b/nixbot/nixbot/schedule_runner.py
+@@ -120,10 +120,13 @@ async def run_scheduled(
+     # Manual runs pre-create the row. The sweep loop does not.
+     if run_id is None:
+         run_id = await store.start_run(due)
++    rev: str | None = None
+     async with s.orchestrator.open_effect_log(run_id) as log:
+         try:
+             async with s.fetch_credentials(info) as credentials:
+-                success = await _run_scheduled_inner(s, due, info, log, credentials)
++                success, rev = await _run_scheduled_inner(
++                    s, due, info, log, credentials, run_id=run_id
++                )
+             error = None if success else (failure_excerpt(log.tail_lines()) or None)
+         except Exception as e:
+             # Spawned task: an exception would only surface as "Task
+@@ -137,6 +140,10 @@ async def run_scheduled(
+         log_size=log.bytes_seen,
+         log_truncated=log.truncated,
+     )
++    if s.orchestrator.notifier is not None:
++        s.orchestrator.notifier.notify_schedule_finished(
++            info, due, run_id=run_id, rev=rev, success=success, error=error
++        )
+ 
+ 
+ async def _run_scheduled_inner(
+@@ -145,7 +152,9 @@ async def _run_scheduled_inner(
+     info: RepoInfo,
+     log: LogWriter,
+     credentials: FetchCredentials,
+-) -> bool:
++    *,
++    run_id: int | None = None,
++) -> tuple[bool, str | None]:
+     await s.orchestrator.repos.fetch(
+         info.key, info.clone_url, ["+refs/heads/*:refs/heads/*"], credentials
+     )
+@@ -165,6 +174,7 @@ async def _run_scheduled_inner(
+             effect=due.effect,
+             schedule=due.schedule_name,
+         ),
++        run_id=run_id,
+     )
+     try:
+         rev = await worktree.rev_parse("HEAD")
+@@ -184,9 +194,10 @@ async def _run_scheduled_inner(
+             ctx.bind_id_token_audiences = partial(
+                 s.orchestrator.task_tokens.bind_audiences, task_token
+             )
+-            return await s.orchestrator.effects.run_scheduled_effect(
++            ok = await s.orchestrator.effects.run_scheduled_effect(
+                 ctx, due.schedule_name, due.effect, log.write
+             )
++            return ok, rev
+     finally:
+         s.orchestrator.task_tokens.revoke(task_token)
+         await s.orchestrator.repos.remove_worktree(worktree)
+diff --git a/nixbot/nixbot/service.py b/nixbot/nixbot/service.py
+index 050703b..12277a6 100644
+--- a/nixbot/nixbot/service.py
++++ b/nixbot/nixbot/service.py
+@@ -25,6 +25,7 @@ from .db_gen import events as ev_q
+ from .db_gen import maintenance as q
+ from .db_gen import statuses as statuses_q
+ from .deliver import Delivery, EventListingCache, deliver
++from .effects_run import maybe_notify_effects_finished
+ from .event_effects import restart_event_effect
+ from .events import (
+     BuildResult,
+@@ -253,6 +254,8 @@ class CIService:
+             task.cancel()
+         if self._tasks:
+             await asyncio.gather(*self._tasks, return_exceptions=True)
++        if self.orchestrator.notifier is not None:
++            await self.orchestrator.notifier.aclose()
+ 
+     # -- change ingestion (ChangeSink for webhooks/reconciliation) -------
+ 
+@@ -778,16 +781,26 @@ class CIService:
+             except Exception as e:
+                 # Setup failures (fetch/checkout) happen before the
+                 # runner settles the row.
++                err = str(e) or type(e).__name__
+                 await builds_q.finish_effect(
+                     self.pool,
+                     build_id=build_id,
+                     kind=kind,
+                     name=name,
+                     status="failed",
+-                    error=str(e) or type(e).__name__,
++                    error=err,
+                     log_size=0,
+                     log_truncated=False,
+                 )
++                if self.orchestrator.notifier is not None:
++                    ev = effects_event_for_build(info, build)
++                    self.orchestrator.notifier.notify_effect_failed(
++                        ev, build, name, kind=kind, error=err
++                    )
++                    if kind == "push":
++                        await maybe_notify_effects_finished(
++                            self.orchestrator, ev, build
++                        )
+                 raise
+ 
+     async def recover_unfinished_builds(self) -> None:
+@@ -839,7 +852,16 @@ class CIService:
+                     success=False,
+                     error="interrupted by a service restart",
+                 )
++                if self.orchestrator.notifier is not None:
++                    self.orchestrator.notifier.notify_effect_failed(
++                        event,
++                        build,
++                        name,
++                        kind="push",
++                        error="interrupted by a service restart",
++                    )
+             await self.orchestrator.post_effects_summary(event, build)
++            await maybe_notify_effects_finished(self.orchestrator, event, build)
+ 
+     async def cancel_attribute(self, build_id: int, attr: str) -> None:
+         event = self.orchestrator.attr_cancel_events.get((build_id, attr))
+diff --git a/nixbot/nixbot/tests/test_notify.py b/nixbot/nixbot/tests/test_notify.py
+new file mode 100644
+index 0000000..00a1982
+--- /dev/null
++++ b/nixbot/nixbot/tests/test_notify.py
+@@ -0,0 +1,464 @@
++"""Unit tests for the out-of-band notification hook and /api/v1/notify."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import sys
++from datetime import UTC, datetime
++from types import SimpleNamespace
++from typing import TYPE_CHECKING, Any
++
++import httpx
++import pytest
++from fastapi import FastAPI
++
++from nixbot.after_build import _notify_build
++from nixbot.bootstrap import build_service
++from nixbot.db_gen import builds as builds_q
++from nixbot.effects_run import maybe_notify_effects_finished
++from nixbot.effects_state import TaskTokens
++from nixbot.events import ChangeEvent, RepoInfo
++from nixbot.notify import (
++    Notification,
++    Notifier,
++    NotifyConfig,
++    discord_payload,
++)
++from nixbot.repos import repo_info
++from nixbot.schedules import DueEffect
++from nixbot.web.app import WebContext
++from nixbot.web.task_routes import MAX_NOTIFIES_PER_RUN, create_task_router
++from nixbot.workload_identity import EffectIdentity
++
++from .support import insert_build, insert_project, make_config
++
++if TYPE_CHECKING:
++    from pathlib import Path
++
++
++REPO = RepoInfo(
++    id=7,
++    key="github/ShamrockSystems/infrastructure",
++    name="ShamrockSystems/infrastructure",
++    owner="ShamrockSystems",
++    repo="infrastructure",
++    forge="github",
++    clone_url="https://github.com/ShamrockSystems/infrastructure.git",
++    default_branch="main",
++)
++
++
++def _event(
++    *, branch: str = "main", pr_number: int | None = None, actor: str | None = "cappy"
++) -> ChangeEvent:
++    return ChangeEvent(
++        repo=REPO,
++        branch=branch,
++        commit_sha="0123456789abcdef0123456789abcdef01234567",
++        pr_number=pr_number,
++        actor=actor,
++    )
++
++
++def _build(*, number: int = 42, build_id: int = 99, error: str | None = None) -> Any:
++    return SimpleNamespace(id_=build_id, number=number, error=error)
++
++
++def test_config_from_env_credential_resolution(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    cred_dir = tmp_path / "creds"
++    cred_dir.mkdir()
++    (cred_dir / "discord-webhook").write_text(
++        "https://discord.com/api/webhooks/1/secret\n"
++    )
++    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
++    monkeypatch.setenv("NIXBOT_NOTIFY_WEBHOOK_FILE", "discord-webhook")
++    monkeypatch.setenv("NIXBOT_NOTIFY_BRANCHES", "main,release-*")
++    monkeypatch.setenv("NIXBOT_NOTIFY_EVENTS", "eval_failed,effects_finished")
++
++    cfg = NotifyConfig.from_env()
++    assert cfg.enabled
++    assert cfg.webhook_file == cred_dir / "discord-webhook"
++    assert cfg.branches == "main,release-*"
++    assert cfg.events == frozenset({"eval_failed", "effects_finished"})
++
++    notifier = Notifier(cfg, base_url="https://nixbot.example.com/")
++    assert notifier.wants_branch(REPO, "main", None)
++    assert notifier.wants_branch(REPO, "release-1", None)
++    assert not notifier.wants_branch(REPO, "topic", None)
++    assert not notifier.wants_branch(REPO, "main", 91)
++
++
++def test_discord_payload_formatting_and_mentions() -> None:
++    n = Notification(
++        event="effect_failed",
++        status="failed",
++        repo=REPO.name,
++        forge=REPO.forge,
++        branch="main",
++        commit_sha="0123456789abcdef",
++        commit_url="https://github.com/ShamrockSystems/infrastructure/commit/0123456789abcdef",
++        build_number=105,
++        effect="deploy-herdr",
++        effect_kind="push",
++        url="https://nixbot.example.com/repos/github/ShamrockSystems/infrastructure/effects/runs/77",
++        details=("x" * 2000) + "\n\x1b[31mError:\x1b[0m @everyone ```boom```",
++        timestamp=datetime(2026, 12, 16, 1, 0, tzinfo=UTC).isoformat(),
++    )
++    body = discord_payload(n)
++    assert body["allowed_mentions"] == {"parse": []}
++    embed = body["embeds"][0]
++    assert embed["color"] == 0xCF222E
++    assert "deploy-herdr failed" in embed["title"]
++    assert embed["url"].endswith("/effects/runs/77")
++    assert "\x1b" not in embed["description"]
++    assert "````\n" in embed["description"]
++    assert "```boom```" in embed["description"]
++    assert len(embed["description"]) <= 3800
++
++
++async def test_discord_delivery_retries_429_and_hides_secret_in_logs(
++    tmp_path: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    secret_url = "https://discord.com/api/webhooks/12345/SUPER_SECRET_TOKEN"
++    wh = tmp_path / "webhook"
++    wh.write_text(secret_url + "\n")
++
++    attempts = 0
++    seen: list[dict[str, Any]] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        nonlocal attempts
++        attempts += 1
++        assert str(request.url) == secret_url
++        if attempts == 1:
++            return httpx.Response(429, headers={"retry-after": "0.01"})
++        seen.append(json.loads(request.content))
++        if attempts == 2:
++            return httpx.Response(204)
++        return httpx.Response(400, text="bad payload")
++
++    notifier = Notifier(
++        NotifyConfig(webhook_file=wh),
++        base_url="https://nixbot.example.com",
++        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
++    )
++    ev = _event()
++    build = _build()
++    assert notifier.notify_effects_finished(
++        ev,
++        build,
++        failed_effects=[],
++        ran_effects=["k8s-render-hellebore"],
++        unchanged_count=12,
++    )
++    # Dedup suppresses identical second summary.
++    assert not notifier.notify_effects_finished(
++        ev,
++        build,
++        failed_effects=[],
++        ran_effects=["k8s-render-hellebore"],
++        unchanged_count=12,
++    )
++    assert notifier.notify_eval_failed(ev, _build(number=43, build_id=100), "boom")
++    await notifier.aclose()
++
++    assert attempts == 3
++    assert len(seen) == 2
++    assert "1 ran, 12 unchanged" in seen[0]["embeds"][0]["title"]
++    assert "k8s-render-hellebore" in seen[0]["embeds"][0]["description"]
++    assert "eval failed" in seen[1]["embeds"][0]["title"]
++    assert "SUPER_SECRET_TOKEN" not in caplog.text
++
++
++async def test_json_webhook_and_command_hook(tmp_path: Path) -> None:
++    out_file = tmp_path / "hook.json"
++    hook_script = tmp_path / "hook.py"
++    hook_script.write_text(
++        f"import sys, pathlib; pathlib.Path({str(out_file)!r}).write_text(sys.stdin.read())\n"
++    )
++
++    seen_json: list[dict[str, Any]] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        seen_json.append(json.loads(request.content))
++        return httpx.Response(200)
++
++    notifier = Notifier(
++        NotifyConfig(
++            webhook_url="https://hooks.example.com/nixbot",
++            command=(sys.executable, str(hook_script)),
++        ),
++        base_url="https://nixbot.example.com",
++        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
++    )
++    due = DueEffect(project_id=7, schedule_name="manual", effect="deploy-arista", when=None)  # type: ignore[arg-type]
++    notifier.notify_schedule_finished(
++        REPO, due, run_id=55, rev="deadbeef", success=True
++    )
++    await notifier.aclose()
++
++    assert len(seen_json) == 1
++    assert seen_json[0]["event"] == "schedule_finished"
++    assert seen_json[0]["schedule"] == "manual"
++    assert seen_json[0]["effect"] == "deploy-arista"
++    assert seen_json[0]["url"].endswith("/effects/runs/55")
++    assert json.loads(out_file.read_text())["effect"] == "deploy-arista"
++
++
++async def test_build_fixed_vs_build_succeeded_without_effects() -> None:
++    seen: list[dict[str, Any]] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        seen.append(json.loads(request.content))
++        return httpx.Response(200)
++
++    notifier = Notifier(
++        NotifyConfig(webhook_url="https://hooks.example.com/nixbot"),
++        base_url="https://nixbot.example.com",
++        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
++    )
++    ev = _event()
++    # Normal green build that has effects stays quiet until effects_finished.
++    assert not notifier.notify_build_finished(
++        ev,
++        _build(number=10, build_id=10),
++        status="succeeded",
++        previous_status="succeeded",
++        failed_attrs=[],
++        has_effects=True,
++    )
++    # Green build with NO effects notifies build_succeeded.
++    assert notifier.notify_build_finished(
++        ev,
++        _build(number=11, build_id=11),
++        status="succeeded",
++        previous_status="succeeded",
++        failed_attrs=[],
++        has_effects=False,
++    )
++    # Recovery notifies build_fixed even when effects run.
++    assert notifier.notify_build_finished(
++        ev,
++        _build(number=12, build_id=12),
++        status="succeeded",
++        previous_status="failed",
++        failed_attrs=[],
++        has_effects=True,
++    )
++    await notifier.aclose()
++    assert [m["event"] for m in seen] == ["build_succeeded", "build_fixed"]
++
++
++async def test_api_v1_notify_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
++    seen: list[dict[str, Any]] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        seen.append(json.loads(request.content))
++        return httpx.Response(200)
++
++    notifier = Notifier(
++        NotifyConfig(webhook_url="https://hooks.example.com/nixbot"),
++        base_url="https://nixbot.example.com",
++        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
++    )
++    tokens = TaskTokens()
++    discovery_tok = tokens.issue(7)
++    effect_tok = tokens.issue(
++        7,
++        EffectIdentity(
++            forge="github",
++            owner="ShamrockSystems",
++            repo="infrastructure",
++            event="push",
++            effect="default.tofu-apply-cloudflare",
++            build_id=99,
++            sha="a" * 40,
++            branch="main",
++        ),
++    )
++    tokens.set_run_id(effect_tok, 808)
++
++    class _FakeRepoStore:
++        def __init__(self, _pool: object) -> None:
++            pass
++
++        async def by_id(self, project_id: int) -> Any:
++            if project_id != 7:
++                return None
++            return SimpleNamespace(
++                id_=7,
++                forge="github",
++                owner="ShamrockSystems",
++                name="infrastructure",
++                url="https://github.com/ShamrockSystems/infrastructure",
++                default_branch="main",
++            )
++
++    monkeypatch.setattr("nixbot.web.task_routes.RepoStore", _FakeRepoStore)
++
++    app = FastAPI()
++    ctx = WebContext(pool=None)  # type: ignore[arg-type]
++    ctx.notifier = notifier
++    app.include_router(create_task_router(ctx, tokens))
++
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=app), base_url="http://nixbot"
++    ) as client:
++        r = await client.post("/api/v1/notify", json={"summary": "hi"})
++        assert r.status_code == 401
++
++        r = await client.post(
++            "/api/v1/notify",
++            headers={"Authorization": f"Bearer {discovery_tok}"},
++            json={"summary": "hi"},
++        )
++        assert r.status_code == 403
++
++        r = await client.post(
++            "/api/v1/notify",
++            headers={"Authorization": f"Bearer {effect_tok}"},
++            json={"summary": "   "},
++        )
++        assert r.status_code == 400
++
++        r = await client.post(
++            "/api/v1/notify",
++            headers={"Authorization": f"Bearer {effect_tok}"},
++            json={
++                "summary": "auto-applied +1 DNS record",
++                "status": "succeeded",
++                "title": "cloudflare",
++                "details": "+ cloudflare_dns_record.foo",
++            },
++        )
++        assert r.status_code == 200
++        assert r.json() == {"notified": True}
++
++        for _ in range(MAX_NOTIFIES_PER_RUN - 1):
++            res = await client.post(
++                "/api/v1/notify",
++                headers={"Authorization": f"Bearer {effect_tok}"},
++                json={"summary": "another"},
++            )
++            assert res.status_code == 200
++        res = await client.post(
++            "/api/v1/notify",
++            headers={"Authorization": f"Bearer {effect_tok}"},
++            json={"summary": "overflow"},
++        )
++        assert res.status_code == 429
++
++        # Unconfigured notifier degrades cleanly to 200 {"notified": false}.
++        ctx.notifier = None
++        tok2 = tokens.issue(
++            7,
++            EffectIdentity(
++                forge="github",
++                owner="ShamrockSystems",
++                repo="infrastructure",
++                event="push",
++                effect="e",
++            ),
++        )
++        res = await client.post(
++            "/api/v1/notify",
++            headers={"Authorization": f"Bearer {tok2}"},
++            json={"summary": "ignored"},
++        )
++        assert res.status_code == 200
++        assert res.json() == {"notified": False}
++
++    await notifier.aclose()
++    assert seen[0]["event"] == "effect_notice"
++    assert seen[0]["title"] == "cloudflare"
++    assert seen[0]["url"].endswith("/effects/runs/808")
++    assert seen[0]["details"] == "+ cloudflare_dns_record.foo"
++
++
++async def test_postgres_build_and_effects_notifications(
++    postgres_dsn: str,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    seen: list[dict[str, Any]] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        seen.append(json.loads(request.content))
++        return httpx.Response(200)
++
++    monkeypatch.setenv("NIXBOT_NOTIFY_WEBHOOK_URL", "https://hooks.example.com/nixbot")
++    service, app = await build_service(make_config(postgres_dsn, tmp_path / "state"))
++    try:
++        notifier = service.orchestrator.notifier
++        assert notifier is not None
++        assert app.state.web_context.notifier is notifier
++        notifier._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
++
++        pid = await insert_project(
++            service.pool, name="infra", forge_repo_id="999", owner="shamrock"
++        )
++        project = await service.repo_store.by_id(pid)
++        assert project is not None
++        info = repo_info(project)
++
++        b1_id = await insert_build(
++            service.pool, pid, number=1, branch="main", commit_sha="a" * 40, status="failed"
++        )
++        b1 = await builds_q.get_build(service.pool, id_=b1_id)
++        assert b1 is not None
++        ev1 = ChangeEvent(repo=info, branch="main", commit_sha="a" * 40)
++        await _notify_build(service.orchestrator, ev1, b1, "failed", False)
++
++        b2_id = await insert_build(
++            service.pool,
++            pid,
++            number=2,
++            branch="main",
++            commit_sha="b" * 40,
++            status="succeeded",
++            effects_started=True,
++        )
++        b2 = await builds_q.get_build(service.pool, id_=b2_id)
++        assert b2 is not None
++        ev2 = ChangeEvent(repo=info, branch="main", commit_sha="b" * 40)
++        await _notify_build(service.orchestrator, ev2, b2, "succeeded", False)
++
++        # Insert 2 push effects: 1 ran, 1 unchanged (reused_from).
++        await builds_q.insert_build_effects(
++            service.pool,
++            build_id=b2_id,
++            kind="push",
++            status="pending",
++            names=["deploy-host0", "deploy-host1"],
++            deps=["[]", "[]"],
++            changed=["", ""],
++            force_run=False,
++        )
++        run0 = await builds_q.claim_effect(
++            service.pool, build_id=b2_id, kind="push", name="deploy-host0", status="running"
++        )
++        assert run0 is not None
++        await builds_q.finish_effect(
++            service.pool,
++            build_id=b2_id,
++            kind="push",
++            name="deploy-host0",
++            status="succeeded",
++            error=None,
++            log_size=10,
++            log_truncated=False,
++        )
++        await builds_q.reuse_effect_run(
++            service.pool, reused_from=run0, build_id=b2_id, name="deploy-host1"
++        )
++        await maybe_notify_effects_finished(service.orchestrator, ev2, b2)
++        await service.aclose()
++    finally:
++        await service.pool.close()
++
++    assert [m["event"] for m in seen] == ["build_failed", "build_fixed", "effects_finished"]
++    assert seen[2]["ran_effects"] == ["deploy-host0"]
++    assert seen[2]["unchanged_effects"] == 1
+diff --git a/nixbot/nixbot/web/app.py b/nixbot/nixbot/web/app.py
+index 4341b50..74e3aec 100644
+--- a/nixbot/nixbot/web/app.py
++++ b/nixbot/nixbot/web/app.py
+@@ -69,6 +69,7 @@ if TYPE_CHECKING:
+     from ..auth import AuthzConfig, SessionSigner  # noqa: TID252
+     from ..forge_pr import ForgePrClient  # noqa: TID252
+     from ..forge_tokens import SessionRevocations  # noqa: TID252
++    from ..notify import Notifier  # noqa: TID252
+     from ..visibility import VisibilityService  # noqa: TID252
+     from ..workload_identity import IdentityIssuer  # noqa: TID252
+ 
+@@ -134,6 +135,8 @@ class WebContext:
+         self.proxy_auth_header: str | None = None
+         # Wired by bootstrap. Effects post PR comments through it.
+         self.forge_pr: ForgePrClient | None = None
++        # Wired by bootstrap. Effects send notification notes through it.
++        self.notifier: Notifier | None = None
+ 
+     async def can_control(self, request: Request, build: dict[str, Any]) -> bool:
+         """Whether the requester may restart/cancel this build (drives
+diff --git a/nixbot/nixbot/web/task_routes.py b/nixbot/nixbot/web/task_routes.py
+index d1fb7bd..297d63b 100644
+--- a/nixbot/nixbot/web/task_routes.py
++++ b/nixbot/nixbot/web/task_routes.py
+@@ -3,11 +3,12 @@
+ from __future__ import annotations
+ 
+ import logging
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Literal
+ 
+ from fastapi import APIRouter, HTTPException, Request
+ from pydantic import BaseModel
+ 
++from ..db_gen import builds as builds_q  # noqa: TID252
+ from ..forge import ForgeError  # noqa: TID252
+ from ..repos import RepoStore, repo_info  # noqa: TID252
+ 
+@@ -18,6 +19,10 @@ if TYPE_CHECKING:
+ logger = logging.getLogger(__name__)
+ 
+ MAX_COMMENT_SIZE = 60_000
++MAX_NOTIFY_SUMMARY = 250
++MAX_NOTIFY_TITLE = 200
++MAX_NOTIFY_DETAILS = 2000
++MAX_NOTIFIES_PER_RUN = 10
+ 
+ 
+ class PrCommentRequest(BaseModel):
+@@ -25,6 +30,13 @@ class PrCommentRequest(BaseModel):
+     marker: str | None = None
+ 
+ 
++class NotifyRequest(BaseModel):
++    summary: str
++    status: Literal["info", "succeeded", "failed"] = "info"
++    title: str | None = None
++    details: str | None = None
++
++
+ def create_task_router(ctx: WebContext, tokens: TaskTokens) -> APIRouter:
+     router = APIRouter()
+ 
+@@ -57,4 +69,46 @@ def create_task_router(ctx: WebContext, tokens: TaskTokens) -> APIRouter:
+             raise HTTPException(status_code=502, detail=str(e)) from e
+         return {}
+ 
++    @router.post("/api/v1/notify")
++    async def notify(request: Request, body: NotifyRequest) -> dict:
++        """Emit an out-of-band notification via nixbot's notification hook."""
++        claim = _claim(request)
++        if claim.identity is None:
++            raise HTTPException(
++                status_code=403, detail="this run cannot send notifications"
++            )
++        summary = body.summary.strip()
++        if not summary:
++            raise HTTPException(status_code=400, detail="summary must not be empty")
++        if len(summary) > MAX_NOTIFY_SUMMARY:
++            raise HTTPException(status_code=413, detail="summary too large")
++        if body.title is not None and len(body.title) > MAX_NOTIFY_TITLE:
++            raise HTTPException(status_code=413, detail="title too large")
++        if body.details is not None and len(body.details) > MAX_NOTIFY_DETAILS:
++            raise HTTPException(status_code=413, detail="details too large")
++        if claim.notifies_sent >= MAX_NOTIFIES_PER_RUN:
++            raise HTTPException(status_code=429, detail="notification limit reached")
++        project = await RepoStore(ctx.pool).by_id(claim.project_id)
++        if project is None:
++            raise HTTPException(status_code=404, detail="project not found")
++        claim.notifies_sent += 1
++        if ctx.notifier is None or not ctx.notifier.enabled:
++            return {"notified": False}
++        build_number: int | None = None
++        if claim.run_id is None and claim.identity.build_id is not None:
++            build = await builds_q.get_build(ctx.pool, id_=claim.identity.build_id)
++            if build is not None:
++                build_number = build.number
++        sent = ctx.notifier.notify_effect_notice(
++            repo_info(project),
++            claim.identity,
++            summary=summary,
++            status=body.status,
++            title=body.title.strip() if body.title else None,
++            details=body.details,
++            run_id=claim.run_id,
++            build_number=build_number,
++        )
++        return {"notified": sent}
++
+     return router
