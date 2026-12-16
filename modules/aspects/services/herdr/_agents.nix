@@ -23,27 +23,24 @@ let
   k8sDefaultCluster = builtins.head k8sClusters;
   home = "/home/${cfg.home.user}";
 
-  # The Strata model as LiteLLM names it (strata-server.nix); by hand since
-  # 2026-12-15.
-  strataModelId = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
-  # The default local model since 2026-12-15, llama-dsv41 (llama-server.nix).
-  # Its chat template takes the same enable_thinking / reasoning_effort kwargs
-  # as Qwen's (every effort from none to max), so it shares qwenCompat.
+  # The default local model since 2026-12-15, llama-dsv41 (llama-server.nix),
+  # and the only one the agents are configured with. The by-hand units
+  # (Strata's Qwen3.8-Flash-Next, Qwen3.5-9B, the Qwen3.8-27Bs, Inkling-2-Mini)
+  # stop it and are the operator's to start, so they were dropped from the
+  # agents' configs on 2026-12-15. Their client settings, if one comes back:
+  # Strata and the Qwens take the same chatTemplateCompat (Strata defaults an
+  # unset effort to xhigh), Strata 512K context (YaRN x2), the 9B 96K/16K
+  # out; Inkling a reasoning_effort kwarg with "none" for off, 64K (d8dadb3).
   dsv41ModelId = "DeepSeek-V4.1-Flash-1214-UD-IQ1_M";
-  # Inkling-2-Mini isn't listed: it runs only by hand since Strata took
-  # its P40 (llama-server.nix). Its client settings, when it was: a
-  # reasoning_effort chat-template kwarg, with "none" for thinking off
-  # (its template defaults to high), 64K context (d8dadb3).
 
   piModels =
     let
-      # Both Strata (serve/frontend.py) and llama-server natively parse
-      # `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`),
-      # and LiteLLM passes `chat_template_kwargs` through unchanged.
-      # Using `chat-template` mode ensures thinking=off sends an explicit
-      # `enable_thinking: false` instead of omitting the parameter (which
-      # would make Strata fall back to its template default of `xhigh`).
-      qwenCompat = {
+      # llama-server parses `chat_template_kwargs` (`enable_thinking`,
+      # `reasoning_effort`; DeepSeek-V4.1's template takes every effort from
+      # none to max), and LiteLLM passes them through unchanged. The
+      # `chat-template` mode sends an explicit `enable_thinking: false` for
+      # thinking off instead of omitting it (and the template's default).
+      chatTemplateCompat = {
         supportsDeveloperRole = false;
         thinkingFormat = "chat-template";
         chatTemplateKwargs = {
@@ -74,61 +71,31 @@ let
             reasoning = true;
             contextWindow = 131072;
             maxTokens = 32768;
-            compat = qwenCompat;
-          }
-          {
-            id = strataModelId;
-            name = "Qwen3.8 Flash Next (Strata 3xP40, by hand)";
-            reasoning = true;
-            # YaRN x2 over the trained 256K (strata-server.nix).
-            contextWindow = 524288;
-            maxTokens = 32768;
-            compat = qwenCompat;
-          }
-          {
-            id = "Qwen3.5-9B-UD-Q4_K_XL";
-            name = "Qwen3.5 9B (P4000, by hand)";
-            reasoning = true;
-            contextWindow = 98304;
-            maxTokens = 16384;
-            compat = qwenCompat;
+            compat = chatTemplateCompat;
           }
         ];
       };
-      # pi.dev's remote catalog can lag behind OpenCode Go's live free list
-      # (and still exposes removed entries like hy4-flash-free / beam-free).
-      # Pin the current non-training Go free models here; built-in
-      # deepseek-v4.1-flash stays intact with its catalog compat settings.
+      # pi's opencode-go list is wrong both ways (checked 2026-12-15, pi
+      # 1.6.0): it is the union of the catalog bundled with pi and pi.dev's
+      # overlay (~/.pi/agent/models-store.json; mergeModels() in
+      # remote-catalog-provider.js), and pi.dev's opencode-go catalog has
+      # not changed since 2026-12-01. So models Go dropped (beam-free,
+      # hy4-flash-free, longcat-2.5-free: "isn't included in OpenCode Go")
+      # stay listed forever, newer ones (muse-ember-1.1-free, glm-5.4,
+      # minimax-m4) are missing, and pi never asks Go which models this
+      # workspace may use: the ~25 paid ones listed answer 403 "Model
+      # access is disabled". The truth is Go's own authenticated list,
+      # `curl -H "Authorization: Bearer <key>"
+      # https://opencode.ai/inference/go/v1/models`, which returns only the
+      # workspace's enabled models: deepseek-v4.1-flash,
+      # muse-ember-1.1-free, and iceman-contributor-free (refused: every
+      # provider trains on request data). models.json can add or replace
+      # models, not hide built-in ones, so only the missing one is pinned
+      # here (metadata from models.dev); deepseek-v4.1-flash keeps its
+      # built-in entry. pi sends Go's required x-opencode-session header
+      # itself (getOpenCodeSessionHeaders); "openai-nosession" only keeps
+      # the session out of the Responses body, as for the built-in models.
       providers.opencode-go.models = [
-        {
-          id = "subq-savant-1.4-free";
-          name = "SubQ Savant 1.4 Free";
-          api = "openai-responses";
-          baseUrl = "https://opencode.ai/inference/go/openai/v1";
-          reasoning = true;
-          input = [
-            "text"
-            "image"
-          ];
-          cost = {
-            input = 0;
-            output = 0;
-            cacheRead = 0;
-            cacheWrite = 0;
-          };
-          contextWindow = 4194304;
-          maxTokens = 4194304;
-          thinkingLevelMap = {
-            off = null;
-            minimal = null;
-            low = "low";
-            medium = null;
-            high = "high";
-            xhigh = null;
-            max = "max";
-          };
-          compat.sessionAffinityFormat = "openai-nosession";
-        }
         {
           id = "muse-ember-1.1-free";
           name = "Muse Ember 1.1 Free";
@@ -194,22 +161,6 @@ let
             limit = {
               context = 131072;
               output = 32768;
-            };
-            capabilities = reasoningCaps;
-          };
-          ${strataModelId} = {
-            name = "Qwen3.8 Flash Next (Strata 3xP40, by hand)";
-            limit = {
-              context = 524288;
-              output = 32768;
-            };
-            capabilities = reasoningCaps;
-          };
-          "Qwen3.5-9B-UD-Q4_K_XL" = {
-            name = "Qwen3.5 9B (P4000, by hand)";
-            limit = {
-              context = 98304;
-              output = 16384;
             };
             capabilities = reasoningCaps;
           };
@@ -342,12 +293,12 @@ let
 
     - OpenAI-compatible base URL: `${cfg.llmBaseUrl}`
     - API key file: `/run/secrets/llm-api-key`
-    - Models: `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (all four cards,
+    - Model: `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (all four cards,
       128K, ~16 tok/s; one request at a time, so parallel agents
-      queue) is up by default. `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata`
-      (3× Tesla P40, 512K), `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000)
-      and `Inkling-2-Mini-UD-Q4_K_XL` run only when the operator
-      starts them, which stops DeepSeek.
+      queue), the only one the agents are configured for. LiteLLM
+      also lists the operator's by-hand models (Strata's Qwen3.8 Flash
+      Next, Qwen3.5-9B, Qwen3.8-27B, Inkling-2-Mini); they answer only
+      while the operator runs one, which stops DeepSeek.
 
     ## 6. Coding Agents & Hosted Models
 
@@ -355,26 +306,33 @@ let
       `opencode`. `hc` runs them as sub-agents: read the
       `herdr-subagents` skill (`~/.pi/agent/skills/herdr-subagents/`)
       for spawning and model choice.
+    - Default model (pi, opencode, the `pi` and `opencode` hc templates):
+      `dandelion0/${dsv41ModelId}`.
     - pi providers (`pi --list-models`): `dandelion0` (the local
       models above), `claude-bridge` (Claude through Claude Code's
       login, on the operator's Claude Pro quota), `antigravity` (agy's
       Google login) and `opencode-go` (the OpenCode Go subscription:
-      use only the non-training Go free models — `subq-savant-1.4-free`,
-      `muse-ember-1.1-free` — and `deepseek-v4.1-flash`; do not use
-      other paid OpenCode Go models).
+      use only `muse-ember-1.1-free` and `deepseek-v4.1-flash`, the
+      models this workspace enables; every other model answers 403
+      or 400).
       The bridges are pi packages the operator installed with
       `pi install`, not managed by this flake.
-    - Free models: use only non-training `opencode-go` free models
-      (`subq-savant-1.4-free`, `muse-ember-1.1-free`; pinned in
-      `~/.pi/agent/models.json` while `pi.dev` lags behind Go's catalog,
-      ignoring stale `*-free` entries in `pi --list-models` that Go no longer serves).
-      Don't use OpenCode Zen's `opencode/*-free` models (general free
-      tier: small shared quota, several train on request data). Keep
-      Go's "allow endpoints that train on request data" setting off
-      (which blocks `iceman-contributor-free` and `beam-contributor`).
-    - Gemini via Antigravity is limited to Hydrogen and 3.8 Flash until
-      the operator's bundled Google AI Pro trial becomes paid (around
-      May 2027).
+    - `pi --list-models` is wrong for `opencode-go`: it shows pi's
+      bundled catalog plus a stale pi.dev overlay, not what Go serves
+      this workspace. Ignore its other entries (dropped `*-free` models,
+      paid models the workspace disables). Go's own list:
+      `https://opencode.ai/inference/go/v1/models` with the key.
+      `muse-ember-1.1-free` is pinned in `~/.pi/agent/models.json`
+      because pi's catalog lacks it.
+    - Free models: use only `opencode-go/muse-ember-1.1-free`. Don't use
+      OpenCode Zen's `opencode/*-free` models (general free tier: small
+      shared quota, several train on request data). Keep Go's "allow
+      endpoints that train on request data" setting off (which blocks
+      `iceman-contributor-free`).
+    - Gemini via Antigravity is limited to Gemini 4 Hydrogen
+      (`gemini-4-hydrogen-{low,medium,high,xhigh}`; `agy models`, which
+      no longer offers 3.8 Flash) until the operator's bundled Google
+      AI Pro trial becomes paid (around May 2027).
     - Never paste secrets or decrypted `sops` output into a prompt for
       any hosted model.
     - Changes to the operator's repositories go through pull requests:

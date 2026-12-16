@@ -6,12 +6,11 @@
 #   spawn.sh <name> <cwd> <backend> <task-or-@file> [extra agent args...]
 #
 # backend:
-#   qwen[:LEVEL]         pi on dandelion0 Qwen3.8-Flash-Next (Strata), LEVEL=off|low|medium|high (default low)
-#   qwen9b[:LEVEL]       pi on dandelion0 Qwen3.5-9B (P4000)
+#   local[:LEVEL]        pi on dandelion0 DeepSeek-V4.1-Flash-1214, LEVEL=off|low|medium|high (default low)
 #   pi:MODEL[:LEVEL]     pi on claude-bridge MODEL, e.g. pi:claude-haiku-5-5:low;
 #                        MODEL may be PROVIDER/MODEL for any pi provider (pi --list-models)
-#   go:MODEL[:LEVEL]     pi on OpenCode Go: subq-savant-1.4-free, muse-ember-1.1-free,
-#                        or deepseek-v4.1-flash (default thinking: high)
+#   go:MODEL[:LEVEL]     pi on OpenCode Go: muse-ember-1.1-free or deepseek-v4.1-flash
+#                        (default thinking: high)
 #   claude[:MODEL]       Claude Code CLI, e.g. claude:claude-sonnet-5-5 (default: its configured model)
 #   agy[:MODEL]          Antigravity CLI, e.g. agy:gemini-4-hydrogen-high
 #
@@ -46,9 +45,9 @@ task+=$'\n\n'"Scope rules: $rule When done or stuck, report with: hc send $paren
 
 check_go_model() {
   case $1 in
-    subq-savant-1.4-free|muse-ember-1.1-free|deepseek-v4.1-flash) ;;
+    muse-ember-1.1-free|deepseek-v4.1-flash) ;;
     *)
-      echo "disallowed opencode-go model: $1 (allowed: subq-savant-1.4-free, muse-ember-1.1-free, deepseek-v4.1-flash)" >&2
+      echo "disallowed opencode-go model: $1 (allowed: muse-ember-1.1-free, deepseek-v4.1-flash)" >&2
       exit 64
       ;;
   esac
@@ -58,12 +57,11 @@ pi_bin=$(command -v pi)
 claude_bin=$(command -v claude)
 IFS=: read -r kind a b <<<"$backend"
 case $kind in
-  qwen)   argv=("$pi_bin" --model dandelion0/Qwen3.8-Flash-Next-UD-IQ4_XS-Strata --thinking "${a:-low}") ;;
-  qwen9b) argv=("$pi_bin" --model dandelion0/Qwen3.5-9B-UD-Q4_K_XL --thinking "${a:-low}") ;;
+  local)  argv=("$pi_bin" --model dandelion0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M --thinking "${a:-low}") ;;
   pi)     m=${a:?pi:MODEL needed}; [[ $m == */* ]] || m=claude-bridge/$m
           case $m in
             opencode/*)
-              echo "disallowed provider: $m (use go: free models or deepseek-v4.1-flash)" >&2
+              echo "disallowed provider: $m (use go:muse-ember-1.1-free or go:deepseek-v4.1-flash)" >&2
               exit 64
               ;;
             opencode-go/*) check_go_model "${m#opencode-go/}" ;;
