@@ -301,13 +301,21 @@ func (b *Bot) PostToChannel(
 	if s, err := b.sess(); err == nil && binding.DiscordChannelID != "" && binding.Managed {
 		allowed := &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}
 		fullContent := content
-		if pingOperator && len(b.cfg.DiscordOperatorIDs) > 0 {
-			allowed.Users = b.cfg.DiscordOperatorIDs
+		if pingOperator {
 			var pings []string
-			for _, id := range b.cfg.DiscordOperatorIDs {
-				pings = append(pings, "<@"+id+">")
+			if b.cfg.DiscordOperatorRoleID != "" {
+				allowed.Roles = []string{b.cfg.DiscordOperatorRoleID}
+				pings = append(pings, "<@&"+b.cfg.DiscordOperatorRoleID+">")
 			}
-			fullContent = strings.Join(pings, " ") + " " + fullContent
+			if len(b.cfg.DiscordOperatorIDs) > 0 {
+				allowed.Users = b.cfg.DiscordOperatorIDs
+				for _, id := range b.cfg.DiscordOperatorIDs {
+					pings = append(pings, "<@"+id+">")
+				}
+			}
+			if len(pings) > 0 {
+				fullContent = strings.Join(pings, " ") + " " + fullContent
+			}
 		}
 
 		var embeds []*discordgo.MessageEmbed
@@ -385,7 +393,11 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 	trust := model.TrustForeign
 	var actorID *string
 	display := m.Author.Username
-	if slices.Contains(b.cfg.DiscordOperatorIDs, m.Author.ID) {
+	var memberRoles []string
+	if m.Member != nil {
+		memberRoles = m.Member.Roles
+	}
+	if b.isOperatorActor(m.Author.ID, memberRoles) {
 		trust = model.TrustOperator
 	}
 	if p, err := b.store.GetPrincipalByDiscordID(ctx, m.Author.ID); err == nil {
@@ -502,17 +514,20 @@ func (b *Bot) registerCommands(s *discordgo.Session) error {
 	return err
 }
 
-func interactionUserID(i *discordgo.InteractionCreate) string {
+func interactionUserID(i *discordgo.InteractionCreate) (string, []string) {
 	if i.Member != nil && i.Member.User != nil {
-		return i.Member.User.ID
+		return i.Member.User.ID, i.Member.Roles
 	}
 	if i.User != nil {
-		return i.User.ID
+		return i.User.ID, nil
 	}
-	return ""
+	return "", nil
 }
 
-func (b *Bot) isOperator(userID string) bool {
+func (b *Bot) isOperatorActor(userID string, roles []string) bool {
+	if b.cfg.DiscordOperatorRoleID != "" && slices.Contains(roles, b.cfg.DiscordOperatorRoleID) {
+		return true
+	}
 	return userID != "" && slices.Contains(b.cfg.DiscordOperatorIDs, userID)
 }
 
@@ -520,9 +535,9 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	uid := interactionUserID(i)
+	uid, roles := interactionUserID(i)
 	if i.Type == discordgo.InteractionApplicationCommandAutocomplete {
-		if !b.isOperator(uid) {
+		if !b.isOperatorActor(uid, roles) {
 			_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 				Type: discordgo.InteractionApplicationCommandAutocompleteResult,
 				Data: &discordgo.InteractionResponseData{},
@@ -535,8 +550,8 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 	if i.Type != discordgo.InteractionApplicationCommand {
 		return
 	}
-	if !b.isOperator(uid) {
-		respondEphemeral(s, i, "Permission denied: only allowlisted operators may control herdr sessions.")
+	if !b.isOperatorActor(uid, roles) {
+		respondEphemeral(s, i, "Permission denied: only Shamrock Wrangler operators may control herdr sessions.")
 		return
 	}
 

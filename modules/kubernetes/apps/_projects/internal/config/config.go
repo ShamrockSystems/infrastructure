@@ -24,6 +24,7 @@ type Config struct {
 	DiscordActiveCategory  string
 	DiscordGraveyardCat    string
 	DiscordGraveyardMax    int
+	DiscordOperatorRoleID  string
 	DiscordOperatorIDs     []string
 
 	// Runner mode (`projects runner`)
@@ -85,6 +86,7 @@ func LoadServer() Config {
 		DiscordActiveCategory: envOr("PROJECTS_DISCORD_ACTIVE_CATEGORY_ID", "1582630696546082856"),
 		DiscordGraveyardCat:   envOr("PROJECTS_DISCORD_GRAVEYARD_CATEGORY_ID", "1582672610964283422"),
 		DiscordGraveyardMax:   envIntOr("PROJECTS_DISCORD_GRAVEYARD_MAX", 8),
+		DiscordOperatorRoleID: envOr("PROJECTS_DISCORD_OPERATOR_ROLE_ID", "1582681391366152343"),
 		DiscordOperatorIDs:    envList("PROJECTS_DISCORD_OPERATOR_IDS"),
 	}
 }

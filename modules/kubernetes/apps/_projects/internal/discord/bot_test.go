@@ -4,8 +4,19 @@ import (
 	"strings"
 	"testing"
 
+	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/model"
 )
+
+func TestOperatorRoleAuth(t *testing.T) {
+	b := New(config.Config{DiscordOperatorRoleID: "1582681391366152343"}, nil)
+	if b.isOperatorActor("user-1", []string{"111111"}) {
+		t.Fatalf("expected user without Shamrock Wrangler role to be denied")
+	}
+	if !b.isOperatorActor("user-1", []string{"111111", "1582681391366152343"}) {
+		t.Fatalf("expected user with Shamrock Wrangler role to be allowed")
+	}
+}
 
 func TestResolveTargetRunZeroOneMany(t *testing.T) {
 	if _, err := ResolveTargetRun(nil, ""); err == nil {

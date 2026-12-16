@@ -47,6 +47,7 @@ let
     guildId = "1090406981153591307";
     activeCategoryId = "1582630696546082856";
     graveyardCategoryId = "1582672610964283422";
+    operatorRoleId = "1582681391366152343";
     graveyardMax = "8";
   };
 
@@ -226,6 +227,7 @@ in
                       PROJECTS_DISCORD_ACTIVE_CATEGORY_ID = discordConfig.activeCategoryId;
                       PROJECTS_DISCORD_GRAVEYARD_CATEGORY_ID = discordConfig.graveyardCategoryId;
                       PROJECTS_DISCORD_GRAVEYARD_MAX = discordConfig.graveyardMax;
+                      PROJECTS_DISCORD_OPERATOR_ROLE_ID = discordConfig.operatorRoleId;
                       PROJECTS_DISCORD_OPERATOR_IDS = keys.operatorDiscordId or "";
                     };
                     ports = [
