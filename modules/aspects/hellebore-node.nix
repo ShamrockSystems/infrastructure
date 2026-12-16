@@ -104,6 +104,9 @@ in
             # see modules/kubernetes/node/bootstrap.nix.
             shamrock.kubernetes.argocd.repoKey = true;
 
+            # Argo CD webhook secret
+            shamrock.kubernetes.argocd.webhookSecret = true;
+
             # The public-ingress tunnel's token is there too
             # (`cloudflared/tunnel-token`, 2026-12-03); see
             # modules/kubernetes/apps/cloudflared.nix.
