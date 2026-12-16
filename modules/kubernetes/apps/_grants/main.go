@@ -392,7 +392,10 @@ func (s *server) apiGet(w http.ResponseWriter, r *http.Request) {
 func securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		// same-origin, not no-referrer: under no-referrer browsers send
+		// `Origin: null` with a form POST (Fetch spec), which the approve
+		// check below refused (2026-12-15, the first real approval).
+		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		h.ServeHTTP(w, r)
@@ -609,6 +612,7 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if o := r.Header.Get("Origin"); o != "" && o != s.cfg.publicURL {
+		slog.Warn("cross-origin form", "origin", o, "id", id)
 		http.Error(w, "cross-origin form", http.StatusForbidden)
 		return
 	}
