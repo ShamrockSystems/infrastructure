@@ -16,7 +16,8 @@
 #       API server presents its Let's Encrypt certificate for that name.
 #
 #   k8s-pki agent-kubeconfig <cluster>
-#       The coding agents' kubeconfig, in group shamrock:agents, valid a year,
+#       The coding agents' standing kubeconfig, in group shamrock:agents
+#       (read-only, ./apps/rbac.nix), valid a year,
 #       stored in secrets/hosts/herdr.yaml as kubeconfig-<cluster>, which
 #       herdr's sops-nix puts in /run/secrets (hosts/herdr/herdr.nix). It
 #       talks to https://127.0.0.1:6443
@@ -24,10 +25,20 @@
 #       cluster CA, which signs the certificate the API server presents to a
 #       client that sends no name.
 #
+#   k8s-pki agent-grant <cluster> <ttl>
+#       A cluster-admin kubeconfig for the agents (group
+#       shamrock:agents-admin, client shamrock-agents-admin) valid <ttl>
+#       (minutes or hours, at most 12h), to stdout, which must not be a
+#       terminal: `just k8s agent-grant` pipes it to herdr's
+#       ~/.kube/<cluster>-admin.yaml. Same server and CA as the standing one.
+#       Kubernetes can't revoke a client certificate, so the TTL is the
+#       limit; `just k8s agent-revoke` only removes the file.
+#
 # Admin groups are bound to cluster-admin by RBAC (./apps/rbac.nix),
-# so either group can be cut off by deleting its binding, without touching
+# so any group can be cut off by deleting its binding, without touching
 # the CA. Keys are made in a private temporary directory (on tmpfs when
-# XDG_RUNTIME_DIR is set) that is removed on exit, and are never printed.
+# XDG_RUNTIME_DIR is set) that is removed on exit, and are never printed
+# (agent-grant's goes to a pipe).
 #
 # kubeadm and kubectl come from plain nixpkgs (substituted, not compiled):
 # making CAs and client certificates does not depend on the cluster's version.
@@ -52,6 +63,7 @@ pkgs.writeShellApplication {
       echo "usage: k8s-pki init <cluster>" >&2
       echo "       k8s-pki kubeconfig <cluster> <name>" >&2
       echo "       k8s-pki agent-kubeconfig <cluster>" >&2
+      echo "       k8s-pki agent-grant <cluster> <ttl>   (e.g. 30m, 2h; stdout must be a pipe)" >&2
       exit 2
     }
 
@@ -141,6 +153,23 @@ pkgs.writeShellApplication {
           "$(jq -Rs . < "$tmp/kubeconfig")"
         echo "==> stored kubeconfig-$cluster in secrets/hosts/herdr.yaml."
         echo "    Commit it and deliver it with just k8s vm-switch herdr."
+        ;;
+
+      agent-grant)
+        ttl="''${3:-}"
+        [[ "$ttl" =~ ^([1-9][0-9]*)([mh])$ ]] || usage
+        n=''${BASH_REMATCH[1]}; unit=''${BASH_REMATCH[2]}
+        minutes=$n
+        if [ "$unit" = h ]; then minutes=$((n * 60)); fi
+        [ "$minutes" -le 720 ] || { echo "error: at most 12h" >&2; exit 1; }
+        [ -t 1 ] && { echo "error: stdout is a terminal; pipe it (just k8s agent-grant)" >&2; exit 1; }
+        fetch_ca
+        write_config "127.0.0.1:$api_port"
+        kubeadm kubeconfig user --config "$tmp/kubeadm.yaml" \
+          --client-name shamrock-agents-admin --org shamrock:agents-admin \
+          --validity-period "''${minutes}m" > "$tmp/kubeconfig"
+        cat "$tmp/kubeconfig"
+        echo "==> cluster-admin for the agents on $cluster until $(date -u -d "+$minutes minutes" +%H:%MZ)" >&2
         ;;
 
       *) usage ;;

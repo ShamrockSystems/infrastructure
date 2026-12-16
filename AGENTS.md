@@ -540,7 +540,12 @@ control plane and workloads.
   (`kubernetes-pki.service`) and renews them daily within 30 days of expiry.
 - **Admin access** is RBAC, never `system:masters`: group
   `shamrock:cluster-admins` (people, `just k8s kubeconfig <name>`) and
-  `shamrock:agents` (herdr, `just k8s agent-kubeconfig`). On a node,
+  `shamrock:agents-admin` (herdr, for a while: `just k8s agent-grant`, a
+  client certificate of 30 minutes by default). herdr's standing
+  kubeconfig (`shamrock:agents`, `just k8s agent-kubeconfig`) only reads,
+  no Secrets, exec or VM console, since 2026-12-16: with cluster-admin it
+  could reach everything OpenBao protects (`modules/kubernetes/apps/rbac.nix`).
+  A new CRD group is unreadable to it until listed there. On a node,
   `sudo kubectl` uses kubeadm's admin.conf.
 - **Manifests** are den aspects rendered by nixidy
   (`modules/kubernetes/clusters.nix`). Each cluster is a den `cluster`
@@ -715,6 +720,7 @@ it.
 | Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
 | mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
 | Agent Tier 2 SSH grant | `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
+| Agent Kubernetes admin grant | `just k8s agent-grant [ttl=30m] [cluster]`, `just k8s agent-revoke [cluster]` |
 | Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
 | OpenBao unseal shares, root token, operator login | `just bao init` (once), `just bao rekey` (then bump `unsealGeneration`), `just bao unseal`, `just bao root` (break-glass subshell), `just bao bootstrap`: operator workstation only |
 | Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect and open a PR; once merged, CI renders it into `manifests`. By hand: `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
@@ -876,8 +882,11 @@ hosts):
 ### 4. Kubernetes API
 
 - `KUBECONFIG` lists `/run/secrets/kubeconfig-<cluster>` (group
-  `shamrock:agents`, bound to `cluster-admin`), each pointing at
-  `https://127.0.0.1:6443`. The `k8s-api-forward` user unit keeps
+  `shamrock:agents`, read-only: no Secrets, exec, port-forward or VM
+  console), then `~/.kube/<cluster>-admin.yaml`, the cluster-admin grant
+  the operator pushes with `just k8s agent-grant [ttl=30m] [cluster]`
+  (used as `kubectl --context shamrock-agents-admin@<cluster>`, valid
+  only until its TTL). Each points at `https://127.0.0.1:6443`. The `k8s-api-forward` user unit keeps
   `ssh k8s-<cluster>` (the announced API ClusterIP, for the first cluster by
   name) holding that port, so `kubectl` works with no setup. For one node's
   API server (bootstrapping): `systemctl --user stop k8s-api-forward`, then

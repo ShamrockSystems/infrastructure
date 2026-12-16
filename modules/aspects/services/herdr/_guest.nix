@@ -598,10 +598,17 @@ in
     environment.sessionVariables = {
       NPM_CONFIG_PREFIX = "$HOME/.local/npm";
       PATH = [ "$HOME/.local/npm/bin" ];
-      # Every cluster's admin kubeconfig, read-only from the
-      # secrets share; each talks to 127.0.0.1:6443, the local end
-      # of `ssh k8s-<cluster>` (held by `k8s-api-forward` below).
-      KUBECONFIG = lib.concatMapStringsSep ":" (c: "/run/secrets/kubeconfig-${c.name}") k8sClusters;
+      # Every cluster's standing kubeconfig (read-only RBAC, since
+      # 2026-12-16), then its time-bounded admin grant if the operator
+      # pushed one (`just k8s agent-grant`; kubectl skips a missing
+      # file), as context shamrock-agents-admin@<cluster>. The
+      # standing ones come first, so they stay the default context.
+      # Each talks to 127.0.0.1:6443, the local end of
+      # `ssh k8s-<cluster>` (held by `k8s-api-forward` below).
+      KUBECONFIG = lib.concatStringsSep ":" (
+        map (c: "/run/secrets/kubeconfig-${c.name}") k8sClusters
+        ++ map (c: "${home}/.kube/${c.name}-admin.yaml") k8sClusters
+      );
     };
 
     # ── Herdr core + coding agents + developer toolchain ────────

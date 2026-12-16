@@ -26,6 +26,12 @@
 # until the API server answers, or while a later app's kinds are not yet
 # registered, a pass fails and the unit retries every 15 s, forever.
 #
+# Nothing is pruned: an object dropped from the set stays in the cluster.
+# Ones that must go are listed in `retired` below and deleted before each
+# apply (kubectl delete --ignore-not-found, so a no-op once gone). An
+# object whose immutable fields change (a ClusterRoleBinding's roleRef)
+# is renamed and its old name retired, or the apply would fail forever.
+#
 # Then it writes the cluster's sops-backed Secrets
 # (shamrock.kubernetes.bootstrapSecrets): Kubernetes Secrets built on the
 # node straight from /run/secrets files, so a credential never enters the
@@ -123,6 +129,24 @@ in
                 --field-manager=shamrock-bootstrap -f -
         '';
 
+      # Objects the bootstrap set no longer has, as kind/name (cluster-scoped)
+      # or namespace:kind/name. Kept until every cluster has had them deleted.
+      retired = [
+        # cluster-admin for the agents' standing kubeconfig, replaced by
+        # shamrock-agents-read and time-bounded grants (../apps/rbac.nix),
+        # 2026-12-16.
+        "clusterrolebinding/shamrock-agents"
+      ];
+      deleteRetired = lib.concatMapStringsSep "
+" (
+        r:
+        let
+          ns = lib.splitString ":" r;
+          namespaced = builtins.length ns == 2;
+        in
+        "kubectl delete --ignore-not-found ${lib.optionalString namespaced "-n ${lib.escapeShellArg (builtins.head ns)} "}${lib.escapeShellArg (lib.last ns)}"
+      ) retired;
+
       annotations = lib.escapeShellArgs (lib.mapAttrsToList (k: v: "${k}=${v}") cfg.nodeAnnotations);
 
       apply = pkgs.writeShellApplication {
@@ -131,6 +155,7 @@ in
         text = ''
           export KUBECONFIG=${cfg.facts.kubeconfigs}/super-admin.conf
           kubectl get --raw /readyz >/dev/null
+          ${deleteRetired}
           ${lib.concatMapStringsSep "\n" (app: ''
             echo "applying ${app.name}"
             dir=${env.environmentPackage}/${app.output.path}/

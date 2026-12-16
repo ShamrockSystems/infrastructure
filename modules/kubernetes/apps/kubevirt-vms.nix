@@ -405,6 +405,16 @@ in
         ) vms
       );
       policies = lib.mapAttrsToList policy (lib.filterAttrs (_: vm: vm.kubevirt ? network) vms);
+
+      # The agents' read-only kubeconfig (./rbac.nix) leaves out KubeVirt's
+      # subresource API, console included, but Tier 0 SSH to a VM (agent-ro)
+      # runs over `virtctl port-forward`, a `get` on the VMI's portforward
+      # subresource. So that, and only for this VM: every VM herdr pins a
+      # host key for (the same test as ../../hosts/herdr/herdr.nix). It
+      # reaches any port of the guest, but the guest still decides who logs
+      # in; with `network.ingress` set, the policy admits only TCP 22 from
+      # virt-api anyway.
+      agentPortForward = lib.filterAttrs (name: _: keys.hostKeys ? ${name}) vms;
     in
     {
       shamrock.keycloak.workloads = lib.mapAttrs (_: vm: {
@@ -420,6 +430,38 @@ in
           serviceAccounts = lib.mapAttrs (_: vm: {
             metadata.namespace = vm.kubevirt.namespace;
           }) (lib.filterAttrs (_: serviceAccountOf) vms);
+          roles = lib.mapAttrs' (
+            name: vm:
+            lib.nameValuePair "agent-portforward-${name}" {
+              metadata.namespace = vm.kubevirt.namespace;
+              rules = [
+                {
+                  apiGroups = [ "subresources.kubevirt.io" ];
+                  resources = [ "virtualmachineinstances/portforward" ];
+                  resourceNames = [ name ];
+                  verbs = [ "get" ];
+                }
+              ];
+            }
+          ) agentPortForward;
+          roleBindings = lib.mapAttrs' (
+            name: vm:
+            lib.nameValuePair "agent-portforward-${name}" {
+              metadata.namespace = vm.kubevirt.namespace;
+              roleRef = {
+                apiGroup = "rbac.authorization.k8s.io";
+                kind = "Role";
+                name = "agent-portforward-${name}";
+              };
+              subjects = [
+                {
+                  apiGroup = "rbac.authorization.k8s.io";
+                  kind = "Group";
+                  name = "shamrock:agents";
+                }
+              ];
+            }
+          ) agentPortForward;
         };
         yamls = map builtins.toJSON (lib.mapAttrsToList virtualMachine vms ++ services ++ policies);
       };

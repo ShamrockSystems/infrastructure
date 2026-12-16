@@ -16,10 +16,33 @@ pki-init cluster="hellebore":
 kubeconfig name cluster="hellebore":
     nix develop -c nix run .#k8s-pki -- kubeconfig {{cluster}} {{name}}
 
-# The coding agents' admin kubeconfig, into secrets/hosts/herdr.yaml.
 # Deliver it with `just k8s vm-switch herdr`.
+# The coding agents' standing (read-only) kubeconfig, into secrets/hosts/herdr.yaml.
 agent-kubeconfig cluster="hellebore":
     nix develop -c nix run .#k8s-pki -- agent-kubeconfig {{cluster}}
+
+# A client certificate in group shamrock:agents-admin, written to herdr's
+# ~/.kube/<cluster>-admin.yaml. herdr's KUBECONFIG lists that file, so agents
+# use it as `kubectl --context shamrock-agents-admin@<cluster>`; their
+# default context stays read-only (./apps/rbac.nix). Like the Tier 2 SSH
+# grants (`just agent-grant`).
+# Cluster-admin for the coding agents in herdr for a while (default 30m, at most 12h).
+agent-grant ttl="30m" cluster="hellebore":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    herdr="${HERDR_SSH:-herdr-lan}"
+    nix develop -c nix run .#k8s-pki -- agent-grant {{cluster}} {{ttl}} \
+      | ssh "$herdr" 'umask 077; mkdir -p ~/.kube && cat > ~/.kube/{{cluster}}-admin.yaml.new && mv ~/.kube/{{cluster}}-admin.yaml.new ~/.kube/{{cluster}}-admin.yaml'
+    echo "==> on $herdr: kubectl --context shamrock-agents-admin@{{cluster}}"
+
+# The certificate stays valid until its TTL: Kubernetes can't revoke one. To
+# cut every grant off at once, delete the clusterrolebinding
+# shamrock-agents-admin (the nodes' bootstrap unit puts it back at its next
+# run: boot, or a change to the set).
+# Remove the agents' admin kubeconfig from herdr early.
+agent-revoke cluster="hellebore":
+    ssh "${HERDR_SSH:-herdr-lan}" 'rm -f ~/.kube/{{cluster}}-admin.yaml'
+    @echo "==> removed ~/.kube/{{cluster}}-admin.yaml on ${HERDR_SSH:-herdr-lan}"
 
 # Push a cluster's rendered day-2 environment (HEAD) to its attic cache
 # (./apps/nix-cache.nix), as `render` does before committing. For after the
