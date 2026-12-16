@@ -122,15 +122,42 @@ func (b *Bot) Start(ctx context.Context) {
 
 func (b *Bot) connect(ctx context.Context, token string) error {
 	intents := discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsMessageContent
-	if err := b.openWithIntents(token, intents); err != nil {
-		if strings.Contains(err.Error(), "4014") {
-			slog.Warn("discord: Message Content Intent disallowed by Discord portal; falling back without IntentsMessageContent (enable Message Content Intent in Discord Developer Portal for full chat ingestion)")
-			intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages
-			return b.openWithIntents(token, intents)
-		}
+	err := b.openWithIntents(token, intents)
+	if err != nil && strings.Contains(err.Error(), "4014") {
+		slog.Warn("discord: Message Content Intent disallowed by Discord portal; falling back without IntentsMessageContent (enable Message Content Intent in Discord Developer Portal for full chat ingestion)")
+		intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages
+		err = b.openWithIntents(token, intents)
+	}
+	if err != nil {
 		return err
 	}
+	go b.ensureProjectChannels(ctx)
 	return nil
+}
+
+// ensureProjectChannels reconciles Discord channels for active projects whose
+// auto_create_channel is enabled (such as the seeded infrastructure project,
+// which is created during startup migration before the Discord gateway connects).
+func (b *Bot) ensureProjectChannels(ctx context.Context) {
+	projects, err := b.store.ListProjects(ctx, false)
+	if err != nil {
+		slog.Warn("discord: failed to list projects for channel reconciliation", "err", err)
+		return
+	}
+	for _, p := range projects {
+		if !p.AutoCreateChannel || p.DiscordChannelID != "" {
+			continue
+		}
+		topic := p.Name
+		if b.cfg.PublicURL != "" {
+			topic = b.cfg.PublicURL + "/projects/" + p.Slug
+		}
+		if ch, err := b.EnsureChannel(ctx, model.OwnerProject, p.ID, p.Slug, topic); err != nil {
+			slog.Warn("discord: failed to ensure project channel", "project", p.Slug, "err", err)
+		} else {
+			slog.Info("discord: ensured project channel", "project", p.Slug, "channel_id", ch.DiscordChannelID, "name", ch.Slug)
+		}
+	}
 }
 
 func (b *Bot) openWithIntents(token string, intents discordgo.Intent) error {

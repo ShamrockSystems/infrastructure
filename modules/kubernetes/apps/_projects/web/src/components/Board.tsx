@@ -12,6 +12,8 @@ interface Props {
   onError: (msg: string) => void;
   canManageProject: boolean;
   canDispatch: boolean;
+  canCreateChannel: boolean;
+  discordEnabled: boolean;
 }
 
 export function Board(props: Props) {
@@ -109,6 +111,16 @@ export function Board(props: Props) {
     }
   }
 
+  async function createProjectChannel() {
+    if (!props.activeSlug) return;
+    try {
+      await api.createProjectChannel(props.activeSlug);
+      await props.onRefresh();
+    } catch (err: any) {
+      props.onError(err.message);
+    }
+  }
+
   return (
     <div>
       <div class="toolbar">
@@ -126,6 +138,9 @@ export function Board(props: Props) {
           </select>
           <Show when={activeProject()?.discord_channel_id}>
             <span class="pill ok">Discord #{activeProject()?.slug}</span>
+          </Show>
+          <Show when={props.discordEnabled && activeProject() && !activeProject()?.discord_channel_id && props.canCreateChannel}>
+            <button class="btn" onClick={createProjectChannel}>Create Discord Channel</button>
           </Show>
         </div>
 
