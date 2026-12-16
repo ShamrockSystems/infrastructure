@@ -3,11 +3,13 @@ package scheduler
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/store"
 )
 
@@ -16,6 +18,9 @@ const advisoryLockID int64 = 7482910451
 type Scheduler struct {
 	store    *store.Store
 	dispatch *dispatch.Dispatcher
+
+	// MaxDispatchesPerPass fills {{max_dispatches}} in orchestrator prompts.
+	MaxDispatchesPerPass int
 }
 
 func New(st *store.Store, dp *dispatch.Dispatcher) *Scheduler {
@@ -96,6 +101,32 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 		}
 	}
 
+	// An orchestrator schedule runs a pass like the button does: one at a
+	// time per project, and the project's prompt (or the default) when the
+	// schedule has none, with its placeholders filled.
+	prompt := sc.PromptTemplate
+	if sc.AssumedRole == "orchestrator" {
+		active, err := s.store.ListRuns(ctx, sc.ProjectSlug, true, 50)
+		if err != nil {
+			return model.AgentRun{}, err
+		}
+		for _, r := range active {
+			if r.AssumedRole == "orchestrator" {
+				slog.Info("scheduler: an orchestrator pass is already running", "schedule", sc.Name, "run_id", r.ID)
+				return model.AgentRun{}, nil
+			}
+		}
+		if strings.TrimSpace(prompt) == "" {
+			if proj, err := s.store.GetProjectBySlug(ctx, sc.ProjectSlug); err == nil {
+				prompt = proj.OrchestratorPrompt
+			}
+		}
+		if strings.TrimSpace(prompt) == "" {
+			prompt = orchestration.DefaultOrchestratorPrompt
+		}
+		prompt = orchestration.RenderOrchestratorPrompt(prompt, sc.ProjectSlug, s.MaxDispatchesPerPass)
+	}
+
 	var bindingID *string
 	if b, err := s.store.GetActiveBinding(ctx, model.OwnerProject, sc.ProjectID); err == nil {
 		bindingID = &b.ID
@@ -116,7 +147,7 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 		RequestedByPrincipalID: requestedBy,
 		AssumedRole:            sc.AssumedRole,
 		Backend:                choice.Backend,
-		Prompt:                 sc.PromptTemplate,
+		Prompt:                 prompt,
 		Status:                 model.RunQueued,
 		ModelNote:              choice.Note,
 	})

@@ -197,7 +197,6 @@ type STSSession struct {
 	CreatedAt    time.Time  `json:"created_at"`
 }
 
-
 type Project struct {
 	ID                  string     `json:"id"`
 	Slug                string     `json:"slug"`

@@ -10,13 +10,13 @@ import (
 )
 
 type CronSpec struct {
-	minutes  [60]bool
-	hours    [24]bool
-	dom      [32]bool // 1..31
-	months   [13]bool // 1..12
-	dow      [7]bool  // 0..6 (Sunday=0)
-	domWild  bool
-	dowWild  bool
+	minutes [60]bool
+	hours   [24]bool
+	dom     [32]bool // 1..31
+	months  [13]bool // 1..12
+	dow     [7]bool  // 0..6 (Sunday=0)
+	domWild bool
+	dowWild bool
 }
 
 func ParseCron(expr string) (CronSpec, error) {

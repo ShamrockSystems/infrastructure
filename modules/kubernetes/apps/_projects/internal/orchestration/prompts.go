@@ -90,3 +90,18 @@ You are a reviewer. Read; don't change anything: no commits, no pushes, no edits
 5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: approving and merging are the operator's. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions.
 6. finish_run with outcome done, verdict approve (nothing must change), changes_requested (at least one must-fix item) or comment (you couldn't judge it; say why), and a summary of the verdict and the must-fix list.`, t.Key, prNumber, t.Title, t.PRURL)
 }
+
+// WorkerPrompt is the default brief for a worker run started by hand on a
+// ticket (the web UI's Dispatch with an empty prompt). The runner adds the
+// workspace and the reporting contract.
+func WorkerPrompt(t model.Ticket) string {
+	return fmt.Sprintf(`Implement %[1]s ("%[2]s") as the ticket describes.
+
+1. get_ticket %[1]s and read its thread first: the acceptance criteria and the operator's decisions are there. If a review asked for changes (label changes-requested), the PR's review comments are your task list: gh pr view --comments.
+2. Read the repository's AGENTS.md and the header comment of every file you change; follow them.
+3. Make the change. No deploys, no switch/apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
+4. Verify with the relevant build or tests, and say what you couldn't verify.
+5. Commit, push your run's branch and open a PR (or update the existing one), then finish_run pr_opened with its URL.
+
+If the requirements are unclear, don't guess: finish_run needs_info with numbered questions.`, t.Key, t.Title)
+}

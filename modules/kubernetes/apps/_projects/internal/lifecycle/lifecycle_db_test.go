@@ -5,6 +5,7 @@ package lifecycle_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"testing"
@@ -320,6 +321,60 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	// Abandoned work is listed for the orchestrator to look at.
 	if b := brief(); !containsKey(keys(b.Unreported), t2.Key) {
 		t.Fatalf("unreported missing: %+v", b.Unreported)
+	}
+
+	// ── What the web UI relies on ──
+	// Updates record what changed.
+	ep, err := st.CreateEpic(ctx, proj.ID, "ui", "UI", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hi, title := "high", "renamed"
+	if _, err := st.UpdateTicket(ctx, rv.ID, store.UpdateTicketParams{Priority: &hi, Title: &title, EpicID: &ep.ID}, &herdrID, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	evs, _ := st.ListTicketEvents(ctx, rv.ID)
+	last := evs[len(evs)-1] // oldest first
+	var payload struct {
+		Changes map[string]any `json:"changes"`
+	}
+	_ = json.Unmarshal(last.Payload, &payload)
+	changes := payload.Changes
+	if last.Kind != "updated" || changes["priority"] == nil || changes["title"] == nil || changes["epic_id"] == nil || changes["labels"] != nil {
+		t.Fatalf("update event changes: %s %s", last.Kind, last.Payload)
+	}
+	// Run filters: by ticket and by parent.
+	if rs, _ := st.ListRunsFiltered(ctx, store.RunFilter{TicketKey: rv.Key}); len(rs) != 2 {
+		t.Fatalf("runs for %s: %d", rv.Key, len(rs))
+	}
+	if rs, _ := st.ListRunsFiltered(ctx, store.RunFilter{ParentID: revRun.ID}); len(rs) != 1 || rs[0].ID != fix.ID {
+		t.Fatalf("children of the review: %+v", rs)
+	}
+	// A queued run is cancelled outright; a claimed one isn't.
+	q, _ := st.CreateRun(ctx, model.AgentRun{ProjectID: proj.ID, AssumedRole: "worker", Backend: "qwen:high", Prompt: "x"})
+	if got, err := st.CancelQueuedRun(ctx, q.ID, "cancelled"); err != nil || got.Status != model.RunAbandoned {
+		t.Fatalf("cancel queued: %+v %v", got, err)
+	}
+	if _, err := st.CancelQueuedRun(ctx, q.ID, "again"); err != store.ErrConflict {
+		t.Fatalf("cancel twice: %v", err)
+	}
+	// Steering is listed per run.
+	if _, err := st.EnqueueSteering(ctx, fix.ID, "", model.SteerQueue, "also fix the docs"); err != nil {
+		t.Fatal(err)
+	}
+	if ms, err := st.ListRunSteering(ctx, fix.ID); err != nil || len(ms) != 1 || ms[0].Message != "also fix the docs" {
+		t.Fatalf("steering: %+v %v", ms, err)
+	}
+	// Bindings can be removed.
+	bs, _ := st.ListRoleBindings(ctx)
+	if len(bs) == 0 {
+		t.Fatal("no bindings seeded")
+	}
+	if _, err := st.DeleteRoleBinding(ctx, bs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteRoleBinding(ctx, bs[0].ID); err != store.ErrNotFound {
+		t.Fatalf("delete twice: %v", err)
 	}
 }
 
