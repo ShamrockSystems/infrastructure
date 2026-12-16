@@ -39,7 +39,7 @@ func TestDiscordLifecycle(t *testing.T) {
 
 	dir := t.TempDir()
 	file := filepath.Join(dir, "url")
-	d := newDiscord(file, "https://grants.example")
+	d := newDiscord(file, "https://grants.example", "https://github.com/ShamrockSystems/infrastructure")
 	r := &request{ID: "abc", Requester: "herdr", Kind: "ssh", Target: "greennet", TTL: time.Hour,
 		Reason: "fix @everyone", Created: time.Now(), Status: "pending"}
 

@@ -290,6 +290,11 @@
               namespace = "openbao";
               tcp = [ 8200 ];
             }
+            # Grants / approvals API (modules/kubernetes/apps/grants.nix).
+            {
+              namespace = "grants";
+              tcp = [ 8081 ];
+            }
           ];
           ingress.tcp = [ 80 ];
         };

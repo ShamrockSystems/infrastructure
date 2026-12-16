@@ -1,31 +1,33 @@
-# Elevated access for the coding agents, approved by the operator from any
-# browser: step 6 of the OpenBao work (~/plans/openbao-token-broker.md on
-# herdr). It replaces needing hawthorn for `just agent-grant` (Tier 2 SSH)
-# and `just k8s agent-grant` (cluster-admin); those stay as break-glass.
+# Elevated access for the coding agents and approval gates for CI's IaC/switch
+# deploys, approved by the operator from any browser: step 6 of the OpenBao
+# work (~/plans/openbao-token-broker.md) and phase 3 of ~/plans/iac-deploys.md.
 #
 #   agent in herdr: herdr-grant ssh dandelion0 1h "why"
 #     --> POST /v1/requests to this service, in-cluster, with herdr's Keycloak
 #         access token (azp=herdr, aud includes "grants")
-#     <-- https://grants.shamrock.systems/r/<id>, which the agent passes on
+#   nixbot effect: tofu-apply-cloudflare / deploy-easysmart
+#     --> POST /v1/requests with a nixbot ID token (aud="grants", sub on
+#         main or schedule:manual, effect in the target's allowlist)
+#     <-- https://grants.shamrock.systems/r/<id>, which the requester passes on
 #   operator opens the link: Cloudflare Access (operator policy), then the
 #     service's own Keycloak login (client `grants`, public + PKCE,
 #     max_age=300: a passkey within five minutes), shows who asked for
-#     what and why, Approve with a TTL no longer than asked
+#     what and why (or the commit/PR and full plan/diff), Approve
 #     --> OpenBao auth/keycloak/login role=operator-grants, with the
 #         OPERATOR'S access token (bound to keys.operatorKeycloakSub and
-#         azp=grants), then ssh-agent/sign/agent-ops or
-#         kubernetes/creds/agents-admin, then revoke-self
-#   agent's poll gets the credential once:
-#     ~/.ssh/certs/<host>-cert.pub, or ~/.kube/<cluster>-admin.yaml
+#         azp=grants), then ssh-agent/sign/agent-ops, kubernetes/creds/
+#         agents-admin, or auth/token/create/approved-*, then revoke-self
+#   requester's poll gets the credential/token once:
+#     ~/.ssh/certs/<host>-cert.pub, ~/.kube/<cluster>-admin.yaml, or a
+#     30-minute orphan OpenBao token for that one deploy.
 #
 # Why a service at all: OpenBao can't hold a request until someone approves
 # it (control groups are Vault Enterprise). Why it signs as the operator:
 # the service then has no standing power to sign anything. Someone who
-# takes it over gets a cert only while the operator is approving, and only
-# what OpenBao lets the operator's token do here (the policy below). herdr
-# can ask but never sign: its OpenBao role has no path here, and its token
-# is refused as an approver (it isn't the operator's `sub`, nor an ID
-# token from a browser login).
+# takes it over gets a cert or token only while the operator is approving,
+# and only what OpenBao lets the operator's token do here (the policy
+# below). herdr and nixbot can ask but never sign: their OpenBao roles have
+# no path here, and their tokens are refused as approvers.
 #
 # SSH: an OpenBao SSH CA (`ssh-agent`, generated inside OpenBao). Hosts trust
 # it beside hawthorn's agent CA (keys.agentCaOpenbao, ../../aspects/
@@ -85,6 +87,44 @@ let
   baoRole = "operator-grants";
   discordSecret = "grants-discord";
   discordDir = "/run/grants-discord";
+
+  nixbotIssuer = "https://nixbot.shamrock.systems";
+  nixbotInternal = "http://nixbot-http.ci.svc.cluster.local";
+  nixbotSubs = [
+    "repo:github:ShamrockSystems/infrastructure:ref:refs/heads/main"
+    "repo:github:ShamrockSystems/infrastructure:schedule:manual"
+  ];
+  repoUrl = "https://github.com/ShamrockSystems/infrastructure";
+
+  # CI approval targets ("kind/target"): the OpenBao token role minted on
+  # approval, which nixbot effects may ask for it, and the KV paths that
+  # token may read.
+  approvalTargets = {
+    "tofu-apply/cloudflare" = {
+      attr = "approved_tofu_cloudflare";
+      role = "approved-tofu-cloudflare";
+      effects = [
+        "default.tofu-apply-cloudflare"
+        "tofu-apply-cloudflare"
+      ];
+      kvPaths = [
+        "kv/data/tofu/cloudflare-full"
+        "kv/data/tofu/state-rw"
+        "kv/data/tofu/state-passphrase"
+      ];
+    };
+    "switch-deploy/easysmart" = {
+      attr = "approved_switch_easysmart";
+      role = "approved-switch-easysmart";
+      effects = [
+        "default.deploy-easysmart"
+        "deploy-easysmart"
+      ];
+      kvPaths = [
+        "kv/data/switches/easysmart"
+      ];
+    };
+  };
 
   # Every host herdr has a `<host>-ops` alias for (services/herdr/_guest.nix).
   sshHosts = [
@@ -215,8 +255,17 @@ in
                       GRANTS_UI_LISTEN = ":${toString uiPort}";
                       GRANTS_API_LISTEN = ":${toString apiPort}";
                       GRANTS_PUBLIC_URL = "https://${publicName}";
+                      GRANTS_REPO_URL = repoUrl;
                       GRANTS_ISSUER = wi.issuer;
                       GRANTS_KEYCLOAK_INTERNAL = wi.serviceUrl;
+                      GRANTS_NIXBOT_ISSUER = nixbotIssuer;
+                      GRANTS_NIXBOT_INTERNAL = nixbotInternal;
+                      GRANTS_NIXBOT_SUBS = builtins.concatStringsSep "," nixbotSubs;
+                      GRANTS_APPROVAL_RULES = builtins.toJSON (
+                        builtins.mapAttrs (_: t: {
+                          inherit (t) role effects;
+                        }) approvalTargets
+                      );
                       GRANTS_CLIENT_ID = app;
                       GRANTS_OPERATOR_SUB = keys.operatorKeycloakSub;
                       GRANTS_REQUESTERS = "herdr";
@@ -389,20 +438,61 @@ in
       token_max_ttl = 43200;
     };
 
-    resource.vault_policy.operator_grants = {
-      name = baoRole;
-      policy = ''
-        path "${sshMount}/sign/${sshRole}" {
-          capabilities = ["update"]
-        }
-        path "${k8sMount}/creds/${k8sRole}" {
-          capabilities = ["update"]
-        }
-        path "auth/token/revoke-self" {
-          capabilities = ["update"]
-        }
-      '';
-    };
+    resource.vault_policy = {
+      operator_grants = {
+        name = baoRole;
+        policy = ''
+          path "${sshMount}/sign/${sshRole}" {
+            capabilities = ["update"]
+          }
+          path "${k8sMount}/creds/${k8sRole}" {
+            capabilities = ["update"]
+          }
+          path "auth/token/create/approved-*" {
+            capabilities = ["create", "update"]
+          }
+          path "auth/token/revoke-self" {
+            capabilities = ["update"]
+          }
+        '';
+      };
+    }
+    // builtins.listToAttrs (
+      map (t: {
+        name = t.attr;
+        value = {
+          name = t.role;
+          policy =
+            builtins.concatStringsSep "\n" (
+              map (p: ''
+                path "${p}" {
+                  capabilities = ["read"]
+                }
+              '') t.kvPaths
+            )
+            + ''
+              path "auth/token/revoke-self" {
+                capabilities = ["update"]
+              }
+            '';
+        };
+      }) (builtins.attrValues approvalTargets)
+    );
+
+    resource.vault_token_auth_backend_role = builtins.listToAttrs (
+      map (t: {
+        name = t.attr;
+        value = {
+          role_name = t.role;
+          allowed_policies = [ "\${vault_policy.${t.attr}.name}" ];
+          orphan = true;
+          renewable = false;
+          token_explicit_max_ttl = 1800;
+          token_num_uses = 10;
+          token_no_default_policy = true;
+        };
+      }) (builtins.attrValues approvalTargets)
+    );
 
     resource.vault_jwt_auth_backend_role.operator_grants = {
       backend = "\${vault_jwt_auth_backend.keycloak.path}";
