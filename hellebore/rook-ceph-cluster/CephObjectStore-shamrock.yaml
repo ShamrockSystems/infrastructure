@@ -6,6 +6,8 @@ metadata:
   name: shamrock
   namespace: rook-ceph
 spec:
+  allowUsersInNamespaces:
+    - tofu-state
   dataPool:
     erasureCoded:
       codingChunks: 1
