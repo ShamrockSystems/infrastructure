@@ -20,6 +20,8 @@ spec:
         - env:
             - name: GRANTS_API_LISTEN
               value: :8081
+            - name: GRANTS_APPROVAL_RULES
+              value: '{"switch-deploy/easysmart":{"effects":["default.deploy-easysmart","deploy-easysmart"],"role":"approved-switch-easysmart"},"tofu-apply/cloudflare":{"effects":["default.tofu-apply-cloudflare","tofu-apply-cloudflare"],"role":"approved-tofu-cloudflare"}}'
             - name: GRANTS_BAO_ADDR
               value: https://bao.lan.shamrock.systems
             - name: GRANTS_BAO_AUTH_PATH
@@ -44,10 +46,18 @@ spec:
               value: http://keycloak-service.keycloak.svc.cluster.local:8080
             - name: GRANTS_MAX_AGE
               value: "300"
+            - name: GRANTS_NIXBOT_INTERNAL
+              value: http://nixbot-http.ci.svc.cluster.local
+            - name: GRANTS_NIXBOT_ISSUER
+              value: https://nixbot.shamrock.systems
+            - name: GRANTS_NIXBOT_SUBS
+              value: repo:github:ShamrockSystems/infrastructure:ref:refs/heads/main,repo:github:ShamrockSystems/infrastructure:schedule:manual
             - name: GRANTS_OPERATOR_SUB
               value: 9e1e8da3-005c-4c65-80ea-19939077e123
             - name: GRANTS_PUBLIC_URL
               value: https://grants.shamrock.systems
+            - name: GRANTS_REPO_URL
+              value: https://github.com/ShamrockSystems/infrastructure
             - name: GRANTS_REQUESTERS
               value: herdr
             - name: GRANTS_SSH_HOSTS
@@ -60,7 +70,7 @@ spec:
               value: agent-ops
             - name: GRANTS_UI_LISTEN
               value: :8080
-          image: nix:0/nix/store/z1dq4z1zcr6yfn54d2pqzx055y4g01k7-nix-image-grants.tar
+          image: nix:0/nix/store/rfahsdsismbzh492x408pw52w6f7hnwh-nix-image-grants.tar
           imagePullPolicy: IfNotPresent
           name: grants
           ports:
