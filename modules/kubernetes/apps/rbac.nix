@@ -6,7 +6,10 @@
 #   shamrock:agents-admin    the coding agents in herdr, for a while: a
 #                            client certificate of 30 minutes or so that the
 #                            operator mints on hawthorn (`just k8s
-#                            agent-grant`), like the Tier 2 SSH grants
+#                            agent-grant`), like the Tier 2 SSH grants;
+#                            break-glass since ./grants.nix, whose
+#                            ServiceAccount grants/agents-admin is the
+#                            usual way (bound there, day-2)
 #
 # and who only reads:
 #

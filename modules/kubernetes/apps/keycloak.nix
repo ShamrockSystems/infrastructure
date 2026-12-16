@@ -200,9 +200,9 @@ let
 
       options.shamrock.keycloak.webClients = lib.mkOption {
         description = ''
-          Confidential OIDC clients for people's browser logins
-          (authorization code, with PKCE where the app supports it), keyed
-          by client id. Keycloak
+          OIDC clients for people's browser logins (authorization code,
+          with PKCE where the app supports it), keyed by client id,
+          confidential unless `public`. For a confidential one, Keycloak
           generates the secret; edp stores it in the Secret
           `keycloak-client-web-<client id>-secret` (key `clientSecret`) in
           this namespace, and the app's operator copies it into the app's
@@ -225,6 +225,20 @@ let
                 type = lib.types.bool;
                 default = true;
                 description = "Require PKCE (S256). Off only for an app that cannot send it; the client secret still protects the code exchange.";
+              };
+              public = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+                description = ''
+                  A public client: no secret, so nothing to copy into sops;
+                  PKCE (required with it) and the exact redirect URIs are
+                  what bind a code to the app.
+                '';
+              };
+              audiences = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+                description = "Extra `aud` values in the client's access tokens, as for workloads.";
               };
             };
           }
@@ -308,6 +322,20 @@ in
         kind = "KeycloakRealm";
       };
 
+      audienceMappers =
+        audiences:
+        map (aud: {
+          name = "audience-${aud}";
+          protocol = "openid-connect";
+          protocolMapper = "oidc-audience-mapper";
+          config = {
+            "included.custom.audience" = aud;
+            "access.token.claim" = "true";
+            "id.token.claim" = "false";
+            "introspection.token.claim" = "true";
+          };
+        }) audiences;
+
       webClient = name: c: {
         apiVersion = "v1.edp.epam.com/v1";
         kind = "KeycloakClient";
@@ -320,8 +348,7 @@ in
           inherit realmRef;
           clientId = name;
           inherit (c) redirectUris;
-          inherit (c) name;
-          public = false;
+          inherit (c) name public;
           # No `secret`: edp generates one (see the option). It then writes
           # the Secret's reference into spec.secret, a field Argo does not
           # own, so the two do not fight over it.
@@ -330,10 +357,11 @@ in
           implicitFlowEnabled = false;
           webOrigins = [ ];
           attributes = {
-            "pkce.code.challenge.method" = if c.pkce then "S256" else "";
+            "pkce.code.challenge.method" = if c.pkce || c.public then "S256" else "";
             "post.logout.redirect.uris" = "+";
           };
-        };
+        }
+        // lib.optionalAttrs (c.audiences != [ ]) { protocolMappers = audienceMappers c.audiences; };
       };
 
       workloadClient = name: w: {
@@ -366,19 +394,7 @@ in
           }
           // lib.optionalAttrs (w.realmRoles != null) { inherit (w) realmRoles; };
         }
-        // lib.optionalAttrs (w.audiences != [ ]) {
-          protocolMappers = map (aud: {
-            name = "audience-${aud}";
-            protocol = "openid-connect";
-            protocolMapper = "oidc-audience-mapper";
-            config = {
-              "included.custom.audience" = aud;
-              "access.token.claim" = "true";
-              "id.token.claim" = "false";
-              "introspection.token.claim" = "true";
-            };
-          }) w.audiences;
-        };
+        // lib.optionalAttrs (w.audiences != [ ]) { protocolMappers = audienceMappers w.audiences; };
       };
     in
     {

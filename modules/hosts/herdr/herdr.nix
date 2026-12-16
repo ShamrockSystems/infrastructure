@@ -127,6 +127,9 @@ in
           keycloakTokenPath = config.shamrock.kubevirt.keycloakTokenPath;
         };
         users.users.shamrock.extraGroups = [ "keycloak-token" ];
+        # Grants the operator approves (modules/kubernetes/apps/grants.nix):
+        # its agent API, in-cluster only.
+        shamrock.herdr.grantsUrl = "http://grants.grants.svc.cluster.local:8081";
 
         shamrock.herdr = {
           llmBaseUrl = "http://${dandelion0.ipAddress}:8080/v1";

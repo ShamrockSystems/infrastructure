@@ -29,5 +29,6 @@
     den.aspects.transit-tracker # NJ TRANSIT departure boards' API, Postgres and Valkey
     den.aspects.openbao # secrets and identity: SSH CA, GitHub tokens (unsealed by the nodes' TPMs)
     den.aspects.openbao-github # GitHub tokens for herdr: the Keycloak audience (the engine is the openbao stack)
+    den.aspects.grants # agents ask for SSH and cluster-admin grants, the operator approves (OpenBao signs)
   ];
 }

@@ -544,7 +544,11 @@ control plane and workloads.
 - **Admin access** is RBAC, never `system:masters`: group
   `shamrock:cluster-admins` (people, `just k8s kubeconfig <name>`) and
   `shamrock:agents-admin` (herdr, for a while: `just k8s agent-grant`, a
-  client certificate of 30 minutes by default). herdr's standing
+  client certificate of 30 minutes by default, kept as break-glass). The
+  usual way herdr gets admin is a grant the operator approves at
+  `grants.shamrock.systems` (`herdr-grant k8s`, below): a token of the
+  ServiceAccount `grants/agents-admin`, bound to cluster-admin, minted by
+  OpenBao for 10 minutes to 12 hours. herdr's standing
   kubeconfig (`shamrock:agents`, `just k8s agent-kubeconfig`) only reads,
   no Secrets, exec or VM console, since 2026-12-16: with cluster-admin it
   could reach everything OpenBao protects (`modules/kubernetes/apps/rbac.nix`).
@@ -697,6 +701,7 @@ control plane and workloads.
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr/` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | greennet Cloudflare tunnel + WARP routing (`ipam.warp`) | greennet | WARP client enrolled through the `warp` Access app; split tunnel includes only the WARP targets, `lan.*` names resolved by greennet | `services/greennet-tunnel.nix`, `router/firewall.nix` |
+| Agent grants (agents ask for Tier 2 SSH or cluster-admin; the operator approves from any browser after a passkey login; OpenBao signs with the operator's own token) | hellebore cluster, namespace `grants` | UI `grants.shamrock.systems` via the `hellebore` tunnel, behind Access (operator); agent API in-cluster only (`herdr-grant` on herdr) | `modules/kubernetes/apps/grants.nix` |
 | OpenBao (secrets and identity; unsealed by the nodes' TPMs) | hellebore cluster, namespace `openbao`; `openbao-unseal.service` on hellebore0-2 | `https://bao.lan.shamrock.systems` from home, WARP and the cluster | `modules/kubernetes/apps/openbao.nix` |
 | Transit Tracker API (+ Postgres, Valkey) | hellebore cluster, namespace `transit-tracker` | `transit-tracker.greencappuccino.net` via the `hellebore` tunnel | `modules/kubernetes/apps/transit-tracker.nix` |
 | Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `modules/tofu/cloudflare/_terranix/records/home-assistant-kerria.nix` |
@@ -722,8 +727,8 @@ it.
 | Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
 | Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
 | mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
-| Agent Tier 2 SSH grant | `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
-| Agent Kubernetes admin grant | `just k8s agent-grant [ttl=30m] [cluster]`, `just k8s agent-revoke [cluster]` |
+| Agent Tier 2 SSH grant | the agent runs `herdr-grant ssh <host>` and passes on a `grants.shamrock.systems/r/<id>` link: open it, log in, approve. Break-glass from hawthorn: `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
+| Agent Kubernetes admin grant | the same with `herdr-grant k8s`. Break-glass: `just k8s agent-grant [ttl=30m] [cluster]`, `just k8s agent-revoke [cluster]` |
 | Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
 | OpenBao unseal shares, root token, operator login | `just bao init` (once), `just bao rekey` (then bump `unsealGeneration`), `just bao unseal`, `just bao root` (break-glass subshell), `just bao bootstrap`: operator workstation only |
 | Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect and open a PR; once merged, CI renders it into `manifests`. By hand: `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
@@ -853,8 +858,13 @@ hosts):
 - Aliases: `ssh greennet-ops`, `ssh dandelion0-ops`, `ssh hellebore0-ops`,
   `ssh hellebore1-ops`, `ssh hellebore2-ops`, `ssh nut-office-ops`, `ssh nut-rack-2200-ops`,
   `ssh nut-rack-1500-ops` (using `~/.ssh/certs/<host>-cert.pub`).
-- Requires the operator to mint a short-lived, single-host certificate on
-  `hawthorn`: `just agent-grant <host> [ttl=30m]` (revoke early with
+- Requires a short-lived, single-host certificate. Ask for one with
+  `herdr-grant ssh <host> --ttl 30m --reason "<what and why>"`: it prints a
+  `https://grants.shamrock.systems/r/<id>` link for the operator, waits
+  for the approval and installs the certificate
+  (`modules/kubernetes/apps/grants.nix`; OpenBao's `ssh-agent` CA,
+  `keys.agentCaOpenbao`). The operator can also mint one on `hawthorn`:
+  `just agent-grant <host> [ttl=30m]` (revoke early with
   `just agent-revoke <host>`). A certificate minted for `dandelion0` is
   rejected on `greennet` and every other host.
 - Authenticates as `shamrock` (`wheel`, passwordless `sudo`), whose login shell
@@ -887,7 +897,8 @@ hosts):
 - `KUBECONFIG` lists `/run/secrets/kubeconfig-<cluster>` (group
   `shamrock:agents`, read-only: no Secrets, exec, port-forward or VM
   console), then `~/.kube/<cluster>-admin.yaml`, the cluster-admin grant
-  the operator pushes with `just k8s agent-grant [ttl=30m] [cluster]`
+  `herdr-grant k8s` installs once the operator approves it (or the
+  operator pushes with `just k8s agent-grant [ttl=30m] [cluster]`)
   (used as `kubectl --context shamrock-agents-admin@<cluster>`, valid
   only until its TTL). Each points at `https://127.0.0.1:6443`. The `k8s-api-forward` user unit keeps
   `ssh k8s-<cluster>` (the announced API ClusterIP, for the first cluster by

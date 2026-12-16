@@ -56,7 +56,9 @@ let
 
   # Managed SSH client aliases for the fleet, included from ~/.ssh/config.
   # Plain hostnames (`greennet`, `dandelion0`, `hellebore*`, `nut-*`) use
-  # Tier 0 read-only `agent-ro`; `<host>-ops` aliases use Tier 2  # short-lived SSH CA certificates pushed by `just agent-grant <host> [ttl]`.
+  # Tier 0 read-only `agent-ro`; `<host>-ops` aliases use Tier 2
+  # short-lived SSH CA certificates: `herdr-grant ssh <host>` (approved by
+  # the operator), or pushed by `just agent-grant <host> [ttl]`.
   jumpTargets = internetHosts ++ nutNodes;
 
   # The cloud VMs (ipam.cloud: name -> public address), reached directly
@@ -236,6 +238,174 @@ let
       jq -r .token "$cache"
     '';
   };
+  # ── Elevated access, approved by the operator ─────────────
+  #
+  # herdr-grant asks the grants service (modules/kubernetes/apps/grants.nix)
+  # for a Tier 2 SSH certificate or a cluster-admin token, prints the link
+  # the operator approves it at, waits, and installs what comes back where
+  # the `<host>-ops` aliases and KUBECONFIG already look. It authenticates
+  # with the guest's Keycloak access token (aud grants), the same exchange
+  # as herdr-gh-token; nothing it holds can approve or sign.
+  herdrGrant = pkgs.writeShellApplication {
+    name = "herdr-grant";
+    runtimeInputs = [
+      pkgs.jq
+      pkgs.curl
+      pkgs.coreutils
+      pkgs.gnused
+      pkgs.kubectl
+    ];
+    text = ''
+      api=${lib.escapeShellArg cfg.grantsUrl}
+      usage() {
+        cat >&2 <<'USAGE'
+      usage: herdr-grant ssh <host> --reason "<why>" [--ttl 30m] [--no-wait]
+             herdr-grant k8s [<cluster>] --reason "<why>" [--ttl 30m] [--no-wait]
+             herdr-grant wait <id>      wait for the approval and install it
+             herdr-grant status <id>    show a request (installs it if approved)
+      Prints a link for the operator to approve at, then (unless --no-wait)
+      waits up to 30 minutes and installs the grant:
+        ssh: ~/.ssh/certs/<host>-cert.pub, used by `ssh <host>-ops`
+        k8s: ~/.kube/<cluster>-admin.yaml, context shamrock-agents-admin@<cluster>
+      TTL: 1m..12h for ssh, 10m..12h for k8s; the operator may shorten it.
+      USAGE
+        exit 2
+      }
+      die() { echo "herdr-grant: $*" >&2; exit 1; }
+
+      token_at=0
+      JWT=""
+      token() {
+        if [ $(( $(date +%s) - token_at )) -gt 200 ]; then
+          [ -r ${lib.escapeShellArg tokens.keycloakTokenPath} ] \
+            || die "can't read ${tokens.keycloakTokenPath}; this session predates joining its group (id -nG), so log in again"
+          JWT="$(curl -fsS --max-time 20 ${lib.escapeShellArg tokens.keycloakTokenUrl} \
+            --data-urlencode grant_type=client_credentials \
+            --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+            --data-urlencode client_assertion@${lib.escapeShellArg tokens.keycloakTokenPath} \
+            | jq -er .access_token)" || die "no access token from Keycloak"
+          token_at=$(date +%s)
+        fi
+      }
+      # Sets $body and $code. The token reaches curl on stdin, never argv.
+      call() {
+        local method=$1 path=$2 data=''${3:-} out
+        token
+        local args=(-sS --max-time 20 -X "$method" -H @- -w '\n%{http_code}')
+        [ -z "$data" ] || args+=(-H 'Content-Type: application/json' --data "$data")
+        out="$(printf 'Authorization: Bearer %s\n' "$JWT" | curl "''${args[@]}" "$api$path")" \
+          || die "can't reach $api"
+        body="$(sed '$d' <<<"$out")"
+        code="$(tail -n1 <<<"$out")"
+      }
+      errmsg() { jq -r '.error // .' <<<"$body" 2>/dev/null || echo "$body"; }
+
+      install_grant() {
+        local kind target cred until
+        kind="$(jq -r .kind <<<"$body")"
+        target="$(jq -r .target <<<"$body")"
+        until="$(jq -r .valid_until <<<"$body")"
+        cred="$(jq -r .credential <<<"$body")"
+        umask 077
+        case "$kind" in
+          ssh)
+            mkdir -p ~/.ssh/certs
+            printf '%s\n' "$cred" >~/.ssh/certs/"$target"-cert.pub.new
+            chmod 644 ~/.ssh/certs/"$target"-cert.pub.new
+            mv ~/.ssh/certs/"$target"-cert.pub.new ~/.ssh/certs/"$target"-cert.pub
+            echo "granted: ssh $target-ops until $until"
+            ;;
+          k8s)
+            local standing="/run/secrets/kubeconfig-$target" out
+            [ -r "$standing" ] || die "no standing kubeconfig $standing to take the cluster from"
+            out=~/.kube/"$target"-admin.yaml
+            mkdir -p ~/.kube
+            # The standing kubeconfig's cluster (server, CA), this token.
+            # JSON, which is YAML too.
+            kubectl --kubeconfig "$standing" config view --raw -o json \
+              | CRED="$cred" jq --arg c "$target" '{
+                  apiVersion: "v1", kind: "Config",
+                  clusters: [.clusters[] | select(.name == $c)],
+                  users: [{name: "shamrock-agents-admin", user: {token: env.CRED}}],
+                  contexts: [{name: ("shamrock-agents-admin@" + $c), context: {cluster: $c, user: "shamrock-agents-admin"}}],
+                  "current-context": ("shamrock-agents-admin@" + $c)
+                }' >"$out.new"
+            mv "$out.new" "$out"
+            echo "granted: kubectl --context shamrock-agents-admin@$target until $until"
+            ;;
+          *) die "unknown kind $kind" ;;
+        esac
+      }
+      has_cred() { jq -e '(.credential // "") | length > 0' <<<"$body" >/dev/null; }
+
+      wait_for() {
+        local id=$1 deadline status
+        deadline=$(( $(date +%s) + 1800 ))
+        while :; do
+          call GET "/v1/requests/$id"
+          [ "$code" = 200 ] || die "status $code: $(errmsg)"
+          status="$(jq -r .status <<<"$body")"
+          case "$status" in
+            pending|signing) ;;
+            delivered)
+              has_cred || die "request $id was already collected"
+              install_grant
+              return 0
+              ;;
+            *) die "request $id is $status" ;;
+          esac
+          [ "$(date +%s)" -lt "$deadline" ] \
+            || die "not approved within 30 minutes; run \`herdr-grant wait $id\` to keep waiting"
+          sleep 5
+        done
+      }
+
+      [ $# -ge 1 ] || usage
+      cmd=$1
+      shift
+      case "$cmd" in
+        ssh|k8s)
+          target=""
+          [ "$cmd" = ssh ] || target=${lib.escapeShellArg k8sDefaultCluster.name}
+          ttl=30m
+          reason=""
+          wait=1
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --ttl) ttl=''${2:?}; shift 2 ;;
+              --reason) reason=''${2:?}; shift 2 ;;
+              --no-wait) wait=0; shift ;;
+              -*) usage ;;
+              *) target=$1; shift ;;
+            esac
+          done
+          [ -n "$target" ] && [ -n "$reason" ] || usage
+          req="$(jq -nc --arg k "$cmd" --arg t "$target" --arg ttl "$ttl" --arg r "$reason" \
+            '{kind: $k, target: $t, ttl: $ttl, reason: $r}')"
+          call POST /v1/requests "$req"
+          [ "$code" = 201 ] || die "refused ($code): $(errmsg)"
+          id="$(jq -r .id <<<"$body")"
+          echo "approve at: $(jq -r .url <<<"$body")"
+          echo "request id: $id (pending until $(jq -r .pending_until <<<"$body"))"
+          [ "$wait" = 1 ] || exit 0
+          wait_for "$id"
+          ;;
+        wait)
+          [ $# -eq 1 ] || usage
+          wait_for "$1"
+          ;;
+        status)
+          [ $# -eq 1 ] || usage
+          call GET "/v1/requests/$1"
+          [ "$code" = 200 ] || die "status $code: $(errmsg)"
+          jq 'del(.credential)' <<<"$body"
+          if has_cred; then install_grant; fi
+          ;;
+        *) usage ;;
+      esac
+    '';
+  };
+
   # git's credential helper protocol: answer `get` with the app
   # token (an installation token authenticates as user
   # x-access-token), ignore `store` and `erase`.
@@ -351,6 +521,10 @@ in
           };
         }
       );
+    };
+    grantsUrl = lib.mkOption {
+      type = lib.types.str;
+      description = "The grants service's agent API (modules/kubernetes/apps/grants.nix), for herdr-grant.";
     };
     githubApp = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
@@ -579,7 +753,8 @@ in
       PATH = [ "$HOME/.local/npm/bin" ];
       # Every cluster's standing kubeconfig (read-only RBAC, since
       # 2026-12-16), then its time-bounded admin grant if the operator
-      # pushed one (`just k8s agent-grant`; kubectl skips a missing
+      # got one (`herdr-grant k8s`, or the operator's `just k8s
+      # agent-grant`; kubectl skips a missing
       # file), as context shamrock-agents-admin@<cluster>. The
       # standing ones come first, so they stay the default context.
       # Each talks to 127.0.0.1:6443, the local end of
@@ -607,6 +782,7 @@ in
       # gh, as the app (see herdrGh)
       herdrGh
       herdrGhToken
+      herdrGrant
       ripgrep
       fd
       jq
