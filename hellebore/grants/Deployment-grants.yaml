@@ -21,7 +21,7 @@ spec:
             - name: GRANTS_API_LISTEN
               value: :8081
             - name: GRANTS_APPROVAL_RULES
-              value: '{"switch-deploy/arista":{"effects":["default.deploy-arista","deploy-arista"],"role":"approved-switch-arista"},"switch-deploy/easysmart":{"effects":["default.deploy-easysmart","deploy-easysmart"],"role":"approved-switch-easysmart"},"tofu-apply/cloudflare":{"effects":["default.tofu-apply-cloudflare","tofu-apply-cloudflare"],"role":"approved-tofu-cloudflare"}}'
+              value: '{"host-deploy/greennet":{"effects":["default.deploy-greennet","deploy-greennet"],"role":"approved-host-greennet","ttl":3600},"switch-deploy/arista":{"effects":["default.deploy-arista","deploy-arista"],"role":"approved-switch-arista","ttl":1800},"switch-deploy/easysmart":{"effects":["default.deploy-easysmart","deploy-easysmart"],"role":"approved-switch-easysmart","ttl":1800},"tofu-apply/cloudflare":{"effects":["default.tofu-apply-cloudflare","tofu-apply-cloudflare"],"role":"approved-tofu-cloudflare","ttl":1800}}'
             - name: GRANTS_BAO_ADDR
               value: https://bao.lan.shamrock.systems
             - name: GRANTS_BAO_AUTH_PATH
@@ -70,7 +70,7 @@ spec:
               value: agent-ops
             - name: GRANTS_UI_LISTEN
               value: :8080
-          image: nix:0/nix/store/rfahsdsismbzh492x408pw52w6f7hnwh-nix-image-grants.tar
+          image: nix:0/nix/store/64b7j30sjf7pbg3gpavqdrb3bs0rlmg9-nix-image-grants.tar
           imagePullPolicy: IfNotPresent
           name: grants
           ports:
