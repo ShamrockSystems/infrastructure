@@ -16,6 +16,11 @@
 # secrets/tofu.yaml), since the Cloudflare state holds the Access client
 # secret.
 #
+# `tofu-state-ro` is a separate CephObjectStoreUser with opMask=["read"],
+# granted read-only bucket access by `just tofu ci-setup` (which copies its
+# keys and the state passphrase into OpenBao kv), so CI's PR plan effect
+# cannot modify state or lockfiles.
+#
 # Deleting the claim deletes the bucket (the class's reclaim policy), and
 # every stack's state with it: the wrapper keeps local backups, but don't.
 _: {
@@ -41,6 +46,21 @@ _: {
               storageClassName = "shamrock-bucket";
               # State files are small; versions add up slowly.
               additionalConfig.maxSize = "2G";
+            };
+          })
+          (builtins.toJSON {
+            apiVersion = "ceph.rook.io/v1";
+            kind = "CephObjectStoreUser";
+            metadata = {
+              name = "tofu-state-ro";
+              inherit namespace;
+              annotations."argocd.argoproj.io/sync-options" = "SkipDryRunOnMissingResource=true";
+            };
+            spec = {
+              store = "shamrock";
+              clusterNamespace = "rook-ceph";
+              displayName = "OpenTofu state read-only (CI plans)";
+              opMask = [ "read" ];
             };
           })
         ];

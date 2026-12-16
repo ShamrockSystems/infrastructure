@@ -10,8 +10,9 @@
 #                       key.
 #   k8s-<env>           each nixidy environment (bootstrap and day-2), with
 #                       its Nix images, which `just k8s render` would commit.
-#   arista-startup-config, tofu-cloudflare, tofu-openbao: the generated
-#                       switch config and each OpenTofu stack's JSON.
+#   arista-startup-config, easysmart-config, tofu-cloudflare, tofu-openbao:
+#                       the generated switch configs and each OpenTofu
+#                       stack's JSON.
 #   nixfmt              every .nix file formatted (nixfmt, the flake's
 #                       nixpkgs' version).
 #
@@ -84,7 +85,7 @@ in
     // effectChecks "manual-" hci.onSchedule.manual.outputs.effects
     // effectChecks "event-" hci.onEvent.pull_request
     // {
-      inherit (packages) arista-startup-config;
+      inherit (packages) arista-startup-config easysmart-config;
       tofu-cloudflare = packages.tofu-cloudflare.config;
       tofu-openbao = packages.tofu-openbao.config;
 

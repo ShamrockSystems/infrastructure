@@ -69,33 +69,43 @@ let
   stacks = config.shamrock.tofu.stacks;
 
   # Where every stack's state lives (../kubernetes/apps/tofu-state.nix).
-  s3Address = ipam.kubernetes.clusters.hellebore.loadBalancers.addresses.s3;
+  hellebore = ipam.kubernetes.clusters.hellebore;
+  s3Address = hellebore.loadBalancers.addresses.s3;
+  openbaoAddress = hellebore.loadBalancers.addresses.openbao;
   state = {
     bucket = "tofu-state";
     endpoint = "https://${s3Address.name}";
     secretsFile = "secrets/tofu.yaml";
   };
   # OpenTofu's encryption config, for TF_ENCRYPTION. `$passphrase` is filled in
-  # by the shell; with migrate, unencrypted state is still read (once, for the
-  # move) and written encrypted.
-  encryptionConfig = migrate: ''
-    key_provider "pbkdf2" "state" {
-      passphrase = "$passphrase"
-    }
-    method "aes_gcm" "state" {
-      keys = key_provider.pbkdf2.state
-    }
-    ${lib.optionalString migrate ''method "unencrypted" "migrate" {}''}
-    state {
-      method   = method.aes_gcm.state
-      enforced = ${if migrate then "false" else "true"}
-      ${lib.optionalString migrate "fallback { method = method.unencrypted.migrate }"}
-    }
-    plan {
-      method   = method.aes_gcm.state
-      enforced = true
-    }
-  '';
+  # by the shell (or `__PASSPHRASE__` by CI's plan script); with migrate,
+  # unencrypted state is still read (once, for the move) and written encrypted.
+  encryptionConfig =
+    {
+      migrate ? false,
+      passphrase ? ''"$passphrase"'',
+    }:
+    ''
+      key_provider "pbkdf2" "state" {
+        passphrase = ${passphrase}
+      }
+      method "aes_gcm" "state" {
+        keys = key_provider.pbkdf2.state
+      }
+      ${lib.optionalString migrate ''method "unencrypted" "migrate" {}''}
+      state {
+        method   = method.aes_gcm.state
+        enforced = ${if migrate then "false" else "true"}
+        ${lib.optionalString migrate "fallback { method = method.unencrypted.migrate }"}
+      }
+      plan {
+        method   = method.aes_gcm.state
+        enforced = true
+      }
+    '';
+  encryptionTemplate = pkgs.writeText "tofu-encryption.hcl.tpl" (encryptionConfig {
+    passphrase = "__PASSPHRASE__";
+  });
 
   # One runnable stack. `apply` is the derivation; the others hang off passthru,
   # which is how terranix exposes its own scripts -- a flake output has to be a
@@ -202,7 +212,7 @@ let
           unset state
           export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
           TF_ENCRYPTION="$(cat <<EOF
-          ${encryptionConfig migrate}
+          ${encryptionConfig { inherit migrate; }}
           EOF
           )"
           unset passphrase
@@ -283,7 +293,13 @@ let
     scripts.apply.overrideAttrs {
       name = "tofu-${name}";
       passthru = scripts // {
-        inherit config backend migrate;
+        inherit
+          config
+          backend
+          migrate
+          tofu
+          encryptionTemplate
+          ;
       };
     };
 in
@@ -328,56 +344,149 @@ in
     # versioning and a lifecycle on the bucket. Re-runnable: it updates the
     # keys and never replaces an existing passphrase, which would make every
     # stack's state unreadable.
-    flake.packages.${system}.tofu-state-setup = pkgs.writeShellApplication {
-      name = "tofu-state-setup";
-      runtimeInputs = with pkgs; [
-        sops
-        jq
-        git
-        kubectl
-        awscli2
-        coreutils
-      ];
-      text = ''
-        umask 077
-        cd "$(git rev-parse --show-toplevel)"
-        file=${state.secretsFile}
-        secret="$(kubectl -n tofu-state get secret tofu-state -o json)" || {
-          echo "can't read Secret tofu-state/tofu-state (cluster-admin kubeconfig? has Argo synced tofu-state?)" >&2
-          exit 1
-        }
-        set_value() { # <key>, value on stdin
-          jq -R . | sops set --value-stdin "$file" "[\"state\"][\"$1\"]"
-        }
-        if [ ! -e "$file" ]; then
-          printf 'state: {}\n' | sops encrypt --filename-override "$file" \
-            --input-type yaml --output-type yaml /dev/stdin >"$file.new"
-          mv "$file.new" "$file"
-          echo "created $file"
-        fi
-        jq -r '.data.AWS_ACCESS_KEY_ID | @base64d' <<<"$secret" | tr -d '\n' | set_value access-key-id
-        jq -r '.data.AWS_SECRET_ACCESS_KEY | @base64d' <<<"$secret" | tr -d '\n' | set_value secret-access-key
-        if sops decrypt --extract '["state"]["passphrase"]' "$file" >/dev/null 2>&1; then
-          echo "passphrase: kept the existing one"
-        else
-          head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | set_value passphrase
-          echo "passphrase: generated"
-        fi
+    flake.packages.${system} = {
+      tofu-state-setup = pkgs.writeShellApplication {
+        name = "tofu-state-setup";
+        runtimeInputs = with pkgs; [
+          sops
+          jq
+          git
+          kubectl
+          awscli2
+          coreutils
+        ];
+        text = ''
+          umask 077
+          cd "$(git rev-parse --show-toplevel)"
+          file=${state.secretsFile}
+          secret="$(kubectl -n tofu-state get secret tofu-state -o json)" || {
+            echo "can't read Secret tofu-state/tofu-state (cluster-admin kubeconfig? has Argo synced tofu-state?)" >&2
+            exit 1
+          }
+          set_value() { # <key>, value on stdin
+            jq -R . | sops set --value-stdin "$file" "[\"state\"][\"$1\"]"
+          }
+          if [ ! -e "$file" ]; then
+            printf 'state: {}\n' | sops encrypt --filename-override "$file" \
+              --input-type yaml --output-type yaml /dev/stdin >"$file.new"
+            mv "$file.new" "$file"
+            echo "created $file"
+          fi
+          jq -r '.data.AWS_ACCESS_KEY_ID | @base64d' <<<"$secret" | tr -d '\n' | set_value access-key-id
+          jq -r '.data.AWS_SECRET_ACCESS_KEY | @base64d' <<<"$secret" | tr -d '\n' | set_value secret-access-key
+          if sops decrypt --extract '["state"]["passphrase"]' "$file" >/dev/null 2>&1; then
+            echo "passphrase: kept the existing one"
+          else
+            head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | set_value passphrase
+            echo "passphrase: generated"
+          fi
 
-        AWS_ACCESS_KEY_ID="$(jq -r '.data.AWS_ACCESS_KEY_ID | @base64d' <<<"$secret")"
-        AWS_SECRET_ACCESS_KEY="$(jq -r '.data.AWS_SECRET_ACCESS_KEY | @base64d' <<<"$secret")"
-        unset secret
-        export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION=us-east-1
-        s3=(aws --endpoint-url ${state.endpoint} s3api)
-        "''${s3[@]}" put-bucket-versioning --bucket ${state.bucket} \
-          --versioning-configuration Status=Enabled
-        "''${s3[@]}" put-bucket-lifecycle-configuration --bucket ${state.bucket} \
-          --lifecycle-configuration '{"Rules":[{"ID":"old-versions","Status":"Enabled","Filter":{"Prefix":""},
-            "NoncurrentVersionExpiration":{"NoncurrentDays":180},
-            "AbortIncompleteMultipartUpload":{"DaysAfterInitiation":7}}]}'
-        echo "bucket: versioning $("''${s3[@]}" get-bucket-versioning --bucket ${state.bucket} --query Status --output text)"
-        echo "next: just tofu migrate <stack>, for each stack; then commit $file"
-      '';
+          AWS_ACCESS_KEY_ID="$(jq -r '.data.AWS_ACCESS_KEY_ID | @base64d' <<<"$secret")"
+          AWS_SECRET_ACCESS_KEY="$(jq -r '.data.AWS_SECRET_ACCESS_KEY | @base64d' <<<"$secret")"
+          unset secret
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION=us-east-1
+          s3=(aws --endpoint-url ${state.endpoint} s3api)
+          "''${s3[@]}" put-bucket-versioning --bucket ${state.bucket} \
+            --versioning-configuration Status=Enabled
+          "''${s3[@]}" put-bucket-lifecycle-configuration --bucket ${state.bucket} \
+            --lifecycle-configuration '{"Rules":[{"ID":"old-versions","Status":"Enabled","Filter":{"Prefix":""},
+              "NoncurrentVersionExpiration":{"NoncurrentDays":180},
+              "AbortIncompleteMultipartUpload":{"DaysAfterInitiation":7}}]}'
+          echo "bucket: versioning $("''${s3[@]}" get-bucket-versioning --bucket ${state.bucket} --query Status --output text)"
+          echo "next: just tofu migrate <stack>, for each stack; then commit $file"
+        '';
+      };
+
+      # Populate OpenBao kv and the RGW bucket policy for CI's read-only PR plans
+      # (phase 2 of ~/plans/iac-deploys.md): grants `tofu-state-ro` read-only
+      # access to the state bucket and copies its S3 keys plus the state
+      # passphrase into kv/tofu/{state-ro,state-passphrase}. Re-runnable.
+      tofu-ci-setup = pkgs.writeShellApplication {
+        name = "tofu-ci-setup";
+        runtimeInputs = with pkgs; [
+          sops
+          jq
+          git
+          kubectl
+          awscli2
+          openbao
+          getent
+          gawk
+          coreutils
+        ];
+        text = ''
+          umask 077
+          cd "$(git rev-parse --show-toplevel)"
+
+          s3addr="$(getent ahostsv4 ${s3Address.name} | awk 'NR == 1 { print $1 }')"
+          if [ "$s3addr" != ${s3Address.ipv4} ]; then
+            echo "${s3Address.name} resolves to ''${s3addr:-nothing} here, not ${s3Address.ipv4} (use greennet DNS or WARP)" >&2
+            exit 1
+          fi
+
+          export BAO_ADDR="https://${openbaoAddress.name}"
+          bao token lookup >/dev/null 2>&1 || {
+            echo "not logged into OpenBao ($BAO_ADDR): run 'BAO_ADDR=$BAO_ADDR bao login -method=oidc' first" >&2
+            exit 1
+          }
+          bao secrets list -format=json | jq -e 'has("kv/")' >/dev/null || {
+            echo "kv/ is not mounted in OpenBao yet: run 'just tofu apply openbao' first" >&2
+            exit 1
+          }
+
+          state="$(sops decrypt --output-type json --extract '["state"]' ${state.secretsFile})" || {
+            echo "no state credentials in ${state.secretsFile}: just tofu state-setup" >&2
+            exit 1
+          }
+          owner_key="$(jq -r '."access-key-id"' <<<"$state")"
+          owner_secret="$(jq -r '."secret-access-key"' <<<"$state")"
+          passphrase="$(jq -r .passphrase <<<"$state")"
+          unset state
+
+          ro_secret_name="$(kubectl -n tofu-state get cephobjectstoreuser tofu-state-ro -o jsonpath='{.status.info.secretName}' 2>/dev/null || true)"
+          [ -n "$ro_secret_name" ] || ro_secret_name="rook-ceph-object-user-shamrock-tofu-state-ro"
+          ro_secret="$(kubectl -n tofu-state get secret "$ro_secret_name" -o json)" || {
+            echo "can't read Secret tofu-state/$ro_secret_name (cluster-admin kubeconfig? has Argo synced tofu-state?)" >&2
+            exit 1
+          }
+          ro_key="$(jq -r '.data.AccessKey | @base64d' <<<"$ro_secret" | tr -d '\n')"
+          ro_secret_key="$(jq -r '.data.SecretKey | @base64d' <<<"$ro_secret" | tr -d '\n')"
+          unset ro_secret
+
+          policy="$(jq -cn '{
+            Version: "2012-10-17",
+            Statement: [{
+              Sid: "TofuStateReadOnly",
+              Effect: "Allow",
+              Principal: { AWS: ["arn:aws:iam:::user/tofu-state-ro"] },
+              Action: ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+              Resource: ["arn:aws:s3:::${state.bucket}", "arn:aws:s3:::${state.bucket}/*"]
+            }]
+          }')"
+          AWS_ACCESS_KEY_ID="$owner_key" AWS_SECRET_ACCESS_KEY="$owner_secret" AWS_DEFAULT_REGION=us-east-1 \
+            aws --endpoint-url ${state.endpoint} s3api put-bucket-policy --bucket ${state.bucket} --policy "$policy"
+          unset owner_key owner_secret
+
+          AWS_ACCESS_KEY_ID="$ro_key" AWS_SECRET_ACCESS_KEY="$ro_secret_key" AWS_DEFAULT_REGION=us-east-1 \
+            aws --endpoint-url ${state.endpoint} s3api list-objects-v2 --bucket ${state.bucket} --max-keys 1 >/dev/null
+          echo "bucket policy: tofu-state-ro read-only verified"
+
+          export ro_key ro_secret_key passphrase
+          jq -n '{data: {"access-key-id": env.ro_key, "secret-access-key": env.ro_secret_key}}' \
+            | bao write kv/data/tofu/state-ro - >/dev/null
+          jq -n '{data: {passphrase: env.passphrase}}' \
+            | bao write kv/data/tofu/state-passphrase - >/dev/null
+          unset ro_key ro_secret_key passphrase
+          echo "openbao: wrote kv/tofu/state-ro and kv/tofu/state-passphrase"
+
+          if bao kv get -format=json kv/tofu/cloudflare-ro >/dev/null 2>&1; then
+            echo "openbao: kv/tofu/cloudflare-ro already set"
+          else
+            echo "next: store the read-only Cloudflare API token in OpenBao:"
+            echo "  IFS= read -rs tok && jq -n --arg t \"\$tok\" '{data: {\"api-token\": \$t}}' | BAO_ADDR=$BAO_ADDR bao write kv/data/tofu/cloudflare-ro - && unset tok"
+          fi
+        '';
+      };
     };
 
     # Register each class. Without this, a `<name> = { ... }` key on an aspect

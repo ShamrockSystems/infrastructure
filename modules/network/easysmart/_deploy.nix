@@ -18,13 +18,11 @@
 {
   pkgs,
   ipam,
+  expected,
 }:
 
 let
   sw = ipam.switches.easysmart;
-  expected = pkgs.writeText "easysmart-expected.json" (
-    builtins.toJSON (import ./_config.nix { inherit ipam; })
-  );
 in
 pkgs.writeShellApplication {
   name = "easysmart-deploy";

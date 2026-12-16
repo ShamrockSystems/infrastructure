@@ -30,6 +30,7 @@
 #   keycloak    the realm's tokens (workload identity: herdr), JWKS from
 #               Keycloak's in-cluster Service, `iss` the public issuer.
 # Roles on nixbot and keycloak come with what uses them (SSH CA, GitHub).
+# Also mounts `kv` (KV v2) for CI's IaC and switch deploy tokens.
 #
 #   nix build .#tofu-openbao.config
 #   bao login -method=oidc, then just tofu plan openbao / just tofu apply openbao
@@ -76,6 +77,15 @@ in
       description = "Keycloak realm ${wi.realm} (workload identity)";
       jwks_url = "${wi.serviceUrl}/realms/${wi.realm}/protocol/openid-connect/certs";
       bound_issuer = wi.issuer;
+    };
+
+    resource.vault_mount.kv = {
+      path = "kv";
+      type = "kv";
+      options = {
+        version = "2";
+      };
+      description = "Shared secrets (modules/tofu/openbao/openbao.nix)";
     };
   };
 
