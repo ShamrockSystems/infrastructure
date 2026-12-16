@@ -1244,6 +1244,7 @@ let
         ];
         effectScript = ''
           export NIXBOT_API_URL=${nixbotLocal}
+          export NIXBOT_ID_TOKEN_REQUEST_URL=${nixbotLocal}/api/v1/id-token
           exec tofu-apply \
             --stack cloudflare \
             --config ${packages.tofu-cloudflare.config} \

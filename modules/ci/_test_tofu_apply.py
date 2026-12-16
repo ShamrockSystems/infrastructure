@@ -448,6 +448,27 @@ class EndToEndFlowTests(unittest.TestCase):
         self.assertEqual(cp.grants_requests, [])
         self.assertEqual(cp.revoked, ["plan-bao-tok"])
 
+    def test_http_json_non_json_raises_plan_error(self) -> None:
+        class _HtmlHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"<html>Cloudflare Access</html>")
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HtmlHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(ta.PlanError) as ctx:
+                ta.http_json("POST", f"http://127.0.0.1:{srv.server_port}/x", body={})
+            self.assertIn("non-JSON", str(ctx.exception))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

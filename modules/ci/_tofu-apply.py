@@ -89,8 +89,15 @@ def http_json(
     ctx = ssl.create_default_context() if url.startswith("https://") else None
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            raw = resp.read().decode("utf-8")
-            return resp.status, (json.loads(raw) if raw.strip() else {})
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw.strip():
+                return resp.status, {}
+            try:
+                return resp.status, json.loads(raw)
+            except ValueError as e:
+                raise PlanError(
+                    f"{method} {url} returned non-JSON (HTTP {resp.status}): {raw[:200]!r}"
+                ) from e
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
         try:
