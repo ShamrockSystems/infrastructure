@@ -27,9 +27,19 @@
 #   - signed by the attic cache (keys.nixCache.hellebore), checked on the
 #     toplevel in the local store: it can only have that signature if it came
 #     from attic, which only nixbot and cluster-admins can push to (the gap
-#     the operator accepted on 2026-12-07; see the plan). A system the
-#     operator built on the host itself is unsigned and refused, unless it is
-#     already the running one, which is a no-op.
+#     the operator accepted on 2026-12-07; see the plan). A copy built on
+#     the host itself (`just build`, an agent's `nix build` on herdr) is
+#     unsigned ("ultimate"), and the effect's `nix copy` from attic then
+#     finds the path present and brings nothing, attic's signature
+#     included. So when the local copy has no attic signature, the wrapper
+#     takes it from attic first (`nix store copy-sigs`, as root: only a
+#     trusted Nix user may add signatures). attic has one only for a path
+#     that was pushed there, so the proof is the same. First hit by
+#     deploy-nixbot (effect run 1900) and fixed for `schedule` only, then
+#     by deploy-herdr (run 1976, 2026-12-16), so now for every action. A
+#     system attic doesn't hold is still refused, unless it is already the
+#     running one, which is a no-op. Where attic can't be reached (the
+#     cloud VMs) the fetch gives up after 5 s and changes nothing.
 # Then it does what nixos-rebuild does: set the system profile (switch,
 # boot), and run switch-to-configuration in its own transient unit, so sshd
 # restarting under it doesn't kill the activation. One at a time (flock).
@@ -176,6 +186,25 @@
           }
           disarm() { systemctl stop "$rollbackUnit.timer" 2>/dev/null || true; }
 
+          # The signature check (see the header): attic's signature on the
+          # local copy, taken from attic first when the copy lacks it.
+          attic_verify() {
+            nix store verify --no-contents --sigs-needed 1 \
+              --option trusted-public-keys ${lib.escapeShellArg atticKey} "$1"
+          }
+          attic_signed() {
+            attic_verify "$1" 2>/dev/null && return 0
+            echo "shamrock-switch: no attic signature on the local copy of $1 (built here?); taking attic's" >&2
+            # One 5 s try: unreachable (a cloud VM) costs 5 s, not 30.
+            nix store copy-sigs --option connect-timeout 5 --option download-attempts 1 \
+              --substituter ${lib.escapeShellArg (nixCache.substituter cluster)} "$1" \
+              || echo "shamrock-switch: no signatures from attic for $1" >&2
+            if ! attic_verify "$1"; then
+              echo "shamrock-switch: $1 is not signed by the attic cache; refusing" >&2
+              return 1
+            fi
+          }
+
           # rollback: back to the system profile's, which a `try` never
           # moved. It needs no signature: the profile is what the host boots
           # anyway. Waits for the lock (a `try` still activating holds it),
@@ -286,19 +315,8 @@
             if [ "$action" = schedule ]; then
               nix-store --realise "$path" >/dev/null
               # The host CI runs on built this system itself, so its copy
-              # is unsigned ("ultimate"): `nix copy` from attic finds it
-              # present and brings nothing, attic's signature included
-              # (deploy-nixbot's first run, 2026-12-15). Take the signature
-              # from attic, which has one only if nixbot pushed the path
-              # there: the same proof as on every other host. As root,
-              # since only a trusted Nix user may add signatures.
-              nix store copy-sigs --substituter ${lib.escapeShellArg (nixCache.substituter cluster)} "$path" \
-                || echo "shamrock-switch: no signatures from attic for $path" >&2
-              if ! nix store verify --no-contents --sigs-needed 1 \
-                  --option trusted-public-keys ${lib.escapeShellArg atticKey} "$path"; then
-                echo "shamrock-switch: $path is not signed by the attic cache; refusing" >&2
-                exit 1
-              fi
+              # is always unsigned: attic_signed takes attic's signature.
+              attic_signed "$path" || exit 1
               [ -x "$path/bin/switch-to-configuration" ] || { echo "shamrock-switch: no switch-to-configuration in $path" >&2; exit 1; }
               mkdir -p ${selfState}
               if [ -s ${selfState}/self-switch.result ]; then
@@ -332,11 +350,7 @@
               echo "shamrock-switch: $path is not the running system; nothing to confirm" >&2
               exit 1
             fi
-            if ! nix store verify --no-contents --sigs-needed 1 \
-                --option trusted-public-keys ${lib.escapeShellArg atticKey} "$path"; then
-              echo "shamrock-switch: $path is not signed by the attic cache; refusing" >&2
-              exit 1
-            fi
+            attic_signed "$path" || exit 1
             disarm
             nix-env --profile "$profile" --set "$path"
             activate "$path" boot
@@ -350,11 +364,7 @@
           fi
 
           nix-store --realise "$path" >/dev/null
-          if ! nix store verify --no-contents --sigs-needed 1 \
-              --option trusted-public-keys ${lib.escapeShellArg atticKey} "$path"; then
-            echo "shamrock-switch: $path is not signed by the attic cache; refusing" >&2
-            exit 1
-          fi
+          attic_signed "$path" || exit 1
           [ -x "$path/bin/switch-to-configuration" ] || { echo "shamrock-switch: no switch-to-configuration in $path" >&2; exit 1; }
 
           case "$action" in
