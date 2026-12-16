@@ -972,7 +972,8 @@ let
   #
   # The switch has one account, so nothing reads it before approval: the
   # request shows the generated config's change since main's previous
-  # green build (fetched with the nixbot-api token, best effort) and the
+  # green build with another tree (easysmart-ci base, with the nixbot-api
+  # token; best effort) and the
   # whole target config. Approval mints a one-shot OpenBao token that reads
   # kv/switches/easysmart; the driver reads the password at once and
   # revokes it (the token lives 30 minutes; the lock wait can be longer).
@@ -1014,25 +1015,15 @@ let
           }
           trap cleanup EXIT
 
-          # main's previous green build's config, for the approval page.
+          # The generated config to diff against on the approval page:
+          # main's newest older green build with another tree (easysmart-ci
+          # base; best effort).
           prev="" prevLabel="main's previous build"
           if token="$(readSecretString nixbot-api .token 2>/dev/null)"; then
-            api() { curl -fsS --max-time 60 -H "Authorization: Bearer $token" "${repoApi}$1"; }
-            base="$(api "/builds?branch=main&status=succeeded&page=1" | jq -c --arg rev "$rev" '
-              [.items[] | select(.pr_number == null)] as $b
-              | ([$b[] | select(.commit_sha == $rev) | .number] | first) as $cur
-              | [$b[] | select(.commit_sha != $rev and ($cur == null or .number < $cur))][0]')" \
-              || base=null
-            if [ -n "$base" ] && [ "$base" != null ]; then
-              n="$(jq -r .number <<<"$base")"
-              sha="$(jq -r .commit_sha <<<"$base")"
-              p="$(api "/builds/$n" | jq -r '[.attributes[]
-                | select(.attr | endswith(".easysmart-config")) | .outputs.out][0] // empty')" || p=""
-              if [ -n "$p" ] && { [ -e "$p" ] || nix-store -r "$p" >/dev/null 2>&1; }; then
-                prev="$p" prevLabel="main build $n (''${sha:0:7})"
-              fi
-            fi
+            base="$(NIXBOT_REPO_API_TOKEN="$token" easysmart-ci base --repo-api ${repoApi})"
             unset token
+            prev="$(jq -r '.path // empty' <<<"$base")"
+            [ -z "$prev" ] || prevLabel="$(jq -r .label <<<"$base")"
           fi
           if [ -n "$prev" ]; then
             echo "--- generated config, $prevLabel -> this commit"

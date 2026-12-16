@@ -4,7 +4,16 @@
 Run by nixbot's `deploy-easysmart` effect (./effects.nix) on pushes to main
 that change the generated config (`easysmart-config`), and by "Run now"
 (schedule `manual`). Two steps, with the effect's shell between them (the
-deploy lock and the ssh forward through deploy-jump):
+deploy lock and the ssh forward through deploy-jump), after a lookup:
+
+  base     Find the generated config to diff against: main's newest
+           succeeded build that is older than this run's build and has a
+           different tree. This run's build is the one whose `id` is the
+           ID token's `build_id`. Its commit can't be used: nixbot reuses
+           a build for an identical tree, so a merge's push runs on the
+           PR's build, recorded under the PR head's commit, and run 2693
+           (2026-12-16) diffed that build against itself. Best effort:
+           prints {} when there is no base.
 
   request  Ask grants for a `switch-deploy` / `easysmart` approval. The
            switch has one account, admin, so nothing can read it before
@@ -29,15 +38,19 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from _ci_common import (
     CIError,
     bao_kv,
     bao_revoke_self,
+    fetch_id_token,
+    http_json,
     notify_nixbot,
     request_and_wait_approval,
 )
@@ -99,6 +112,73 @@ def write_secret(path: Path, value: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(value)
+
+
+def pick_base(items: list[dict[str, Any]], build_id: Any) -> dict[str, Any] | None:
+    """main's newest succeeded build older than `build_id`'s, with another tree."""
+    cur = next((b for b in items if b.get("id") == build_id), None)
+    if cur is None:
+        return None
+    candidates = [
+        b
+        for b in items
+        if b.get("pr_number") is None
+        and b.get("status") == "succeeded"
+        and int(b.get("number", 0)) < int(cur.get("number", 0))
+        and b.get("tree_hash") != cur.get("tree_hash")
+    ]
+    return max(candidates, key=lambda b: int(b["number"]), default=None)
+
+
+def cmd_base(args: argparse.Namespace) -> int:
+    token = os.environ.get("NIXBOT_REPO_API_TOKEN", "").strip()
+    try:
+        if not token:
+            raise CIError("no nixbot API token")
+        _, claims = fetch_id_token(args.audience)
+        build_id = claims.get("build_id")
+        if build_id is None:
+            raise CIError("ID token has no build_id")
+        hdr = {"Authorization": f"Bearer {token}"}
+        api = args.repo_api.rstrip("/")
+        items: list[dict[str, Any]] = []
+        base = None
+        for page in range(1, 6):
+            code, resp = http_json("GET", f"{api}/builds?branch=main&page={page}", headers=hdr)
+            if code != 200 or not isinstance(resp, dict):
+                raise CIError(f"builds page {page}: HTTP {code}")
+            items += resp.get("items") or []
+            base = pick_base(items, build_id)
+            if base is not None or not resp.get("has_next"):
+                break
+        if base is None:
+            raise CIError(f"no older main build with another tree than build id {build_id}")
+        code, build = http_json("GET", f"{api}/builds/{base['number']}", headers=hdr)
+        if code != 200 or not isinstance(build, dict):
+            raise CIError(f"build {base['number']}: HTTP {code}")
+        path = next(
+            (
+                (a.get("outputs") or {}).get("out")
+                for a in build.get("attributes") or []
+                if str(a.get("attr", "")).endswith("." + args.attr)
+            ),
+            None,
+        )
+        if not path:
+            raise CIError(f"build {base['number']} has no {args.attr}")
+        if not Path(path).exists():
+            subprocess.run(
+                ["nix-store", "-r", path],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        sha = str(base.get("commit_sha") or "")[:7]
+        print(json.dumps({"path": path, "label": f"main build {base['number']} ({sha})"}))
+    except (CIError, OSError, subprocess.CalledProcessError, ValueError) as e:
+        print(f"deploy-easysmart: no diff base ({e})", file=sys.stderr)
+        print("{}")
+    return 0
 
 
 def cmd_request(args: argparse.Namespace) -> int:
@@ -194,6 +274,11 @@ def main() -> int:
     r.add_argument("--approval-timeout", type=float, default=3660.0)
     r.add_argument("--poll-interval", type=float, default=3.0)
 
+    b = sub.add_parser("base")
+    b.add_argument("--repo-api", required=True)
+    b.add_argument("--attr", default="easysmart-config")
+    b.add_argument("--audience", default="grants")
+
     a = sub.add_parser("apply")
     a.add_argument("--engine", required=True)
     a.add_argument("--url", required=True)
@@ -201,7 +286,7 @@ def main() -> int:
     a.add_argument("--switch-name", required=True)
 
     args = parser.parse_args()
-    return cmd_request(args) if args.cmd == "request" else cmd_apply(args)
+    return {"base": cmd_base, "request": cmd_request, "apply": cmd_apply}[args.cmd](args)
 
 
 if __name__ == "__main__":
