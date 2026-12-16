@@ -251,7 +251,8 @@ Hardware facts that aren't obvious from the config:
   HDD: the experts and Engram table of DeepSeek-V4.1 (`llama-dsv41`), the
   active Qwen3.8-Flash-Next quant and MTP head (moved 2026-12-16), Strata's
   pack and MTP state, and Qwen4-35B-A3B (UD-Q4_K_XL plus its 40.96 GB BF16
-  engram table). Mounted by label `models-nvme`, not managed by disko.
+  engram table). The older copies on `/data` are kept until space is needed.
+  Mounted by label `models-nvme`, not managed by disko.
 
 ### hellebore0, hellebore1, hellebore2: rack compute nodes
 
@@ -680,7 +681,7 @@ control plane and workloads.
 | Home Assistant OS (VM) | greennet incus | `ha.greencappuccino.net` via a tunnel (connector is an HAOS add-on), RPZ shortcut inside; mTLS client certs | `services/home-assistant/`, `incus.nix`, `modules/tofu/cloudflare/_terranix/mtls.nix` |
 | SLZB-MR3U coordinator tunnel | greennet `wg0` ↔ device | WireGuard; only HA may reach the radios | `services/slzb-mr3u.nix` |
 | UPS monitoring (NUT) | NUT Pis; greennet terminates the network | `shamrock-power`, tcp/3493 from HA and server VLANs | `nut-node.nix`, `services/shamrock-power.nix` |
-| LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen3.5-9B (P4000), both at boot, plus by-hand llama.cpp units (DeepSeek-V4.1-Flash, Qwen4-35B-A3B, Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over Strata's port or the cards and stop it | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
+| LLM inference: LiteLLM in front of Strata (Flash-Next, all three P40s, 512K) and llama.cpp Qwen4-35B-A3B (P4000, 32K, MoE cache + BF16 engram + MTP), both at boot, plus by-hand llama.cpp units (Qwen3.5-9B, DeepSeek-V4.1-Flash, Inkling-2-Mini among them) | dandelion0 | `http://llm.lan.shamrock.systems:8080/v1`, bearer key, pick by model name. Backends are on localhost. By-hand units take over the port or cards of the default holding them | `services/llm-gateway.nix`, `services/llama-server.nix`, `services/strata-server.nix` |
 | dandelion0 SSH | dandelion0 | `dandelion0.shamrock.systems` via a tunnel behind Cloudflare Access | `dandelion0.nix` |
 | Herdr coding-agent VM (`herdr-core`, `claude`, `agy`, `pi`, `opencode`); a MicroVM on dandelion0 until 2026-12 | hellebore cluster, KubeVirt VM in namespace `agents` | `herdr.lan.shamrock.systems` (LB `10.246.0.13`, the operator's `herdr-lan` alias), from home or over WARP; `herdr-desktop` connects over SSH | `modules/hosts/herdr/` (the platform: secrets, home disk, network policy), `services/herdr/` (`_guest.nix` the VM itself) |
 | Kubernetes `hellebore` cluster (etcd, control plane, kubelet, Cilium, Istio ambient, CoreDNS, Argo CD) | hellebore0, hellebore1, hellebore2 | `api.hellebore.lan.shamrock.systems` (BGP-announced ClusterIP), each node's `:6443` | `modules/kubernetes/` |
@@ -902,11 +903,11 @@ hosts):
 - Bearer token file: `/run/secrets/llm-api-key`
 - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40,
   512K; one request at a time, so parallel agents queue) and
-  `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000) are up by default.
-  The operator's by-hand models (DeepSeek-V4.1-Flash-1214, Qwen4-35B-A3B,
-  Inkling-2-Mini, the Qwen3.8-27B units) are listed but run only when
-  started, which stops Strata (except Qwen4 on the P4000, which runs beside
-  it).
+  `Qwen4-35B-A3B-UD-Q4_K_XL` (Quadro P4000, 32K, MoE cache + BF16 engram
+  + MTP) are up by default. The operator's by-hand models
+  (Qwen3.5-9B on the P4000, DeepSeek-V4.1-Flash-1214, Inkling-2-Mini, the
+  Qwen3.8-27B units) are listed but run only when started, which stops the
+  default holding their cards (Qwen4 on the P4000 runs beside Strata).
 - Hosted models (Claude, Antigravity, OpenCode Go) and the rules for
   using them are in the global guide's "Coding Agents & Hosted Models"
   section (`herdrGlobalAgentDoc` in `services/herdr/_agents.nix`).
@@ -986,9 +987,10 @@ These machines are live, and greennet is the router for the home network.
   the same reason.
 - **Inference units on dandelion0 conflict.** Starting a by-hand llama unit
   on 8081, or llama-dsv41 (all four cards), or llama-inkling-p40, stops
-  Strata (and llama-flash-next and llama-dsv41 also stop the 9B), which may
-  be in use. A switch that changes strata-flash-next restarts it: ~2.5
-  minutes to reload off the NVMe (4-9 off the HDD).
+  Strata; dsv41 and flash-next also stop the P4000's Qwen4, and llama-9b-p4000
+  stops Qwen4 only. They may be in use. A switch that changes
+  strata-flash-next restarts it: ~2.5 minutes to reload off the NVMe (4-9
+  off the HDD).
 - **Restarting herdr ends every agent and terminal inside it**
   (`virtctl restart herdr`, a reinstall, a node reboot that can't
   live-migrate it). A drain live-migrates it instead.

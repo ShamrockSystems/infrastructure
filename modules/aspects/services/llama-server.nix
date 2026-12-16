@@ -3,7 +3,9 @@
 # (services/llm-gateway.nix: base URL, key, and the port map), by model name.
 #
 #   unit                  port   cards            model                        starts
-#   llama-9b-p4000        8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        at boot
+#   llama-qwen4-35b-p4000 8084   CUDA0 (P4000)    Qwen4-35B-A3B 4-bit, 32K,    at boot
+#                                                 MoE cache + BF16 engram + MTP
+#   llama-9b-p4000        8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        by hand
 #   llama-inkling-p40     8083   CUDA2 (P40)      Inkling-2-Mini 4-bit, 4x64K  by hand
 #   llama-flash-next      8081   all four         Qwen3.8-Flash-Next, 160K+MTP by hand
 #   llama-27b-p40         8081   CUDA3 (P40)      Qwen3.8-27B 4-bit, 262K      by hand
@@ -11,8 +13,6 @@
 #   llama-27b-1m          8081   CUDA1+3 (P40s)   Qwen3.8-27B 5-bit, 1M (YaRN) by hand
 #   llama-dsv41           8081   all four         DeepSeek-V4.1-Flash 1-bit,   by hand
 #                                                 128K+DSpark, experts in RAM
-#   llama-qwen4-35b-p4000 8084   CUDA0 (P4000)    Qwen4-35B-A3B 4-bit, 32K,    by hand
-#                                                 MoE cache + BF16 engram
 #
 #   sudo systemctl start llama-27b-2p40      # stop / status / journalctl -u ...
 #
@@ -25,8 +25,9 @@
 # conflicts with llama-inkling-p40 (declared in strata-server.nix, from the
 # cards), which swaps Inkling in for Strata the same way. llama-dsv41 uses
 # all four cards and 8081, so it conflicts with everything on them.
-# llama-qwen4-35b-p4000 holds only the P4000 (8084), so starting it stops the
-# 9B but leaves Strata alone.
+# llama-qwen4-35b-p4000 holds the P4000 (8084) at boot, beside Strata; the
+# 9B (8082), flash-next and dsv41 use the P4000 too, so starting any of them
+# stops Qwen4 (9B leaves Strata alone; flash-next and dsv41 stop it too).
 #
 # CUDA2 was a Tesla P100 (16 GB) until 2026-11-30, when a third P40 replaced
 # it; the P100's 27B unit went with it. Measurements below that name the P100
@@ -97,8 +98,8 @@
 # Alongside it is Unsloth's MTP head, a speculative draft. The main GGUF does
 # not carry the MTP layer, so it is a separate 4 GB file. Since 2026-12-16
 # the active quant and MTP head live on the NVMe
-# (/nvme/models/qwen3.8-flash-next); the old copy is still on /data until
-# the switch lands, and the unused UD-Q4_K_XL quant stayed on /data.
+# (/nvme/models/qwen3.8-flash-next); the old copy is kept on /data for now,
+# as is the unused UD-Q4_K_XL quant.
 #
 #   cd /nvme/models/qwen3.8-flash-next
 #   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
@@ -254,8 +255,9 @@
 #
 # ── Qwen3.5-9B ───────────────────────────────────────────────────────────────
 #
-# On the P4000 (8 GB), the one card Strata leaves free, so a small model is
-# always up next to Flash-Next. Unsloth's UD-Q4_K_XL (6.0 GB), their most
+# On the P4000 (8 GB), the one card Strata leaves free. It is by hand since
+# Qwen4-35B-A3B took the P4000 at boot (2026-12-16); starting it stops Qwen4
+# but leaves Strata alone. Unsloth's UD-Q4_K_XL (6.0 GB), their most
 # accurate 4-bit, as for the 27B. Like the 27B it is mostly Gated DeltaNet:
 # 8 of its 32 layers keep a KV cache, so context is cheap. Measured
 # 2026-11-16, every layer on the card, q8_0 KV, thinking off:
@@ -281,7 +283,8 @@
 #
 # The Qwen4 open model on 256 experts / 8 active (3B active), 40 layers, 1M
 # native context. It runs on the P4000 (8 GB) alone, beside Strata on the
-# P40s, by hand: the 9B is the default P4000 tenant at boot. UD-Q4_K_XL from
+# P40s, and starts at boot since 2026-12-16: it replaced the 9B as the
+# default P4000 model (the 9B is by hand now). UD-Q4_K_XL from
 # Unsloth, 2 shards: a 24.7 GB main shard (experts kept in host RAM and the
 # hot ones cached on the P4000 by llama.cpp's MoE cache) and an 11.5 GB
 # IQ4_NL per-layer n-gram embedding (PLE) table. We instead use the full
@@ -298,10 +301,9 @@
 # Measured 2026-12-16 (moe-cache 3000 MiB, ctx 32768, q8_0 KV, -ub 512
 # -b 2048 -t 12, CUDA0 P4000):
 #
-#   load ~30 s with the main shard in page cache; VRAM 6.7 GiB without MTP,
-#   7.1 GiB with it
-#   decode (sclient.py, six chats x 400 tok)  19.0 tok/s  (17.8-22.0)
-#   with built-in MTP n=2                     20.7 tok/s  (acceptance 0.68-0.98)
+#   load ~30 s with the main shard in page cache; VRAM 7.1 GiB with MTP
+#   decode (sclient.py, six chats x 400 tok)  19.0 tok/s  (17.8-22.0) without
+#   with built-in MTP n=2 (this unit)         20.7 tok/s  (acceptance 0.68-0.98)
 #   prompt (fresh random words)               ~200 tok/s at 3.8K, ~180 at 15K
 #
 # Flags that matter: -lm none -lzm on puts the experts in pinned RAM and the
@@ -654,11 +656,10 @@
 
         # Each becomes systemd unit llama-<name>.
         servers = {
-          # Beside Strata, on the card Strata leaves free.
+          # By hand; llama-qwen4-35b-p4000 holds the P4000 at boot.
           "9b-p4000" = {
             devices = [ 0 ];
             port = 8082;
-            autostart = true;
             models = q9b;
             model = "${q9b}/Qwen3.5-9B-UD-Q4_K_XL.gguf";
             alias = "Qwen3.5-9B-UD-Q4_K_XL";
@@ -676,11 +677,11 @@
             ];
           };
 
-          # The P4000; by hand, swapping out the 9B (and any other unit on
-          # the P4000) while Strata stays on the P40s. Header.
+          # The P4000 from boot, beside Strata on the P40s. Header.
           qwen4-35b-p4000 = {
             devices = [ 0 ];
             port = 8084;
+            autostart = true;
             package = llama-cpp-dsv41;
             models = qwen4;
             model = "${qwen4}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
@@ -714,6 +715,11 @@
               "--threads"
               "12"
               "--no-webui"
+              # Built-in MTP layer in the main shard; ~9% faster decode.
+              "--spec-type"
+              "draft-mtp"
+              "--spec-draft-n-max"
+              "2"
             ];
           };
 

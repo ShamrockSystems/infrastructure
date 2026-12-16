@@ -28,6 +28,9 @@ let
   # the default from 2026-12-15 to 2026-12-16, but decoded at ~16 tok/s on
   # Pascal against Strata's ~50, so it is by hand again.
   strataModelId = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+  # The P4000's model since 2026-12-16: llama-qwen4-35b-p4000 at boot with
+  # MTP, beside Strata (llama-server.nix). The 9B is by hand now.
+  qwen4ModelId = "Qwen4-35B-A3B-UD-Q4_K_XL";
   # The by-hand DeepSeek model (llama-server.nix); named in the guide.
   dsv41ModelId = "DeepSeek-V4.1-Flash-1214-UD-IQ1_M";
   # Inkling-2-Mini isn't listed: it runs only by hand since Strata took
@@ -77,10 +80,10 @@ let
             compat = qwenCompat;
           }
           {
-            id = "Qwen3.5-9B-UD-Q4_K_XL";
-            name = "Qwen3.5 9B (P4000)";
+            id = qwen4ModelId;
+            name = "Qwen4 35B-A3B (P4000, MTP)";
             reasoning = true;
-            contextWindow = 98304;
+            contextWindow = 32768;
             maxTokens = 16384;
             compat = qwenCompat;
           }
@@ -175,10 +178,10 @@ let
             };
             capabilities = reasoningCaps;
           };
-          "Qwen3.5-9B-UD-Q4_K_XL" = {
-            name = "Qwen3.5 9B (P4000)";
+          ${qwen4ModelId} = {
+            name = "Qwen4 35B-A3B (P4000, MTP)";
             limit = {
-              context = 98304;
+              context = 32768;
               output = 16384;
             };
             capabilities = reasoningCaps;
@@ -314,11 +317,12 @@ let
     - API key file: `/run/secrets/llm-api-key`
     - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40,
       512K; one request at a time, so parallel agents queue) and
-      `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000), both up at boot. LiteLLM
-      also lists the operator's by-hand models (DeepSeek-V4.1-Flash,
-      Qwen4-35B-A3B on the P4000, Inkling-2-Mini, the Qwen3.8-27B units);
-      they answer only while the operator runs one, which stops Strata
-      (Qwen4 on the P4000 runs beside it).
+      `Qwen4-35B-A3B-UD-Q4_K_XL` (Quadro P4000, 32K, MoE cache + BF16
+      engram + MTP), both up at boot. LiteLLM also lists the operator's
+      by-hand models (Qwen3.5-9B on the P4000, DeepSeek-V4.1-Flash,
+      Inkling-2-Mini, the Qwen3.8-27B units); they answer only while
+      the operator runs one, which stops the default holding its cards
+      (Qwen4 on the P4000 runs beside Strata).
 
     ## 6. Coding Agents & Hosted Models
 

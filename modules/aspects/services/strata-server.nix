@@ -11,10 +11,11 @@
 #
 #   sudo systemctl start strata-flash-next
 #
-# or a reboot. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it.
-# Since 2026-12-01 all three P40s are, so llama-inkling-p40 (CUDA2) is a
-# by-hand unit that stops Strata, like the 8081 ones: the unit conflicts with
-# every llama unit that shares one of its cards (`others` below).
+# or a reboot. The P4000 isn't Strata's, so llama-qwen4-35b-p4000 runs beside
+# it at boot (and llama-9b-p4000 by hand). Since 2026-12-01 all three P40s
+# are, so llama-inkling-p40 (CUDA2) is a by-hand unit that stops Strata, like
+# the 8081 ones: the unit conflicts with every llama unit that shares one of
+# its cards (`others` below).
 # A switch that changes this unit restarts it: ~2.5 minutes of reloading from
 # the NVMe (4-9 from the HDD).
 #
@@ -80,7 +81,7 @@
 #              off the NVMe; ~85 GB of RAM held while it runs, 18.29 GiB of
 #              expert cache in VRAM). Off the HDD it was 4-9 min; since
 #              2026-12-16 the GGUF, pack and MTP state live on the NVMe
-#              (/nvme).
+#              (/nvme; the old copies are kept on /data for now).
 #   resident   14,486 of 24,576 expert pairs on the GPUs, the rest on the CPU
 #
 # Measured 2026-11-13 by one client against both servers: six streamed chats
