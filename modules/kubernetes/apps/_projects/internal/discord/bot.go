@@ -121,11 +121,24 @@ func (b *Bot) Start(ctx context.Context) {
 }
 
 func (b *Bot) connect(ctx context.Context, token string) error {
+	intents := discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsMessageContent
+	if err := b.openWithIntents(token, intents); err != nil {
+		if strings.Contains(err.Error(), "4014") {
+			slog.Warn("discord: Message Content Intent disallowed by Discord portal; falling back without IntentsMessageContent (enable Message Content Intent in Discord Developer Portal for full chat ingestion)")
+			intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages
+			return b.openWithIntents(token, intents)
+		}
+		return err
+	}
+	return nil
+}
+
+func (b *Bot) openWithIntents(token string, intents discordgo.Intent) error {
 	dg, err := discordgo.New("Bot " + token)
 	if err != nil {
 		return err
 	}
-	dg.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsMessageContent
+	dg.Identify.Intents = intents
 
 	dg.AddHandler(b.onMessageCreate)
 	dg.AddHandler(b.onMessageUpdate)
@@ -147,7 +160,7 @@ func (b *Bot) connect(ctx context.Context, token string) error {
 	if err := b.registerCommands(dg); err != nil {
 		slog.Warn("discord: failed to register slash commands", "err", err)
 	}
-	slog.Info("discord: gateway connected", "guild", b.cfg.DiscordGuildID, "active_cat", b.cfg.DiscordActiveCategory)
+	slog.Info("discord: gateway connected", "guild", b.cfg.DiscordGuildID, "active_cat", b.cfg.DiscordActiveCategory, "message_content_intent", intents&discordgo.IntentsMessageContent != 0)
 	return nil
 }
 

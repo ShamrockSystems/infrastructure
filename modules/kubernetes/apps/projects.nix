@@ -516,7 +516,7 @@ in
                 generateExisting.enabled = true;
                 synchronize.enabled = true;
               };
-              failurePolicy = "Ignore";
+              webhookConfiguration.failurePolicy = "Ignore";
               matchConstraints.resourceRules = [
                 {
                   apiGroups = [ "" ];
