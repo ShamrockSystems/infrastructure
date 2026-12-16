@@ -180,6 +180,18 @@ in
             description = "Internal zone, resolved by greennet through the tunnel";
             dns_server = [ ipam.transit.greennet ];
           }) ipam.warp.dnsZones
+          # The object store's public name, so WARP clients get greennet's
+          # RPZ answer (the load balancer, a WARP target) and not the
+          # tunnel: OpenTofu's S3 backend can't go through Cloudflare
+          # (modules/tofu/tofu.nix), and the direct path has no 100 MB cap.
+          ++
+            map
+              (c: {
+                suffix = c.loadBalancers.addresses.s3.name;
+                description = "Object store, direct to its load balancer (greennet's RPZ)";
+                dns_server = [ ipam.transit.greennet ];
+              })
+              (builtins.filter (c: c.loadBalancers.addresses ? s3) (builtins.attrValues ipam.kubernetes.clusters))
           ++ map (suffix: { inherit suffix; }) [
             "intranet"
             "internal"

@@ -30,9 +30,9 @@
       source = "cloudflare/cloudflare";
       version = "~> 5.19";
     };
-    # Local backend. State is gitignored, under .tofu/cloudflare/ -- the Nix is the source of truth,
-    # and losing state costs a round of `tofu import`, not any DNS.
-    backend.local.path = "terraform.tfstate";
+    # No backend here: the wrapper (../../tofu.nix) puts the S3 one beside
+    # this config. A second one here fails init ("Duplicate backend
+    # configuration", the first migration, 2026-12-15).
   };
 
   provider.cloudflare = { };
