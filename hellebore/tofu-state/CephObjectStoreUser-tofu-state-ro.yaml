@@ -1,0 +1,13 @@
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStoreUser
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  name: tofu-state-ro
+  namespace: tofu-state
+spec:
+  clusterNamespace: rook-ceph
+  displayName: OpenTofu state read-only (CI plans)
+  opMask:
+    - read
+  store: shamrock
