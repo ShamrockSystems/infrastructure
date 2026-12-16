@@ -22,8 +22,8 @@
 #                         the safe switch (deploySafe below), and herdr
 #                         the same way. nixbot itself by scheduling a
 #                         switch it makes on its own once CI is idle
-#                         (deploySelf below). greennet on an admin's
-#                         "Run now" in nixbot only (manual deploys).
+#                         (deploySelf below). greennet once the operator
+#                         approves it in grants (deployApproved below).
 #
 #   deploy-plan           (onEvent pull_request) a PR comment with what
 #                         merging would deploy: hosts, cluster apps, switch
@@ -212,11 +212,12 @@ let
       );
   deployable = lib.mapAttrs (name: _: config.flake.nixosConfigurations.${name}) deployableHosts;
 
-  # Deploy targets CI never deploys on merge, only when an admin presses
-  # "Run now" on nixbot (manual deploys below; decided with the operator,
-  # 2026-12-04 and 2026-12-09): greennet, which everything else's network
-  # goes through.
-  manualHosts = [ "greennet" ];
+  # Deploy targets CI deploys only once the operator approves it in grants,
+  # on merge or by "Run now" (deployApproved below): greennet, which
+  # everything else's network goes through. "Run now" alone until
+  # 2026-12-16 (decided with the operator, 2026-12-04 and 2026-12-09); the
+  # list lives with the deploy CA, whose approval-only roles it names.
+  approvedHosts = deployCa.approvedHosts;
 
   # Deployed on merge with the safe switch (deploySafe below), beside the
   # Pis: herdr, where the agents work (2026-12-15). A switch there never
@@ -272,24 +273,36 @@ let
     ];
     text = ''
       sign() {
-        local hdr="$DEPLOY_CERT_KEY.hdr" tok signed
-        JWT="$(NIXBOT_ID_TOKEN_REQUEST_URL=${nixbotLocal}/api/v1/id-token \
-          nixbot-id-token ${deployCa.audience})" || return 1
-        export JWT
-        tok="$(jq -n '{role: "${deployCa.jwtRole}", jwt: env.JWT}' \
-          | curl -fsS --max-time 20 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
-              -X POST --data @- ${openbaoUrl}/v1/auth/nixbot/login \
-          | jq -er .auth.client_token)" || { unset JWT; return 1; }
-        unset JWT
-        (umask 077; printf 'X-Vault-Token: %s\n' "$tok" >"$hdr")
-        unset tok
+        local hdr="$DEPLOY_CERT_KEY.hdr" tok signed path
+        if [ -n "''${DEPLOY_APPROVAL_TOKEN_FILE:-}" ]; then
+          # An approval-only host (deployApproved below): the token grants
+          # minted on approval, which may sign this one role and is kept
+          # for the whole run (the effect revokes it at exit).
+          [ -s "$DEPLOY_APPROVAL_TOKEN_FILE" ] || return 1
+          (umask 077; printf 'X-Vault-Token: %s\n' "$(cat "$DEPLOY_APPROVAL_TOKEN_FILE")" >"$hdr")
+          path="$DEPLOY_SIGN_PATH"
+        else
+          JWT="$(NIXBOT_ID_TOKEN_REQUEST_URL=${nixbotLocal}/api/v1/id-token \
+            nixbot-id-token ${deployCa.audience})" || return 1
+          export JWT
+          tok="$(jq -n '{role: "${deployCa.jwtRole}", jwt: env.JWT}' \
+            | curl -fsS --max-time 20 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+                -X POST --data @- ${openbaoUrl}/v1/auth/nixbot/login \
+            | jq -er .auth.client_token)" || { unset JWT; return 1; }
+          unset JWT
+          (umask 077; printf 'X-Vault-Token: %s\n' "$tok" >"$hdr")
+          unset tok
+          path=${deployCa.mount}/sign/${deployCa.sshRole}
+        fi
         signed="$(jq -n --rawfile k "$DEPLOY_CERT_KEY.pub" --arg p "$DEPLOY_PRINCIPALS" \
             '{public_key: $k, valid_principals: $p, cert_type: "user"}' \
           | curl -fsS --max-time 20 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
-              -H @"$hdr" -X POST --data @- ${openbaoUrl}/v1/${deployCa.mount}/sign/${deployCa.sshRole} \
+              -H @"$hdr" -X POST --data @- "${openbaoUrl}/v1/$path" \
           | jq -er .data.signed_key)" || { rm -f "$hdr"; return 1; }
-        curl -fsS --max-time 10 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
-          -H @"$hdr" -X POST ${openbaoUrl}/v1/auth/token/revoke-self >/dev/null || true
+        if [ -z "''${DEPLOY_APPROVAL_TOKEN_FILE:-}" ]; then
+          curl -fsS --max-time 10 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+            -H @"$hdr" -X POST ${openbaoUrl}/v1/auth/token/revoke-self >/dev/null || true
+        fi
         rm -f "$hdr"
         printf '%s\n' "$signed" >"$DEPLOY_CERT_KEY-cert.pub.new"
         mv "$DEPLOY_CERT_KEY-cert.pub.new" "$DEPLOY_CERT_KEY-cert.pub"
@@ -455,8 +468,11 @@ let
 
   # Shell for every deploy: push the system to attic, then copy the closure
   # to the host as `deploy` (sshSetup above).
-  copySystem =
-    name: claim: toplevel:
+  copySystem = copySystemAs null;
+  # principals: null for the default (the effect's name, plus deploy-jump on
+  # the Pis' path), or the approval-only principal (deployApproved).
+  copySystemAs =
+    principals: name: claim: toplevel:
     let
       # Nothing from cache.nixos.org on the host itself for the Pis: no
       # internet on shamrock-power, so asking would only wait out timeouts.
@@ -466,7 +482,9 @@ let
     ''
       ${atticPush hellebore toplevel}
       export NIX_CONFIG="experimental-features = nix-command"
-      ${sshSetup { inherit name claim; }}
+      ${sshSetup (
+        { inherit name claim; } // lib.optionalAttrs (principals != null) { inherit principals; }
+      )}
 
       # The closure, split by where the host can take each path from with a
       # signature it trusts: attic's copy (our builds, and whatever else
@@ -861,42 +879,105 @@ let
       '';
     };
 
-  # --- Manual deploys -----------------------------------------------------
-  # greennet deploys only when a repository admin starts it
-  # in nixbot: "Run now" on the repository's Effects page (schedule
-  # `manual`), or `nbo schedule run manual deploy-<name> -f` (an admin API
-  # token). They were `/deploy <name>` PR comments until 2026-12-09, but
-  # nixbot drops comments on closed PRs, and the PR was only ever a place to
-  # type: they always deploy main. Now no PR is involved:
-  #   - onSchedule.manual with `when.hour = [ ]`, a schedule that never
-  #     comes due (nixbot's is_due: the hour must be in the list), so only
-  #     the button runs it. A run takes main's head when pressed.
-  #   - nixbot checks repository admin before running one (api_run_schedule).
-  #   - holdDeployLock "exclusive": never beside a push's deploys or each
-  #     other.
-  #   - the outcome is in the run's log on nixbot (no PR to comment on).
-  # greennet: the safe switch (safeSwitch above), with the checks on the
-  # host itself (shamrock.deployTarget.healthCheck,
-  # ../hosts/greennet/deploy.nix).
-  deployManual =
+  # --- Approval-only hosts ------------------------------------------------
+  # greennet (approvedHosts above): on a push to main that changes its
+  # system, and on "Run now" (schedule `manual`, which nixbot runs only for
+  # a repository admin: `nbo schedule run manual deploy-<name> -f` works
+  # too), always after the operator approves the run in grants
+  # (`host-deploy/<host>`). "Run now" alone until 2026-12-16; `/deploy
+  # <name>` PR comments before 2026-12-09.
+  #
+  # The approval is what CI logs in with: the host's deploy user accepts
+  # only `<host>-approved` (../aspects/deploy-target.nix `principals`), and
+  # only the token grants mints on approval (approved-host-<host>, an hour,
+  # 30 uses) may get that signed. The certificate wrapper (deploySsh) signs
+  # with that token while DEPLOY_APPROVAL_TOKEN_FILE is set, re-signing every
+  # 4 minutes as usual, and the token is revoked when the run ends.
+  #
+  # Before approval nothing touches the host: the request shows the closure
+  # diff against main's previous build with another tree (switch-ci base,
+  # best effort; the deploy plan on the PR has the same). After it: the
+  # exclusive lock (never beside any other deploy; waited for 30 minutes at
+  # most, inside the token's hour), then the copy and the safe switch
+  # (safeSwitch above, with the checks on the host itself,
+  # ../hosts/greennet/deploy.nix). The outcome is in the run's log.
+  deployApproved =
     name: c:
+    {
+      claim,
+      rev ? "",
+      withChanged ? true,
+    }:
     let
       toplevel = c.config.system.build.toplevel;
-    in
-    mkEffect {
-      name = "deploy-${name}";
-      secretsMap = deploySecrets;
-      idTokenAudiences = deployAudiences;
-      inputs = deployInputs;
-      effectScript = ''
-        ${holdDeployLock "exclusive"}
-        say() { printf '%s\n' "--- ${name}: $1" "''${@:2}"; }
-        system=${toplevel}
-
-        ${copySystem name (scheduleClaim name) toplevel}
-        ${safeSwitch name}
+      principal = deployCa.approvedPrincipal name;
+      note = pkgs.writeText "${name}-approval-note" ''
+        Deploys this commit's NixOS system to ${name} with the safe switch: `try`
+        (profile and bootloader untouched, a 10-minute dead-man timer on the host),
+        then the host's own health checks twice over fresh connections, then
+        `confirm`; unhealthy means an immediate rollback, unreachable means the
+        timer rolls back. Approval signs the deploy's certificates for an hour.
       '';
-    };
+    in
+    mkEffect (
+      {
+        name = "deploy-${name}";
+        lock = deployLock name;
+        secretsMap = deploySecrets // {
+          nixbot-api = "nixbot-api";
+        };
+        idTokenAudiences = deployAudiences ++ [ "grants" ];
+        inputs = deployInputs ++ [ packages.switch-ci ];
+        effectScript = ''
+          export NIXBOT_API_URL=${nixbotLocal}
+          export NIXBOT_ID_TOKEN_REQUEST_URL=${nixbotLocal}/api/v1/id-token
+          rev=${lib.escapeShellArg rev}
+          tok="$TMPDIR/approval-token"
+          trap 'switch-ci revoke --openbao-url ${openbaoUrl} --token-file "$tok" || true' EXIT
+          say() { printf '%s\n' "--- ${name}: $1" "''${@:2}"; }
+          system=${toplevel}
+
+          # The closure diff against main's previous build, for the request.
+          details="$TMPDIR/details"
+          printf 'Target system: %s\n\n' "$system" >"$details"
+          summary="${name}: deploy $(basename "$system") (no base to diff against)"
+          if token="$(readSecretString nixbot-api .token 2>/dev/null)"; then
+            base="$(NIXBOT_REPO_API_TOKEN="$token" switch-ci base --repo-api ${repoApi} --attr host-${name})"
+            unset token
+            prev="$(jq -r '.path // empty' <<<"$base")"
+            if [ -n "$prev" ]; then
+              label="$(jq -r .label <<<"$base")"
+              nix --extra-experimental-features nix-command store diff-closures "$prev" "$system" >"$TMPDIR/closure" || true
+              n="$(grep -c . "$TMPDIR/closure" || true)"
+              summary="${name}: $n closure change(s) since $label"
+              { echo "--- closure, $label -> this commit ---"; cat "$TMPDIR/closure"; } >>"$details"
+              echo "--- closure, $label -> this commit"
+              cat "$TMPDIR/closure"
+            fi
+          fi
+
+          echo "--- approval"
+          switch-ci request \
+            --kind host-deploy \
+            --target ${name} \
+            --summary "$summary" \
+            --details-file "$details" \
+            --note-file ${note} \
+            --grants-url ${grantsUrl} \
+            --commit "$rev" \
+            --token-out "$tok"
+
+          ${holdDeployLockWithin "exclusive" 1800}
+
+          export DEPLOY_APPROVAL_TOKEN_FILE="$tok" DEPLOY_SIGN_PATH=${deployCa.mount}/sign/${principal}
+          ${copySystemAs [ principal ] name claim toplevel}
+          ${safeSwitch name}
+        '';
+      }
+      // lib.optionalAttrs withChanged {
+        when.changed.system = "${toplevel}";
+      }
+    );
 
   # --- Switches, on merge with approval ------------------------------------
   # Phase 5 of ~/plans/iac-deploys.md (the Easy Smart) and its Arista
@@ -1188,8 +1269,8 @@ let
           "safe"
         else if lib.elem name selfHosts then
           "self"
-        else if lib.elem name manualHosts then
-          "manual: Run now in nixbot"
+        else if lib.elem name approvedHosts then
+          "approval in grants"
         else
           "ci"
       ) deployable
@@ -1484,12 +1565,23 @@ in
         }
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) (
           lib.filterAttrs (
-            name: _: !lib.elem name (nodeNames ++ manualHosts ++ safeHosts ++ selfHosts) && !viaJump name
+            name: _: !lib.elem name (nodeNames ++ approvedHosts ++ safeHosts ++ selfHosts) && !viaJump name
           ) deployable
         )
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploySafe name c))) (
           lib.filterAttrs (name: _: viaJump name || lib.elem name safeHosts) deployable
         )
+        // lib.mapAttrs' (
+          name: c:
+          lib.nameValuePair "deploy-${name}" (
+            onMain (
+              deployApproved name c {
+                claim = pushClaim name;
+                rev = primaryRepo.rev or "";
+              }
+            )
+          )
+        ) (lib.filterAttrs (name: _: lib.elem name approvedHosts) deployable)
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploySelf name c))) (
           lib.filterAttrs (name: _: lib.elem name selfHosts) deployable
         )
@@ -1503,9 +1595,16 @@ in
       onSchedule.manual = {
         when.hour = [ ];
         outputs.effects =
-          lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (deployManual name c)) (
-            lib.filterAttrs (name: _: lib.elem name manualHosts) deployable
-          )
+          lib.mapAttrs' (
+            name: c:
+            lib.nameValuePair "deploy-${name}" (
+              deployApproved name c {
+                claim = scheduleClaim name;
+                rev = primaryRepo.rev or "";
+                withChanged = false;
+              }
+            )
+          ) (lib.filterAttrs (name: _: lib.elem name approvedHosts) deployable)
           // {
             tofu-apply-cloudflare = tofuApplyCloudflare {
               rev = primaryRepo.rev or "";

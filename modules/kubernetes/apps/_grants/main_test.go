@@ -84,6 +84,8 @@ func newTestServer(t *testing.T) (*server, *testJWKS, *testJWKS, *[]string) {
 			_ = json.NewEncoder(w).Encode(map[string]any{})
 		case "/v1/auth/token/create/approved-tofu-cloudflare":
 			_ = json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"client_token": "cf-full-tok"}})
+		case "/v1/auth/token/create/approved-host-greennet":
+			_ = json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"client_token": "gn-tok"}})
 		case "/v1/auth/token/create/approved-switch-easysmart":
 			_ = json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"client_token": "es-tok"}})
 		case "/v1/ssh-agent/sign/agent-ops":
@@ -117,6 +119,7 @@ func newTestServer(t *testing.T) (*server, *testJWKS, *testJWKS, *[]string) {
 		approvalRules: map[string]approvalRule{
 			"tofu-apply/cloudflare":   {Role: "approved-tofu-cloudflare", Effects: []string{"default.tofu-apply-cloudflare", "tofu-apply-cloudflare"}},
 			"switch-deploy/easysmart": {Role: "approved-switch-easysmart", Effects: []string{"default.deploy-easysmart", "deploy-easysmart"}},
+			"host-deploy/greennet":    {Role: "approved-host-greennet", Effects: []string{"default.deploy-greennet", "deploy-greennet"}, TTL: 3600},
 		},
 		clientID:     "grants",
 		operatorSub:  "op-sub",
@@ -311,6 +314,30 @@ func TestApprovalLifecycleAndSupersede(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &v2Second)
 	if v2Second.Credential != "" {
 		t.Fatalf("credential delivered twice!")
+	}
+
+	// host-deploy: greennet's effect may ask for it (with its rule's longer
+	// token TTL), and nobody else's may.
+	gnTok := nbTok("repo:github:ShamrockSystems/infrastructure:schedule:manual", "deploy-greennet", sha2)
+	rec = apiCall(t, api, http.MethodPost, "/v1/requests", gnTok, map[string]any{
+		"kind": "host-deploy", "target": "greennet", "commit": sha2, "summary": "greennet: 3 package changes", "details": "d",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("host-deploy got %d: %s", rec.Code, rec.Body.String())
+	}
+	var gv requestView
+	_ = json.Unmarshal(rec.Body.Bytes(), &gv)
+	s.mu.Lock()
+	gotTTL := s.requests[gv.ID].TTL
+	s.mu.Unlock()
+	if gotTTL != time.Hour {
+		t.Fatalf("host-deploy TTL = %s, want 1h", gotTTL)
+	}
+	rec = apiCall(t, api, http.MethodPost, "/v1/requests", esTok, map[string]any{
+		"kind": "host-deploy", "target": "greennet", "commit": sha2, "summary": "s", "details": "d",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("host-deploy by easysmart's effect got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// Unknown kinds such as "notice" are rejected: grants only models OpenBao-backed approvals.

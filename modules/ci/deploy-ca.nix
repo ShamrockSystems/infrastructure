@@ -54,9 +54,33 @@
 #      and the operator's own `just switch` is the way in.
 # Break-glass is unchanged: the operator's `just switch` from hawthorn, with
 # their own key, doesn't touch OpenBao.
-{ den, ... }:
+{ den, lib, ... }:
 let
   ca = import ./_deploy-ca.nix;
+  # A signing role for one fixed principal that only an approval's token
+  # may use (grants' approved-* token roles, ../kubernetes/apps/grants.nix);
+  # no policy here grants it. No extensions: neither the Arista's CLI nor a
+  # host's deploy user (`restrict`) needs a pty or forwarding.
+  approvedRole = principal: {
+    backend = "\${vault_mount.ssh_deploy.path}";
+    name = principal;
+    key_type = "ca";
+    allow_user_certificates = true;
+    allow_host_certificates = false;
+    allowed_users = principal;
+    default_user = principal;
+    allowed_extensions = "";
+    default_extensions = { };
+    allowed_user_key_config = [
+      {
+        type = "ed25519";
+        lengths = [ 0 ];
+      }
+    ];
+    ttl = "600";
+    max_ttl = "600";
+    depends_on = [ "vault_ssh_secret_backend_ca.deploy" ];
+  };
 in
 {
   den.aspects.deploy-ca-config.openbao = {
@@ -72,53 +96,37 @@ in
       generate_signing_key = true;
       key_type = "ed25519";
     };
-    resource.vault_ssh_secret_backend_role.deploy = {
-      backend = "\${vault_mount.ssh_deploy.path}";
-      name = ca.sshRole;
-      key_type = "ca";
-      allow_user_certificates = true;
-      allow_host_certificates = false;
-      allowed_users_template = true;
-      allowed_users = "{{identity.entity.aliases.\${vault_jwt_auth_backend.nixbot.accessor}.name}},${ca.jumpPrincipal}";
-      allowed_extensions = "permit-port-forwarding";
-      default_extensions = {
-        permit-port-forwarding = "";
-      };
-      allowed_user_key_config = [
-        {
-          type = "ed25519";
-          lengths = [ 0 ];
-        }
-      ];
-      ttl = "600";
-      max_ttl = "600";
-      depends_on = [ "vault_ssh_secret_backend_ca.deploy" ];
-    };
 
-    # The Arista's (./_deploy-ca.nix): one fixed principal, no extensions
-    # (arista-deploy pipes the EOS CLI without a pty, and nothing forwards
-    # through the switch). No policy here grants it: only grants'
-    # approved-switch-arista token role does (../kubernetes/apps/grants.nix).
-    resource.vault_ssh_secret_backend_role.arista_approved = {
-      backend = "\${vault_mount.ssh_deploy.path}";
-      name = ca.aristaRole;
-      key_type = "ca";
-      allow_user_certificates = true;
-      allow_host_certificates = false;
-      allowed_users = ca.aristaPrincipal;
-      default_user = ca.aristaPrincipal;
-      allowed_extensions = "";
-      default_extensions = { };
-      allowed_user_key_config = [
-        {
-          type = "ed25519";
-          lengths = [ 0 ];
-        }
-      ];
-      ttl = "600";
-      max_ttl = "600";
-      depends_on = [ "vault_ssh_secret_backend_ca.deploy" ];
-    };
+    # The Arista's (./_deploy-ca.nix; only approved-switch-arista may sign),
+    # and one per approval-only host (approved-host-<host>).
+    resource.vault_ssh_secret_backend_role = {
+      deploy = {
+        backend = "\${vault_mount.ssh_deploy.path}";
+        name = ca.sshRole;
+        key_type = "ca";
+        allow_user_certificates = true;
+        allow_host_certificates = false;
+        allowed_users_template = true;
+        allowed_users = "{{identity.entity.aliases.\${vault_jwt_auth_backend.nixbot.accessor}.name}},${ca.jumpPrincipal}";
+        allowed_extensions = "permit-port-forwarding";
+        default_extensions = {
+          permit-port-forwarding = "";
+        };
+        allowed_user_key_config = [
+          {
+            type = "ed25519";
+            lengths = [ 0 ];
+          }
+        ];
+        ttl = "600";
+        max_ttl = "600";
+        depends_on = [ "vault_ssh_secret_backend_ca.deploy" ];
+      };
+      arista_approved = approvedRole ca.aristaPrincipal;
+    }
+    // lib.listToAttrs (
+      map (h: lib.nameValuePair "${h}_approved" (approvedRole (ca.approvedPrincipal h))) ca.approvedHosts
+    );
 
     resource.vault_policy.ssh_deploy = {
       name = "ssh-deploy";

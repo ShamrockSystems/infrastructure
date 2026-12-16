@@ -69,6 +69,11 @@
 # forwarding, no trusted Nix access. A stolen certificate: the same, for
 # this one host, for at most 10 minutes.
 #
+# `principals`: what the deploy user accepts, the host's own effect names
+# by default. greennet's is a principal only an approval in grants can get
+# signed (../ci/_deploy-ca.nix approvedHosts), so CI can't switch the router
+# without the operator's passkey.
+#
 # `healthPrincipals`: more certificate principals that may only run
 # `health` (greennet's, for the Arista's deploy, which checks BGP from
 # there): the forced command is the health check itself, whatever is asked.
@@ -469,6 +474,12 @@
             description = "How long a scheduled switch waits for the host to be idle before giving up.";
           };
         };
+        principals = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = ca.hostPrincipals hostName;
+          defaultText = lib.literalExpression ''[ "default.deploy-<host>" "deploy-<host>" ]'';
+          description = "Deploy CA certificate principals the deploy user accepts. By default its deploy effect's names, which the jwt `deploy` role signs for that effect; an approval-only host (greennet) sets a principal that only an approval's token may sign.";
+        };
         healthPrincipals = lib.mkOption {
           type = lib.types.listOf lib.types.str;
           default = [ ];
@@ -487,7 +498,7 @@
           # mid-activation.
           linger = true;
           openssh.authorizedKeys.keys =
-            lib.optional (keys.deployCa != null) (certLine (ca.hostPrincipals hostName) keyOptions)
+            lib.optional (keys.deployCa != null) (certLine cfg.principals keyOptions)
             ++ lib.optional (keys.deployCa != null && cfg.healthPrincipals != [ ]) (
               certLine cfg.healthPrincipals healthOptions
             )

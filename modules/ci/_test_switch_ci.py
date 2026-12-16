@@ -290,6 +290,36 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("was denied", proc.stderr)
         self.assertFalse(tok.exists())
 
+    def test_host_deploy_request_uses_details_file(self) -> None:
+        cp = FakeControlPlane()
+        _, base = self._serve(cp)
+        tmp = Path(tempfile.mkdtemp())
+        details = tmp / "details"
+        details.write_text("--- closure ---\nfrr: 10.4 -> 10.5\n")
+        note = tmp / "note"
+        note.write_text("safe switch\n")
+        tok = tmp / "tok"
+        proc = self._run(
+            base, "request", "--kind", "host-deploy", "--target", "greennet",
+            "--summary", "greennet: 1 closure change(s)", "--details-file", str(details),
+            "--note-file", str(note), "--grants-url", base, "--token-out", str(tok),
+            "--poll-interval", "0.05", "--approval-timeout", "10",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (req,) = cp.grants_requests
+        self.assertEqual((req["kind"], req["target"], req["summary"]),
+                         ("host-deploy", "greennet", "greennet: 1 closure change(s)"))
+        self.assertEqual(req["details"], "safe switch\n\n--- closure ---\nfrr: 10.4 -> 10.5\n")
+        self.assertEqual(tok.read_text(), "approved-bao-tok")
+
+    def test_request_needs_config_or_details(self) -> None:
+        cp = FakeControlPlane()
+        _, base = self._serve(cp)
+        proc = self._run(base, "request", "--target", "x", "--grants-url", base, "--token-out", "/dev/null")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("--details-file", proc.stderr)
+        self.assertEqual(cp.grants_requests, [])
+
     def test_kv_read_releases_password_and_revokes(self) -> None:
         cp, base, proc, tok = self._request("approved")
         self.assertEqual(proc.returncode, 0, proc.stderr)

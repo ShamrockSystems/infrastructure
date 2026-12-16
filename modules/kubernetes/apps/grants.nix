@@ -5,7 +5,8 @@
 #   agent in herdr: herdr-grant ssh dandelion0 1h "why"
 #     --> POST /v1/requests to this service, in-cluster, with herdr's Keycloak
 #         access token (azp=herdr, aud includes "grants")
-#   nixbot effect: tofu-apply-cloudflare / deploy-easysmart / deploy-arista
+#   nixbot effect: tofu-apply-cloudflare / deploy-easysmart / deploy-arista /
+#     deploy-greennet
 #     --> POST /v1/requests with a nixbot ID token (aud="grants", sub on
 #         main or schedule:manual, effect in the target's allowlist)
 #     <-- https://grants.shamrock.systems/r/<id>, which the requester passes on
@@ -100,45 +101,78 @@ let
 
   # CI approval targets ("kind/target"): the OpenBao token role minted on
   # approval, which nixbot effects may ask for it, the KV paths that token
-  # may read, and the SSH signing roles it may use.
-  approvalTargets = builtins.mapAttrs (_: t: { signPaths = [ ]; } // t) {
-    "tofu-apply/cloudflare" = {
-      attr = "approved_tofu_cloudflare";
-      role = "approved-tofu-cloudflare";
-      effects = [
-        "default.tofu-apply-cloudflare"
-        "tofu-apply-cloudflare"
-      ];
-      kvPaths = [
-        "kv/data/tofu/cloudflare-full"
-        "kv/data/tofu/state-rw"
-        "kv/data/tofu/state-passphrase"
-      ];
-    };
-    "switch-deploy/easysmart" = {
-      attr = "approved_switch_easysmart";
-      role = "approved-switch-easysmart";
-      effects = [
-        "default.deploy-easysmart"
-        "deploy-easysmart"
-      ];
-      kvPaths = [
-        "kv/data/switches/easysmart"
-      ];
-    };
-    "switch-deploy/arista" = {
-      attr = "approved_switch_arista";
-      role = "approved-switch-arista";
-      effects = [
-        "default.deploy-arista"
-        "deploy-arista"
-      ];
-      kvPaths = [ ];
-      # One 10-minute certificate the switch maps to its `nixbot` user
-      # (../../ci/deploy-ca.nix); nothing stored.
-      signPaths = [ "${deployCa.mount}/sign/${deployCa.aristaRole}" ];
-    };
-  };
+  # may read, the SSH signing roles it may use, and how long and how often
+  # (a host deploy re-signs its 10-minute certificate every 4 minutes
+  # through a copy, a `try` and up to 5 minutes of health checks, after up
+  # to 30 minutes' wait for the deploy lock).
+  approvalTargets =
+    builtins.mapAttrs
+      (
+        _: t:
+        {
+          signPaths = [ ];
+          ttl = 1800;
+          numUses = 10;
+        }
+        // t
+      )
+      (
+        {
+          "tofu-apply/cloudflare" = {
+            attr = "approved_tofu_cloudflare";
+            role = "approved-tofu-cloudflare";
+            effects = [
+              "default.tofu-apply-cloudflare"
+              "tofu-apply-cloudflare"
+            ];
+            kvPaths = [
+              "kv/data/tofu/cloudflare-full"
+              "kv/data/tofu/state-rw"
+              "kv/data/tofu/state-passphrase"
+            ];
+          };
+          "switch-deploy/easysmart" = {
+            attr = "approved_switch_easysmart";
+            role = "approved-switch-easysmart";
+            effects = [
+              "default.deploy-easysmart"
+              "deploy-easysmart"
+            ];
+            kvPaths = [
+              "kv/data/switches/easysmart"
+            ];
+          };
+          "switch-deploy/arista" = {
+            attr = "approved_switch_arista";
+            role = "approved-switch-arista";
+            effects = [
+              "default.deploy-arista"
+              "deploy-arista"
+            ];
+            kvPaths = [ ];
+            # One 10-minute certificate the switch maps to its `nixbot` user
+            # (../../ci/deploy-ca.nix); nothing stored.
+            signPaths = [ "${deployCa.mount}/sign/${deployCa.aristaRole}" ];
+          };
+        }
+        // builtins.listToAttrs (
+          map (h: {
+            name = "host-deploy/${h}";
+            value = {
+              attr = "approved_host_${h}";
+              role = "approved-host-${h}";
+              effects = [
+                "default.deploy-${h}"
+                "deploy-${h}"
+              ];
+              kvPaths = [ ];
+              signPaths = [ "${deployCa.mount}/sign/${deployCa.approvedPrincipal h}" ];
+              ttl = 3600;
+              numUses = 30;
+            };
+          }) deployCa.approvedHosts
+        )
+      );
 
   # Every host herdr has a `<host>-ops` alias for (services/herdr/_guest.nix).
   sshHosts = [
@@ -277,7 +311,7 @@ in
                       GRANTS_NIXBOT_SUBS = builtins.concatStringsSep "," nixbotSubs;
                       GRANTS_APPROVAL_RULES = builtins.toJSON (
                         builtins.mapAttrs (_: t: {
-                          inherit (t) role effects;
+                          inherit (t) role effects ttl;
                         }) approvalTargets
                       );
                       GRANTS_CLIENT_ID = app;
@@ -506,8 +540,8 @@ in
           allowed_policies = [ "\${vault_policy.${t.attr}.name}" ];
           orphan = true;
           renewable = false;
-          token_explicit_max_ttl = 1800;
-          token_num_uses = 10;
+          token_explicit_max_ttl = t.ttl;
+          token_num_uses = t.numUses;
           token_no_default_policy = true;
         };
       }) (builtins.attrValues approvalTargets)
