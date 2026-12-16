@@ -76,6 +76,7 @@ type config struct {
 	k8sCluster          string
 	k8sMount, k8sRole   string
 	k8sNamespace        string
+	discordFile         string // optional: a file holding a Discord webhook URL
 }
 
 func env(name string) string {
@@ -124,6 +125,7 @@ func loadConfig() config {
 		k8sMount:         env("GRANTS_K8S_MOUNT"),
 		k8sRole:          env("GRANTS_K8S_ROLE"),
 		k8sNamespace:     env("GRANTS_K8S_NAMESPACE"),
+		discordFile:      os.Getenv("GRANTS_DISCORD_WEBHOOK_FILE"),
 	}
 }
 
@@ -164,6 +166,7 @@ type server struct {
 	idVerify   *oidc.IDTokenVerifier
 	tokVerify  *oidc.IDTokenVerifier // agents' access tokens: same checks, then typ and azp
 	httpClient *http.Client
+	discord    *discord
 
 	mu       sync.Mutex
 	requests map[string]*request
@@ -188,9 +191,11 @@ func (s *server) janitor() {
 			case r.Status == "pending" && now.Sub(r.Created) > pendingFor:
 				r.Status, r.Decided = "expired", now
 				slog.Info("request expired", "id", id)
+				s.discord.notify(r, "Expired unanswered.")
 			case r.Status == "approved" && now.Sub(r.Decided) > collectFor:
 				r.Status, r.cred, r.Decided = "expired", "", now
 				slog.Info("approved credential never collected", "id", id)
+				s.discord.notify(r, "Approved but never collected; dropped.")
 			case (r.Status == "denied" || r.Status == "delivered" || r.Status == "expired") && now.Sub(r.Decided) > forgetAfter:
 				delete(s.requests, id)
 			}
@@ -358,6 +363,7 @@ func (s *server) apiCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.requests[q.ID] = q
 	v := s.view(q)
+	s.discord.notify(q, "")
 	s.mu.Unlock()
 	slog.Info("request", "id", q.ID, "requester", who, "kind", q.Kind, "target", q.Target, "ttl", ttl.String(), "reason", q.Reason)
 	writeJSON(w, http.StatusCreated, v)
@@ -381,6 +387,7 @@ func (s *server) apiGet(w http.ResponseWriter, r *http.Request) {
 		// Handed over once, then forgotten.
 		cred, q.cred, q.Status = q.cred, "", "delivered"
 		slog.Info("delivered", "id", q.ID, "requester", who)
+		s.discord.notify(q, "")
 	}
 	v := s.view(q)
 	v.Credential = cred
@@ -631,6 +638,7 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 	}
 	if action == "deny" {
 		q.Status, q.Decider, q.Decided = "denied", se.name, time.Now()
+		s.discord.notify(q, "")
 		s.mu.Unlock()
 		slog.Info("denied", "id", id, "by", se.name)
 		http.Redirect(w, r, "/r/"+url.PathEscape(id), http.StatusSeeOther)
@@ -666,6 +674,7 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		q.Status = "pending"
 		c := *q
+		s.discord.notify(q, "Approval failed: OpenBao refused ("+err.Error()+").")
 		s.mu.Unlock()
 		slog.Error("signing failed", "id", id, "err", err)
 		render(w, http.StatusBadGateway, pageData{Title: "Grant request", Message: "OpenBao refused: " + err.Error(), What: describe(&c), Request: &c, CSRF: se.csrf, TTLs: ttlChoices(&c)})
@@ -673,6 +682,7 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	q.Status, q.Decider, q.Decided, q.Granted, q.Until, q.cred = "approved", se.name, now, ttl, now.Add(ttl), cred
+	s.discord.notify(q, "")
 	s.mu.Unlock()
 	slog.Info("approved", "id", id, "by", se.name, "kind", kind, "target", target, "ttl", ttl.String())
 	http.Redirect(w, r, "/r/"+url.PathEscape(id), http.StatusSeeOther)
@@ -789,6 +799,7 @@ func main() {
 		idVerify:   provider.Verifier(&oidc.Config{ClientID: cfg.clientID}),
 		tokVerify:  provider.Verifier(&oidc.Config{ClientID: cfg.clientID}),
 		httpClient: httpClient,
+		discord:    newDiscord(cfg.discordFile, cfg.publicURL),
 		requests:   map[string]*request{},
 		sessions:   map[string]*session{},
 		logins:     map[string]*pendingLogin{},
