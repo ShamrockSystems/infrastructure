@@ -503,7 +503,7 @@ func (b *Bot) registerCommands(s *discordgo.Session) error {
 				{Type: discordgo.ApplicationCommandOptionString, Name: "prompt", Description: "Task prompt for the agent", Required: true},
 				{Type: discordgo.ApplicationCommandOptionString, Name: "ticket", Description: "Optional ticket key (e.g. INFRA-42)"},
 				{Type: discordgo.ApplicationCommandOptionString, Name: "role", Description: "Virtual assumed role (worker | orchestrator)"},
-				{Type: discordgo.ApplicationCommandOptionString, Name: "backend", Description: "Agent backend (qwen:low | qwen4:low | go:muse-ember-1.1-free:high)"},
+				{Type: discordgo.ApplicationCommandOptionString, Name: "backend", Description: "Agent backend (qwen:low | qwen:high | qwen4:low | go:deepseek-v4.1-flash:high | pi:claude-sonnet-5-5:medium)"},
 			},
 		},
 		{
@@ -722,7 +722,11 @@ func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	}
 	backend := optString(opts, "backend")
 	if backend == "" {
-		backend = "qwen:low"
+		if role == "orchestrator" {
+			backend = "qwen:high"
+		} else {
+			backend = "qwen:low"
+		}
 	}
 
 	var projectID string

@@ -411,7 +411,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 
 	// Wait for agent readiness (mirrors spawn.sh).
 	_ = exec.CommandContext(ctx, "hc", "wait", hcRes.Address, "--timeout", "90").Run()
-	st, turn0 := queryHCStatus(ctx, hcRes.Address)
+	st, _, turn0 := queryHCStatus(ctx, hcRes.Address)
 	if st == "blocked" {
 		_, _ = r.apiPost(ctx, "/v1/runner/runs/"+run.ID+"/status", map[string]any{
 			"status":     model.RunBlocked,
@@ -432,8 +432,8 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	}
 
 	for i := 1; i <= 15; i++ {
-		curSt, curTurn := queryHCStatus(ctx, hcRes.Address)
-		if curSt == "working" || curTurn > turn0 {
+		curSt, _, curTurn := queryHCStatus(ctx, hcRes.Address)
+		if curSt == "working" || curSt == "error" || curTurn > turn0 {
 			break
 		}
 		if i == 5 || i == 10 {
@@ -443,10 +443,10 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	}
 }
 
-func queryHCStatus(ctx context.Context, addr string) (string, int) {
+func queryHCStatus(ctx context.Context, addr string) (string, string, int) {
 	out, err := exec.CommandContext(ctx, "hc", "get", "--json", addr).Output()
 	if err != nil {
-		return "lost", 0
+		return "lost", "", 0
 	}
 	var res struct {
 		State  string `json:"state"`
@@ -454,20 +454,22 @@ func queryHCStatus(ctx context.Context, addr string) (string, int) {
 		Status any    `json:"status"`
 	}
 	if json.Unmarshal(out, &res) != nil {
-		return "lost", 0
+		return "lost", "", 0
 	}
 	if res.State == "finished" {
-		return "finished", res.Turn
+		return "finished", "", res.Turn
 	}
 	if m, ok := res.Status.(map[string]any); ok {
-		if st, ok := m["state"].(string); ok {
-			return st, res.Turn
+		st, _ := m["state"].(string)
+		msg, _ := m["msg"].(string)
+		if st != "" {
+			return st, msg, res.Turn
 		}
 	}
 	if st, ok := res.Status.(string); ok && st != "" {
-		return st, res.Turn
+		return st, "", res.Turn
 	}
-	return "idle", res.Turn
+	return "idle", "", res.Turn
 }
 
 func (r *Runner) syncActiveRuns(ctx context.Context) {
@@ -481,13 +483,15 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 	r.mu.Unlock()
 
 	for _, a := range list {
-		st, turns := queryHCStatus(ctx, a.hcAddr)
+		st, errMsg, turns := queryHCStatus(ctx, a.hcAddr)
 		var mapped model.RunStatus
 		switch st {
 		case "working":
 			mapped = model.RunWorking
 		case "blocked":
 			mapped = model.RunBlocked
+		case "error":
+			mapped = model.RunFailed
 		case "finished":
 			mapped = model.RunFinished
 		case "lost":
@@ -495,15 +499,22 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 		default:
 			mapped = model.RunIdle
 		}
-		if mapped != a.state || turns != a.turns {
+		if mapped != a.state || turns != a.turns || (mapped == model.RunFailed && errMsg != "") {
 			a.state = mapped
 			a.turns = turns
-			_, _ = r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", map[string]any{
+			payload := map[string]any{
 				"status":     mapped,
 				"turn_count": turns,
-			}, nil)
+			}
+			if errMsg != "" {
+				payload["last_error"] = errMsg
+			}
+			_, _ = r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", payload, nil)
 		}
 		if !mapped.IsActive() {
+			if mapped == model.RunFailed {
+				_ = exec.CommandContext(ctx, "hc", "kill", a.hcAddr).Run()
+			}
 			_ = exec.CommandContext(ctx, "hc", "rm", a.hcAddr).Run()
 			r.mu.Lock()
 			delete(r.active, a.run.ID)

@@ -104,7 +104,7 @@ export function Board(props: Props) {
 
   async function triggerOrchestrator() {
     try {
-      await api.orchestrate(props.activeSlug, 'qwen4:low');
+      await api.orchestrate(props.activeSlug, 'qwen:high');
       await props.onRefresh();
     } catch (err: any) {
       props.onError(err.message);
@@ -146,7 +146,7 @@ export function Board(props: Props) {
 
         <div class="row">
           <Show when={props.canDispatch}>
-            <button class="btn" onClick={triggerOrchestrator}>Run Orchestrator (Qwen4)</button>
+            <button class="btn" onClick={triggerOrchestrator}>Run Orchestrator (Flash-Next)</button>
           </Show>
           <button class="btn primary" onClick={() => setShowNewTicket(true)}>+ Ticket</button>
           <button class="btn" onClick={() => setShowNewEpic(true)}>+ Epic</button>
