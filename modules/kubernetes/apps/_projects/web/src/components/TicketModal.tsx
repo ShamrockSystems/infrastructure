@@ -160,8 +160,8 @@ export function TicketModal(props: Props) {
                     <div class="row" style={{ 'margin-bottom': '8px' }}>
                       <select value={runBackend()} onChange={(e) => setRunBackend(e.currentTarget.value)}>
                         <option value="qwen:low">qwen:low (Strata 3xP40, 1 lane)</option>
+                        <option value="qwen:high">qwen:high (Strata 3xP40, high thinking)</option>
                         <option value="qwen4:low">qwen4:low (P4000 parallel)</option>
-                        <option value="go:muse-ember-1.1-free:high">go:muse-ember-1.1-free:high</option>
                         <option value="go:deepseek-v4.1-flash:high">go:deepseek-v4.1-flash:high</option>
                         <option value="pi:claude-sonnet-5-5:medium">pi:claude-sonnet-5-5</option>
                       </select>

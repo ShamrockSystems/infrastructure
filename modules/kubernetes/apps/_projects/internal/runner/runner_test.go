@@ -9,6 +9,7 @@ import (
 func TestClassifyLane(t *testing.T) {
 	cases := map[string]Lane{
 		"qwen:low":                     LaneStrata,
+		"qwen:high":                    LaneStrata,
 		"local:low":                    LaneStrata,
 		"qwen4:low":                    LaneP4000,
 		"qwen9b:low":                   LaneP4000,
@@ -32,9 +33,10 @@ func TestResolveBackendCommand(t *testing.T) {
 		return "", errors.New("missing")
 	}
 
-	argv, err := ResolveBackendCommand("qwen:low", stub)
-	if err != nil || !strings.Contains(strings.Join(argv, " "), "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata") {
-		t.Fatalf("unexpected qwen argv: %v err=%v", argv, err)
+	argv, err := ResolveBackendCommand("qwen:high", stub)
+	joined := strings.Join(argv, " ")
+	if err != nil || !strings.Contains(joined, "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata") || !strings.Contains(joined, "--thinking high") {
+		t.Fatalf("unexpected qwen:high argv: %v err=%v", argv, err)
 	}
 
 	if _, err := ResolveBackendCommand("go:forbidden-model:high", stub); err == nil {

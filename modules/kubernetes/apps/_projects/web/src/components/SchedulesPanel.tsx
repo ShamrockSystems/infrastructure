@@ -3,8 +3,8 @@ import { Schedule, api } from '../api';
 
 const BACKENDS = [
   'qwen:low',
+  'qwen:high',
   'qwen4:low',
-  'go:muse-ember-1.1-free:high',
   'go:deepseek-v4.1-flash:high',
   'pi:claude-sonnet-5-5',
   'claude:claude-sonnet-5-5',

@@ -563,7 +563,7 @@ func (s *Server) registerTools() {
 		Project     string `json:"project" jsonschema:"Project slug"`
 		TicketKey   string `json:"ticket_key,omitempty" jsonschema:"Optional ticket key"`
 		AssumedRole string `json:"assumed_role,omitempty" jsonschema:"Virtual role for the spawned session (default worker)"`
-		Backend     string `json:"backend,omitempty" jsonschema:"qwen:low | qwen4:low | go:muse-ember-1.1-free:high (default qwen:low)"`
+		Backend     string `json:"backend,omitempty" jsonschema:"qwen:low | qwen:high | qwen4:low | go:deepseek-v4.1-flash:high | pi:claude-sonnet-5-5:medium (default qwen:low; orchestrator qwen:high)"`
 		Prompt      string `json:"prompt" jsonschema:"Task prompt for the spawned session"`
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
@@ -587,7 +587,11 @@ func (s *Server) registerTools() {
 		}
 		backend := args.Backend
 		if backend == "" {
-			backend = "qwen:low"
+			if role == "orchestrator" {
+				backend = "qwen:high"
+			} else {
+				backend = "qwen:low"
+			}
 		}
 		var ticketID, bindingID *string
 		if args.TicketKey != "" {

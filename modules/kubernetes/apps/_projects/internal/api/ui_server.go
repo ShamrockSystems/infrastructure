@@ -698,14 +698,14 @@ func (s *UIServer) handleOrchestrate(w http.ResponseWriter, r *http.Request, c a
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&req)
 	if req.Backend == "" {
-		req.Backend = "qwen4:low"
+		req.Backend = "qwen:high"
 	}
 	var bindingID *string
 	if b, err := s.store.GetActiveBinding(r.Context(), model.OwnerProject, proj.ID); err == nil {
 		bindingID = &b.ID
 	}
 	pid := c.Principal.ID
-	prompt := "Scan project `" + slug + "` via `get_board` (and inspect top `ready`/`triage` tickets via `get_ticket`). Select unblocked tickets that are good next work, ensure none already have an active lease or active run, and call `dispatch_run` (using `qwen:low` for one deep infra ticket at a time, or `go:muse-ember-1.1-free:high` for parallel work). Summarize your dispatch plan via `post_message` and exit."
+	prompt := "Scan project `" + slug + "` via `get_board` (and inspect top `ready`/`triage` tickets via `get_ticket`). Select unblocked tickets that are good next work, ensure none already have an active lease or active run, and call `dispatch_run` (using `qwen:low` for one deep infra ticket at a time, or `go:deepseek-v4.1-flash:high` / `pi:claude-sonnet-5-5:medium` for parallel work). Summarize your dispatch plan via `post_message` and exit."
 	run, err := s.store.CreateRun(r.Context(), model.AgentRun{
 		ProjectID:              proj.ID,
 		BindingID:              bindingID,

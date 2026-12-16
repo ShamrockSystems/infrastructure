@@ -210,7 +210,7 @@ export const api = {
   listRuns: (project?: string) => req<AgentRun[]>(`/api/v1/runs${project ? `?project=${encodeURIComponent(project)}` : ''}`),
   createRun: (body: { project: string; ticket_key?: string; assumed_role: string; backend: string; prompt: string }) =>
     req<AgentRun>('/api/v1/runs', { method: 'POST', body: JSON.stringify(body) }),
-  orchestrate: (slug: string, backend = 'qwen4:low') =>
+  orchestrate: (slug: string, backend = 'qwen:high') =>
     req<AgentRun>(`/api/v1/projects/${slug}/orchestrate`, { method: 'POST', body: JSON.stringify({ backend }) }),
   listSchedules: (project?: string) => req<Schedule[]>(`/api/v1/schedules${project ? `?project=${encodeURIComponent(project)}` : ''}`),
   createSchedule: (body: Record<string, unknown>) =>
