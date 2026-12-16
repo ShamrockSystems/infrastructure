@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createSignal } from 'solid-js';
 import { BOARD_COLUMNS, ChannelMessage, Ticket, TicketEvent, TicketStatus, api } from '../api';
+import { modelOptionLabel, models } from '../models';
 
 interface Props {
   ticketKey: string;
@@ -19,7 +20,9 @@ export function TicketModal(props: Props) {
   const [labelsText, setLabelsText] = createSignal('');
   const [msgText, setMsgText] = createSignal('');
 
-  const [runBackend, setRunBackend] = createSignal('qwen:low');
+  const [runBackend, setRunBackend] = createSignal('auto');
+  const [runTierMin, setRunTierMin] = createSignal(1);
+  const [runTrivial, setRunTrivial] = createSignal(false);
   const [runRole, setRunRole] = createSignal('worker');
   const [runPrompt, setRunPrompt] = createSignal('');
 
@@ -92,6 +95,8 @@ export function TicketModal(props: Props) {
         ticket_key: t.key,
         assumed_role: runRole(),
         backend: runBackend(),
+        tier_min: runBackend() === 'auto' ? runTierMin() : undefined,
+        trivial: runBackend() === 'auto' ? runTrivial() : undefined,
         prompt: runPrompt(),
       });
       await load();
@@ -159,12 +164,21 @@ export function TicketModal(props: Props) {
                     <h4 style={{ margin: '0 0 8px' }}>Assign to herdr Session</h4>
                     <div class="row" style={{ 'margin-bottom': '8px' }}>
                       <select value={runBackend()} onChange={(e) => setRunBackend(e.currentTarget.value)}>
-                        <option value="qwen:low">qwen:low (Strata 3xP40, 1 lane)</option>
-                        <option value="qwen:high">qwen:high (Strata 3xP40, high thinking)</option>
-                        <option value="qwen4:low">qwen4:low (P4000 parallel)</option>
-                        <option value="go:deepseek-v4.1-flash:high">go:deepseek-v4.1-flash:high</option>
-                        <option value="pi:claude-sonnet-5-5:medium">pi:claude-sonnet-5-5</option>
+                        <option value="auto">auto: strongest model with budget</option>
+                        <For each={models()}>{(m) => <option value={m.id}>{modelOptionLabel(m)}</option>}</For>
                       </select>
+                      <Show when={runBackend() === 'auto'}>
+                        <select value={String(runTierMin())} onChange={(e) => setRunTierMin(Number(e.currentTarget.value))}>
+                          <option value="1">at least tier 1</option>
+                          <option value="2">at least tier 2</option>
+                          <option value="3">at least tier 3</option>
+                          <option value="4">tier 4 only</option>
+                        </select>
+                        <label class="row">
+                          <input type="checkbox" checked={runTrivial()} onChange={(e) => setRunTrivial(e.currentTarget.checked)} />
+                          trivial
+                        </label>
+                      </Show>
                       <select value={runRole()} onChange={(e) => setRunRole(e.currentTarget.value)}>
                         <option value="worker">role: worker</option>
                         <option value="orchestrator">role: orchestrator</option>

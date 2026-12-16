@@ -113,7 +113,7 @@ export function App() {
               canDispatch={caps().includes('run:dispatch')}
               canCreateChannel={caps().includes('discord:create_channel')}
               discordEnabled={Boolean(me()?.discord_enabled)}
-              defaultOrchBackend={me()?.default_orchestrator_backend || 'qwen:high'}
+              defaultOrchBackend={me()?.default_orchestrator_backend || ''}
               defaultOrchPrompt={me()?.default_orchestrator_prompt || ''}
             />
           </Show>

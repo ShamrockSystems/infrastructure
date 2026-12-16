@@ -1,0 +1,252 @@
+// Package usage probes how much of each subscription the agents have left,
+// on herdr, where the logins live. Only percentages and reset times leave
+// herdr (the runner posts them to the server); no credential does.
+//
+// The sources, each checked live on 2026-12-16:
+//
+//   - claude: GET https://api.anthropic.com/api/oauth/usage with Claude
+//     Code's OAuth token (~/.claude/.credentials.json); what Claude Code's
+//     /usage shows. Undocumented. The token is only read: refreshing it here
+//     would race Claude Code's own refresh and could log it out, so an
+//     expired token reports an error until Claude Code next refreshes it.
+//   - antigravity: `agy --print /usage --output-format json`, which spends no
+//     quota (the antigravity bridge for pi reads it the same way).
+//   - opencode-go: GET https://opencode.ai/zen/go/v1/usage with the Go key
+//     from pi's auth.json; the rolling (5 h), weekly and monthly windows the
+//     OpenCode console shows.
+package usage
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"shamrock.systems/projects/internal/catalog"
+)
+
+type Prober struct {
+	ClaudeCredentials string // ~/.claude/.credentials.json
+	PiAuth            string // ~/.pi/agent/auth.json
+	AgyBinary         string // "agy"
+	HTTP              *http.Client
+	ClaudeURL         string
+	OpencodeGoURL     string
+}
+
+func NewProber(home string) *Prober {
+	return &Prober{
+		ClaudeCredentials: home + "/.claude/.credentials.json",
+		PiAuth:            home + "/.pi/agent/auth.json",
+		AgyBinary:         "agy",
+		HTTP:              &http.Client{Timeout: 20 * time.Second},
+		ClaudeURL:         "https://api.anthropic.com/api/oauth/usage",
+		OpencodeGoURL:     "https://opencode.ai/zen/go/v1/usage",
+	}
+}
+
+// All probes every provider; a failed probe reports its error.
+func (p *Prober) All(ctx context.Context) []catalog.ProviderUsage {
+	return []catalog.ProviderUsage{
+		p.report("claude", p.Claude),
+		p.report("antigravity", p.Antigravity),
+		p.report("opencode-go", p.OpencodeGo),
+	}
+}
+
+func (p *Prober) report(name string, probe func() ([]catalog.Window, error)) catalog.ProviderUsage {
+	ws, err := probe()
+	u := catalog.ProviderUsage{Provider: name, Windows: ws, FetchedAt: time.Now().UTC()}
+	if err != nil {
+		u.Error = err.Error()
+		u.Windows = nil
+	}
+	return u
+}
+
+func (p *Prober) getJSON(url, token string, extra map[string]string, dst any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", "shamrock-projects-runner")
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
+	resp, err := p.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return json.Unmarshal(body, dst)
+}
+
+// Claude reads the Claude subscription's 5-hour and weekly windows.
+func (p *Prober) Claude() ([]catalog.Window, error) {
+	raw, err := os.ReadFile(p.ClaudeCredentials)
+	if err != nil {
+		return nil, errors.New("no Claude Code login on herdr")
+	}
+	var creds struct {
+		OAuth struct {
+			AccessToken string `json:"accessToken"`
+			ExpiresAt   int64  `json:"expiresAt"`
+		} `json:"claudeAiOauth"`
+	}
+	if err := json.Unmarshal(raw, &creds); err != nil || creds.OAuth.AccessToken == "" {
+		return nil, errors.New("unreadable Claude Code credentials")
+	}
+	if creds.OAuth.ExpiresAt > 0 && time.UnixMilli(creds.OAuth.ExpiresAt).Before(time.Now()) {
+		return nil, errors.New("Claude Code's token has expired; it refreshes on Claude Code's next use")
+	}
+	var out struct {
+		FiveHour *claudeWindow `json:"five_hour"`
+		SevenDay *claudeWindow `json:"seven_day"`
+	}
+	if err := p.getJSON(p.ClaudeURL, creds.OAuth.AccessToken, map[string]string{"anthropic-beta": "oauth-2025-04-20"}, &out); err != nil {
+		return nil, fmt.Errorf("claude usage: %w", err)
+	}
+	return ParseClaude(out.FiveHour, out.SevenDay), nil
+}
+
+type claudeWindow struct {
+	Utilization        float64 `json:"utilization"`
+	UtilizationPrecise float64 `json:"utilization_precise"`
+	ResetsAt           string  `json:"resets_at"`
+	LockedReason       *string `json:"locked_reason"`
+}
+
+func ParseClaude(five, week *claudeWindow) []catalog.Window {
+	var ws []catalog.Window
+	for _, x := range []struct {
+		name string
+		w    *claudeWindow
+	}{{"5h", five}, {"weekly", week}} {
+		if x.w == nil {
+			continue
+		}
+		used := x.w.UtilizationPrecise
+		if used == 0 {
+			used = x.w.Utilization
+		}
+		ws = append(ws, catalog.Window{Name: x.name, UsedPct: used, ResetsAt: parseTime(x.w.ResetsAt), Limited: x.w.LockedReason != nil && *x.w.LockedReason != ""})
+	}
+	return ws
+}
+
+// Antigravity reads Gemini's 5-hour and weekly windows from agy.
+func (p *Prober) Antigravity() ([]catalog.Window, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, p.AgyBinary, "--print", "/usage", "--output-format", "json", "--print-timeout", "30s")
+	cmd.Dir = os.TempDir() // not a workspace agy should trust or index
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("agy /usage: %w", err)
+	}
+	return ParseAgy(out.Bytes())
+}
+
+func ParseAgy(raw []byte) ([]catalog.Window, error) {
+	var res struct {
+		Status  string `json:"status"`
+		Command struct {
+			Name string `json:"name"`
+			Data struct {
+				Groups []struct {
+					Name    string `json:"name"`
+					Buckets []struct {
+						Window    string  `json:"window"`
+						Remaining float64 `json:"remaining_fraction"`
+						ResetTime string  `json:"reset_time"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, errors.New("agy /usage: not JSON")
+	}
+	if res.Command.Name != "usage" || len(res.Command.Data.Groups) == 0 {
+		return nil, fmt.Errorf("agy /usage: no quota groups (status %s)", res.Status)
+	}
+	// Only Gemini models are in use; with several groups, the tightest wins.
+	byWindow := map[string]catalog.Window{}
+	for _, g := range res.Command.Data.Groups {
+		for _, b := range g.Buckets {
+			name := b.Window
+			if name == "5h" || name == "weekly" {
+				w := catalog.Window{Name: name, UsedPct: 100 * (1 - b.Remaining), ResetsAt: parseTime(b.ResetTime)}
+				if cur, ok := byWindow[name]; !ok || w.UsedPct > cur.UsedPct {
+					byWindow[name] = w
+				}
+			}
+		}
+	}
+	var ws []catalog.Window
+	for _, n := range []string{"5h", "weekly"} {
+		if w, ok := byWindow[n]; ok {
+			ws = append(ws, w)
+		}
+	}
+	return ws, nil
+}
+
+// OpencodeGo reads the Go plan's rolling, weekly and monthly windows.
+func (p *Prober) OpencodeGo() ([]catalog.Window, error) {
+	raw, err := os.ReadFile(p.PiAuth)
+	if err != nil {
+		return nil, errors.New("no pi auth.json on herdr")
+	}
+	var auth map[string]struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(raw, &auth); err != nil || auth["opencode-go"].Key == "" {
+		return nil, errors.New("no opencode-go key in pi's auth.json")
+	}
+	var out struct {
+		Usage map[string]struct {
+			Status   string  `json:"status"`
+			Percent  float64 `json:"percent"`
+			ResetsAt string  `json:"resetsAt"`
+		} `json:"usage"`
+	}
+	if err := p.getJSON(p.OpencodeGoURL, auth["opencode-go"].Key, nil, &out); err != nil {
+		return nil, fmt.Errorf("opencode-go usage: %w", err)
+	}
+	var ws []catalog.Window
+	for _, x := range []struct{ src, name string }{{"rolling", "5h"}, {"weekly", "weekly"}, {"monthly", "monthly"}} {
+		if u, ok := out.Usage[x.src]; ok {
+			ws = append(ws, catalog.Window{Name: x.name, UsedPct: u.Percent, ResetsAt: parseTime(u.ResetsAt), Limited: strings.EqualFold(u.Status, "rate-limited")})
+		}
+	}
+	if len(ws) == 0 {
+		return nil, errors.New("opencode-go usage: no windows")
+	}
+	return ws, nil
+}
+
+func parseTime(s string) *time.Time {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			t = t.UTC()
+			return &t
+		}
+	}
+	return nil
+}

@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"time"
 
+	"shamrock.systems/projects/internal/catalog"
+	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
 )
@@ -12,11 +14,12 @@ import (
 const advisoryLockID int64 = 7482910451
 
 type Scheduler struct {
-	store *store.Store
+	store    *store.Store
+	dispatch *dispatch.Dispatcher
 }
 
-func New(st *store.Store) *Scheduler {
-	return &Scheduler{store: st}
+func New(st *store.Store, dp *dispatch.Dispatcher) *Scheduler {
+	return &Scheduler{store: st, dispatch: dp}
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
@@ -98,15 +101,24 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 		bindingID = &b.ID
 	}
 
+	// A schedule's backend may be "auto" or a model id: resolve it now, so
+	// the run gets whatever has budget at the time it fires. With nothing
+	// at the tier, this firing is skipped.
+	choice, err := s.dispatch.Resolve(ctx, catalog.Request{Backend: sc.Backend, Role: sc.AssumedRole})
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+
 	run, err := s.store.CreateRun(ctx, model.AgentRun{
 		ProjectID:              sc.ProjectID,
 		BindingID:              bindingID,
 		ScheduleID:             &sc.ID,
 		RequestedByPrincipalID: requestedBy,
 		AssumedRole:            sc.AssumedRole,
-		Backend:                sc.Backend,
+		Backend:                choice.Backend,
 		Prompt:                 sc.PromptTemplate,
 		Status:                 model.RunQueued,
+		ModelNote:              choice.Note,
 	})
 	if err != nil {
 		return model.AgentRun{}, err

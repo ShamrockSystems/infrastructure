@@ -13,7 +13,7 @@ import (
 )
 
 func TestMCPWhoamiAndExtractJSON(t *testing.T) {
-	srv := NewServer(nil, nil, nil, "https://project.shamrock.systems")
+	srv := NewServer(nil, nil, nil, nil, "https://project.shamrock.systems")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller := auth.Caller{
 			Principal:    model.Principal{ID: "p1", DisplayName: "herdr VM", TrustTier: model.TrustInternal},
@@ -47,7 +47,7 @@ func TestMCPWhoamiAndExtractJSON(t *testing.T) {
 }
 
 func TestFinishRunNeedsRunSession(t *testing.T) {
-	srv := NewServer(nil, nil, nil, "https://project.shamrock.systems")
+	srv := NewServer(nil, nil, nil, nil, "https://project.shamrock.systems")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller := auth.Caller{
 			Principal:  model.Principal{ID: "p1", DisplayName: "herdr VM", TrustTier: model.TrustInternal},

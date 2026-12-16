@@ -11,7 +11,9 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"shamrock.systems/projects/internal/auth"
+	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/discord"
+	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
@@ -21,15 +23,17 @@ type Server struct {
 	store     *store.Store
 	discord   discord.ChannelManager
 	lifecycle *lifecycle.Service
+	dispatch  *dispatch.Dispatcher
 	publicURL string
 	sdk       *sdkmcp.Server
 }
 
-func NewServer(st *store.Store, dc discord.ChannelManager, lc *lifecycle.Service, publicURL string) *Server {
+func NewServer(st *store.Store, dc discord.ChannelManager, lc *lifecycle.Service, dp *dispatch.Dispatcher, publicURL string) *Server {
 	s := &Server{
 		store:     st,
 		discord:   dc,
 		lifecycle: lc,
+		dispatch:  dp,
 		publicURL: strings.TrimRight(publicURL, "/"),
 		sdk: sdkmcp.NewServer(&sdkmcp.Implementation{
 			Name:    "shamrock-projects",
@@ -566,12 +570,17 @@ func (s *Server) registerTools() {
 		Project     string `json:"project" jsonschema:"Project slug"`
 		TicketKey   string `json:"ticket_key,omitempty" jsonschema:"Optional ticket key"`
 		AssumedRole string `json:"assumed_role,omitempty" jsonschema:"Virtual role for the spawned session (default worker)"`
-		Backend     string `json:"backend,omitempty" jsonschema:"qwen:low | qwen:high | qwen4:low | go:deepseek-v4.1-flash:high | pi:claude-sonnet-5-5:medium (default qwen:low; orchestrator qwen:high)"`
-		Prompt      string `json:"prompt" jsonschema:"Task prompt for the spawned session"`
+		TierMin     int    `json:"tier_min,omitempty" jsonschema:"Least model strength the task needs: 4 strong, 3 high-mid, 2 mid, 1 low-mid (see get_capacity). Default 1."`
+		TierPref    int    `json:"tier_pref,omitempty" jsonschema:"Tier to try first (then stronger, then weaker down to tier_min). Default: the strongest available."`
+		Trivial     bool   `json:"trivial,omitempty" jsonschema:"Mechanical, low-risk work: keep it on the cheap, plentiful tiers"`
+		Backend     string `json:"backend,omitempty" jsonschema:"Leave empty to choose by tier. Otherwise a model id from get_capacity, or a raw backend spec (operator overrides)."`
+		Prompt      string `json:"prompt" jsonschema:"Self-contained task brief: goal, acceptance criteria, relevant files, constraints. The agent sees nothing else but the ticket."`
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
-		Name:        "dispatch_run",
-		Description: "Enqueue a herdr session run (for Orchestrator or Operator roles).",
+		Name: "dispatch_run",
+		Description: "Queue a herdr agent session. Choose its model by tier (tier_min, tier_pref, trivial), not by name: the server picks the strongest model " +
+			"in range whose subscription has budget (get_capacity shows them). Fails with 'no model at the requested tier has budget' when nothing fits: " +
+			"defer the ticket then, don't lower tier_min. Refuses a ticket that already has an active run.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args dispatchArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -588,19 +597,14 @@ func (s *Server) registerTools() {
 		if role == "" {
 			role = "worker"
 		}
-		backend := args.Backend
-		if backend == "" {
-			if role == "orchestrator" {
-				backend = "qwen:high"
-			} else {
-				backend = "qwen:low"
-			}
-		}
 		var ticketID, bindingID *string
 		if args.TicketKey != "" {
 			t, err := s.store.GetTicketByKey(ctx, args.TicketKey)
 			if err != nil {
 				return errResult("ticket not found")
+			}
+			if t.ActiveRunCount > 0 {
+				return errResult(fmt.Sprintf("%s already has %d active run(s); wait for it to finish", t.Key, t.ActiveRunCount))
 			}
 			ticketID = &t.ID
 			if b, _, _, err := s.store.ResolveChannelForTicket(ctx, t); err == nil {
@@ -609,6 +613,13 @@ func (s *Server) registerTools() {
 		} else if b, err := s.store.GetActiveBinding(ctx, model.OwnerProject, proj.ID); err == nil {
 			bindingID = &b.ID
 		}
+		choice, err := s.dispatch.Resolve(ctx, catalog.Request{
+			Backend: strings.TrimSpace(args.Backend), Role: role,
+			TierMin: args.TierMin, TierPref: args.TierPref, Trivial: args.Trivial,
+		})
+		if err != nil {
+			return errResult(err.Error())
+		}
 		pid := c.Principal.ID
 		run, err := s.store.CreateRun(ctx, model.AgentRun{
 			ProjectID:              proj.ID,
@@ -616,14 +627,37 @@ func (s *Server) registerTools() {
 			BindingID:              bindingID,
 			RequestedByPrincipalID: &pid,
 			AssumedRole:            role,
-			Backend:                backend,
+			Backend:                choice.Backend,
 			Prompt:                 args.Prompt,
 			Status:                 model.RunQueued,
+			ModelNote:              choice.Note,
 		})
 		if err != nil {
 			return errResult(err.Error())
 		}
-		return jsonResult(run)
+		return jsonResult(map[string]any{
+			"run_id":  run.ID,
+			"status":  run.Status,
+			"backend": choice.Backend,
+			"model":   choice.ModelID,
+			"tier":    choice.Tier,
+			"why":     choice.Note,
+		})
+	})
+
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name: "get_capacity",
+		Description: "What agents can run now: each model's strength tier, whether it is available and why not, the subscriptions' 5-hour, " +
+			"weekly and monthly usage against their reset times, active runs per lane and the queue. Read it before dispatching.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ emptyArgs) (*sdkmcp.CallToolResult, any, error) {
+		if _, err := requireCaller(ctx); err != nil {
+			return errResult(err.Error())
+		}
+		rep, err := s.dispatch.Capacity(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(rep)
 	})
 
 	type runIDArgs struct {

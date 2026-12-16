@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/config"
+	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
 )
@@ -65,6 +67,8 @@ type MessageEmbed struct {
 type Bot struct {
 	cfg   config.Config
 	store *store.Store
+	// Dispatch resolves /run's backend; set before Start.
+	Dispatch *dispatch.Dispatcher
 
 	mu          sync.RWMutex
 	session     *discordgo.Session
@@ -81,6 +85,17 @@ func New(cfg config.Config, st *store.Store) *Bot {
 		webhooks:   make(map[string]*discordgo.Webhook),
 		webhookIDs: make(map[string]bool),
 	}
+}
+
+// backendHelp describes /run's backend option from the model catalog.
+func (b *Bot) backendHelp() string {
+	ids := []string{"auto (default)"}
+	if b.Dispatch != nil && b.Dispatch.Catalog() != nil {
+		for _, m := range b.Dispatch.Catalog().Models {
+			ids = append(ids, m.ID)
+		}
+	}
+	return clipStr("Model: "+strings.Join(ids, ", ")+", or a backend spec", 100)
 }
 
 func (b *Bot) Enabled() bool {
@@ -503,7 +518,7 @@ func (b *Bot) registerCommands(s *discordgo.Session) error {
 				{Type: discordgo.ApplicationCommandOptionString, Name: "prompt", Description: "Task prompt for the agent", Required: true},
 				{Type: discordgo.ApplicationCommandOptionString, Name: "ticket", Description: "Optional ticket key (e.g. INFRA-42)"},
 				{Type: discordgo.ApplicationCommandOptionString, Name: "role", Description: "Virtual assumed role (worker | orchestrator)"},
-				{Type: discordgo.ApplicationCommandOptionString, Name: "backend", Description: "Agent backend (qwen:low | qwen:high | qwen4:low | go:deepseek-v4.1-flash:high | pi:claude-sonnet-5-5:medium)"},
+				{Type: discordgo.ApplicationCommandOptionString, Name: "backend", Description: b.backendHelp()},
 			},
 		},
 		{
@@ -721,13 +736,12 @@ func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		role = "worker"
 	}
 	backend := optString(opts, "backend")
-	if backend == "" {
-		if role == "orchestrator" {
-			backend = "qwen:high"
-		} else {
-			backend = "qwen:low"
-		}
+	choice, err := b.Dispatch.Resolve(ctx, catalog.Request{Backend: backend, Role: role})
+	if err != nil {
+		respondEphemeral(s, i, "Can't queue: "+err.Error())
+		return
 	}
+	backend = choice.Backend
 
 	var projectID string
 	var ticketID *string
@@ -774,12 +788,13 @@ func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		Backend:                backend,
 		Prompt:                 prompt,
 		Status:                 model.RunQueued,
+		ModelNote:              choice.Note,
 	})
 	if err != nil {
 		respondEphemeral(s, i, "Failed to queue run: "+err.Error())
 		return
 	}
-	respondPublic(s, i, fmt.Sprintf("Queued session `%s` (`%s`, role `%s`)", run.ID[:8], backend, role))
+	respondPublic(s, i, fmt.Sprintf("Queued session `%s` (`%s`, role `%s`): %s", run.ID[:8], backend, role, choice.Note))
 }
 
 func (b *Bot) cmdSteer(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
