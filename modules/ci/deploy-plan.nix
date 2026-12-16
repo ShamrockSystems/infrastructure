@@ -102,8 +102,10 @@ in
         path "sys/auth/*" {
           capabilities = ["read"]
         }
+        # OpenBao 2.6 marks sys/plugins/catalog reads as sudo-protected;
+        # without create/update/delete, sudo still permits only read/list.
         path "sys/plugins/catalog/*" {
-          capabilities = ["read", "list"]
+          capabilities = ["read", "list", "sudo"]
         }
         path "sys/policies/acl" {
           capabilities = ["read", "list"]

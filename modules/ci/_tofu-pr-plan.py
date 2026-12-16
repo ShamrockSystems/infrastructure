@@ -271,7 +271,14 @@ def run_cmd(
         parts = [res.stdout, res.stderr] if include_stdout else [res.stderr]
         detail = "\n".join(part.strip() for part in parts if part and part.strip())
         tail = "\n".join(detail.splitlines()[-40:])
-        raise PlanError(f"{label} failed (exit {res.returncode}):\n{tail}")
+        err_line = next(
+            (ln.strip() for ln in tail.splitlines() if ln.strip().startswith("Error:")),
+            "",
+        )
+        header = f"{label} failed (exit {res.returncode})"
+        if err_line:
+            header = f"{header} ({err_line})"
+        raise PlanError(f"{header}:\n{tail}")
     return res
 
 
