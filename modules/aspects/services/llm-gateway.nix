@@ -19,20 +19,24 @@
 #   8081   strata-flash-next (services/strata-     at boot
 #          server.nix), or whichever manual
 #          llama-* unit was started in its place
-#   8082   llama-9b-p4000 (services/llama-         at boot
-#          server.nix)
+#   8082   llama-9b-p4000 (services/llama-         by hand (stops Qwen4,
+#          server.nix)                             which has its card)
 #   8083   llama-inkling-p40 (services/llama-      by hand (stops Strata,
 #          server.nix)                             which has its card)
+#   8084   llama-qwen4-35b-p4000 (services/        at boot (beside Strata)
+#          llama-server.nix)
 #
 # Why a gateway: before it, every server sat on 8080 itself, so only one model
 # could be up at a time even when they used different cards. Now the P4000's
-# 9B runs beside Strata on the three P40s, each on its own port, and clients
-# reach both (and Inkling, when started by hand) through one URL and one key.
+# Qwen4 runs beside Strata on the three P40s, each on its own port, and clients
+# reach both (and the by-hand units, when started) through one URL and one
+# key.
 #
 # Each server file adds its own models to services.litellm.settings.model_list,
 # so this file doesn't need to know them. /v1/models lists every model on the
 # list, including the manual llama-* units that are not running: a request for
-# one of those fails until someone starts it (which stops Strata).
+# one of those fails until someone starts it (which stops the default holding
+# its port or cards).
 #
 # No database: LiteLLM runs with only its master key, without per-user keys,
 # spend tracking or the admin UI's logins.
