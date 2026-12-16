@@ -404,7 +404,7 @@ in
       }
 
       : >"$TMPDIR/infra"
-      switch_diff arista-startup-config 20 "Arista (\`arista-7050tx\`)" "\`deploy-arista\` (Run now in nixbot, schedule \`manual\`), or \`just arista apply\`"
+      switch_diff arista-startup-config 20 "Arista (\`arista-7050tx\`)" "\`deploy-arista\` on merge, after approval in grants (live session diff in its log), or \`just arista apply\`"
       switch_diff easysmart-config 21 "Easy Smart (\`tl-sg1024de\`)" "\`deploy-easysmart\` on merge, after approval in grants (live switch diff in its log), or \`just easysmart apply\`"
 
       tofu_dir="''${DEPLOY_PLAN_TOFU_DIR:-}"

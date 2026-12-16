@@ -5,7 +5,7 @@
 #   agent in herdr: herdr-grant ssh dandelion0 1h "why"
 #     --> POST /v1/requests to this service, in-cluster, with herdr's Keycloak
 #         access token (azp=herdr, aud includes "grants")
-#   nixbot effect: tofu-apply-cloudflare / deploy-easysmart
+#   nixbot effect: tofu-apply-cloudflare / deploy-easysmart / deploy-arista
 #     --> POST /v1/requests with a nixbot ID token (aud="grants", sub on
 #         main or schedule:manual, effect in the target's allowlist)
 #     <-- https://grants.shamrock.systems/r/<id>, which the requester passes on
@@ -96,10 +96,12 @@ let
   ];
   repoUrl = "https://github.com/ShamrockSystems/infrastructure";
 
+  deployCa = import ../../ci/_deploy-ca.nix;
+
   # CI approval targets ("kind/target"): the OpenBao token role minted on
-  # approval, which nixbot effects may ask for it, and the KV paths that
-  # token may read.
-  approvalTargets = {
+  # approval, which nixbot effects may ask for it, the KV paths that token
+  # may read, and the SSH signing roles it may use.
+  approvalTargets = builtins.mapAttrs (_: t: { signPaths = [ ]; } // t) {
     "tofu-apply/cloudflare" = {
       attr = "approved_tofu_cloudflare";
       role = "approved-tofu-cloudflare";
@@ -123,6 +125,18 @@ let
       kvPaths = [
         "kv/data/switches/easysmart"
       ];
+    };
+    "switch-deploy/arista" = {
+      attr = "approved_switch_arista";
+      role = "approved-switch-arista";
+      effects = [
+        "default.deploy-arista"
+        "deploy-arista"
+      ];
+      kvPaths = [ ];
+      # One 10-minute certificate the switch maps to its `nixbot` user
+      # (../../ci/deploy-ca.nix); nothing stored.
+      signPaths = [ "${deployCa.mount}/sign/${deployCa.aristaRole}" ];
     };
   };
 
@@ -469,6 +483,11 @@ in
                   capabilities = ["read"]
                 }
               '') t.kvPaths
+              ++ map (p: ''
+                path "${p}" {
+                  capabilities = ["update"]
+                }
+              '') t.signPaths
             )
             + ''
               path "auth/token/revoke-self" {

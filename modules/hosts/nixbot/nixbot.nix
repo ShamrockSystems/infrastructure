@@ -114,7 +114,8 @@ in
       let
         deployEnabled = keys.nixbotDeploy != null;
         apiTokenEnabled = hasSecret "nixbot-api-token";
-        # The Arista key for the manual `deploy-arista`, once the operator made it.
+        # The Arista's static key, retiring (keys.nixbotArista): deploy-arista
+        # no longer takes it; its certificate needs an approval.
         aristaEnabled = keys.nixbotArista != null && hasSecret "arista-ssh-key";
         # Optional #nixbot Discord webhook for the notification hook patch.
         discordWebhookEnabled = hasSecret "discord-webhook";
@@ -477,7 +478,8 @@ in
         # render and deploy effects to push to the cache (no new credential:
         # the uploaders hold it already). `deploy`: the deploy key.
         # `nixbot-api`: nixbot's own API token, for the deploy plan.
-        # `arista`: the switch key (keys.nixbotArista), for the manual `deploy-arista`.
+        # `arista`: the Arista's static key (keys.nixbotArista), retiring; no effect
+        #   maps it any more.
         #
         # Written by jq at boot, not a sops template: a template pastes the
         # value in raw, and an SSH private key's newlines inside a JSON string
