@@ -347,11 +347,19 @@ let
       workflows, checks or settings, and `gh` commands that need a
       user (`gh api user`, `gh auth status` details) do not apply.
 
-    ## 7. Kubernetes (admin kubeconfig per cluster)
+    ## 7. Kubernetes (read-only kubeconfig per cluster, admin by grant)
 
     - `KUBECONFIG` lists `/run/secrets/kubeconfig-<cluster>` (identity
-      `shamrock-agents`, group `shamrock:agents`, bound to
-      `cluster-admin` by RBAC). Each points at `https://127.0.0.1:6443`.
+      `shamrock-agents`, group `shamrock:agents`): **read-only**. It
+      reads nearly every kind, logs included, but no Secrets, and no
+      exec, attach, port-forward, proxy or VM console. Each points at
+      `https://127.0.0.1:6443`.
+    - **Admin is a time-bounded grant**, like Tier 2 SSH: the operator
+      runs `just k8s agent-grant [ttl=30m] [cluster]` on hawthorn, which
+      writes `~/.kube/<cluster>-admin.yaml` (also on `KUBECONFIG`). Use
+      it explicitly: `kubectl --context shamrock-agents-admin@<cluster>
+      ...`. It stops working at its expiry (`Unauthorized`); ask for a
+      grant when a task needs writes, exec or Secrets.
     - `kubectl` works with no setup: the `k8s-api-forward` user unit
       keeps `ssh k8s-${k8sDefaultCluster.name}` (the cluster's API
       ClusterIP, announced over BGP once Cilium is up) holding
@@ -388,7 +396,7 @@ let
       `ssh <host>-ops`
     - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}` | `nanokvm-hellebore2` `${nanokvmHellebore2McpUrl}`
     - Local LiteLLM gateway: `${cfg.llmBaseUrl}` (key at `/run/secrets/llm-api-key`)
-    - Kubernetes: `kubectl` just works (`KUBECONFIG` is set; the `k8s-api-forward` user unit holds the API forward)
+    - Kubernetes: `kubectl` reads with no setup (`KUBECONFIG` is set; the `k8s-api-forward` user unit holds the API forward); admin after operator runs `just k8s agent-grant` on hawthorn: `kubectl --context shamrock-agents-admin@<cluster>`
   '';
 
   herdrTemplateClaude = pkgs.writeText "claude.md" ''
@@ -480,7 +488,7 @@ let
       "### User-specific"
       "**Primary use of Claude Code**: personal homelab infrastructure engineering (NixOS flake, Kubernetes) — routine under ${home}/work/infrastructure"
       "**Trusted repo**: ${home}/work/infrastructure (ShamrockSystems/infrastructure, private, origin remote only)"
-      "**Org-specific CLIs**: nixos-rebuild, nixfmt, kubectl (admin kubeconfig per cluster via /run/secrets/kubeconfig-<cluster>), virtctl, just (recipes in the repo's justfile), agent-diag (passwordless sudo wrapper on fleet hosts, read-only subcommands only)"
+      "**Org-specific CLIs**: nixos-rebuild, nixfmt, kubectl (read-only kubeconfig per cluster via /run/secrets/kubeconfig-<cluster>; admin only as --context shamrock-agents-admin@<cluster> while the operator's grant lasts), virtctl, just (recipes in the repo's justfile), agent-diag (passwordless sudo wrapper on fleet hosts, read-only subcommands only)"
     ];
     soft_deny = [
       "$defaults"
