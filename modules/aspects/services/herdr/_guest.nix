@@ -11,7 +11,7 @@
 #
 # Contract with the platform:
 #   - secrets are files directly in /run/secrets: llm-api-key,
-#     ssh-agent-key (0400 shamrock), github-app-key (0400 shamrock),
+#     ssh-agent-key (0400 shamrock),
 #     wg-herdr-private-key and wg-herdr-preshared-key (readable by
 #     systemd-network), kubeconfig-<cluster> (shamrock);
 #   - /home/shamrock is persistent, and ~/work holds the checkouts;
@@ -179,22 +179,22 @@ let
   # GitHub token. Secrets stay out of argv (curl reads the assertion from
   # its file, jq takes the JWT from the environment, the OpenBao token goes
   # in a 0600 header file).
-  # Until the app key is gone from /run/secrets, an OpenBao failure falls
-  # back to minting with it locally, with a warning: the pre-OpenBao path
-  # (gh-token), which replaced the operator's own `gh auth login` (a PAT
-  # with repo, workflow, gist and read:org scopes) on 2026-12-04.
+  # There is no other path: the guest holds no app key. It did until
+  # 2026-12-15 (minted locally with gh-token, which replaced the operator's
+  # own `gh auth login`, a PAT with repo, workflow, gist and read:org
+  # scopes, on 2026-12-04); the key was rotated once it lived in OpenBao.
+  # The agent user needs the platform's token-reading group in its session
+  # (herdr.nix): processes started before it joined can't log in.
   tokens = cfg.githubTokens;
   herdrGhToken = pkgs.writeShellApplication {
     name = "herdr-gh-token";
     runtimeInputs = [
-      pkgs.gh-token
       pkgs.jq
       pkgs.curl
       pkgs.util-linux
       pkgs.coreutils
     ];
     text = ''
-      key=/run/secrets/github-app-key
       dir="''${XDG_RUNTIME_DIR:-/tmp/herdr-gh-token-$(id -u)}"
       [ -d "$dir" ] || mkdir -m 0700 "$dir"
       cache="$dir/herdr-gh-token.json"
@@ -208,49 +208,30 @@ let
       fi
       umask 077
 
-      from_openbao() {
-        ${
-          if tokens == null then
-            "return 1"
-          else
-            ''
-              local hdr="$dir/openbao.hdr" bao
-              JWT="$(curl -fsS --max-time 20 ${lib.escapeShellArg tokens.keycloakTokenUrl} \
-                --data-urlencode grant_type=client_credentials \
-                --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
-                --data-urlencode client_assertion@${lib.escapeShellArg tokens.keycloakTokenPath} \
-                | jq -er .access_token)" || { echo "herdr-gh-token: no access token from Keycloak" >&2; return 1; }
-              export JWT
-              bao="$(jq -n '{role: "${tokens.role}", jwt: env.JWT}' \
-                | curl -fsS --max-time 20 -X POST --data @- ${tokens.openbaoUrl}/v1/auth/keycloak/login \
-                | jq -er .auth.client_token)" || { unset JWT; echo "herdr-gh-token: no OpenBao login" >&2; return 1; }
-              unset JWT
-              printf 'X-Vault-Token: %s\n' "$bao" >"$hdr"
-              unset bao
-              if ! curl -fsS --max-time 30 -H @"$hdr" ${tokens.openbaoUrl}/v1/github/token/${tokens.permissionSet} \
-                  | jq -e '{token: .data.token, expires_at: .data.expires_at}' >"$cache.new"; then
-                rm -f "$hdr" "$cache.new"
-                echo "herdr-gh-token: OpenBao minted no GitHub token" >&2
-                return 1
-              fi
-              rm -f "$hdr"
-            ''
-        }
-      }
-
-      if ! from_openbao; then
-        if [ ! -r "$key" ]; then
-          echo "herdr-gh-token: no token from OpenBao, and no app key to fall back on" >&2
-          exit 1
-        fi
-        ${lib.optionalString (
-          tokens != null
-        ) ''echo "herdr-gh-token: falling back to the local app key" >&2''}
-        gh-token generate \
-          --app-id ${cfg.githubApp.id} \
-          --installation-id ${cfg.githubApp.installationId} \
-          --key "$key" > "$cache.new"
+      if [ ! -r ${lib.escapeShellArg tokens.keycloakTokenPath} ]; then
+        echo "herdr-gh-token: can't read ${tokens.keycloakTokenPath}; this session predates joining its group (id -nG), so log in again" >&2
+        exit 1
       fi
+      JWT="$(curl -fsS --max-time 20 ${lib.escapeShellArg tokens.keycloakTokenUrl} \
+        --data-urlencode grant_type=client_credentials \
+        --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+        --data-urlencode client_assertion@${lib.escapeShellArg tokens.keycloakTokenPath} \
+        | jq -er .access_token)" || { echo "herdr-gh-token: no access token from Keycloak" >&2; exit 1; }
+      export JWT
+      bao="$(jq -n '{role: "${tokens.role}", jwt: env.JWT}' \
+        | curl -fsS --max-time 20 -X POST --data @- ${tokens.openbaoUrl}/v1/auth/keycloak/login \
+        | jq -er .auth.client_token)" || { echo "herdr-gh-token: no OpenBao login" >&2; exit 1; }
+      unset JWT
+      hdr="$dir/openbao.hdr"
+      printf 'X-Vault-Token: %s\n' "$bao" >"$hdr"
+      unset bao
+      if ! curl -fsS --max-time 30 -H @"$hdr" ${tokens.openbaoUrl}/v1/github/token/${tokens.permissionSet} \
+          | jq -e '{token: .data.token, expires_at: .data.expires_at}' >"$cache.new"; then
+        rm -f "$hdr" "$cache.new"
+        echo "herdr-gh-token: OpenBao minted no GitHub token" >&2
+        exit 1
+      fi
+      rm -f "$hdr"
       mv "$cache.new" "$cache"
       jq -r .token "$cache"
     '';
@@ -335,16 +316,14 @@ in
     # and issues (write) and metadata (read). Deliberately without checks,
     # statuses, workflows or administration: agents must not be able to
     # report CI results, edit Actions workflows, or change repository
-    # settings. Its private key reaches the guest as
-    # /run/secrets/github-app-key. None of these ids is secret.
+    # settings. Its private key is in OpenBao only (githubTokens). None of
+    # these ids is secret.
     githubTokens = lib.mkOption {
       description = ''
         Where herdr-gh-token gets the app's installation tokens: OpenBao's
         GitHub engine, logging in with the guest's Keycloak workload token.
-        null: minted locally from /run/secrets/github-app-key.
       '';
-      default = null;
-      type = lib.types.nullOr (
+      type = (
         lib.types.submodule {
           options = {
             openbaoUrl = lib.mkOption {
