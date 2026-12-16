@@ -188,7 +188,10 @@ approves it in grants (the same tool, as EOS user `nixbot` through deploy-jump
 on greennet). CI logs in with a 10-minute certificate from the deploy CA that
 only that approval can get (principal `arista-approved`; the switch trusts the
 CA from a file put in its `ssh-ca-key:` store by hand, `modules/ci/_deploy-ca.nix`).
-The switch's SSH host key is pinned (`keys.hostKeys.arista`).
+The switch's SSH host key is pinned (`keys.hostKeys.arista`). Its SSH server
+accepts connections only from greennet's out-of-band address (service ACLs
+`MGMT-SSH`/`MGMT-SSH6`; every login, `just arista` and CI alike, arrives that
+way), and eAPI is off.
 
 - Et48: trunk to greennet. Et47: trunk to the TL-SG1024DE (native VLAN 63).
   Et17: `hellebore0` trunk (VLANs 30 + 40, both tagged). Et20: `hellebore0`
