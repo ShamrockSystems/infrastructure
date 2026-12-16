@@ -215,6 +215,9 @@ export const api = {
   listSchedules: (project?: string) => req<Schedule[]>(`/api/v1/schedules${project ? `?project=${encodeURIComponent(project)}` : ''}`),
   createSchedule: (body: Record<string, unknown>) =>
     req<Schedule>('/api/v1/schedules', { method: 'POST', body: JSON.stringify(body) }),
+  updateSchedule: (id: string, body: Record<string, unknown>) =>
+    req<Schedule>(`/api/v1/schedules/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteSchedule: (id: string) => req(`/api/v1/schedules/${id}`, { method: 'DELETE' }),
   toggleSchedule: (id: string) => req<{ enabled: boolean }>(`/api/v1/schedules/${id}/toggle`, { method: 'POST' }),
   runScheduleNow: (id: string) => req<AgentRun>(`/api/v1/schedules/${id}/run-now`, { method: 'POST' }),
   getRBAC: () => req<{ principals: Principal[]; roles: VirtualRole[]; bindings: RoleBinding[] }>('/api/v1/admin/rbac'),

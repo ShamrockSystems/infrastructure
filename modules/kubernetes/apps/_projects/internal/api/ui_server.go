@@ -71,6 +71,8 @@ func (s *UIServer) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/schedules", s.requireSession(false, s.handleListSchedules))
 	mux.HandleFunc("POST /api/v1/schedules", s.requireSession(true, s.handleCreateSchedule))
+	mux.HandleFunc("PATCH /api/v1/schedules/{id}", s.requireSession(true, s.handleUpdateSchedule))
+	mux.HandleFunc("DELETE /api/v1/schedules/{id}", s.requireSession(true, s.handleDeleteSchedule))
 	mux.HandleFunc("POST /api/v1/schedules/{id}/toggle", s.requireSession(true, s.handleToggleSchedule))
 	mux.HandleFunc("POST /api/v1/schedules/{id}/run-now", s.requireSession(true, s.handleRunScheduleNow))
 
@@ -781,6 +783,102 @@ func (s *UIServer) handleCreateSchedule(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	writeJSON(w, http.StatusCreated, sc)
+}
+
+func (s *UIServer) handleUpdateSchedule(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	sc, err := s.store.GetSchedule(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "schedule not found")
+		return
+	}
+	if err := c.RequireCap(model.CapScheduleManage, sc.ProjectSlug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		Name           *string         `json:"name"`
+		CronExpr       *string         `json:"cron_expr"`
+		NthWeekday     json.RawMessage `json:"nth_weekday"`
+		Timezone       *string         `json:"timezone"`
+		AssumedRole    *string         `json:"assumed_role"`
+		Backend        *string         `json:"backend"`
+		PromptTemplate *string         `json:"prompt_template"`
+		OverlapPolicy  *string         `json:"overlap_policy"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Name != nil {
+		sc.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.CronExpr != nil {
+		sc.CronExpr = strings.TrimSpace(*req.CronExpr)
+	}
+	if len(req.NthWeekday) > 0 {
+		if strings.TrimSpace(string(req.NthWeekday)) == "null" {
+			sc.NthWeekday = nil
+		} else {
+			var nw model.NthWeekday
+			if err := json.Unmarshal(req.NthWeekday, &nw); err != nil {
+				apiErr(w, http.StatusBadRequest, "invalid nth_weekday")
+				return
+			}
+			sc.NthWeekday = &nw
+		}
+	}
+	if req.Timezone != nil {
+		sc.Timezone = strings.TrimSpace(*req.Timezone)
+	}
+	if req.AssumedRole != nil {
+		sc.AssumedRole = strings.TrimSpace(*req.AssumedRole)
+	}
+	if req.Backend != nil {
+		sc.Backend = strings.TrimSpace(*req.Backend)
+	}
+	if req.PromptTemplate != nil {
+		sc.PromptTemplate = *req.PromptTemplate
+	}
+	if req.OverlapPolicy != nil {
+		sc.OverlapPolicy = strings.TrimSpace(*req.OverlapPolicy)
+	}
+	if sc.Name == "" || sc.CronExpr == "" || strings.TrimSpace(sc.PromptTemplate) == "" {
+		apiErr(w, http.StatusBadRequest, "name, cron_expr, and prompt_template are required")
+		return
+	}
+	next, err := scheduler.NextAfter(sc.CronExpr, sc.NthWeekday, sc.Timezone, time.Now().UTC())
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid cron: "+err.Error())
+		return
+	}
+	if sc.Enabled {
+		sc.NextRunAt = &next
+	} else {
+		sc.NextRunAt = nil
+	}
+	updated, err := s.store.UpdateSchedule(r.Context(), sc)
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *UIServer) handleDeleteSchedule(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	sc, err := s.store.GetSchedule(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "schedule not found")
+		return
+	}
+	if err := c.RequireCap(model.CapScheduleManage, sc.ProjectSlug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := s.store.DeleteSchedule(r.Context(), sc.ID); err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": sc.ID})
 }
 
 func (s *UIServer) handleToggleSchedule(w http.ResponseWriter, r *http.Request, c auth.Caller) {
