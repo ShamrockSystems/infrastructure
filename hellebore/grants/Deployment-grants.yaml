@@ -58,7 +58,7 @@ spec:
               value: agent-ops
             - name: GRANTS_UI_LISTEN
               value: :8080
-          image: nix:0/nix/store/f6pf512yxd87jvpxpj6axj188dflf334-nix-image-grants.tar
+          image: nix:0/nix/store/1jfxws1bk9m3jlpbwsbsy7bhir2x7asn-nix-image-grants.tar
           imagePullPolicy: IfNotPresent
           name: grants
           ports:
