@@ -55,6 +55,9 @@
 #                          effect to read builds' output paths
 #                          (../../ci/effects.nix); used once the key is in
 #                          the file
+#   discord-webhook        #nixbot Discord channel webhook URL; passed only to
+#                          nixbot.service via LoadCredential (never into effect
+#                          sandboxes) once the key is in the file (./nixbot-notify.patch)
 #
 # Deployed by CI itself since 2026-12-15 (deploy-nixbot, ../../ci/effects.nix):
 # the effect copies the system over the loopback and `schedule`s it
@@ -113,6 +116,8 @@ in
         apiTokenEnabled = hasSecret "nixbot-api-token";
         # The Arista key for the manual `deploy-arista`, once the operator made it.
         aristaEnabled = keys.nixbotArista != null && hasSecret "arista-ssh-key";
+        # Optional #nixbot Discord webhook for the notification hook patch.
+        discordWebhookEnabled = hasSecret "discord-webhook";
         kubernetesTokenDir = config.shamrock.kubevirt.kubernetesTokenDir;
         effectsSecrets = "/run/nixbot-effects/secrets.json";
         effectsSecretsUnits = [
@@ -133,6 +138,7 @@ in
           patches = [
             ./nixbot-eval-jobs.patch
             ./nixbot-effects-iets.patch
+            ./nixbot-notify.patch
           ];
         };
         iets = inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.default;
@@ -415,6 +421,12 @@ in
               sopsFile = nixbotSecrets;
               restartUnits = effectsSecretsUnits;
             };
+          }
+          // lib.optionalAttrs discordWebhookEnabled {
+            discord-webhook = {
+              sopsFile = nixbotSecrets;
+              restartUnits = [ "nixbot.service" ];
+            };
           };
           # attic reads its token from its config file only.
           templates."attic-config.toml" = {
@@ -520,6 +532,12 @@ in
               NIXBOT_EFFECT_CHECKS = "0";
             };
           }
+          (lib.mkIf (haveSecrets && discordWebhookEnabled) {
+            environment.NIXBOT_NOTIFY_WEBHOOK_FILE = "discord-webhook";
+            serviceConfig.LoadCredential = [
+              "discord-webhook:${config.sops.secrets.discord-webhook.path}"
+            ];
+          })
           (lib.mkIf haveSecrets {
             requires = [ "nixbot-effects-secrets.service" ];
             after = [ "nixbot-effects-secrets.service" ];
