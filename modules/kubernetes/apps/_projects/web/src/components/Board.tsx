@@ -39,6 +39,8 @@ export function Board(props: Props) {
 
   const [orchBackend, setOrchBackend] = createSignal('');
   const [orchPrompt, setOrchPrompt] = createSignal('');
+  const [repoURL, setRepoURL] = createSignal('');
+  const [baseBranch, setBaseBranch] = createSignal('main');
 
   const [projName, setProjName] = createSignal('');
   const [projSlug, setProjSlug] = createSignal('');
@@ -134,6 +136,8 @@ export function Board(props: Props) {
     if (!p) return;
     setOrchBackend(p.orchestrator_backend || props.defaultOrchBackend);
     setOrchPrompt(p.orchestrator_prompt || props.defaultOrchPrompt);
+    setRepoURL(p.repo_url || '');
+    setBaseBranch(p.base_branch || 'main');
     setShowOrchSettings(true);
   }
 
@@ -143,6 +147,8 @@ export function Board(props: Props) {
       await api.updateProject(props.activeSlug, {
         orchestrator_backend: orchBackend().trim(),
         orchestrator_prompt: orchPrompt(),
+        repo_url: repoURL().trim(),
+        base_branch: baseBranch().trim() || 'main',
       });
       if (runAfter) {
         await api.orchestrate(props.activeSlug);
@@ -347,6 +353,21 @@ export function Board(props: Props) {
                 </datalist>
                 <span style={{ 'font-size': '12px', color: 'var(--muted)' }}>
                   Supports <code>qwen:high</code>, <code>qwen:low</code>, <code>qwen4:low</code>, <code>qwen9b:low</code>, <code>go:deepseek-v4.1-flash:high</code>, <code>pi:provider/model:thinking</code>, <code>claude[:model]</code>, <code>agy[:model]</code>.
+                </span>
+              </label>
+              <label style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                <span>Repository</span>
+                <div class="row">
+                  <input
+                    style={{ flex: 1 }}
+                    placeholder="https://github.com/owner/repo.git (empty: runs get scratch directories)"
+                    value={repoURL()}
+                    onInput={(e) => setRepoURL(e.currentTarget.value)}
+                  />
+                  <input placeholder="main" value={baseBranch()} onInput={(e) => setBaseBranch(e.currentTarget.value)} />
+                </div>
+                <span style={{ 'font-size': '12px', color: 'var(--muted)' }}>
+                  Each worker run gets its own git worktree of this repository on herdr, on branch <code>agent/&lt;ticket&gt;</code> from the base branch.
                 </span>
               </label>
               <label style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>

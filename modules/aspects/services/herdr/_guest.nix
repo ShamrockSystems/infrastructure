@@ -680,7 +680,9 @@ in
         PROJECTS_API_URL = cfg.projectsUrl;
         PROJECTS_KEYCLOAK_TOKEN_URL = tokens.keycloakTokenUrl;
         PROJECTS_KEYCLOAK_TOKEN_PATH = tokens.keycloakTokenPath;
-        PROJECTS_HERDR_WORKDIR = "${home}/work/infrastructure";
+        # Each run works in its own worktree or scratch directory under
+        # here (internal/workspace), never in a checkout under ~/work.
+        PROJECTS_WORKSPACE_ROOT = "${home}/work/.projects";
       };
       serviceConfig = {
         ExecStart = "${lib.getExe projectsCli} runner";

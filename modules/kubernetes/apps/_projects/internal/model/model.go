@@ -202,6 +202,8 @@ type Project struct {
 	AutoCreateChannel   bool       `json:"auto_create_channel"`
 	OrchestratorBackend string     `json:"orchestrator_backend"`
 	OrchestratorPrompt  string     `json:"orchestrator_prompt"`
+	RepoURL             string     `json:"repo_url"`
+	BaseBranch          string     `json:"base_branch"`
 	NextTicketNumber    int        `json:"next_ticket_number"`
 	CreatedBy           *string    `json:"created_by,omitempty"`
 	ArchivedAt          *time.Time `json:"archived_at,omitempty"`
@@ -363,6 +365,9 @@ type AgentRun struct {
 	ReportedAt             *time.Time `json:"reported_at,omitempty"`
 	RunnerSeenAt           *time.Time `json:"runner_seen_at,omitempty"`
 	LastMCPAt              *time.Time `json:"last_mcp_at,omitempty"`
+	// The project's repository, for the runner's worktree.
+	RepoURL    string `json:"repo_url,omitempty"`
+	BaseBranch string `json:"base_branch,omitempty"`
 }
 
 // RunSessionRef is the STS session_ref of a run's agent; the MCP server

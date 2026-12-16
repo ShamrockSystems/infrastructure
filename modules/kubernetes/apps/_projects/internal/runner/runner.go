@@ -19,6 +19,7 @@ import (
 
 	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/workspace"
 )
 
 type Lane string
@@ -238,12 +239,16 @@ type activeRun struct {
 
 	tokenFile string
 	tokenExp  time.Time
+
+	ws      workspace.Workspace
+	workDir string // the terminal's cwd: the sweep leaves it alone
 }
 
 type Runner struct {
 	cfg        config.Config
 	httpClient *http.Client
 	hc         hcClient
+	ws         *workspace.Manager
 	now        func() time.Time
 
 	tokMu     sync.Mutex
@@ -254,13 +259,18 @@ type Runner struct {
 	active        map[string]*activeRun
 	reconciled    bool
 	lastHeartbeat time.Time
+	lastSweep     time.Time
 }
+
+// sweepEvery is how often the runner sweeps worktrees.
+const sweepEvery = 10 * time.Minute
 
 func New(cfg config.Config) *Runner {
 	return &Runner{
 		cfg:        cfg,
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 		hc:         execHC{},
+		ws:         workspace.NewManager(cfg.WorkspaceRoot),
 		now:        time.Now,
 		active:     make(map[string]*activeRun),
 	}
@@ -372,7 +382,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	slog.Info("herdr-runner started", "api", r.cfg.ProjectsAPIURL, "workdir", r.cfg.HerdrWorkdir)
+	slog.Info("herdr-runner started", "api", r.cfg.ProjectsAPIURL, "workspaces", r.cfg.WorkspaceRoot)
 	for {
 		select {
 		case <-ctx.Done():
@@ -404,9 +414,14 @@ func (r *Runner) step(ctx context.Context) {
 		}
 	}
 
-	// 3. Deliver pending steering messages; keep run tokens fresh.
+	// 3. Deliver pending steering messages; keep run tokens fresh; remove
+	//    worktrees whose tickets are finished.
 	r.processSteering(ctx)
 	r.renewTokens(ctx)
+	if r.now().Sub(r.lastSweep) >= sweepEvery {
+		r.lastSweep = r.now()
+		r.sweepWorkspaces(ctx)
+	}
 
 	// 4. Claim a new queued run if a GPU/cloud lane has capacity.
 	prefixes := r.availablePrefixes()
@@ -512,6 +527,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 			"last_error": msg,
 		}, nil)
 		_ = os.Remove(ar.tokenFile)
+		_ = r.ws.RemoveScratch(ar.ws)
 		r.mu.Lock()
 		delete(r.active, run.ID)
 		r.mu.Unlock()
@@ -526,6 +542,22 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 		fail(err.Error())
 		return
 	}
+	ws, err := r.ws.Prepare(ctx, workspace.Spec{
+		Project:    run.ProjectSlug,
+		RepoURL:    run.RepoURL,
+		BaseBranch: run.BaseBranch,
+		TicketKey:  run.TicketKey,
+		RunID:      run.ID,
+		Role:       run.AssumedRole,
+	})
+	if err != nil {
+		fail("workspace: " + err.Error())
+		return
+	}
+	r.mu.Lock()
+	ar.ws = ws
+	ar.workDir = ws.Dir
+	r.mu.Unlock()
 
 	envFile := filepath.Join(r.runtimeDir(), run.ID+".env")
 	envBody := fmt.Sprintf("PROJECT_MCP_TOKEN_FILE=%q\nPROJECT_RUN_ID=%q\nPROJECT_TICKET_KEY=%q\nPROJECT_ASSUME_ROLE=%q\n",
@@ -539,7 +571,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	hcArgs := []string{
 		"run", "--bg", "--json", "--no-parent", "--no-notify",
 		"--name", hcName,
-		"--cwd", r.cfg.HerdrWorkdir,
+		"--cwd", ws.Dir,
 		"--",
 		"bash", "-c", `set -a; . "$1"; set +a; rm -f "$1"; shift; exec "$@"`, "_", envFile,
 	}
@@ -576,7 +608,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 		slog.Warn("runner: agent blocked on a dialog at start", "run_id", run.ID)
 	}
 
-	if err := r.hc.Send(ctx, hcRes.Address, TaskPrompt(run)); err != nil {
+	if err := r.hc.Send(ctx, hcRes.Address, TaskPrompt(run, ws)); err != nil {
 		fail("hc send failed: " + err.Error())
 		_ = r.hc.Kill(ctx, hcRes.Address)
 		return
@@ -598,8 +630,8 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 }
 
 // TaskPrompt is the first message a run's agent gets: who it is, its task,
-// and the reporting contract the watchdog enforces.
-func TaskPrompt(run model.AgentRun) string {
+// where it works, and the reporting contract the watchdog enforces.
+func TaskPrompt(run model.AgentRun, ws workspace.Workspace) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Project: %s\nAssumed virtual role: %s\nRun ID: %s\n", run.ProjectSlug, run.AssumedRole, run.ID)
 	if run.TicketKey != "" {
@@ -607,7 +639,29 @@ func TaskPrompt(run model.AgentRun) string {
 	}
 	b.WriteString("\n")
 	b.WriteString(strings.TrimSpace(run.Prompt))
+	b.WriteString("\n\n" + workspaceSection(ws))
 	b.WriteString("\n\n" + reportingContract)
+	return b.String()
+}
+
+func workspaceSection(ws workspace.Workspace) string {
+	var b strings.Builder
+	b.WriteString("## Workspace\n")
+	switch {
+	case ws.Scratch && ws.Repo != "":
+		fmt.Fprintf(&b, "- Your working directory, %s, is an empty scratch directory, removed when the run ends. You don't get a checkout: read the repository through the board, the tickets and `gh`, and don't edit any checkout under ~/work.", ws.Dir)
+	case ws.Scratch:
+		fmt.Fprintf(&b, "- Your working directory, %s, is an empty scratch directory, removed when the run ends. This project has no repository configured; don't edit any checkout under ~/work.", ws.Dir)
+	default:
+		fmt.Fprintf(&b, "- Your working directory, %s, is a git worktree of %s of your own, on branch `%s`. ", ws.Dir, ws.Repo, ws.Branch)
+		if ws.Reused {
+			b.WriteString("An earlier run on this ticket worked here: read `git status` and `git log` first and continue from where it stopped.")
+		} else {
+			fmt.Fprintf(&b, "It starts from origin/%s, fetched just now.", ws.Base)
+		}
+		fmt.Fprintf(&b, "\n- Commit on `%s` and push it (`git push -u origin %s`); open the pull request against `%s` with `gh pr create`. Never push to `%s`, and don't touch other checkouts under ~/work: other agents and the operator work there.", ws.Branch, ws.Branch, ws.Base, ws.Base)
+		b.WriteString("\n- The worktree stays until the ticket closes or its PR merges, so a later run on this ticket (a fix-up after review) continues from it.")
+	}
 	return b.String()
 }
 
@@ -843,6 +897,7 @@ func (r *Runner) cleanup(ctx context.Context, a *activeRun, kill bool) {
 		_ = r.hc.Rm(ctx, a.hcAddr)
 	}
 	_ = os.Remove(a.tokenFile)
+	_ = r.ws.RemoveScratch(a.ws)
 	r.mu.Lock()
 	delete(r.active, a.run.ID)
 	r.mu.Unlock()
@@ -931,6 +986,7 @@ func (r *Runner) reconcile(ctx context.Context) error {
 		}
 		owned[t.Address] = true
 		if hs, err := r.hc.Get(ctx, t.Address); err == nil {
+			a.workDir = hs.Cwd
 			st := mapHCState(hs.State)
 			if (st == model.RunIdle || st == model.RunBlocked) && !hs.StatusAt.IsZero() {
 				a.idleSince = hs.StatusAt
@@ -1021,4 +1077,115 @@ func (r *Runner) ackSteering(ctx context.Context, id string, err error) {
 		"status": status,
 		"error":  errMsg,
 	}, nil)
+}
+
+// sweepWorkspaces removes worktrees nobody needs any more: their ticket is
+// done or gone, their PR merged (which closes the ticket) or was closed, or
+// they sat untouched for workspace.StaleAfter. Scratch directories without a
+// run go too. Worktrees with a run on them, or queued for one, stay.
+func (r *Runner) sweepWorkspaces(ctx context.Context) {
+	worktrees, scratch := r.ws.List()
+	busy := map[string]bool{}
+	r.mu.Lock()
+	for _, a := range r.active {
+		if a.workDir != "" {
+			busy[a.workDir] = true
+		}
+	}
+	r.mu.Unlock()
+	now := r.now()
+
+	for _, dir := range scratch {
+		if busy[dir] {
+			continue
+		}
+		if fi, err := os.Stat(dir); err == nil && now.Sub(fi.ModTime()) > time.Hour {
+			_ = os.RemoveAll(dir)
+		}
+	}
+
+	var keys []string
+	for _, wt := range worktrees {
+		if wt.TicketKey != "" && !busy[wt.Dir] {
+			keys = append(keys, wt.TicketKey)
+		}
+	}
+	type ticketState struct {
+		Status     model.TicketStatus `json:"status"`
+		PRURL      string             `json:"pr_url"`
+		ActiveRuns int                `json:"active_runs"`
+	}
+	states := map[string]ticketState{}
+	if len(keys) > 0 {
+		if _, err := r.apiPost(ctx, "/v1/runner/tickets/state", map[string]any{"keys": keys}, &states); err != nil {
+			slog.Warn("runner: worktree sweep: ticket state failed", "err", err)
+			return
+		}
+	}
+
+	for _, wt := range worktrees {
+		if busy[wt.Dir] {
+			continue
+		}
+		stale := now.Sub(wt.Touched) > workspace.StaleAfter
+		reason := ""
+		merged := false
+		if wt.TicketKey == "" {
+			if now.Sub(wt.Touched) > 24*time.Hour {
+				reason = "its run ended a day ago"
+			}
+		} else if st, ok := states[wt.TicketKey]; !ok {
+			reason = "its ticket no longer exists"
+		} else if st.ActiveRuns > 0 {
+			continue
+		} else {
+			switch st.Status {
+			case model.StatusDone, model.StatusWontFix:
+				reason = "its ticket is " + string(st.Status)
+			case model.StatusInReview:
+				if st.PRURL == "" {
+					break
+				}
+				switch prState(ctx, st.PRURL) {
+				case "MERGED":
+					if _, err := r.apiPost(ctx, "/v1/runner/tickets/"+wt.TicketKey+"/merged", map[string]any{"pr_url": st.PRURL}, nil); err != nil {
+						slog.Warn("runner: marking merged failed", "ticket", wt.TicketKey, "err", err)
+						continue
+					}
+					reason, merged = "its PR merged", true
+				case "CLOSED":
+					reason = "its PR was closed without merging"
+				}
+			}
+			if reason == "" && stale {
+				reason = fmt.Sprintf("it was untouched for %s", workspace.StaleAfter)
+			}
+		}
+		if reason == "" {
+			continue
+		}
+		salvage, err := r.ws.Remove(ctx, wt, merged)
+		if err != nil {
+			slog.Warn("runner: removing worktree failed", "dir", wt.Dir, "err", err)
+			continue
+		}
+		slog.Info("runner: removed worktree", "dir", wt.Dir, "reason", reason, "salvage", salvage)
+		if salvage != "" && wt.TicketKey != "" {
+			_, _ = r.apiPost(ctx, "/v1/runner/tickets/"+wt.TicketKey+"/note", map[string]any{
+				"content": fmt.Sprintf("Removed the worktree for %s (%s). It held work that was never pushed, saved on herdr as `%s` (also on the local branch `%s` in the project's clone).", wt.TicketKey, reason, salvage, workspace.BranchFor(wt.TicketKey, "")),
+			}, nil)
+		}
+	}
+}
+
+// prState asks GitHub for a PR's state (OPEN, MERGED, CLOSED), "" if gh
+// can't tell.
+func prState(ctx context.Context, prURL string) string {
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "gh", "pr", "view", prURL, "--json", "state", "--jq", ".state").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }

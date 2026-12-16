@@ -54,6 +54,9 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runner/runs/{id}/status", s.withRunnerAuth(s.handleRunnerStatus))
 	mux.HandleFunc("POST /v1/runner/runs/{id}/abandon", s.withRunnerAuth(s.handleRunnerAbandon))
 	mux.HandleFunc("POST /v1/runner/heartbeat", s.withRunnerAuth(s.handleRunnerHeartbeat))
+	mux.HandleFunc("POST /v1/runner/tickets/state", s.withRunnerAuth(s.handleRunnerTicketState))
+	mux.HandleFunc("POST /v1/runner/tickets/{key}/merged", s.withRunnerAuth(s.handleRunnerTicketMerged))
+	mux.HandleFunc("POST /v1/runner/tickets/{key}/note", s.withRunnerAuth(s.handleRunnerTicketNote))
 	mux.HandleFunc("POST /v1/runner/steering/poll", s.withRunnerAuth(s.handleRunnerSteerPoll))
 	mux.HandleFunc("POST /v1/runner/steering/{id}/ack", s.withRunnerAuth(s.handleRunnerSteerAck))
 	return mux
@@ -371,5 +374,64 @@ func (s *InternalServer) handleRunnerSteerAck(w http.ResponseWriter, r *http.Req
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleRunnerTicketState: the worktree sweep asks what became of the
+// tickets it holds worktrees for. Missing tickets are left out.
+func (s *InternalServer) handleRunnerTicketState(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Keys []string `json:"keys"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	type state struct {
+		Status     model.TicketStatus `json:"status"`
+		PRURL      string             `json:"pr_url,omitempty"`
+		ActiveRuns int                `json:"active_runs"`
+	}
+	out := map[string]state{}
+	for _, k := range req.Keys {
+		t, err := s.store.GetTicketByKey(r.Context(), k)
+		if err != nil {
+			continue
+		}
+		out[k] = state{Status: t.Status, PRURL: t.PRURL, ActiveRuns: t.ActiveRunCount}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *InternalServer) handleRunnerTicketMerged(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PRURL string `json:"pr_url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	closed, err := s.lifecycle.MarkMerged(r.Context(), r.PathValue("key"), req.PRURL)
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"closed": closed})
+}
+
+func (s *InternalServer) handleRunnerTicketNote(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Content string `json:"content"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil || strings.TrimSpace(req.Content) == "" {
+		apiErr(w, http.StatusBadRequest, "content required")
+		return
+	}
+	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "ticket not found")
+		return
+	}
+	s.lifecycle.Note(r.Context(), t, req.Content)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
