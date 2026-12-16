@@ -237,6 +237,22 @@ in
       ''
     )
   }!
+  ! SSH only from greennet's out-of-band address. EOS's SSH server answers on
+  ! every address the switch has, and until 2026-12-16 it did: the transit
+  ! and server-VLAN SVIs too, so every host, VM and pod on VLANs 30/40/50,
+  ! the whole home network (greennet forwards home -> transit) and WARP
+  ! could reach it. Every real login comes from greennet over Management1:
+  ! `just arista` (-J greennet) and CI (deploy-jump -W), both as
+  ! ${oob.gateway}. A service ACL is checked by the SSH server itself, at
+  ! accept, so it filters no forwarded traffic and cuts no open session; a
+  ! mistake here fails arista-deploy's verify (a fresh login from greennet)
+  ! and reverts on the commit timer.
+  ip access-list MGMT-SSH
+     10 permit tcp host ${oob.gateway} any eq ssh
+  !
+  ipv6 access-list MGMT-SSH6
+     10 permit tcp host ${oob.ulaGateway} any eq ssh
+  !
   ${
     lib.optionalString (keys.deployCa != null) ''
       ! trusted-ca: the deploy CA (keys.deployCa), for CI's certificates. EOS
@@ -245,14 +261,17 @@ in
       ! a switch reprovisioned by ZTP needs the same before the line takes.
     ''
   }management ssh
+     ip access-group MGMT-SSH in
+     ipv6 access-group MGMT-SSH6 in
      idle-timeout 60
   ${
     lib.optionalString (keys.deployCa != null) "   trusted-ca key public ${ca.aristaCaFile}\n"
   }   no shutdown
   !
+  ! eAPI off. It was on (HTTPS, every address, like SSH) from the initial
+  ! setup, and nothing uses it: arista-deploy and CI speak the CLI over SSH.
   management api http-commands
-     protocol https
-     no shutdown
+     shutdown
   !
   ! ---------------------------------------------------------------------------
   ! Out-of-band. Management1 is CPU-attached, so it keeps answering when the
