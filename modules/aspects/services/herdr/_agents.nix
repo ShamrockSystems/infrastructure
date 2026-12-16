@@ -23,24 +23,26 @@ let
   k8sDefaultCluster = builtins.head k8sClusters;
   home = "/home/${cfg.home.user}";
 
-  # The default local model since 2026-12-15, llama-dsv41 (llama-server.nix),
-  # and the only one the agents are configured with. The by-hand units
-  # (Strata's Qwen3.8-Flash-Next, Qwen3.5-9B, the Qwen3.8-27Bs, Inkling-2-Mini)
-  # stop it and are the operator's to start, so they were dropped from the
-  # agents' configs on 2026-12-15. Their client settings, if one comes back:
-  # Strata and the Qwens take the same chatTemplateCompat (Strata defaults an
-  # unset effort to xhigh), Strata 512K context (YaRN x2), the 9B 96K/16K
-  # out; Inkling a reasoning_effort kwarg with "none" for off, 64K (d8dadb3).
+  # The default local model, Strata's Qwen3.8-Flash-Next (strata-server.nix),
+  # back in place on 2026-12-16. DeepSeek-V4.1-Flash-1214 (llama-dsv41) was
+  # the default from 2026-12-15 to 2026-12-16, but decoded at ~16 tok/s on
+  # Pascal against Strata's ~50, so it is by hand again.
+  strataModelId = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+  # The by-hand DeepSeek model (llama-server.nix); named in the guide.
   dsv41ModelId = "DeepSeek-V4.1-Flash-1214-UD-IQ1_M";
+  # Inkling-2-Mini isn't listed: it runs only by hand since Strata took
+  # its P40 (llama-server.nix). Its client settings, when it was: a
+  # reasoning_effort chat-template kwarg, with "none" for thinking off
+  # (its template defaults to high), 64K context (d8dadb3).
 
   piModels =
     let
-      # llama-server parses `chat_template_kwargs` (`enable_thinking`,
-      # `reasoning_effort`; DeepSeek-V4.1's template takes every effort from
-      # none to max), and LiteLLM passes them through unchanged. The
-      # `chat-template` mode sends an explicit `enable_thinking: false` for
-      # thinking off instead of omitting it (and the template's default).
-      chatTemplateCompat = {
+      # Both Strata (serve/frontend.py) and llama-server natively parse
+      # `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`),
+      # and LiteLLM passes `chat_template_kwargs` through unchanged.
+      # Using `chat-template` mode ensures thinking=off sends an explicit
+      # `enable_thinking: false` instead of omitting the parameter.
+      qwenCompat = {
         supportsDeveloperRole = false;
         thinkingFormat = "chat-template";
         chatTemplateKwargs = {
@@ -66,12 +68,21 @@ let
         authHeader = true;
         models = [
           {
-            id = dsv41ModelId;
-            name = "DeepSeek V4.1 Flash (dandelion0, 4 cards)";
+            id = strataModelId;
+            name = "Qwen3.8 Flash Next (Strata 3xP40)";
             reasoning = true;
-            contextWindow = 131072;
+            # YaRN x2 over the trained 256K (strata-server.nix).
+            contextWindow = 524288;
             maxTokens = 32768;
-            compat = chatTemplateCompat;
+            compat = qwenCompat;
+          }
+          {
+            id = "Qwen3.5-9B-UD-Q4_K_XL";
+            name = "Qwen3.5 9B (P4000)";
+            reasoning = true;
+            contextWindow = 98304;
+            maxTokens = 16384;
+            compat = qwenCompat;
           }
         ];
       };
@@ -156,17 +167,25 @@ let
           apiKey = "{file:/run/secrets/llm-api-key}";
         };
         models = {
-          ${dsv41ModelId} = {
-            name = "DeepSeek V4.1 Flash (dandelion0, 4 cards)";
+          ${strataModelId} = {
+            name = "Qwen3.8 Flash Next (Strata 3xP40)";
             limit = {
-              context = 131072;
+              context = 524288;
               output = 32768;
+            };
+            capabilities = reasoningCaps;
+          };
+          "Qwen3.5-9B-UD-Q4_K_XL" = {
+            name = "Qwen3.5 9B (P4000)";
+            limit = {
+              context = 98304;
+              output = 16384;
             };
             capabilities = reasoningCaps;
           };
         };
       };
-      model = "dandelion0/${dsv41ModelId}";
+      model = "dandelion0/${strataModelId}";
     };
 
   mcpProxyUrl = "http://${wg.greennet}:${toString wg.mcpProxyPort}";
@@ -293,12 +312,13 @@ let
 
     - OpenAI-compatible base URL: `${cfg.llmBaseUrl}`
     - API key file: `/run/secrets/llm-api-key`
-    - Model: `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (all four cards,
-      128K, ~16 tok/s; one request at a time, so parallel agents
-      queue), the only one the agents are configured for. LiteLLM
-      also lists the operator's by-hand models (Strata's Qwen3.8 Flash
-      Next, Qwen3.5-9B, Qwen3.8-27B, Inkling-2-Mini); they answer only
-      while the operator runs one, which stops DeepSeek.
+    - Models: `Qwen3.8-Flash-Next-UD-IQ4_XS-Strata` (3× Tesla P40,
+      512K; one request at a time, so parallel agents queue) and
+      `Qwen3.5-9B-UD-Q4_K_XL` (Quadro P4000), both up at boot. LiteLLM
+      also lists the operator's by-hand models (DeepSeek-V4.1-Flash,
+      Qwen4-35B-A3B on the P4000, Inkling-2-Mini, the Qwen3.8-27B units);
+      they answer only while the operator runs one, which stops Strata
+      (Qwen4 on the P4000 runs beside it).
 
     ## 6. Coding Agents & Hosted Models
 
@@ -307,7 +327,7 @@ let
       `herdr-subagents` skill (`~/.pi/agent/skills/herdr-subagents/`)
       for spawning and model choice.
     - Default model (pi, opencode, the `pi` and `opencode` hc templates):
-      `dandelion0/${dsv41ModelId}`.
+      `dandelion0/${strataModelId}`.
     - pi providers (`pi --list-models`): `dandelion0` (the local
       models above), `claude-bridge` (Claude through Claude Code's
       login, on the operator's Claude Pro quota), `antigravity` (agy's
@@ -425,24 +445,23 @@ let
   # low used the fewest output tokens (8.6k vs 10.7-11.4k) and tool
   # calls (23 vs 25-32). Off made up for it with more tool round-trips,
   # and high once spent 23k reasoning tokens (394 s) on a question that
-  # medium answered in 2.3k (Qwen3.8-Flash-Next on Strata, the default
-  # then). DeepSeek-V4.1 also serves one request at a time, so tokens are
-  # wall time.
+  # medium answered in 2.3k. Strata serves one request at a time, so tokens
+  # are wall time.
   herdrTemplatePi = pkgs.writeText "pi.md" ''
     ---
-    description: Pi coding agent backed by dandelion0 DeepSeek-V4.1-Flash, thinking low
-    command: pi --model dandelion0/${dsv41ModelId} --thinking low
+    description: Pi coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata), thinking low
+    command: pi --model dandelion0/${strataModelId} --thinking low
     ---
-    You are running inside a persistent Herdr terminal in herdr using the local DeepSeek-V4.1-Flash model.
+    You are running inside a persistent Herdr terminal in herdr using the local Qwen3.8-Flash-Next model.
     ${herdrTemplateFooter}
   '';
 
   herdrTemplateOpencode = pkgs.writeText "opencode.md" ''
     ---
-    description: OpenCode coding agent backed by dandelion0 DeepSeek-V4.1-Flash
+    description: OpenCode coding agent backed by dandelion0 Qwen3.8-Flash-Next (Strata)
     command: opencode --standalone
     ---
-    You are running inside a persistent Herdr terminal in herdr using the local DeepSeek-V4.1-Flash model.
+    You are running inside a persistent Herdr terminal in herdr using the local Qwen3.8-Flash-Next model.
     ${herdrTemplateFooter}
   '';
 
@@ -539,7 +558,7 @@ in
       ".pi/agent/settings.json" = {
         defaults = {
           defaultProvider = "dandelion0";
-          defaultModel = dsv41ModelId;
+          defaultModel = strataModelId;
         };
         unions = [
           {
