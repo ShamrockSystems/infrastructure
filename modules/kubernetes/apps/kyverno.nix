@@ -108,7 +108,18 @@
               ];
             };
             cleanupController.replicas = 1;
-            reportsController.replicas = 1;
+            reportsController = {
+              replicas = 1;
+              # Policy status checks verify reporting RBAC for trigger kinds
+              # ("Policy is not ready for reporting"); GeneratingPolicy on
+              # Secrets needs read-only Secret get/list/watch here as well.
+              rbac.clusterRole.extraResources = [
+                {
+                  apiGroups = [ "" ];
+                  resources = [ "secrets" ];
+                }
+              ];
+            };
           };
         };
       };
