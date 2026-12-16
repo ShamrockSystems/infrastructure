@@ -160,8 +160,11 @@ func runServe(ctx context.Context) {
 	go lc.Sweep(ctx)
 
 	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
+	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter
+	mcpSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp)
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)
+	uiSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 
 	errs := make(chan error, 2)
 	uiHTTP := &http.Server{Addr: cfg.UIListen, Handler: uiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}

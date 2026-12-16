@@ -15,6 +15,7 @@ import (
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/runner"
 	"shamrock.systems/projects/internal/store"
 )
@@ -95,13 +96,13 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	// finish_run: closes the run, moves the ticket, releases the lease.
 	pr := "https://github.com/ShamrockSystems/infrastructure/pull/999"
 	actor := lifecycle.Actor{PrincipalID: &herdrID, Role: "worker", Display: "herdr", Trust: model.TrustInternal}
-	if _, _, err := lc.Finish(ctx, claimed, actor, model.OutcomePROpened, "", pr); err == nil {
+	if _, _, err := lc.Finish(ctx, claimed, actor, model.OutcomePROpened, "", pr, ""); err == nil {
 		t.Fatal("empty summary accepted")
 	}
-	if _, _, err := lc.Finish(ctx, claimed, actor, model.OutcomePROpened, "did it", ""); err == nil {
+	if _, _, err := lc.Finish(ctx, claimed, actor, model.OutcomePROpened, "did it", "", ""); err == nil {
 		t.Fatal("pr_opened without pr_url accepted")
 	}
-	done, note, err := lc.Finish(ctx, claimed, actor, model.OutcomePROpened, "did it", pr)
+	done, note, err := lc.Finish(ctx, claimed, actor, model.OutcomePROpened, "did it", pr, "")
 	if err != nil || done.Status != model.RunFinished || done.Outcome != model.OutcomePROpened || note == "" {
 		t.Fatalf("finish: %+v %q %v", done, note, err)
 	}
@@ -226,4 +227,107 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	if ch, _ := dp.Resolve(ctx, catalog.Request{Role: "orchestrator"}); ch.ModelID != "deepseek" {
 		t.Fatalf("orchestrator default: %+v", ch)
 	}
+
+	// ── Orchestration: the brief, clarification, reviews and verdicts ──
+	brief := func() orchestration.Brief {
+		b, err := orchestration.BuildBrief(ctx, st, proj.Slug, time.Hour, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	keys := func(items []orchestration.Item) []string {
+		var ks []string
+		for _, it := range items {
+			ks = append(ks, it.Key)
+		}
+		return ks
+	}
+	tri, _ := st.CreateTicket(ctx, store.CreateTicketParams{ProjectID: proj.ID, Title: "vague idea", Status: model.StatusTriage, SourceTrust: model.TrustInternal})
+	if b := brief(); !containsKey(keys(b.Triage), tri.Key) {
+		t.Fatalf("triage ticket missing: %+v", b.Triage)
+	}
+	// Questions asked: held back until the operator answers.
+	if _, err := st.UpdateTicket(ctx, tri.ID, store.UpdateTicketParams{Labels: []string{"needs-info"}, HasLabels: true}, &herdrID, "orchestrator"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(ctx, model.ChannelMessage{OwnerType: model.OwnerTicket, OwnerID: tri.ID, Source: "mcp", AuthorDisplay: "orch", TrustTier: model.TrustInternal, Content: "1. which host?"}); err != nil {
+		t.Fatal(err)
+	}
+	if b := brief(); !containsKey(keys(b.AwaitingOperator), tri.Key) || containsKey(keys(b.Triage), tri.Key) {
+		t.Fatalf("unanswered: %+v", b)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if _, err := st.AppendMessage(ctx, model.ChannelMessage{OwnerType: model.OwnerTicket, OwnerID: tri.ID, Source: "discord", AuthorDisplay: "operator", TrustTier: model.TrustOperator, Content: "greennet"}); err != nil {
+		t.Fatal(err)
+	}
+	if b := brief(); !containsKey(keys(b.Answered), tri.Key) {
+		t.Fatalf("answered: %+v", b.Answered)
+	}
+
+	// A PR in review past the threshold, never reviewed, is stale.
+	rv := newTicket("needs review")
+	rpr := "https://github.com/ShamrockSystems/infrastructure/pull/555"
+	if _, err := st.TransitionTicket(ctx, rv.ID, model.StatusReady, model.StatusInReview, rpr, &herdrID, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE ticket_events SET created_at = now() - interval '2 hours' WHERE ticket_id = $1`, rv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if b := brief(); !containsKey(keys(b.StaleReviews), rv.Key) {
+		t.Fatalf("stale review missing: %+v", b.StaleReviews)
+	}
+	revRun, err := st.CreateRun(ctx, model.AgentRun{ProjectID: proj.ID, TicketID: &rv.ID, AssumedRole: "reviewer", Backend: "pi:claude-bridge/claude-opus-5-5:high", Prompt: "review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetRun(ctx, revRun.ID); got.TicketPRURL != rpr {
+		t.Fatalf("review run lacks the ticket's PR: %q", got.TicketPRURL)
+	}
+	if b := brief(); containsKey(keys(b.StaleReviews), rv.Key) {
+		t.Fatal("a ticket with an active review run listed as stale")
+	}
+	// The reviewer asks for changes: the ticket goes back to ready, labelled.
+	revRun.TicketKey = rv.Key
+	revRun, _ = st.GetRun(ctx, revRun.ID)
+	ractor := lifecycle.Actor{PrincipalID: &herdrID, Role: "reviewer", Display: "herdr", Trust: model.TrustInternal}
+	if _, _, err := lc.Finish(ctx, revRun, ractor, model.OutcomeDone, "looks fine", "", ""); err == nil {
+		t.Fatal("review finished without a verdict")
+	}
+	if _, _, err := lc.Finish(ctx, revRun, ractor, model.OutcomeDone, "1. fix the header", "", model.VerdictChangesRequested); err != nil {
+		t.Fatal(err)
+	}
+	rvT, _ := st.GetTicketByKey(ctx, rv.Key)
+	if rvT.Status != model.StatusReady || !containsKey(rvT.Labels, "changes-requested") {
+		t.Fatalf("after changes requested: %s %v", rvT.Status, rvT.Labels)
+	}
+	if b := brief(); !containsKey(keys(b.ChangesRequested), rv.Key) || containsKey(keys(b.Ready), rv.Key) {
+		t.Fatalf("changes requested not sorted: %+v", b)
+	}
+	// The fix-up worker delivers: back in review, the review label gone.
+	fix, _ := st.CreateRun(ctx, model.AgentRun{ProjectID: proj.ID, TicketID: &rv.ID, AssumedRole: "worker", Backend: "go:deepseek-v4.1-flash:high", Prompt: "fix", ParentRunID: &revRun.ID})
+	fix, _ = st.GetRun(ctx, fix.ID)
+	if _, _, err := lc.Finish(ctx, fix, actor, model.OutcomePROpened, "fixed", rpr, ""); err != nil {
+		t.Fatal(err)
+	}
+	rvT, _ = st.GetTicketByKey(ctx, rv.Key)
+	if rvT.Status != model.StatusInReview || containsKey(rvT.Labels, "changes-requested") {
+		t.Fatalf("after fix-up: %s %v", rvT.Status, rvT.Labels)
+	}
+	if n, _ := st.CountChildRuns(ctx, revRun.ID); n != 1 {
+		t.Fatalf("child runs: %d", n)
+	}
+	// Abandoned work is listed for the orchestrator to look at.
+	if b := brief(); !containsKey(keys(b.Unreported), t2.Key) {
+		t.Fatalf("unreported missing: %+v", b.Unreported)
+	}
+}
+
+func containsKey(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }

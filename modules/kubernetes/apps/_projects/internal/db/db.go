@@ -170,7 +170,7 @@ func SeedDefaults(ctx context.Context, pool *pgxpool.Pool, cfg SeedConfig) error
 				sub:   "workload:herdr",
 				azp:   "herdr",
 				name:  "herdr VM",
-				roles: []string{"orchestrator", "worker", "cve-triage"},
+				roles: []string{"orchestrator", "worker", "reviewer", "cve-triage"},
 			},
 			{
 				sub:   "workload:cve-scanner",
@@ -327,6 +327,19 @@ func defaultVirtualRoles() []model.VirtualRole {
 			},
 			RequirePRForReview:  true,
 			MaxTTLSeconds:       14400,
+			PingCooldownSeconds: 300,
+		},
+		{
+			// Reviews a PR and reports a verdict (finish_run). It comments
+			// on the PR through gh; approving and merging stay the
+			// operator's. finish_run applies the verdict to the ticket.
+			Name:        "reviewer",
+			Description: "Review agent: reads a ticket's pull request, comments on it, and reports a verdict; never approves, merges or pushes.",
+			Capabilities: []string{
+				model.CapDiscordPost,
+				model.CapDiscordPing,
+			},
+			MaxTTLSeconds:       7200,
 			PingCooldownSeconds: 300,
 		},
 		{

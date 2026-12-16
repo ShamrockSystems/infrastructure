@@ -16,7 +16,9 @@ import (
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/store"
+	"shamrock.systems/projects/internal/workspace"
 )
 
 type Server struct {
@@ -26,6 +28,12 @@ type Server struct {
 	dispatch  *dispatch.Dispatcher
 	publicURL string
 	sdk       *sdkmcp.Server
+
+	// ReviewStaleAfter: a PR in review this long without a review run is
+	// listed for one in the orchestration brief.
+	ReviewStaleAfter time.Duration
+	// MaxDispatchesPerPass caps the runs one orchestrator pass may queue.
+	MaxDispatchesPerPass int
 }
 
 func NewServer(st *store.Store, dc discord.ChannelManager, lc *lifecycle.Service, dp *dispatch.Dispatcher, publicURL string) *Server {
@@ -41,6 +49,7 @@ func NewServer(st *store.Store, dc discord.ChannelManager, lc *lifecycle.Service
 		}, nil),
 	}
 	s.registerTools()
+	s.registerOrchestrationTools()
 	return s
 }
 
@@ -613,6 +622,10 @@ func (s *Server) registerTools() {
 		} else if b, err := s.store.GetActiveBinding(ctx, model.OwnerProject, proj.ID); err == nil {
 			bindingID = &b.ID
 		}
+		parent, err := s.checkPassBudget(ctx, c)
+		if err != nil {
+			return errResult(err.Error())
+		}
 		choice, err := s.dispatch.Resolve(ctx, catalog.Request{
 			Backend: strings.TrimSpace(args.Backend), Role: role,
 			TierMin: args.TierMin, TierPref: args.TierPref, Trivial: args.Trivial,
@@ -631,6 +644,7 @@ func (s *Server) registerTools() {
 			Prompt:                 args.Prompt,
 			Status:                 model.RunQueued,
 			ModelNote:              choice.Note,
+			ParentRunID:            parent,
 		})
 		if err != nil {
 			return errResult(err.Error())
@@ -681,6 +695,7 @@ func (s *Server) registerTools() {
 		Outcome string `json:"outcome" jsonschema:"pr_opened | done | no_change | needs_info | blocked | failed"`
 		Summary string `json:"summary" jsonschema:"What you did, what is left, and anything the operator must decide. Markdown; for needs_info, your numbered questions."`
 		PRURL   string `json:"pr_url,omitempty" jsonschema:"The pull request you opened (required for pr_opened)"`
+		Verdict string `json:"verdict,omitempty" jsonschema:"Review runs only: approve | changes_requested | comment"`
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name: "finish_run",
@@ -711,7 +726,7 @@ func (s *Server) registerTools() {
 			Display:     fmt.Sprintf("%s [%s · run %s]", c.Principal.DisplayName, c.Role.Name, shortID(run.ID)),
 			Trust:       c.Principal.TrustTier,
 		}
-		closed, note, err := s.lifecycle.Finish(ctx, run, actor, model.RunOutcome(args.Outcome), args.Summary, args.PRURL)
+		closed, note, err := s.lifecycle.Finish(ctx, run, actor, model.RunOutcome(args.Outcome), args.Summary, args.PRURL, model.ReviewVerdict(args.Verdict))
 		if errors.Is(err, lifecycle.ErrAlreadyClosed) {
 			return errResult(fmt.Sprintf("run %s already ended (status %s); nothing more to do, stop here", shortID(run.ID), run.Status))
 		}
@@ -726,6 +741,180 @@ func (s *Server) registerTools() {
 			"next":    "Your run is closed and your session will be ended. Do not call any more tools.",
 		})
 	})
+}
+
+// checkPassBudget returns the calling run (when the caller is a run) and
+// refuses a dispatch past an orchestrator pass's cap.
+func (s *Server) checkPassBudget(ctx context.Context, c auth.Caller) (*string, error) {
+	parentID := model.RunIDFromSessionRef(c.SessionRef)
+	if parentID == "" {
+		return nil, nil
+	}
+	if c.Role.Name == "orchestrator" && s.MaxDispatchesPerPass > 0 {
+		n, err := s.store.CountChildRuns(ctx, parentID)
+		if err != nil {
+			return nil, err
+		}
+		if n >= s.MaxDispatchesPerPass {
+			return nil, fmt.Errorf("this pass has already queued %d runs, its limit: leave the rest for the next pass and finish", n)
+		}
+	}
+	return &parentID, nil
+}
+
+func (s *Server) registerOrchestrationTools() {
+	type projectArgs struct {
+		Project string `json:"project" jsonschema:"Project slug"`
+	}
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name: "get_orchestration_brief",
+		Description: "The board sorted for an orchestrator pass: answered (the operator replied to questions), awaiting_operator (leave these), " +
+			"triage, stale_reviews (PRs waiting too long for a review), changes_requested (a review asked for changes), ready (free to dispatch), " +
+			"unreported (runs that ended without reporting or failed), in_flight (active runs). Leased tickets and tickets with active runs are left out.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args projectArgs) (*sdkmcp.CallToolResult, any, error) {
+		if _, err := requireCaller(ctx); err != nil {
+			return errResult(err.Error())
+		}
+		stale := s.ReviewStaleAfter
+		if stale <= 0 {
+			stale = 24 * time.Hour
+		}
+		b, err := orchestration.BuildBrief(ctx, s.store, args.Project, stale, time.Now())
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(b)
+	})
+
+	type clarifyArgs struct {
+		Key       string   `json:"key" jsonschema:"Ticket key"`
+		Questions []string `json:"questions" jsonschema:"1 to 5 specific questions, each answerable in a line or two, each saying why it matters"`
+	}
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name: "request_clarification",
+		Description: "Ask the operator about a ticket whose requirements are unclear: posts numbered questions to its thread, pings the operator, " +
+			"and labels it needs-info so no run picks it up until they answer (the brief lists it under answered then).",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args clarifyArgs) (*sdkmcp.CallToolResult, any, error) {
+		c, err := requireCaller(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		t, err := s.store.GetTicketByKey(ctx, args.Key)
+		if err != nil {
+			return errResult("ticket not found")
+		}
+		if err := c.RequireCap(model.CapDiscordPing, t.ProjectSlug); err != nil {
+			return errResult(err.Error())
+		}
+		var qs []string
+		for _, q := range args.Questions {
+			if q = strings.TrimSpace(q); q != "" {
+				qs = append(qs, q)
+			}
+		}
+		if len(qs) == 0 || len(qs) > 5 {
+			return errResult("give 1 to 5 questions")
+		}
+		var body strings.Builder
+		fmt.Fprintf(&body, "**Questions about %s** before any work starts:\n", t.Key)
+		for i, q := range qs {
+			fmt.Fprintf(&body, "%d. %s\n", i+1, q)
+		}
+		body.WriteString("Reply in this thread; the next orchestrator pass folds the answers into the ticket.")
+		labels := append([]string{}, t.Labels...)
+		if !containsStr(labels, orchestration.LabelNeedsInfo) {
+			labels = append(labels, orchestration.LabelNeedsInfo)
+		}
+		pid := c.Principal.ID
+		if _, err := s.store.UpdateTicket(ctx, t.ID, store.UpdateTicketParams{Labels: labels, HasLabels: true}, &pid, c.Role.Name); err != nil {
+			return errResult(err.Error())
+		}
+		ping, _ := s.store.CheckAndTouchPingCooldown(ctx, t.ID, c.Role.Name, time.Duration(c.Role.PingCooldownSeconds)*time.Second)
+		binding, _, _, _ := s.store.ResolveChannelForTicket(ctx, t)
+		display := fmt.Sprintf("%s [%s]", c.Principal.DisplayName, c.Role.Name)
+		if s.discord != nil {
+			if _, err := s.discord.PostToChannel(ctx, binding, model.OwnerTicket, t.ID, &pid, c.Role.Name, model.RunIDFromSessionRef(c.SessionRef), display, c.Principal.TrustTier, body.String(), ping, nil); err != nil {
+				return errResult(err.Error())
+			}
+		} else if _, err := s.store.AppendMessage(ctx, model.ChannelMessage{
+			OwnerType: model.OwnerTicket, OwnerID: t.ID, Source: "mcp", ActorPrincipalID: &pid,
+			AssumedRole: c.Role.Name, AuthorDisplay: display, TrustTier: c.Principal.TrustTier, Content: body.String(),
+		}); err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(map[string]any{"ticket": t.Key, "questions": len(qs), "operator_pinged": ping, "label": orchestration.LabelNeedsInfo})
+	})
+
+	type reviewArgs struct {
+		Key string `json:"key" jsonschema:"Ticket key of a ticket in review with a PR"`
+	}
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name: "dispatch_review",
+		Description: "Queue a review of a ticket's pull request by the strongest model with budget at or above the reviewer tier. " +
+			"The reviewer reads the PR in a checkout of its head, comments on it with gh (never approving or merging), and reports a verdict, " +
+			"which labels the ticket (review-approved) or sends it back to ready (changes-requested).",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args reviewArgs) (*sdkmcp.CallToolResult, any, error) {
+		c, err := requireCaller(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		t, err := s.store.GetTicketByKey(ctx, args.Key)
+		if err != nil {
+			return errResult("ticket not found")
+		}
+		if err := c.RequireCap(model.CapRunDispatch, t.ProjectSlug); err != nil {
+			return errResult(err.Error())
+		}
+		n := workspace.PRNumber(t.PRURL)
+		if n == "" {
+			return errResult(t.Key + " has no pull request to review")
+		}
+		if t.ActiveRunCount > 0 {
+			return errResult(fmt.Sprintf("%s already has %d active run(s)", t.Key, t.ActiveRunCount))
+		}
+		proj, err := s.store.GetProjectBySlug(ctx, t.ProjectSlug)
+		if err != nil {
+			return errResult("project not found")
+		}
+		parent, err := s.checkPassBudget(ctx, c)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		choice, err := s.dispatch.Resolve(ctx, catalog.Request{Role: "reviewer"})
+		if err != nil {
+			return errResult(err.Error())
+		}
+		var bindingID *string
+		if b, _, _, err := s.store.ResolveChannelForTicket(ctx, t); err == nil {
+			bindingID = &b.ID
+		}
+		pid := c.Principal.ID
+		run, err := s.store.CreateRun(ctx, model.AgentRun{
+			ProjectID:              proj.ID,
+			TicketID:               &t.ID,
+			BindingID:              bindingID,
+			RequestedByPrincipalID: &pid,
+			AssumedRole:            "reviewer",
+			Backend:                choice.Backend,
+			Prompt:                 orchestration.ReviewPrompt(t, n),
+			Status:                 model.RunQueued,
+			ModelNote:              choice.Note,
+			ParentRunID:            parent,
+		})
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(map[string]any{"run_id": run.ID, "ticket": t.Key, "pr": t.PRURL, "model": choice.ModelID, "tier": choice.Tier, "why": choice.Note})
+	})
+}
+
+func containsStr(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }
 
 func shortID(id string) string {

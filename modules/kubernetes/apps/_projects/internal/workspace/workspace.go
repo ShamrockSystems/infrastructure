@@ -12,6 +12,8 @@
 //	<project>/wt/run-<id8>    the same for a run without a ticket
 //	<project>/scratch/<id8>   orchestrators, and projects without a repo:
 //	                          an empty directory, removed with the run
+//	<project>/review/<id8>    a reviewer's detached checkout of the PR head
+//	                          (refs/pull/<n>/head), removed with the run
 //	<project>/salvage/        patches of work that was never pushed, saved
 //	                          before a worktree is removed
 //
@@ -96,6 +98,7 @@ type Spec struct {
 	TicketKey  string // "" for none
 	RunID      string
 	Role       string
+	PRURL      string // the ticket's PR, for reviewers
 }
 
 // Workspace is where a run works.
@@ -106,6 +109,8 @@ type Workspace struct {
 	Base    string
 	Reused  bool // an earlier run's worktree on the same ticket
 	Scratch bool
+	Review  bool   // a detached checkout of a PR head
+	PR      string // its number
 }
 
 var (
@@ -185,6 +190,25 @@ func (m *Manager) Prepare(ctx context.Context, s Spec) (Workspace, error) {
 	}
 	repo := m.repoDir(s.Project)
 
+	if s.Role == "reviewer" {
+		n := PRNumber(s.PRURL)
+		if n == "" {
+			return Workspace{}, fmt.Errorf("review run without a pull request (ticket pr_url %q)", s.PRURL)
+		}
+		ref := "refs/pr/" + n
+		if _, err := m.Git(ctx, repo, "fetch", "origin", "+refs/pull/"+n+"/head:"+ref); err != nil {
+			return Workspace{}, err
+		}
+		dir := filepath.Join(m.projectDir(s.Project), "review", short(s.RunID))
+		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+			return Workspace{}, err
+		}
+		if _, err := m.Git(ctx, repo, "worktree", "add", "--detach", dir, ref); err != nil {
+			return Workspace{}, err
+		}
+		return Workspace{Dir: dir, Repo: s.RepoURL, Base: base, Review: true, PR: n}, nil
+	}
+
 	name := s.TicketKey
 	if name == "" {
 		name = "run-" + short(s.RunID)
@@ -263,12 +287,51 @@ func (m *Manager) ensureClone(ctx context.Context, project, repoURL string) erro
 	return err
 }
 
-// RemoveScratch deletes a run's scratch directory.
-func (m *Manager) RemoveScratch(ws Workspace) error {
-	if !ws.Scratch || !strings.HasPrefix(ws.Dir, m.Root+string(os.PathSeparator)) {
+// Release deletes what lives only as long as its run: a scratch directory
+// or a review checkout. Worker worktrees stay for the sweep.
+func (m *Manager) Release(ctx context.Context, ws Workspace) error {
+	if (!ws.Scratch && !ws.Review) || !strings.HasPrefix(ws.Dir, m.Root+string(os.PathSeparator)) {
 		return nil
 	}
-	return os.RemoveAll(ws.Dir)
+	err := os.RemoveAll(ws.Dir)
+	if ws.Review {
+		m.Prune(ctx)
+	}
+	return err
+}
+
+// Prune drops git's records of worktrees whose directories are gone.
+func (m *Manager) Prune(ctx context.Context) {
+	projects, _ := os.ReadDir(m.Root)
+	for _, p := range projects {
+		repo := m.repoDir(p.Name())
+		if _, err := os.Stat(filepath.Join(repo, "HEAD")); err == nil {
+			unlock := m.lock(p.Name())
+			_, _ = m.Git(ctx, repo, "worktree", "prune")
+			unlock()
+		}
+	}
+}
+
+// PRNumber extracts the number from a GitHub PR URL, or "".
+func PRNumber(u string) string {
+	i := strings.LastIndex(u, "/pull/")
+	if i < 0 {
+		return ""
+	}
+	n := strings.TrimRight(u[i+len("/pull/"):], "/")
+	if j := strings.IndexAny(n, "/#?"); j >= 0 {
+		n = n[:j]
+	}
+	if n == "" {
+		return ""
+	}
+	for _, r := range n {
+		if r < '0' || r > '9' {
+			return ""
+		}
+	}
+	return n
 }
 
 // Worktree is one existing worker worktree, for the sweep.
@@ -280,7 +343,8 @@ type Worktree struct {
 	Touched   time.Time
 }
 
-// List returns the worker worktrees and scratch directories on disk.
+// List returns the worker worktrees, and the scratch and review directories
+// (run-scoped: removable once their run is gone), on disk.
 func (m *Manager) List() (worktrees []Worktree, scratch []string) {
 	projects, _ := os.ReadDir(m.Root)
 	for _, p := range projects {
@@ -299,10 +363,12 @@ func (m *Manager) List() (worktrees []Worktree, scratch []string) {
 			}
 			worktrees = append(worktrees, wt)
 		}
-		scr, _ := os.ReadDir(filepath.Join(m.Root, p.Name(), "scratch"))
-		for _, d := range scr {
-			if d.IsDir() {
-				scratch = append(scratch, filepath.Join(m.Root, p.Name(), "scratch", d.Name()))
+		for _, kind := range []string{"scratch", "review"} {
+			scr, _ := os.ReadDir(filepath.Join(m.Root, p.Name(), kind))
+			for _, d := range scr {
+				if d.IsDir() {
+					scratch = append(scratch, filepath.Join(m.Root, p.Name(), kind, d.Name()))
+				}
 			}
 		}
 	}

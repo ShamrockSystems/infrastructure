@@ -87,9 +87,17 @@ func ValidPRURL(u string) bool {
 }
 
 // Finish records an agent's own report and applies it.
-func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, outcome model.RunOutcome, summary, prURL string) (model.AgentRun, string, error) {
+func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, outcome model.RunOutcome, summary, prURL string, verdict model.ReviewVerdict) (model.AgentRun, string, error) {
 	if !model.ValidAgentOutcome(outcome) {
 		return model.AgentRun{}, "", fmt.Errorf("invalid outcome %q", outcome)
+	}
+	switch {
+	case run.AssumedRole == "reviewer" && outcome == model.OutcomeDone:
+		if verdict != model.VerdictApprove && verdict != model.VerdictChangesRequested && verdict != model.VerdictComment {
+			return model.AgentRun{}, "", errors.New("a review run that finishes done needs verdict approve, changes_requested or comment")
+		}
+	case verdict != "" && run.AssumedRole != "reviewer":
+		return model.AgentRun{}, "", errors.New("verdict is only for review runs")
 	}
 	summary = strings.TrimSpace(summary)
 	if summary == "" {
@@ -109,10 +117,14 @@ func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, o
 	if err != nil {
 		return model.AgentRun{}, "", err
 	}
-	ticketNote := s.applyTicket(ctx, closed, actor, outcome, prURL)
+	ticketNote := s.applyTicket(ctx, closed, actor, outcome, prURL, verdict)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "**Run finished: %s** (`%s`, run `%s`)\n%s", outcome, closed.Backend, short(closed.ID), summary)
+	head := string(outcome)
+	if verdict != "" {
+		head = "review " + string(verdict)
+	}
+	fmt.Fprintf(&b, "**Run finished: %s** (`%s`, run `%s`)\n%s", head, closed.Backend, short(closed.ID), summary)
 	if prURL != "" {
 		fmt.Fprintf(&b, "\nPR: %s", prURL)
 	}
@@ -137,7 +149,7 @@ func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.
 	if err != nil {
 		return model.AgentRun{}, err
 	}
-	ticketNote := s.applyTicket(ctx, closed, systemActor, model.OutcomeUnreported, "")
+	ticketNote := s.applyTicket(ctx, closed, systemActor, model.OutcomeUnreported, "", "")
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Run %s without reporting:** %s (`%s`, run `%s`", status, reason, closed.Backend, short(closed.ID))
@@ -160,7 +172,7 @@ func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.
 
 // applyTicket moves a worker run's ticket and labels it, and releases the
 // run's lease. It returns a line for the message, or "".
-func (s *Service) applyTicket(ctx context.Context, run model.AgentRun, actor Actor, outcome model.RunOutcome, prURL string) string {
+func (s *Service) applyTicket(ctx context.Context, run model.AgentRun, actor Actor, outcome model.RunOutcome, prURL string, verdict model.ReviewVerdict) string {
 	if run.TicketID == nil || run.TicketKey == "" {
 		return ""
 	}
@@ -177,20 +189,56 @@ func (s *Service) applyTicket(ctx context.Context, run model.AgentRun, actor Act
 			_ = s.store.ReleaseLease(ctx, t.ID, "", true)
 		}
 	}
-	if run.AssumedRole != "worker" {
+
+	var (
+		to     model.TicketStatus
+		add    []string
+		remove []string
+	)
+	switch run.AssumedRole {
+	case "worker":
+		eff := effectFor(outcome)
+		if movableFrom(t.Status) {
+			to = eff.to
+		}
+		if eff.label != "" {
+			add = append(add, eff.label)
+		}
+		if eff.to == model.StatusInReview {
+			// Delivered: whatever stopped it before no longer applies, and
+			// the new work needs a new review.
+			remove = append(remove, "changes-requested", "review-approved", "needs-triage", "agent-failed", "agent-blocked")
+		}
+	case "reviewer":
+		if outcome != model.OutcomeDone {
+			break
+		}
+		switch verdict {
+		case model.VerdictChangesRequested:
+			add, remove = []string{"changes-requested"}, []string{"review-approved"}
+			if t.Status == model.StatusInReview {
+				to = model.StatusReady // the orchestrator dispatches the fix-up
+			}
+		case model.VerdictApprove:
+			add, remove = []string{"review-approved"}, []string{"changes-requested"}
+		}
+	default:
 		return ""
 	}
-	eff := effectFor(outcome)
+
 	var notes []string
-	if eff.label != "" && !contains(t.Labels, eff.label) {
-		labels := append(append([]string{}, t.Labels...), eff.label)
+	if labels, changed := relabel(t.Labels, add, remove); changed {
 		if _, err := s.store.UpdateTicket(ctx, t.ID, store.UpdateTicketParams{Labels: labels, HasLabels: true}, actor.PrincipalID, actor.Role); err == nil {
-			notes = append(notes, "labelled `"+eff.label+"`")
+			for _, l := range add {
+				if !contains(t.Labels, l) {
+					notes = append(notes, "labelled `"+l+"`")
+				}
+			}
 		}
 	}
-	if movableFrom(t.Status) && t.Status != eff.to {
-		if _, err := s.store.TransitionTicket(ctx, t.ID, t.Status, eff.to, prURL, actor.PrincipalID, actor.Role); err == nil {
-			notes = append(notes, fmt.Sprintf("%s: %s → %s", t.Key, t.Status, eff.to))
+	if to != "" && t.Status != to {
+		if _, err := s.store.TransitionTicket(ctx, t.ID, t.Status, to, prURL, actor.PrincipalID, actor.Role); err == nil {
+			notes = append(notes, fmt.Sprintf("%s: %s → %s", t.Key, t.Status, to))
 		} else {
 			slog.Warn("lifecycle: ticket transition failed", "ticket", t.Key, "err", err)
 		}
@@ -202,6 +250,26 @@ func (s *Service) applyTicket(ctx context.Context, run model.AgentRun, actor Act
 		return ""
 	}
 	return "Ticket " + strings.Join(notes, ", ") + "."
+}
+
+// relabel adds and removes labels, keeping order; changed reports a change.
+func relabel(labels, add, remove []string) ([]string, bool) {
+	out := []string{}
+	changed := false
+	for _, l := range labels {
+		if contains(remove, l) {
+			changed = true
+			continue
+		}
+		out = append(out, l)
+	}
+	for _, l := range add {
+		if !contains(out, l) {
+			out = append(out, l)
+			changed = true
+		}
+	}
+	return out, changed
 }
 
 // MarkMerged closes a ticket in review whose PR merged (the runner checks

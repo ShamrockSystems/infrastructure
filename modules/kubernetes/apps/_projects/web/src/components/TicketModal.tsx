@@ -36,7 +36,13 @@ export function TicketModal(props: Props) {
       setPrUrl(data.ticket.pr_url || '');
       setLabelsText((data.ticket.labels || []).join(', '));
       if (!runPrompt()) {
-        setRunPrompt(`Work on ${data.ticket.key}: ${data.ticket.title}`);
+        setRunPrompt(
+          `Implement ${data.ticket.key} ("${data.ticket.title}") as the ticket describes.\n\n` +
+            `- Read get_ticket ${data.ticket.key} and its thread first: the acceptance criteria and the operator's decisions are there.\n` +
+            `- Follow the repository's AGENTS.md. No deploys, no switch/apply recipes, no grant requests, no secrets in output.\n` +
+            `- Verify with the relevant build or tests, then open a PR from your run's branch and finish_run pr_opened with it.\n` +
+            `- If the requirements are unclear, finish_run needs_info with numbered questions instead of guessing.`,
+        );
       }
     } catch (err: any) {
       props.onError(err.message);
@@ -181,7 +187,7 @@ export function TicketModal(props: Props) {
                       </Show>
                       <select value={runRole()} onChange={(e) => setRunRole(e.currentTarget.value)}>
                         <option value="worker">role: worker</option>
-                        <option value="orchestrator">role: orchestrator</option>
+                        <option value="reviewer">role: reviewer (needs the ticket's PR)</option>
                       </select>
                     </div>
                     <textarea value={runPrompt()} onInput={(e) => setRunPrompt(e.currentTarget.value)} />

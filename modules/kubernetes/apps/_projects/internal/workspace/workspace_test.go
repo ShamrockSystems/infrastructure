@@ -46,6 +46,12 @@ func TestWorktreeLifecycle(t *testing.T) {
 	git(t, seed, "add", ".")
 	git(t, seed, "commit", "-q", "-m", "three")
 	git(t, tmp, "clone", "-q", "--bare", seed, origin)
+	// A pull request's head, as GitHub publishes it.
+	git(t, seed, "checkout", "-q", "-b", "feature", "main")
+	os.WriteFile(filepath.Join(seed, "pr7"), []byte("seven\n"), 0o644)
+	git(t, seed, "add", ".")
+	git(t, seed, "commit", "-q", "-m", "pr 7")
+	git(t, seed, "push", "-q", origin, "HEAD:refs/pull/7/head")
 
 	m := NewManager(filepath.Join(tmp, "root"))
 	m.allowFileURLs = true
@@ -89,11 +95,35 @@ func TestWorktreeLifecycle(t *testing.T) {
 	if err != nil || !scr.Scratch {
 		t.Fatalf("scratch: %+v %v", scr, err)
 	}
-	if err := m.RemoveScratch(scr); err != nil {
+	if err := m.Release(ctx, scr); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(scr.Dir); !os.IsNotExist(err) {
 		t.Fatal("scratch not removed")
+	}
+
+	// Reviewers get a detached checkout of the PR head, gone with the run.
+	rev := spec
+	rev.Role, rev.PRURL, rev.RunID = "reviewer", "https://github.com/o/r/pull/7", "ddddddddeeeeeeeeffffffff"
+	rws, err := m.Prepare(ctx, rev)
+	if err != nil || !rws.Review || rws.PR != "7" {
+		t.Fatalf("review checkout: %+v %v", rws, err)
+	}
+	if _, err := os.Stat(filepath.Join(rws.Dir, "pr7")); err != nil {
+		t.Fatal("review checkout is not the PR head")
+	}
+	if got := git(t, rws.Dir, "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+		t.Fatalf("review checkout not detached: %q", got)
+	}
+	if err := m.Release(ctx, rws); err != nil {
+		t.Fatal(err)
+	}
+	if out := git(t, filepath.Join(m.Root, "infrastructure", "repo.git"), "worktree", "list"); strings.Contains(out, rws.Dir) {
+		t.Fatalf("review worktree still registered:\n%s", out)
+	}
+	rev.PRURL = ""
+	if _, err := m.Prepare(ctx, rev); err == nil {
+		t.Fatal("review without a PR accepted")
 	}
 
 	wts, _ := m.List()
@@ -142,6 +172,20 @@ func TestWorktreeLifecycle(t *testing.T) {
 	}
 	if _, err := m.Git(ctx, repo, "rev-parse", "--verify", "--quiet", "refs/heads/agent/infra-3"); err == nil {
 		t.Fatal("pushed local branch kept")
+	}
+}
+
+func TestPRNumber(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://github.com/ShamrockSystems/infrastructure/pull/113":       "113",
+		"https://github.com/ShamrockSystems/infrastructure/pull/113/files": "113",
+		"https://github.com/o/r/pull/9#discussion_r1":                      "9",
+		"https://github.com/o/r/issues/9":                                  "",
+		"https://github.com/o/r/pull/x":                                    "",
+	} {
+		if got := PRNumber(in); got != want {
+			t.Fatalf("PRNumber(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

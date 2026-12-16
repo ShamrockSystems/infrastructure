@@ -1047,14 +1047,14 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
-		       p.repo_url, p.base_branch, r.model_note`
+		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, '')`
 
 func runScanTargets(r *model.AgentRun) []any {
 	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
 		&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
 		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
-		&r.RepoURL, &r.BaseBranch, &r.ModelNote}
+		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL}
 }
 
 // activeRunStatuses are the statuses of a run that holds (or waits for) a
@@ -1070,10 +1070,10 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 		r.Status = model.RunQueued
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO agent_runs (project_id, ticket_id, binding_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO agent_runs (project_id, ticket_id, binding_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.BindingID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote).Scan(&r.ID, &r.CreatedAt)
+	`, r.ProjectID, r.TicketID, r.BindingID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID).Scan(&r.ID, &r.CreatedAt)
 	return r, err
 }
 
@@ -1604,4 +1604,28 @@ func (s *Store) QueuedRunCount(ctx context.Context) (int, error) {
 	var n int
 	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM agent_runs WHERE status = 'queued'`).Scan(&n)
 	return n, err
+}
+
+// CountChildRuns counts the runs a run dispatched.
+func (s *Store) CountChildRuns(ctx context.Context, parentID string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM agent_runs WHERE parent_run_id = $1`, parentID).Scan(&n)
+	return n, err
+}
+
+// LastRunAt returns when the latest run in a role was created for a ticket.
+func (s *Store) LastRunAt(ctx context.Context, ticketID, role string) (*time.Time, error) {
+	var t *time.Time
+	err := s.pool.QueryRow(ctx, `SELECT max(created_at) FROM agent_runs WHERE ticket_id = $1 AND assumed_role = $2`, ticketID, role).Scan(&t)
+	return t, err
+}
+
+// LastTransitionTo returns when a ticket last moved into a status.
+func (s *Store) LastTransitionTo(ctx context.Context, ticketID string, to model.TicketStatus) (*time.Time, error) {
+	var t *time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT max(created_at) FROM ticket_events
+		WHERE ticket_id = $1 AND kind = 'transition' AND payload->>'to' = $2
+	`, ticketID, string(to)).Scan(&t)
+	return t, err
 }
