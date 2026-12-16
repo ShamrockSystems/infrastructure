@@ -1,0 +1,14 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-portforward-vm-canary
+  namespace: vms
+rules:
+  - apiGroups:
+      - subresources.kubevirt.io
+    resourceNames:
+      - vm-canary
+    resources:
+      - virtualmachineinstances/portforward
+    verbs:
+      - get

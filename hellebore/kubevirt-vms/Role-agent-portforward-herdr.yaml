@@ -1,0 +1,14 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-portforward-herdr
+  namespace: agents
+rules:
+  - apiGroups:
+      - subresources.kubevirt.io
+    resourceNames:
+      - herdr
+    resources:
+      - virtualmachineinstances/portforward
+    verbs:
+      - get
