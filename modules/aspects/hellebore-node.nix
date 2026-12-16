@@ -57,6 +57,7 @@ in
     # This node's TPM-sealed OpenBao unseal share and the unit that submits
     # it (../kubernetes/apps/openbao.nix).
     den.aspects.openbao-node
+    den.aspects.grants-node
     # nixbot's remote builder (./nix-builder.nix).
     den.aspects.nix-builder
     # CI deploys the nodes one at a time with the safe switch

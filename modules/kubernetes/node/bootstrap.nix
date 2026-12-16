@@ -57,6 +57,9 @@
 #   keycloak/keycloak-cloudflare-access  the Access OIDC client's secret
 #                                    (both ../apps/keycloak.nix, off until
 #                                    they are in sops)
+#   grants/grants-discord            the grants service's Discord webhook
+#                                    URL (../apps/grants.nix), off until it
+#                                    is in sops
 #
 # Argo's key is off until it exists: turning it on before would fail every
 # build's sops validation. To enable, as the operator:

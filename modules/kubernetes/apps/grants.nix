@@ -49,11 +49,22 @@
 # The UI is public through the hellebore tunnel, behind Access; the agents'
 # API is a separate port, in-cluster only, reached by herdr through its
 # network policy (../../hosts.nix).
+#
+# Discord (optional, ./_grants/discord.go): one message per request in the
+# operator's channel, posted when an agent asks (with the approval link)
+# and edited as it is approved, collected, denied or expires. The webhook
+# URL is a secret: `grants/discord-webhook` in the cluster's sops file,
+# delivered by the nodes as the Secret grants/grants-discord once
+# shamrock.kubernetes.grants.discordWebhook is on (hellebore-node.nix).
+# The pod mounts it optionally and re-reads it per post, so turning it on
+# or rotating the URL needs no restart (a Secret volume updates within a
+# minute or so). Never posted: credentials; mentions are off.
 {
   den,
   cloudflare,
   ipam,
   keys,
+  secrets,
   ...
 }:
 let
@@ -72,6 +83,8 @@ let
   k8sRole = "agents-admin";
   k8sServiceAccount = "agents-admin";
   baoRole = "operator-grants";
+  discordSecret = "grants-discord";
+  discordDir = "/run/grants-discord";
 
   # Every host herdr has a `<host>-ops` alias for (services/herdr/_guest.nix).
   sshHosts = [
@@ -219,6 +232,7 @@ in
                       GRANTS_K8S_MOUNT = k8sMount;
                       GRANTS_K8S_ROLE = k8sRole;
                       GRANTS_K8S_NAMESPACE = namespace;
+                      GRANTS_DISCORD_WEBHOOK_FILE = "${discordDir}/webhook";
                     };
                     ports = [
                       {
@@ -247,6 +261,22 @@ in
                       allowPrivilegeEscalation = false;
                       capabilities.drop = [ "ALL" ];
                       readOnlyRootFilesystem = true;
+                    };
+                    volumeMounts = [
+                      {
+                        name = "discord";
+                        mountPath = discordDir;
+                        readOnly = true;
+                      }
+                    ];
+                  }
+                ];
+                volumes = [
+                  {
+                    name = "discord";
+                    secret = {
+                      secretName = discordSecret;
+                      optional = true;
                     };
                   }
                 ];
@@ -392,6 +422,29 @@ in
   };
 
   den.schema.flake.includes = [ den.aspects.grants-config ];
+
+  # ── Hosts: every node (../../aspects/hellebore-node.nix) writes the Discord
+  # webhook's Secret from sops, once it is there.
+  den.aspects.grants-node.nixos =
+    { config, lib, ... }:
+    let
+      cfg = config.shamrock.kubernetes;
+    in
+    {
+      options.shamrock.kubernetes.grants.discordWebhook = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Give the grants service its Discord webhook URL from sops (`grants/discord-webhook` in the cluster's secrets file). Turn on once it is there.";
+      };
+
+      config = lib.mkIf cfg.grants.discordWebhook {
+        sops.secrets."grants/discord-webhook" = {
+          sopsFile = secrets + "/clusters/${cfg.cluster.name}.yaml";
+        };
+        shamrock.kubernetes.bootstrapSecrets."${namespace}/${discordSecret}".files.webhook =
+          config.sops.secrets."grants/discord-webhook".path;
+      };
+    };
 
   # ── Cloudflare: the public name on the hellebore tunnel, behind Access with
   # the operator policy (greennet includes this, like every cluster app's).
