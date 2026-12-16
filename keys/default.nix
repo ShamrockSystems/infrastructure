@@ -53,15 +53,10 @@
   # operator's apply on 2026-12-10, checked against what openbao-0 serves.
   deployCa = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDENjtzHACgq8QCaPWetuQLRFdMHwSX/1eRg5FmdTaYv";
 
-  # nixbot's static key for the Arista (EOS user `nixbot`, network-admin:
-  # modules/network/arista/_startup-config.nix). Retiring: deploy-arista
-  # (modules/ci/effects.nix) now logs in with a 10-minute certificate from
-  # the deploy CA that only an approval in grants can get
-  # (modules/ci/deploy-ca.nix), and no longer receives this key. It stays
-  # on the switch for one round, as a way back; once a certificate run has
-  # applied, set this to null and delete `arista-ssh-key` from
-  # secrets/hosts/nixbot.yaml.
-  nixbotArista = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJpjXxPtkvC6efHrHNiq1uELepFneysLsn6qBJNmot1E nixbot-arista";
+  # (nixbotArista, nixbot's static key for the Arista's `nixbot` user, was
+  # removed on 2026-12-16: deploy-arista logs in with a 10-minute deploy CA
+  # certificate that only an approval in grants can get,
+  # modules/ci/deploy-ca.nix. The first one confirmed in effect run 2821.)
 
   # The operator's Keycloak user (realm shamrock, `cappy`), by its `sub`, the
   # one claim that never changes: what nixbot's admin list and OpenBao's
