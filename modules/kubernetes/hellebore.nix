@@ -31,5 +31,6 @@
     den.aspects.openbao-github # GitHub tokens for herdr: the Keycloak audience (the engine is the openbao stack)
     den.aspects.tofu-state # the OpenTofu stacks' state bucket
     den.aspects.grants # agents ask for SSH and cluster-admin grants, the operator approves (OpenBao signs)
+    den.aspects.kyverno # policy engine (also clones confidential Keycloak client secrets)
   ];
 }
