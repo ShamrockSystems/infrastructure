@@ -131,7 +131,7 @@ func (d *discord) payload(n notice) map[string]any {
 
 	link := d.public + "/r/" + r.ID
 	status := r.Status
-	isApproval := r.Kind == "tofu-apply" || r.Kind == "switch-deploy"
+	isApproval := isApprovalKind(r.Kind)
 	switch r.Status {
 	case "pending":
 		status = fmt.Sprintf("pending, until <t:%d:t>", r.Created.Add(pendingFor).Unix())

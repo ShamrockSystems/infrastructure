@@ -68,6 +68,16 @@ const (
 type approvalRule struct {
 	Role    string   `json:"role"`
 	Effects []string `json:"effects"`
+	// TTL (seconds) of the token minted on approval; 0 means approvalTTL.
+	// The token role's explicit max TTL (grants.nix) caps it as well.
+	TTL int `json:"ttl,omitempty"`
+}
+
+func (r approvalRule) ttl() time.Duration {
+	if r.TTL > 0 {
+		return time.Duration(r.TTL) * time.Second
+	}
+	return approvalTTL
 }
 
 type config struct {
@@ -177,7 +187,7 @@ func loadConfig() config {
 type request struct {
 	ID        string
 	Requester string
-	Kind      string // "ssh", "k8s", "tofu-apply", "switch-deploy"
+	Kind      string // "ssh", "k8s", "tofu-apply", "switch-deploy", "host-deploy"
 	Target    string // host, cluster, stack, or switch
 	TTL       time.Duration
 	Reason    string
@@ -291,7 +301,7 @@ func (s *server) checkAsk(kind, target string, ttl time.Duration) error {
 }
 
 func isApprovalKind(kind string) bool {
-	return kind == "tofu-apply" || kind == "switch-deploy"
+	return kind == "tofu-apply" || kind == "switch-deploy" || kind == "host-deploy"
 }
 
 func isHexSHA(s string) bool {
@@ -316,6 +326,8 @@ func describe(r *request) string {
 		return fmt.Sprintf("Apply OpenTofu stack %s", r.Target)
 	case "switch-deploy":
 		return fmt.Sprintf("Deploy switch configuration (%s)", r.Target)
+	case "host-deploy":
+		return fmt.Sprintf("Deploy NixOS system to %s", r.Target)
 	default:
 		return fmt.Sprintf("%s %s", r.Kind, r.Target)
 	}
@@ -535,7 +547,7 @@ func (s *server) apiCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !isApprovalKind(body.Kind) {
-		apiError(w, http.StatusBadRequest, `kind must be "tofu-apply" or "switch-deploy"`)
+		apiError(w, http.StatusBadRequest, `kind must be "tofu-apply", "switch-deploy" or "host-deploy"`)
 		return
 	}
 	rule, ok := s.cfg.approvalRules[body.Kind+"/"+body.Target]
@@ -560,7 +572,7 @@ func (s *server) apiCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	q := &request{
 		ID: randomID(15), Requester: who.name, Kind: body.Kind, Target: body.Target,
-		TTL: approvalTTL, Reason: body.Summary, Commit: body.Commit,
+		TTL: rule.ttl(), Reason: body.Summary, Commit: body.Commit,
 		PRNumber: body.PRNumber, Summary: body.Summary, Details: body.Details,
 		Created: now, Status: "pending",
 	}
@@ -1026,7 +1038,7 @@ func (s *server) sign(ctx context.Context, se *session, r *request, ttl time.Dur
 			return "", errors.New("no service_account_token in OpenBao's answer")
 		}
 		return t, nil
-	case "tofu-apply", "switch-deploy":
+	case "tofu-apply", "switch-deploy", "host-deploy":
 		rule, ok := s.cfg.approvalRules[r.Kind+"/"+r.Target]
 		if !ok {
 			return "", fmt.Errorf("no OpenBao role configured for %s/%s", r.Kind, r.Target)

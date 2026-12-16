@@ -1,6 +1,10 @@
 # greennet as a CI deploy target (../../aspects/deploy-target.nix), P5/P6 of
-# the plan. Not on merge like the rest: an admin's "Run now" in nixbot
-# runs it (deploy-greennet in ../../ci/effects.nix), with the safe switch:
+# the plan. Deployed on merge (and by "Run now") only once the operator
+# approves it in grants (deploy-greennet in ../../ci/effects.nix,
+# 2026-12-16; until then "Run now" alone): the deploy user accepts only the
+# principal `greennet-approved`, which only the token an approval mints may
+# get signed, not deploy-greennet's own effect names, which the jwt `deploy`
+# role signs for any run of it. Then the safe switch:
 #   `try` (profile and bootloader untouched, dead-man timer: rollback in
 #   10 minutes unless confirmed), then `health` below twice in a row over
 #   fresh ssh connections, which is itself the test that the path CI
@@ -28,6 +32,7 @@ in
       {
         shamrock.deployTarget = {
           from = [ ipam.deployOverlay.peers.nixbot.ipAddress ];
+          principals = [ (ca.approvedPrincipal "greennet") ];
           healthPrincipals = ca.hostPrincipals "arista";
 
           healthInputs = with pkgs; [

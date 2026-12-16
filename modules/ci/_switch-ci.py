@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Switch deploys from CI, approved in grants: deploy-easysmart, deploy-arista.
+"""Deploys from CI that need an approval in grants: deploy-easysmart,
+deploy-arista, and the approval-only hosts' deploy-<host> (greennet).
 
 Run by nixbot's effects (./effects.nix) on pushes to main that change a
 switch's generated config, and by "Run now" (schedule `manual`). Neither
@@ -11,6 +12,9 @@ role, ../kubernetes/apps/grants.nix) that can do exactly one thing:
   arista     sign an SSH certificate for the principal `arista-approved`,
              which the switch maps to its user `nixbot`
              (../network/arista/_startup-config.nix, ./deploy-ca.nix)
+  greennet   sign SSH certificates for `greennet-approved`, its deploy
+             user's only principal (`host-deploy` kind; the effect's ssh
+             wrapper does the signing, ./effects.nix deployApproved)
 
 Subcommands, with the effect's shell between them (the deploy lock, the
 path through deploy-jump, the switch's own tool):
@@ -23,7 +27,8 @@ path through deploy-jump, the switch's own tool):
              the PR head's commit, and run 2693 (2026-12-16) diffed that
              build against itself. Best effort: prints {} when there is none.
 
-  request    Ask grants for approval of `switch-deploy/<target>`. Nothing reads
+  request    Ask grants for approval of `<kind>/<target>` (`switch-deploy`, or
+             `host-deploy` with the effect's own --summary/--details-file). Nothing reads
              the switch before that, so the request shows the GENERATED
              config's change since the base and the whole target config, plus
              the effect's --note on how it applies. Writes the approved token
@@ -198,22 +203,32 @@ def cmd_base(args: argparse.Namespace) -> int:
 
 
 def cmd_request(args: argparse.Namespace) -> int:
-    current = Path(args.config)
-    previous = Path(args.previous_config) if args.previous_config else None
-    summary, details = build_request(
-        switch=args.switch_name,
-        host=args.switch_host,
-        current=current,
-        previous=previous,
-        previous_label=args.previous_label,
-        note=Path(args.note_file).read_text(encoding="utf-8") if args.note_file else "",
-        config_name=args.config_name,
-    )
+    note = Path(args.note_file).read_text(encoding="utf-8") if args.note_file else ""
+    if args.details_file:
+        # A host deploy: the effect renders the summary and the details
+        # (the closure diff) itself.
+        if not args.summary:
+            raise CIError("--details-file needs --summary")
+        summary = args.summary
+        details = note.strip() + "\n\n" + Path(args.details_file).read_text(encoding="utf-8")
+    else:
+        if not (args.config and args.config_name and args.switch_name and args.switch_host):
+            raise CIError("--config, --config-name, --switch-name and --switch-host, or --details-file")
+        previous = Path(args.previous_config) if args.previous_config else None
+        summary, details = build_request(
+            switch=args.switch_name,
+            host=args.switch_host,
+            current=Path(args.config),
+            previous=previous,
+            previous_label=args.previous_label,
+            note=note,
+            config_name=args.config_name,
+        )
     print(f"deploy-{args.target}: {summary}", flush=True)
     approved = request_and_wait_approval(
         grants_url=args.grants_url,
         grants_audience=args.grants_audience,
-        kind="switch-deploy",
+        kind=args.kind,
         target=args.target,
         label=f"deploy-{args.target}",
         commit=args.commit,
@@ -325,13 +340,16 @@ def main() -> int:
     b.add_argument("--audience", default="grants")
 
     r = sub.add_parser("request")
-    r.add_argument("--target", required=True, choices=["easysmart", "arista"])
-    r.add_argument("--config", required=True)
-    r.add_argument("--config-name", required=True)
+    r.add_argument("--kind", default="switch-deploy", choices=["switch-deploy", "host-deploy"])
+    r.add_argument("--target", required=True)
+    r.add_argument("--config", default="")
+    r.add_argument("--config-name", default="")
     r.add_argument("--previous-config", default="")
     r.add_argument("--previous-label", default="main's previous build")
-    r.add_argument("--switch-name", required=True)
-    r.add_argument("--switch-host", required=True)
+    r.add_argument("--switch-name", default="")
+    r.add_argument("--switch-host", default="")
+    r.add_argument("--summary", default="")
+    r.add_argument("--details-file", default="")
     r.add_argument("--note-file", default="")
     r.add_argument("--grants-url", required=True)
     r.add_argument("--grants-audience", default="grants")

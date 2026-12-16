@@ -42,5 +42,15 @@
   # trusted-ca key public` and `no username root ssh principal`, 2026-12-16).
   aristaRole = "arista-approved";
   aristaPrincipal = "arista-approved";
+
+  # The same for NixOS hosts that deploy only after approval (greennet,
+  # ./effects.nix approvedHosts): the host's deploy user accepts this one
+  # principal instead of its effect's names, and only the token grants
+  # mints on approval (approved-host-<host>) may sign it, with the
+  # role of the same name.
+  approvedPrincipal = host: "${host}-approved";
+  # Those hosts. Not deployed on merge without an approval, nor by "Run
+  # now" without one: their deploy effect waits for it either way.
+  approvedHosts = [ "greennet" ];
   aristaCaFile = "shamrock-deploy-ca.pub";
 }
