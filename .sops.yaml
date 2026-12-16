@@ -55,6 +55,14 @@ creation_rules:
       - age:
           - *admin
 
+  # Operator-only: the OpenTofu state bucket's keys and the state's
+  # encryption passphrase (modules/tofu/tofu.nix). CI gets its own copies
+  # from OpenBao, never this file.
+  - path_regex: ^secrets/tofu\.yaml$
+    key_groups:
+      - age:
+          - *admin
+
   # Operator-only, for the same reason: the TL-SG1024DE's admin password.
   # easysmart-deploy decrypts it on this workstation and reaches the switch
   # through an ssh forward via greennet; greennet itself never holds it.

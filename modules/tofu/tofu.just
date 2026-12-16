@@ -1,8 +1,9 @@
 # OpenTofu stacks: `just tofu <recipe> <stack>`. One stack per account, each
 # declared under shamrock.tofu.stacks (see ./tofu.nix); today: cloudflare and
 # openbao. Credentials come out of sops at run time and never reach the store
-# (openbao's is the operator's own `bao login` token); state is local, under
-# .tofu/<stack>/, and gitignored.
+# (openbao's is the operator's own `bao login` token); state is in the
+# cluster's object store, encrypted (s3://tofu-state/<stack>/, see ./tofu.nix),
+# with plaintext backups after each apply under .tofu/<stack>/backups/.
 #
 # No destroy recipe on purpose -- for cloudflare it would delete every record
 # in the account. If you genuinely mean it: nix run .#tofu-<stack>.destroy
@@ -20,3 +21,15 @@ apply stack *args:
 # Read the current state (e.g. `just tofu show cloudflare -json`).
 show stack *args:
     nix run .#tofu-{{stack}}.show -- {{args}}
+
+# Once, after the tofu-state bucket exists (Argo syncs it): its keys and a
+# state passphrase into secrets/tofu.yaml, versioning on the bucket. Needs a
+# cluster-admin kubeconfig. Commit secrets/tofu.yaml afterwards.
+state-setup:
+    nix run .#tofu-state-setup
+
+# Once per stack: move .tofu/<stack>/terraform.tfstate into the bucket,
+# encrypted, keep the local file in .tofu/<stack>/pre-s3/, and plan (which
+# should say no changes).
+migrate stack:
+    nix run .#tofu-{{stack}}.migrate

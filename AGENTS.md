@@ -25,7 +25,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `flake.nix` | Inputs, and a bare `lib.evalModules` over `import-tree ./modules`. No flake-parts. |
 | `ipam/default.nix` | **The address plan.** Networks, VLANs, leases, statics, switch port roles, ASNs. Plain Nix, no `lib`. |
 | `keys/default.nix` | Public SSH keys shared by the hosts and the Arista. |
-| `secrets/` + `.sops.yaml` | sops-encrypted YAML (`common.yaml`, `hosts/<host>.yaml`, `clusters/<cluster>.yaml` shared by a cluster's nodes, operator-only `cloudflare.yaml`, `easysmart.yaml`). `.sops.yaml` decides who can decrypt what. |
+| `secrets/` + `.sops.yaml` | sops-encrypted YAML (`common.yaml`, `hosts/<host>.yaml`, `clusters/<cluster>.yaml` shared by a cluster's nodes, operator-only `cloudflare.yaml`, `easysmart.yaml`, `tofu.yaml`). `.sops.yaml` decides who can decrypt what. |
 | `reference/` | Hand-loaded ESPHome configs and vendored firmware sources for devices this repo doesn't deploy. Reference only. |
 | `justfile` | Host workflows (build, switch, secrets, Pis, HA, grants), and `mod` lines for the areas below that have their own recipes. `just` lists them all. |
 | `modules/den.nix` | den entrypoint: imports den, sets up what every host gets, and passes every module `ipam`, `keys` and `secrets` (a path) as arguments. |
@@ -39,7 +39,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
 | `modules/ci/` + `nixbot.toml` | What CI builds: the flake's `checks` (every host's system, the nixidy environments, the Arista config, the Cloudflare stack, nixfmt). nixbot (below) builds them on every PR and push to main. |
 | `modules/tofu/` | OpenTofu stacks, one per account (`tofu.nix`: the stack option, class registration and wrapper; `tofu.just`). `cloudflare/`: the stack declaration, `_zones.nix`/`_account.nix`, and `_terranix/` (provider, IdPs, WAF, mTLS, and `records/` grouped by purpose). `cloudflare/mtls/`: the client-cert tool, `mtls.just`, and the committed CSRs under `csr/<zone>/`. Private keys never are. `openbao/`: the OpenBao stack (provider, auth methods). |
-| `.tofu/<stack>/` | Gitignored OpenTofu workdir: state, provider cache, the symlinked config. Not a source of anything. |
+| `.tofu/<stack>/` | Gitignored OpenTofu workdir: provider cache, the symlinked config and backend, plaintext state backups taken after each apply. The state itself is in the cluster's object store (`s3://tofu-state/<stack>/`, encrypted by OpenTofu; `modules/tofu/tofu.nix`). Not a source of anything. |
 
 Files and directories under `modules/` whose name starts with `_` are skipped
 by import-tree: they are plain Nix (helpers, generators, hardware scans)
@@ -724,7 +724,7 @@ it.
 | Arista | `just arista diff`, then `just arista apply` (commit timer auto-reverts if verification fails); or CI's manual `deploy-arista` (below) |
 | TL-SG1024DE | `just easysmart diff`, then `just easysmart apply` |
 | CI's manual deploys (greennet, the Arista) | A repository admin in nixbot: "Run now" on the repository's Effects page, schedule `manual`, effect `deploy-greennet` or `deploy-arista`; or `nbo schedule run manual deploy-<name> -f` with an admin API token. Deploys main's head, waits for any running deploy, and the outcome is in the run's log. Agents can't start them. |
-| OpenTofu (Cloudflare, OpenBao) | `just tofu plan <cloudflare\|openbao>`, then `just tofu apply <stack>` (openbao: after `bao login -method=oidc`, operator only). There is deliberately no destroy recipe. |
+| OpenTofu (Cloudflare, OpenBao) | `just tofu plan <cloudflare\|openbao>`, then `just tofu apply <stack>` (openbao: after `bao login -method=oidc`, operator only). There is deliberately no destroy recipe. State: `s3://tofu-state/<stack>/terraform.tfstate` with S3 locking and OpenTofu encryption; keys and passphrase in `secrets/tofu.yaml` (`just tofu state-setup`, once; `just tofu migrate <stack>` moved each local state). |
 | Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
 | Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
 | mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
@@ -927,7 +927,7 @@ hosts):
 
 - Operator `sops` age key (`~/.config/sops/age/keys.txt`), `keys.shamrock` SSH
   private key, Tier 2 SSH CA private key (`~/.shamrock/ssh-ca/agent-ca`), and
-  operator-only secrets (`cloudflare.yaml`, `easysmart.yaml`).
+  operator-only secrets (`cloudflare.yaml`, `easysmart.yaml`, `tofu.yaml`).
 - `hc` is one-way (`hawthorn → herdr`); agents inside `herdr` cannot initiate
   `hc` connections back to `hawthorn`.
 

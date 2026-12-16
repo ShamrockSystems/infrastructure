@@ -35,10 +35,31 @@
 #
 #   nix build .#tofu-<name>.config        read the generated config.tf.json
 #   just tofu plan <name> / just tofu apply <name>
+#
+# State (since 2026-12, phase 1 of ~/plans/iac-deploys.md on herdr): in the
+# cluster's object store, s3://tofu-state/<stack>/terraform.tfstate
+# (../kubernetes/apps/tofu-state.nix), so CI can plan and apply too. Until
+# then it was local, in .tofu/<stack>/; `just tofu migrate <stack>` moves it
+# once, and the wrapper refuses to run while a local state is still there.
+#   - Locking: OpenTofu's S3 lockfile (use_lockfile), a conditional PUT.
+#   - Encryption: OpenTofu's own (aes_gcm, key from a pbkdf2 passphrase),
+#     before the state leaves the machine: the Cloudflare state holds the
+#     Access IdP's client secret. The config goes in through TF_ENCRYPTION,
+#     so the passphrase stays in the environment, like the provider tokens.
+#     Plans saved with -out are encrypted with it too.
+#   - Credentials: secrets/tofu.yaml (operator-only), key `state`: the
+#     bucket owner's keys and the passphrase. Not OpenBao, so the operator's
+#     Cloudflare apply never depends on the cluster's secrets service.
+#   - Backups: after every apply the wrapper pulls the state into
+#     .tofu/<stack>/backups/ (plaintext, gitignored, the last 30), what to
+#     restore from if the object store is gone. The bucket is versioned too.
+#   - The backend block is a separate file (`passthru.backend`), so the
+#     config CI checks (`passthru.config`) is the same as before.
 {
   config,
   den,
   inputs,
+  ipam,
   lib,
   ...
 }:
@@ -46,6 +67,34 @@ let
   system = "x86_64-linux";
   pkgs = inputs.nixpkgs.legacyPackages.${system};
   stacks = config.shamrock.tofu.stacks;
+
+  # Where every stack's state lives (../kubernetes/apps/tofu-state.nix).
+  state = {
+    bucket = "tofu-state";
+    endpoint = "https://${ipam.kubernetes.clusters.hellebore.loadBalancers.addresses.s3.name}";
+    secretsFile = "secrets/tofu.yaml";
+  };
+  # OpenTofu's encryption config, for TF_ENCRYPTION. `$passphrase` is filled in
+  # by the shell; with migrate, unencrypted state is still read (once, for the
+  # move) and written encrypted.
+  encryptionConfig = migrate: ''
+    key_provider "pbkdf2" "state" {
+      passphrase = "$passphrase"
+    }
+    method "aes_gcm" "state" {
+      keys = key_provider.pbkdf2.state
+    }
+    ${lib.optionalString migrate ''method "unencrypted" "migrate" {}''}
+    state {
+      method   = method.aes_gcm.state
+      enforced = ${if migrate then "false" else "true"}
+      ${lib.optionalString migrate "fallback { method = method.unencrypted.migrate }"}
+    }
+    plan {
+      method   = method.aes_gcm.state
+      enforced = true
+    }
+  '';
 
   # One runnable stack. `apply` is the derivation; the others hang off passthru,
   # which is how terranix exposes its own scripts -- a flake output has to be a
@@ -60,64 +109,164 @@ let
       # NIX_TERRAFORM_PLUGIN_DIR, so `tofu init` needs no registry access.
       tofu = pkgs.opentofu.withPlugins stack.providers;
 
-      # State and the provider cache live outside the source, gitignored:
-      # the Nix is the source of truth, and losing state costs a round of
-      # `tofu import`, not any resource.
+      # The provider cache, the config symlink and the state backups live
+      # outside the source, gitignored: the Nix is the source of truth.
       workdir = ".tofu/${name}";
+
+      # The S3 backend, beside config.tf.json. No credentials: those come from
+      # the environment (AWS_*). RGW is not AWS: path-style, any region, and
+      # nothing that asks STS or IMDS.
+      backend = pkgs.writeText "backend.tf.json" (
+        builtins.toJSON {
+          terraform.backend.s3 = {
+            inherit (state) bucket;
+            key = "${name}/terraform.tfstate";
+            region = "us-east-1";
+            endpoints.s3 = state.endpoint;
+            use_path_style = true;
+            use_lockfile = true;
+            skip_credentials_validation = true;
+            skip_region_validation = true;
+            skip_requesting_account_id = true;
+            skip_metadata_api_check = true;
+            skip_s3_checksum = true;
+          };
+        }
+      );
+
+      # The shell that every script starts with: credentials into the
+      # environment, the workdir set up, init done. $1 of mkScript's text
+      # decides how init treats the backend.
+      prelude =
+        {
+          migrate ? false,
+        }:
+        ''
+          # State backups and plan files are plaintext or secret: owner only.
+          umask 077
+          # Anchor to the repo, not $PWD: these run from `nix run`/`just`.
+          repo="$(git rev-parse --show-toplevel)"
+          cd "$repo"
+
+          mkdir -p ${workdir}
+
+          # Until 2026-12-02 a stack's state lived beside its source, in
+          # tf/<name>/. Carry it over once, rather than let a plan against
+          # an empty state propose recreating every resource in the account.
+          if [ -f tf/${name}/terraform.tfstate ] && [ ! -e ${workdir}/terraform.tfstate ]; then
+            echo "moving tf/${name}/ state to ${workdir}/" >&2
+            mv tf/${name}/terraform.tfstate* ${workdir}/
+          fi
+          ${lib.optionalString (!migrate) ''
+            if [ -s ${workdir}/terraform.tfstate ]; then
+              echo "${name}: state is still local (${workdir}/terraform.tfstate); move it first: just tofu migrate ${name}" >&2
+              exit 1
+            fi
+          ''}
+
+          # The store copies are the config. Symlinked rather than written so
+          # a stale hand-edit in the workdir cannot shadow them.
+          ln -sfn ${config} ${workdir}/config.tf.json
+          ln -sfn ${backend} ${workdir}/backend.tf.json
+
+          ${lib.concatStringsSep "\n" (
+            lib.mapAttrsToList (envVar: key: ''
+              ${envVar}="$(sops decrypt --extract '["${name}"]["${key}"]' ${stack.secretsFile})"
+              export ${envVar}
+            '') stack.secretEnv
+          )}
+
+          # The state bucket and the state's encryption (see the header).
+          state="$(sops decrypt --output-type json --extract '["state"]' ${state.secretsFile})" || {
+            echo "no state credentials in ${state.secretsFile}: just tofu state-setup" >&2
+            exit 1
+          }
+          AWS_ACCESS_KEY_ID="$(jq -r '."access-key-id"' <<<"$state")"
+          AWS_SECRET_ACCESS_KEY="$(jq -r '."secret-access-key"' <<<"$state")"
+          passphrase="$(jq -r .passphrase <<<"$state")"
+          unset state
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+          TF_ENCRYPTION="$(cat <<EOF
+          ${encryptionConfig migrate}
+          EOF
+          )"
+          unset passphrase
+          export TF_ENCRYPTION
+
+          cd ${workdir}
+          # -upgrade: the provider is whatever this nixpkgs builds, and the
+          # mirror holds only that build. The gitignored lock file pins the
+          # checksum of the last one seen, so without this every nixpkgs bump
+          # that rebuilds the provider fails init with a checksum mismatch
+          # (2026-11-24, cloudflare 5.19.1). Nix is the pin; the lock file is
+          # a cache.
+        '';
+
+      runtimeInputs = [
+        tofu
+        pkgs.sops
+        pkgs.git
+        pkgs.jq
+        pkgs.coreutils
+        pkgs.findutils
+      ];
 
       mkScript =
         subcommand:
         pkgs.writeShellApplication {
           name = subcommand;
-          runtimeInputs = [
-            tofu
-            pkgs.sops
-            pkgs.git
-          ];
-          text = ''
-            # Anchor to the repo, not $PWD: these run from `nix run`/`just`.
-            repo="$(git rev-parse --show-toplevel)"
-            cd "$repo"
-
-            mkdir -p ${workdir}
-
-            # Until 2026-12-02 a stack's state lived beside its source, in
-            # tf/<name>/. Carry it over once, rather than let a plan against
-            # an empty state propose recreating every resource in the account.
-            if [ -f tf/${name}/terraform.tfstate ] && [ ! -e ${workdir}/terraform.tfstate ]; then
-              echo "moving tf/${name}/ state to ${workdir}/" >&2
-              mv tf/${name}/terraform.tfstate* ${workdir}/
-            fi
-
-            # The store copy is the config. Symlinked rather than written so a
-            # stale hand-edit in the workdir cannot shadow it.
-            ln -sfn ${config} ${workdir}/config.tf.json
-
-            ${lib.concatStringsSep "\n" (
-              lib.mapAttrsToList (envVar: key: ''
-                ${envVar}="$(sops decrypt --extract '["${name}"]["${key}"]' ${stack.secretsFile})"
-                export ${envVar}
-              '') stack.secretEnv
-            )}
-
-            cd ${workdir}
-            # -upgrade: the provider is whatever this nixpkgs builds, and the
-            # mirror holds only that build. The gitignored lock file pins the
-            # checksum of the last one seen, so without this every nixpkgs bump
-            # that rebuilds the provider fails init with a checksum mismatch
-            # (2026-11-24, cloudflare 5.19.1). Nix is the pin; the lock file is
-            # a cache.
+          inherit runtimeInputs;
+          text = prelude { } + ''
             tofu init -input=false -upgrade >/dev/null
-            exec tofu ${subcommand} "$@"
+            ${
+              if subcommand == "apply" then
+                ''
+                  rc=0
+                  tofu apply "$@" || rc=$?
+                  # A plaintext copy to restore from (see the header).
+                  mkdir -p backups
+                  if tofu state pull >"backups/$(date -u +%Y%m%dT%H%M%SZ).tfstate.new"; then
+                    for f in backups/*.tfstate.new; do mv "$f" "''${f%.new}"; done
+                  else
+                    rm -f backups/*.tfstate.new
+                    echo "warning: could not back up the state" >&2
+                  fi
+                  find backups -name '*.tfstate' | sort | head -n -30 | xargs -r rm -f
+                  exit "$rc"
+                ''
+              else
+                ''
+                  exec tofu ${subcommand} "$@"
+                ''
+            }
           '';
         };
 
+      # Once per stack: the local state into the bucket, encrypted. Leaves the
+      # local copy in pre-s3/ and shows a plan, which should say no changes.
+      migrate = pkgs.writeShellApplication {
+        name = "migrate";
+        inherit runtimeInputs;
+        text = prelude { migrate = true; } + ''
+          [ -s terraform.tfstate ] || { echo "${name}: no local state to migrate" >&2; exit 1; }
+          tofu init -input=false -upgrade -migrate-state -force-copy
+          mkdir -p pre-s3
+          mv terraform.tfstate* pre-s3/
+          echo "${name}: state is in s3://${state.bucket}/${name}/terraform.tfstate; local copy in ${workdir}/pre-s3/" >&2
+          echo "checking: the plan below should report no changes" >&2
+          tofu plan -input=false -detailed-exitcode -lock=false || {
+            rc=$?
+            [ "$rc" = 2 ] && echo "${name}: the plan shows changes; compare with pre-s3/ before applying" >&2
+            exit "$rc"
+          }
+        '';
+      };
       scripts = lib.genAttrs [ "plan" "apply" "destroy" "init" "show" ] mkScript;
     in
     scripts.apply.overrideAttrs {
       name = "tofu-${name}";
       passthru = scripts // {
-        inherit config;
+        inherit config backend migrate;
       };
     };
 in
@@ -156,6 +305,64 @@ in
   };
 
   config = {
+    # Once, by the operator, after the tofu-state bucket exists: its owner's
+    # keys (from the claim's Secret, with the operator's cluster-admin
+    # kubeconfig) and a new state passphrase into secrets/tofu.yaml, then
+    # versioning and a lifecycle on the bucket. Re-runnable: it updates the
+    # keys and never replaces an existing passphrase, which would make every
+    # stack's state unreadable.
+    flake.packages.${system}.tofu-state-setup = pkgs.writeShellApplication {
+      name = "tofu-state-setup";
+      runtimeInputs = with pkgs; [
+        sops
+        jq
+        git
+        kubectl
+        awscli2
+        coreutils
+      ];
+      text = ''
+        umask 077
+        cd "$(git rev-parse --show-toplevel)"
+        file=${state.secretsFile}
+        secret="$(kubectl -n tofu-state get secret tofu-state -o json)" || {
+          echo "can't read Secret tofu-state/tofu-state (cluster-admin kubeconfig? has Argo synced tofu-state?)" >&2
+          exit 1
+        }
+        set_value() { # <key>, value on stdin
+          jq -R . | sops set --value-stdin "$file" "[\"state\"][\"$1\"]"
+        }
+        if [ ! -e "$file" ]; then
+          printf 'state: {}\n' | sops encrypt --filename-override "$file" \
+            --input-type yaml --output-type yaml /dev/stdin >"$file.new"
+          mv "$file.new" "$file"
+          echo "created $file"
+        fi
+        jq -r '.data.AWS_ACCESS_KEY_ID | @base64d' <<<"$secret" | tr -d '\n' | set_value access-key-id
+        jq -r '.data.AWS_SECRET_ACCESS_KEY | @base64d' <<<"$secret" | tr -d '\n' | set_value secret-access-key
+        if sops decrypt --extract '["state"]["passphrase"]' "$file" >/dev/null 2>&1; then
+          echo "passphrase: kept the existing one"
+        else
+          head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | set_value passphrase
+          echo "passphrase: generated"
+        fi
+
+        AWS_ACCESS_KEY_ID="$(jq -r '.data.AWS_ACCESS_KEY_ID | @base64d' <<<"$secret")"
+        AWS_SECRET_ACCESS_KEY="$(jq -r '.data.AWS_SECRET_ACCESS_KEY | @base64d' <<<"$secret")"
+        unset secret
+        export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION=us-east-1
+        s3=(aws --endpoint-url ${state.endpoint} s3api)
+        "''${s3[@]}" put-bucket-versioning --bucket ${state.bucket} \
+          --versioning-configuration Status=Enabled
+        "''${s3[@]}" put-bucket-lifecycle-configuration --bucket ${state.bucket} \
+          --lifecycle-configuration '{"Rules":[{"ID":"old-versions","Status":"Enabled","Filter":{"Prefix":""},
+            "NoncurrentVersionExpiration":{"NoncurrentDays":180},
+            "AbortIncompleteMultipartUpload":{"DaysAfterInitiation":7}}]}'
+        echo "bucket: versioning $("''${s3[@]}" get-bucket-versioning --bucket ${state.bucket} --query Status --output text)"
+        echo "next: just tofu migrate <stack>, for each stack; then commit $file"
+      '';
+    };
+
     # Register each class. Without this, a `<name> = { ... }` key on an aspect
     # is not recognised as class content and is silently ignored.
     den.classes = lib.mapAttrs (_: _: { }) stacks;
