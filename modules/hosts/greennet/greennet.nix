@@ -30,6 +30,7 @@
       den.aspects.keycloak-public
       den.aspects.nixbot-public
       den.aspects.grants-public
+      den.aspects.projects-public
       den.aspects.transit-tracker-public
       den.aspects.slzb-mr3u
       den.aspects.shamrock-power

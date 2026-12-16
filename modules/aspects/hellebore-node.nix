@@ -58,6 +58,7 @@ in
     # it (../kubernetes/apps/openbao.nix).
     den.aspects.openbao-node
     den.aspects.grants-node
+    den.aspects.projects-node
     # nixbot's remote builder (./nix-builder.nix).
     den.aspects.nix-builder
     # CI deploys the nodes one at a time with the safe switch

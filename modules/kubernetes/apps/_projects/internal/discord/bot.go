@@ -1,0 +1,838 @@
+package discord
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"shamrock.systems/projects/internal/config"
+	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/store"
+)
+
+var slugSanitizeRe = regexp.MustCompile(`[^a-z0-9-]+`)
+
+func SanitizeChannelName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, "_", "-")
+	s = strings.ReplaceAll(s, " ", "-")
+	s = slugSanitizeRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	if s == "" {
+		s = "channel"
+	}
+	if len(s) > 85 {
+		s = s[:85]
+	}
+	return s
+}
+
+func DeadChannelName(channelID, slug string) string {
+	h := sha256.Sum256([]byte(channelID + ":" + slug))
+	short := hex.EncodeToString(h[:3])
+	base := SanitizeChannelName(slug)
+	name := fmt.Sprintf("dead-%s-%s", short, base)
+	if len(name) > 100 {
+		name = name[:100]
+	}
+	return name
+}
+
+type ChannelManager interface {
+	Enabled() bool
+	EnsureChannel(ctx context.Context, ownerType model.ChannelOwnerType, ownerID, slug, topic string) (model.ChannelBinding, error)
+	ArchiveChannel(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string) error
+	PostToChannel(ctx context.Context, binding model.ChannelBinding, ownerType model.ChannelOwnerType, ownerID string, actorID *string, assumedRole, sessionID, authorDisplay string, trust model.TrustTier, content string, pingOperator bool, embed *MessageEmbed) (model.ChannelMessage, error)
+}
+
+type MessageEmbed struct {
+	Title       string
+	URL         string
+	Description string
+	Color       int
+}
+
+type Bot struct {
+	cfg   config.Config
+	store *store.Store
+
+	mu          sync.RWMutex
+	session     *discordgo.Session
+	botUserID   string
+	webhookMu   sync.Mutex
+	webhooks    map[string]*discordgo.Webhook // channelID -> webhook
+	webhookIDs  map[string]bool               // webhookID -> true (ignore own echoes)
+}
+
+func New(cfg config.Config, st *store.Store) *Bot {
+	return &Bot{
+		cfg:        cfg,
+		store:      st,
+		webhooks:   make(map[string]*discordgo.Webhook),
+		webhookIDs: make(map[string]bool),
+	}
+}
+
+func (b *Bot) Enabled() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.session != nil
+}
+
+func (b *Bot) Start(ctx context.Context) {
+	if b.cfg.DiscordBotTokenFile == "" {
+		slog.Info("discord: bot token file not configured; running without Discord gateway")
+		return
+	}
+	for {
+		tokBytes, err := os.ReadFile(b.cfg.DiscordBotTokenFile)
+		tok := strings.TrimSpace(string(tokBytes))
+		if err != nil || tok == "" {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+				continue
+			}
+		}
+		if err := b.connect(ctx, tok); err != nil {
+			slog.Warn("discord: connect failed, retrying", "err", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+				continue
+			}
+		}
+		<-ctx.Done()
+		b.close()
+		return
+	}
+}
+
+func (b *Bot) connect(ctx context.Context, token string) error {
+	dg, err := discordgo.New("Bot " + token)
+	if err != nil {
+		return err
+	}
+	dg.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsMessageContent
+
+	dg.AddHandler(b.onMessageCreate)
+	dg.AddHandler(b.onMessageUpdate)
+	dg.AddHandler(b.onMessageDelete)
+	dg.AddHandler(b.onChannelDelete)
+	dg.AddHandler(b.onInteraction)
+
+	if err := dg.Open(); err != nil {
+		return err
+	}
+
+	b.mu.Lock()
+	b.session = dg
+	if dg.State != nil && dg.State.User != nil {
+		b.botUserID = dg.State.User.ID
+	}
+	b.mu.Unlock()
+
+	if err := b.registerCommands(dg); err != nil {
+		slog.Warn("discord: failed to register slash commands", "err", err)
+	}
+	slog.Info("discord: gateway connected", "guild", b.cfg.DiscordGuildID, "active_cat", b.cfg.DiscordActiveCategory)
+	return nil
+}
+
+func (b *Bot) close() {
+	b.mu.Lock()
+	s := b.session
+	b.session = nil
+	b.mu.Unlock()
+	if s != nil {
+		_ = s.Close()
+	}
+}
+
+func (b *Bot) sess() (*discordgo.Session, error) {
+	b.mu.RLock()
+	s := b.session
+	b.mu.RUnlock()
+	if s == nil {
+		return nil, errors.New("discord bot is not connected")
+	}
+	return s, nil
+}
+
+func (b *Bot) EnsureChannel(ctx context.Context, ownerType model.ChannelOwnerType, ownerID, slug, topic string) (model.ChannelBinding, error) {
+	if existing, err := b.store.GetActiveBinding(ctx, ownerType, ownerID); err == nil {
+		return existing, nil
+	}
+	s, err := b.sess()
+	if err != nil {
+		return model.ChannelBinding{}, err
+	}
+	name := SanitizeChannelName(slug)
+	ch, err := s.GuildChannelCreateComplex(b.cfg.DiscordGuildID, discordgo.GuildChannelCreateData{
+		Name:     name,
+		Type:     discordgo.ChannelTypeGuildText,
+		Topic:    topic,
+		ParentID: b.cfg.DiscordActiveCategory,
+	})
+	if err != nil {
+		return model.ChannelBinding{}, fmt.Errorf("discord create channel: %w", err)
+	}
+	return b.store.CreateChannelBinding(ctx, model.ChannelBinding{
+		OwnerType:         ownerType,
+		OwnerID:           ownerID,
+		DiscordGuildID:    b.cfg.DiscordGuildID,
+		DiscordChannelID:  ch.ID,
+		DiscordCategoryID: b.cfg.DiscordActiveCategory,
+		Slug:              name,
+	})
+}
+
+func (b *Bot) ArchiveChannel(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string) error {
+	binding, err := b.store.GetActiveBinding(ctx, ownerType, ownerID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s, err := b.sess()
+	if err != nil {
+		return err
+	}
+
+	deadName := DeadChannelName(binding.DiscordChannelID, binding.Slug)
+	// Lock channel read-only for @everyone (GuildID == @everyone role ID).
+	_ = s.ChannelPermissionSet(binding.DiscordChannelID, binding.DiscordGuildID, discordgo.PermissionOverwriteTypeRole, 0, discordgo.PermissionSendMessages)
+	if _, err := s.ChannelEdit(binding.DiscordChannelID, &discordgo.ChannelEdit{
+		Name:     deadName,
+		ParentID: b.cfg.DiscordGraveyardCat,
+	}); err != nil {
+		return fmt.Errorf("discord move to graveyard: %w", err)
+	}
+	if err := b.store.MarkBindingArchived(ctx, binding.ID, b.cfg.DiscordGraveyardCat, deadName); err != nil {
+		return err
+	}
+
+	// Enforce rolling FIFO cap in graveyard category.
+	archived, err := b.store.ListArchivedBindings(ctx, b.cfg.DiscordGraveyardCat)
+	if err != nil {
+		return err
+	}
+	maxGraveyard := b.cfg.DiscordGraveyardMax
+	if maxGraveyard <= 0 {
+		maxGraveyard = 8
+	}
+	for len(archived) > maxGraveyard {
+		oldest := archived[0]
+		archived = archived[1:]
+		if _, err := s.ChannelDelete(oldest.DiscordChannelID); err != nil {
+			slog.Warn("discord: failed to evict oldest graveyard channel", "channel", oldest.DiscordChannelID, "err", err)
+		}
+		_ = b.store.MarkBindingDetachedByChannelID(ctx, oldest.DiscordChannelID, "deleted")
+	}
+	return nil
+}
+
+func (b *Bot) ensureWebhook(s *discordgo.Session, channelID string) (*discordgo.Webhook, error) {
+	b.webhookMu.Lock()
+	if wh, ok := b.webhooks[channelID]; ok {
+		b.webhookMu.Unlock()
+		return wh, nil
+	}
+	b.webhookMu.Unlock()
+
+	existing, err := s.ChannelWebhooks(channelID)
+	if err == nil {
+		for _, wh := range existing {
+			if wh.Name == "shamrock-projects" && wh.Token != "" {
+				b.webhookMu.Lock()
+				b.webhooks[channelID] = wh
+				b.webhookIDs[wh.ID] = true
+				b.webhookMu.Unlock()
+				return wh, nil
+			}
+		}
+	}
+	wh, err := s.WebhookCreate(channelID, "shamrock-projects", "")
+	if err != nil {
+		return nil, err
+	}
+	b.webhookMu.Lock()
+	b.webhooks[channelID] = wh
+	b.webhookIDs[wh.ID] = true
+	b.webhookMu.Unlock()
+	return wh, nil
+}
+
+func (b *Bot) PostToChannel(
+	ctx context.Context,
+	binding model.ChannelBinding,
+	ownerType model.ChannelOwnerType,
+	ownerID string,
+	actorID *string,
+	assumedRole, sessionID, authorDisplay string,
+	trust model.TrustTier,
+	content string,
+	pingOperator bool,
+	embed *MessageEmbed,
+) (model.ChannelMessage, error) {
+	var sidPtr *string
+	if sessionID != "" {
+		sidPtr = &sessionID
+	}
+	var bindPtr *string
+	if binding.ID != "" {
+		bindPtr = &binding.ID
+	}
+
+	var discordMsgID *string
+	if s, err := b.sess(); err == nil && binding.DiscordChannelID != "" && binding.Managed {
+		allowed := &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}
+		fullContent := content
+		if pingOperator && len(b.cfg.DiscordOperatorIDs) > 0 {
+			allowed.Users = b.cfg.DiscordOperatorIDs
+			var pings []string
+			for _, id := range b.cfg.DiscordOperatorIDs {
+				pings = append(pings, "<@"+id+">")
+			}
+			fullContent = strings.Join(pings, " ") + " " + fullContent
+		}
+
+		var embeds []*discordgo.MessageEmbed
+		if embed != nil {
+			embeds = append(embeds, &discordgo.MessageEmbed{
+				Title:       embed.Title,
+				URL:         embed.URL,
+				Description: embed.Description,
+				Color:       embed.Color,
+			})
+		}
+
+		if wh, whErr := b.ensureWebhook(s, binding.DiscordChannelID); whErr == nil {
+			msg, err := s.WebhookExecute(wh.ID, wh.Token, true, &discordgo.WebhookParams{
+				Username:        clipStr(authorDisplay, 80),
+				Content:         clipStr(fullContent, 1950),
+				Embeds:          embeds,
+				AllowedMentions: allowed,
+			})
+			if err == nil && msg != nil {
+				discordMsgID = &msg.ID
+			} else if err != nil {
+				slog.Warn("discord: webhook post failed", "channel", binding.DiscordChannelID, "err", err)
+			}
+		} else {
+			msg, err := s.ChannelMessageSendComplex(binding.DiscordChannelID, &discordgo.MessageSend{
+				Content:         clipStr(fmt.Sprintf("**%s**: %s", authorDisplay, fullContent), 1950),
+				Embeds:          embeds,
+				AllowedMentions: allowed,
+			})
+			if err == nil && msg != nil {
+				discordMsgID = &msg.ID
+			}
+		}
+	}
+
+	return b.store.AppendMessage(ctx, model.ChannelMessage{
+		BindingID:        bindPtr,
+		OwnerType:        ownerType,
+		OwnerID:          ownerID,
+		Source:           "mcp",
+		DiscordMessageID: discordMsgID,
+		ActorPrincipalID: actorID,
+		AssumedRole:      assumedRole,
+		SessionID:        sidPtr,
+		AuthorDisplay:    authorDisplay,
+		TrustTier:        trust,
+		Content:          content,
+	})
+}
+
+// ── Gateway Event Handlers ───────────────────────────────────────────────────
+
+func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
+	if m.Author == nil || m.GuildID != b.cfg.DiscordGuildID {
+		return
+	}
+	if m.Author.ID == b.botUserID {
+		return
+	}
+	b.webhookMu.Lock()
+	isOwnWebhook := b.webhookIDs[m.WebhookID]
+	b.webhookMu.Unlock()
+	if isOwnWebhook {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	binding, err := b.store.GetBindingByChannelID(ctx, m.ChannelID)
+	if err != nil || !binding.Managed {
+		return
+	}
+	trust := model.TrustForeign
+	var actorID *string
+	display := m.Author.Username
+	if slices.Contains(b.cfg.DiscordOperatorIDs, m.Author.ID) {
+		trust = model.TrustOperator
+	}
+	if p, err := b.store.GetPrincipalByDiscordID(ctx, m.Author.ID); err == nil {
+		actorID = &p.ID
+		trust = p.TrustTier
+		if p.DisplayName != "" {
+			display = p.DisplayName
+		}
+	}
+	msgID := m.ID
+	_, _ = b.store.AppendMessage(ctx, model.ChannelMessage{
+		BindingID:        &binding.ID,
+		OwnerType:        binding.OwnerType,
+		OwnerID:          binding.OwnerID,
+		Source:           "discord",
+		DiscordMessageID: &msgID,
+		ActorPrincipalID: actorID,
+		AuthorDisplay:    display,
+		TrustTier:        trust,
+		Content:          m.Content,
+	})
+}
+
+func (b *Bot) onMessageUpdate(s *discordgo.Session, m *discordgo.MessageUpdate) {
+	if m.GuildID != b.cfg.DiscordGuildID || m.Content == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = b.store.UpdateMessageByDiscordID(ctx, m.ID, m.Content)
+}
+
+func (b *Bot) onMessageDelete(s *discordgo.Session, m *discordgo.MessageDelete) {
+	if m.GuildID != b.cfg.DiscordGuildID {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = b.store.SoftDeleteMessageByDiscordID(ctx, m.ID)
+}
+
+func (b *Bot) onChannelDelete(s *discordgo.Session, c *discordgo.ChannelDelete) {
+	if c.GuildID != b.cfg.DiscordGuildID {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = b.store.MarkBindingDetachedByChannelID(ctx, c.ID, "deleted")
+}
+
+// ── Slash Commands & 0/1/N Steering ──────────────────────────────────────────
+
+func (b *Bot) registerCommands(s *discordgo.Session) error {
+	cmds := []*discordgo.ApplicationCommand{
+		{
+			Name:        "sessions",
+			Description: "List active herdr sessions attached to this channel",
+		},
+		{
+			Name:        "run",
+			Description: "Start a new herdr agent session attached to this channel",
+			Options: []*discordgo.ApplicationCommandOption{
+				{Type: discordgo.ApplicationCommandOptionString, Name: "prompt", Description: "Task prompt for the agent", Required: true},
+				{Type: discordgo.ApplicationCommandOptionString, Name: "ticket", Description: "Optional ticket key (e.g. INFRA-42)"},
+				{Type: discordgo.ApplicationCommandOptionString, Name: "role", Description: "Virtual assumed role (worker | orchestrator)"},
+				{Type: discordgo.ApplicationCommandOptionString, Name: "backend", Description: "Agent backend (qwen:low | qwen4:low | go:muse-ember-1.1-free:high)"},
+			},
+		},
+		{
+			Name:        "steer",
+			Description: "Send steering instructions to an attached herdr session",
+			Options: []*discordgo.ApplicationCommandOption{
+				{Type: discordgo.ApplicationCommandOptionString, Name: "message", Description: "Instruction to send", Required: true},
+				{Type: discordgo.ApplicationCommandOptionString, Name: "session", Description: "Target session (required when multiple sessions are attached)", Autocomplete: true},
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "mode",
+					Description: "Delivery mode (default: queue until idle)",
+					Choices: []*discordgo.ApplicationCommandOptionChoice{
+						{Name: "queue (wait until idle)", Value: "queue"},
+						{Name: "interrupt (ctrl+c then send)", Value: "interrupt"},
+						{Name: "immediate (send right now)", Value: "immediate"},
+					},
+				},
+			},
+		},
+		{
+			Name:        "broadcast",
+			Description: "Send a message to ALL active herdr sessions attached to this channel",
+			Options: []*discordgo.ApplicationCommandOption{
+				{Type: discordgo.ApplicationCommandOptionString, Name: "message", Description: "Broadcast message", Required: true},
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "mode",
+					Description: "Delivery mode",
+					Choices: []*discordgo.ApplicationCommandOptionChoice{
+						{Name: "queue", Value: "queue"},
+						{Name: "interrupt", Value: "interrupt"},
+						{Name: "immediate", Value: "immediate"},
+					},
+				},
+			},
+		},
+		{
+			Name:        "stop",
+			Description: "Interrupt or terminate an attached herdr session",
+			Options: []*discordgo.ApplicationCommandOption{
+				{Type: discordgo.ApplicationCommandOptionString, Name: "session", Description: "Target session (required when multiple sessions are attached)", Autocomplete: true},
+				{Type: discordgo.ApplicationCommandOptionBoolean, Name: "kill", Description: "Kill the session instead of just interrupting"},
+			},
+		},
+	}
+	_, err := s.ApplicationCommandBulkOverwrite(s.State.User.ID, b.cfg.DiscordGuildID, cmds)
+	return err
+}
+
+func interactionUserID(i *discordgo.InteractionCreate) string {
+	if i.Member != nil && i.Member.User != nil {
+		return i.Member.User.ID
+	}
+	if i.User != nil {
+		return i.User.ID
+	}
+	return ""
+}
+
+func (b *Bot) isOperator(userID string) bool {
+	return userID != "" && slices.Contains(b.cfg.DiscordOperatorIDs, userID)
+}
+
+func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	uid := interactionUserID(i)
+	if i.Type == discordgo.InteractionApplicationCommandAutocomplete {
+		if !b.isOperator(uid) {
+			_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+				Type: discordgo.InteractionApplicationCommandAutocompleteResult,
+				Data: &discordgo.InteractionResponseData{},
+			})
+			return
+		}
+		b.handleAutocomplete(ctx, s, i)
+		return
+	}
+	if i.Type != discordgo.InteractionApplicationCommand {
+		return
+	}
+	if !b.isOperator(uid) {
+		respondEphemeral(s, i, "Permission denied: only allowlisted operators may control herdr sessions.")
+		return
+	}
+
+	binding, err := b.store.GetBindingByChannelID(ctx, i.ChannelID)
+	if err != nil || !binding.Managed {
+		respondEphemeral(s, i, "This channel is not an active managed project/epic/ticket channel.")
+		return
+	}
+
+	data := i.ApplicationCommandData()
+	switch data.Name {
+	case "sessions":
+		b.cmdSessions(ctx, s, i, binding)
+	case "run":
+		b.cmdRun(ctx, s, i, binding, uid)
+	case "steer":
+		b.cmdSteer(ctx, s, i, binding, uid)
+	case "broadcast":
+		b.cmdBroadcast(ctx, s, i, binding, uid)
+	case "stop":
+		b.cmdStop(ctx, s, i, binding, uid)
+	}
+}
+
+func (b *Bot) handleAutocomplete(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate) {
+	binding, err := b.store.GetBindingByChannelID(ctx, i.ChannelID)
+	if err != nil {
+		return
+	}
+	runs, _ := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	var choices []*discordgo.ApplicationCommandOptionChoice
+	for _, r := range runs {
+		addr := r.HCAddr
+		if addr == "" {
+			addr = "queued"
+		}
+		label := fmt.Sprintf("%s · %s · %s · %s", addr, r.AssumedRole, r.Backend, r.Status)
+		if r.TicketKey != "" {
+			label += " · " + r.TicketKey
+		}
+		choices = append(choices, &discordgo.ApplicationCommandOptionChoice{
+			Name:  clipStr(label, 100),
+			Value: r.ID,
+		})
+	}
+	_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionApplicationCommandAutocompleteResult,
+		Data: &discordgo.InteractionResponseData{Choices: choices},
+	})
+}
+
+func optString(opts []*discordgo.ApplicationCommandInteractionDataOption, name string) string {
+	for _, o := range opts {
+		if o.Name == name {
+			return o.StringValue()
+		}
+	}
+	return ""
+}
+
+func optBool(opts []*discordgo.ApplicationCommandInteractionDataOption, name string) bool {
+	for _, o := range opts {
+		if o.Name == name {
+			return o.BoolValue()
+		}
+	}
+	return false
+}
+
+func ResolveTargetRun(runs []model.AgentRun, selector string) (model.AgentRun, error) {
+	if len(runs) == 0 {
+		return model.AgentRun{}, errors.New("no active sessions attached to this channel; use `/run` to start one")
+	}
+	if selector == "" {
+		if len(runs) == 1 {
+			return runs[0], nil
+		}
+		var names []string
+		for _, r := range runs {
+			addr := r.HCAddr
+			if addr == "" {
+				addr = r.ID[:8]
+			}
+			names = append(names, fmt.Sprintf("`%s` (%s/%s/%s)", addr, r.AssumedRole, r.Backend, r.Status))
+		}
+		return model.AgentRun{}, fmt.Errorf("%d active sessions attached (%s); specify `session:` or use `/broadcast`", len(runs), strings.Join(names, ", "))
+	}
+	for _, r := range runs {
+		if r.ID == selector || r.HCAddr == selector || r.HCName == selector {
+			return r, nil
+		}
+	}
+	return model.AgentRun{}, fmt.Errorf("session %q not found among active sessions in this channel", selector)
+}
+
+func (b *Bot) cmdSessions(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding) {
+	runs, err := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	if err != nil {
+		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
+		return
+	}
+	if len(runs) == 0 {
+		respondEphemeral(s, i, "No active sessions attached to this channel.")
+		return
+	}
+	var lines []string
+	for _, r := range runs {
+		addr := r.HCAddr
+		if addr == "" {
+			addr = "queued"
+		}
+		line := fmt.Sprintf("• `%s` (`%s`) — **%s** · `%s` · role `%s` · turns: %d", r.ID[:8], addr, r.Status, r.Backend, r.AssumedRole, r.TurnCount)
+		if r.TicketKey != "" {
+			line += " · " + r.TicketKey
+		}
+		lines = append(lines, line)
+	}
+	respondEphemeral(s, i, strings.Join(lines, "\n"))
+}
+
+func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
+	opts := i.ApplicationCommandData().Options
+	prompt := optString(opts, "prompt")
+	ticketKey := optString(opts, "ticket")
+	role := optString(opts, "role")
+	if role == "" {
+		role = "worker"
+	}
+	backend := optString(opts, "backend")
+	if backend == "" {
+		backend = "qwen:low"
+	}
+
+	var projectID string
+	var ticketID *string
+	switch binding.OwnerType {
+	case model.OwnerProject:
+		projectID = binding.OwnerID
+	case model.OwnerEpic:
+		ep, err := b.store.GetEpic(ctx, binding.OwnerID)
+		if err != nil {
+			respondEphemeral(s, i, "Failed to resolve epic project.")
+			return
+		}
+		projectID = ep.ProjectID
+	case model.OwnerTicket:
+		var t model.Ticket
+		err := b.store.Pool().QueryRow(ctx, `SELECT id, project_id, key FROM tickets WHERE id = $1`, binding.OwnerID).Scan(&t.ID, &t.ProjectID, &t.Key)
+		if err != nil {
+			respondEphemeral(s, i, "Failed to resolve ticket.")
+			return
+		}
+		projectID = t.ProjectID
+		ticketID = &t.ID
+	}
+	if ticketKey != "" {
+		t, err := b.store.GetTicketByKey(ctx, ticketKey)
+		if err != nil {
+			respondEphemeral(s, i, fmt.Sprintf("Unknown ticket %q.", ticketKey))
+			return
+		}
+		projectID = t.ProjectID
+		ticketID = &t.ID
+	}
+
+	var reqPrincipal *string
+	if p, err := b.store.GetPrincipalByDiscordID(ctx, uid); err == nil {
+		reqPrincipal = &p.ID
+	}
+	run, err := b.store.CreateRun(ctx, model.AgentRun{
+		ProjectID:              projectID,
+		TicketID:               ticketID,
+		BindingID:              &binding.ID,
+		RequestedByPrincipalID: reqPrincipal,
+		AssumedRole:            role,
+		Backend:                backend,
+		Prompt:                 prompt,
+		Status:                 model.RunQueued,
+	})
+	if err != nil {
+		respondEphemeral(s, i, "Failed to queue run: "+err.Error())
+		return
+	}
+	respondPublic(s, i, fmt.Sprintf("Queued session `%s` (`%s`, role `%s`)", run.ID[:8], backend, role))
+}
+
+func (b *Bot) cmdSteer(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
+	opts := i.ApplicationCommandData().Options
+	msg := optString(opts, "message")
+	selector := optString(opts, "session")
+	mode := model.SteeringMode(optString(opts, "mode"))
+	if mode == "" {
+		mode = model.SteerQueue
+	}
+	runs, err := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	if err != nil {
+		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
+		return
+	}
+	target, err := ResolveTargetRun(runs, selector)
+	if err != nil {
+		respondEphemeral(s, i, err.Error())
+		return
+	}
+	if _, err := b.store.EnqueueSteering(ctx, target.ID, uid, mode, msg); err != nil {
+		respondEphemeral(s, i, "Failed to queue steering: "+err.Error())
+		return
+	}
+	_, _ = b.store.AppendMessage(ctx, model.ChannelMessage{
+		BindingID:     &binding.ID,
+		OwnerType:     binding.OwnerType,
+		OwnerID:       binding.OwnerID,
+		Source:        "discord",
+		SessionID:     &target.ID,
+		AuthorDisplay: "Operator (/steer)",
+		TrustTier:     model.TrustOperator,
+		Content:       fmt.Sprintf("[steer %s -> %s] %s", mode, target.ID[:8], msg),
+	})
+	respondPublic(s, i, fmt.Sprintf("Steer (%s) queued for `%s` (`%s`): %s", mode, target.ID[:8], target.HCAddr, clipStr(msg, 200)))
+}
+
+func (b *Bot) cmdBroadcast(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
+	opts := i.ApplicationCommandData().Options
+	msg := optString(opts, "message")
+	mode := model.SteeringMode(optString(opts, "mode"))
+	if mode == "" {
+		mode = model.SteerQueue
+	}
+	runs, err := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	if err != nil {
+		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
+		return
+	}
+	if len(runs) == 0 {
+		respondEphemeral(s, i, "No active sessions attached to this channel.")
+		return
+	}
+	for _, r := range runs {
+		_, _ = b.store.EnqueueSteering(ctx, r.ID, uid, mode, msg)
+	}
+	respondPublic(s, i, fmt.Sprintf("Broadcast (%s) queued to %d attached session(s): %s", mode, len(runs), clipStr(msg, 200)))
+}
+
+func (b *Bot) cmdStop(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
+	opts := i.ApplicationCommandData().Options
+	selector := optString(opts, "session")
+	kill := optBool(opts, "kill")
+
+	runs, err := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	if err != nil {
+		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
+		return
+	}
+	target, err := ResolveTargetRun(runs, selector)
+	if err != nil {
+		respondEphemeral(s, i, err.Error())
+		return
+	}
+	msg := "__interrupt__"
+	if kill {
+		msg = "__kill__"
+	}
+	if _, err := b.store.EnqueueSteering(ctx, target.ID, uid, model.SteerInterrupt, msg); err != nil {
+		respondEphemeral(s, i, "Failed to enqueue stop signal: "+err.Error())
+		return
+	}
+	action := "Interrupt"
+	if kill {
+		action = "Kill"
+	}
+	respondPublic(s, i, fmt.Sprintf("%s requested for session `%s` (`%s`)", action, target.ID[:8], target.HCAddr))
+}
+
+func respondEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, text string) {
+	_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Content: clipStr(text, 1950),
+			Flags:   discordgo.MessageFlagsEphemeral,
+		},
+	})
+}
+
+func respondPublic(s *discordgo.Session, i *discordgo.InteractionCreate, text string) {
+	_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Content:         clipStr(text, 1950),
+			AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}},
+		},
+	})
+}
+
+func clipStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max-1] + "…"
+}
