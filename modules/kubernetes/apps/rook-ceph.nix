@@ -607,6 +607,10 @@ in
           metadataPool = replicated;
           dataPool = erasureCoded;
           preservePoolsOnDelete = true;
+          # Rook forbids CephObjectStoreUsers outside `rook-ceph` unless listed
+          # here; `tofu-state` keeps `tofu-state-ro` (./tofu-state.nix) in its
+          # own namespace beside the bucket's OBC secret.
+          allowUsersInNamespaces = [ "tofu-state" ];
           gateway = {
             port = ports.rgw;
             securePort = ports.rgwSecure;
