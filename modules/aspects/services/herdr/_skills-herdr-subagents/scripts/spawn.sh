@@ -6,7 +6,9 @@
 #   spawn.sh <name> <cwd> <backend> <task-or-@file> [extra agent args...]
 #
 # backend:
-#   local[:LEVEL]        pi on dandelion0 DeepSeek-V4.1-Flash-1214, LEVEL=off|low|medium|high (default low)
+#   qwen[:LEVEL]         pi on dandelion0 Qwen3.8-Flash-Next (Strata), LEVEL=off|low|medium|high (default low)
+#   local[:LEVEL]        alias for qwen (the default local model)
+#   qwen9b[:LEVEL]       pi on dandelion0 Qwen3.5-9B (P4000)
 #   pi:MODEL[:LEVEL]     pi on claude-bridge MODEL, e.g. pi:claude-haiku-5-5:low;
 #                        MODEL may be PROVIDER/MODEL for any pi provider (pi --list-models)
 #   go:MODEL[:LEVEL]     pi on OpenCode Go: muse-ember-1.1-free or deepseek-v4.1-flash
@@ -57,7 +59,8 @@ pi_bin=$(command -v pi)
 claude_bin=$(command -v claude)
 IFS=: read -r kind a b <<<"$backend"
 case $kind in
-  local)  argv=("$pi_bin" --model dandelion0/DeepSeek-V4.1-Flash-1214-UD-IQ1_M --thinking "${a:-low}") ;;
+  qwen|local) argv=("$pi_bin" --model dandelion0/Qwen3.8-Flash-Next-UD-IQ4_XS-Strata --thinking "${a:-low}") ;;
+  qwen9b) argv=("$pi_bin" --model dandelion0/Qwen3.5-9B-UD-Q4_K_XL --thinking "${a:-low}") ;;
   pi)     m=${a:?pi:MODEL needed}; [[ $m == */* ]] || m=claude-bridge/$m
           case $m in
             opencode/*)

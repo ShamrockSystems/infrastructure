@@ -1,20 +1,22 @@
 # Strata on dandelion0: the inference server for Qwen3.8-Flash-Next, faster
-# than llama.cpp's (services/llama-server.nix). It runs on localhost:8081, and
-# clients reach it through LiteLLM (services/llm-gateway.nix) by the model name
-# below. It started at boot until 2026-12-15; since then llama-dsv41
-# (DeepSeek-V4.1-Flash, services/llama-server.nix) does, and Strata is by hand:
-#
-#   sudo systemctl start strata-flash-next   # stops llama-dsv41
+# than llama.cpp's (services/llama-server.nix). It starts at boot, on
+# localhost:8081, and clients reach it through LiteLLM
+# (services/llm-gateway.nix) by the model name below.
 #
 #   unit                cards              model
 #   strata-flash-next   CUDA1-3 (3 P40s)   Qwen3.8-Flash-Next UD-IQ4_XS, 512K (YaRN x2) + MTP
 #
 # The llama-* units that use port 8081 conflict with it (they declare it;
-# Conflicts= works both ways): starting one of them stops Strata. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it.
+# Conflicts= works both ways): starting one of them by hand stops Strata until
+#
+#   sudo systemctl start strata-flash-next
+#
+# or a reboot. The P4000 isn't Strata's, so llama-9b-p4000 runs beside it.
 # Since 2026-12-01 all three P40s are, so llama-inkling-p40 (CUDA2) is a
 # by-hand unit that stops Strata, like the 8081 ones: the unit conflicts with
 # every llama unit that shares one of its cards (`others` below).
-# A switch that changes this unit restarts it: 4-9 minutes of reloading.
+# A switch that changes this unit restarts it: ~2.5 minutes of reloading from
+# the NVMe (4-9 from the HDD).
 #
 # Measured 2026-12-01 (engine 0.1.70 at 8db8753, kernel 6.18.64, NVIDIA
 # 580.178.04; the same clients as below, scripts and every number in
@@ -74,8 +76,11 @@
 # with STRATA_EXPERIMENTAL_SM60. A layer split across the two P40s, so each
 # card runs half the layers and caches their experts:
 #
-#   load       4-9 min (55 GiB of experts and the 29 GB PLE table off the
-#              HDD into RAM; ~85 GB of RAM held while it runs)
+#   load       2m20s measured 2026-12-16 (55.43 GiB of experts at 2.24 GiB/s
+#              off the NVMe; ~85 GB of RAM held while it runs, 18.29 GiB of
+#              expert cache in VRAM). Off the HDD it was 4-9 min; since
+#              2026-12-16 the GGUF, pack and MTP state live on the NVMe
+#              (/nvme).
 #   resident   14,486 of 24,576 expert pairs on the GPUs, the rest on the CPU
 #
 # Measured 2026-11-13 by one client against both servers: six streamed chats
@@ -170,16 +175,16 @@
 # these unchanged (the pack writer, terminal/tools/iq_pack.py, writes the same
 # files); if it refuses them, rebuild them at `src`'s commit:
 #
-#   /data/strata/packs/unsloth-ud-iq4_xs   the pack: index, dense weights,
+#   /nvme/strata/packs/unsloth-ud-iq4_xs   the pack: index, dense weights,
 #                                          tokenizer (1.4 GB)
-#   /data/strata/mtp/rt                    the MTP draft layer (6.5 GB)
+#   /nvme/strata/mtp/rt                    the MTP draft layer (6.5 GB)
 #
 # To rebuild them (from a checkout of that commit, in a shell
 # with CUDA 12, cmake, ninja, python3 and uv, and a python3 -m venv .venv):
 #
 #   STRATA_EXPERIMENTAL_SM60=1 ./setup.sh --family unsloth --model UD-IQ4_XS \
-#     --gguf-dir /data/models/qwen3.8-flash-next/UD-IQ4_XS --gpus 1,3 --cuda 12 \
-#     --build --no-start --yes --data-dir /data/strata --vision no --no-browser
+#     --gguf-dir /nvme/models/qwen3.8-flash-next/UD-IQ4_XS --gpus 1,3 --cuda 12 \
+#     --build --no-start --yes --data-dir /nvme/strata --vision no --no-browser
 { ... }:
 {
   den.aspects.strata-server = {
@@ -199,8 +204,8 @@
           2
           3
         ];
-        data = "/data/strata";
-        models = "/data/models/qwen3.8-flash-next";
+        data = "/nvme/strata";
+        models = "/nvme/models/qwen3.8-flash-next";
 
         # Strata main after 0.2.23 (engine 0.1.70), as measured 2026-12-01.
         # Since 0.2.16 the engine is under engine/, and the server and its
@@ -334,8 +339,8 @@
                 "2"
                 "--kv"
                 "int8"
-                # /data is a spinning disk: random reads of the 29 GB PLE table
-                # from it stall prompts for minutes, so it is held in RAM.
+                # The 29 GB PLE table is gathered at random; holding it in
+                # RAM keeps prompt reads off the disk.
                 "--ple-io"
                 "ram"
                 # All of the context's KV on the cards (header).
@@ -419,8 +424,7 @@
         mkServer = name: runConfig: {
           description = "Strata server: ${name}";
           after = [ "network.target" ];
-          # By hand since 2026-12-15 (header).
-          wantedBy = [ ];
+          wantedBy = [ "multi-user.target" ];
           conflicts = others name;
 
           environment = {

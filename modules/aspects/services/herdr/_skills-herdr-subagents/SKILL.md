@@ -1,6 +1,6 @@
 ---
 name: herdr-subagents
-description: Spawn and coordinate other coding agents (pi on dandelion0's local DeepSeek V4.1 Flash, Claude via claude-bridge, or OpenCode Go's Muse Ember free model and DeepSeek V4.1 Flash; Claude Code; Antigravity/agy) in persistent herdr `hc` terminals inside the herdr VM. Use when splitting work into parallel or delegated tasks, running independent tests or reviews, or offloading bulk work to the local model or OpenCode Go.
+description: Spawn and coordinate other coding agents (pi on dandelion0's local Qwen3.8 Flash Next on Strata, Claude via claude-bridge, or OpenCode Go's Muse Ember free model and DeepSeek V4.1 Flash; Claude Code; Antigravity/agy) in persistent herdr `hc` terminals inside the herdr VM. Use when splitting work into parallel or delegated tasks, running independent tests or reviews, or offloading bulk work to the local Qwen model or OpenCode Go.
 ---
 
 # Herdr subagents
@@ -13,14 +13,15 @@ Launch children with `scripts/spawn.sh`, not `hc run pi ...`.
 
 | Backend | Launch with `scripts/spawn.sh` | Cost / speed | Good for |
 |---|---|---|---|
-| pi + **DeepSeek V4.1 Flash 1214** (dandelion0, the default) | `local:low` | free, ~16 tok/s, 128K, **one at a time** | bulk well-specified implementation |
+| pi + **Qwen3.8-Flash-Next** (Strata, 3× P40, the default) | `qwen:low` (or `local:low`) | free, ~50 tok/s, 512K, **one at a time** | bulk well-specified implementation |
+| pi + Qwen3.5-9B (P4000) | `qwen9b:off` | free, ~25 tok/s, separate GPU (runs alongside Strata) | trivial edits, file chores |
 | pi + Claude via claude-bridge | `pi:claude-haiku-5-5:low`, `pi:claude-sonnet-5-5`, `pi:claude-opus-5-5` | Claude Pro quota, fastest | tests from spec, reviews, hard parts |
 | Claude Code CLI | `claude` or `claude:claude-sonnet-5-5` | Claude Pro quota, parallel | self-contained modules |
 | pi + **OpenCode Go (free)** | `go:muse-ember-1.1-free:high` | free on Go, parallel | default parallel delegated coding |
 | pi + OpenCode Go (DeepSeek) | `go:deepseek-v4.1-flash:high` | Go subscription quota, parallel | fast open worker when free tier isn't enough |
 | pi + any provider | `pi:PROVIDER/MODEL[:LEVEL]`, e.g. `pi:antigravity/gemini-4-hydrogen` | varies | anything allowed below |
 | Antigravity CLI | `agy:gemini-4-hydrogen-high` | Google subscription | Gemini second opinion (prompts for approvals) |
-| hc templates | `hc run --bg --name X --cwd D pi\|claude\|agy "task"` | | `pi` = local DeepSeek `low`; takes no extra CLI flags |
+| hc templates | `hc run --bg --name X --cwd D pi\|claude\|agy "task"` | | `pi` = Strata Qwen `low`; takes no extra CLI flags |
 
 - **OpenCode Go policy:** use **only** `muse-ember-1.1-free` (free,
   non-training) and `deepseek-v4.1-flash` (Go quota); they are the
@@ -49,7 +50,7 @@ Launch children with `scripts/spawn.sh`, not `hc run pi ...`.
 2. **Spawn** children with name, cwd, backend, and exact scope:
    ```sh
    S=~/.pi/agent/skills/herdr-subagents/scripts/spawn.sh
-   $S model  ~/work/app local:low                  "Implement app/model.py per SPEC.md. Edit only that file."
+   $S model  ~/work/app qwen:low                   "Implement app/model.py per SPEC.md. Edit only that file."
    $S render ~/work/app go:muse-ember-1.1-free:high "Implement app/render.py per SPEC.md. Edit only that file."
    $S tests  ~/work/app pi:claude-haiku-5-5:low    "Write tests/ from SPEC.md only; don't read the implementation."
    ```
@@ -72,10 +73,11 @@ Full pi logs: `~/.pi/agent/sessions/--<cwd-with-dashes>--/*.jsonl`.
   for a trusted dir, `hc keys <t> down enter`, then `hc send`. Never use `--force`.
 - **Swallowed Enter after boot:** `spawn.sh` checks that a turn started and
   retries Enter at 5 s and 10 s; if it exits 10, `hc keys <t> enter`.
-- **dandelion0 serves one request at a time:** run at most one `local` agent;
-  parallelise with Go / Claude. If it errors, check that DeepSeek is up
-  (`curl` its `/v1/models` lists by-hand models too; only one runs).
-- **Looping:** if a child keeps re-verifying after reporting, `hc interrupt`
+- **Strata serialises requests:** run at most one `qwen` (Strata) agent at a
+  time (plus `qwen9b` on the P4000); parallelise with Go / Claude. If a
+  request errors, check that Strata is up (`curl` its `/v1/models` lists
+  by-hand models too; only one runs).
+- **Looping:** if Qwen keeps re-verifying after reporting, `hc interrupt`
   or kill it once verified.
 - **Interactive only:** never run `pi -p`; keep logs inside cwd (not `/tmp/`).
 - **`agy` prompts:** exits 9 on trust dialog (`hc keys <t> enter`); Bash commands
@@ -85,7 +87,7 @@ Full pi logs: `~/.pi/agent/sessions/--<cwd-with-dashes>--/*.jsonl`.
 
 ## Thinking level
 
-Default `low` for delegated, well-specified coding (measured 2026-11-24:
-fewest tokens and tool calls, all hidden tests passed; `high` once burned
-23k tokens on one turn, and on a one-request-at-a-time GPU tokens are wall
-time). `off` for trivial chores; raise only if `low` fails.
+Default `low` for delegated, well-specified coding (measured 2026-11-24 on
+Strata's Qwen: fewest tokens and tool calls, all hidden tests passed; `high`
+once burned 23k tokens on one turn, and on a one-request-at-a-time GPU tokens
+are wall time). `off` for trivial chores; raise only if `low` fails.

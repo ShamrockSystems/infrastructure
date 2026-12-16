@@ -2,33 +2,38 @@
 # an OpenAI-compatible server on localhost. Clients reach them through LiteLLM
 # (services/llm-gateway.nix: base URL, key, and the port map), by model name.
 #
-#   unit                port   cards            model                        starts
-#   llama-dsv41         8081   all four         DeepSeek-V4.1-Flash 1-bit,   at boot
-#                                               128K+DSpark, experts in RAM
-#   llama-9b-p4000      8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        by hand
-#   llama-inkling-p40   8083   CUDA2 (P40)      Inkling-2-Mini 4-bit, 4x64K  by hand
-#   llama-flash-next    8081   all four         Qwen3.8-Flash-Next, 160K+MTP by hand
-#   llama-27b-p40       8081   CUDA3 (P40)      Qwen3.8-27B 4-bit, 262K      by hand
-#   llama-27b-2p40      8081   CUDA1+3 (P40s)   Qwen3.8-27B 8-bit, 262K+MTP  by hand
-#   llama-27b-1m        8081   CUDA1+3 (P40s)   Qwen3.8-27B 5-bit, 1M (YaRN) by hand
+#   unit                  port   cards            model                        starts
+#   llama-9b-p4000        8082   CUDA0 (P4000)    Qwen3.5-9B 4-bit, 96K        at boot
+#   llama-inkling-p40     8083   CUDA2 (P40)      Inkling-2-Mini 4-bit, 4x64K  by hand
+#   llama-flash-next      8081   all four         Qwen3.8-Flash-Next, 160K+MTP by hand
+#   llama-27b-p40         8081   CUDA3 (P40)      Qwen3.8-27B 4-bit, 262K      by hand
+#   llama-27b-2p40        8081   CUDA1+3 (P40s)   Qwen3.8-27B 8-bit, 262K+MTP  by hand
+#   llama-27b-1m          8081   CUDA1+3 (P40s)   Qwen3.8-27B 5-bit, 1M (YaRN) by hand
+#   llama-dsv41           8081   all four         DeepSeek-V4.1-Flash 1-bit,   by hand
+#                                                 128K+DSpark, experts in RAM
+#   llama-qwen4-35b-p4000 8084   CUDA0 (P4000)    Qwen4-35B-A3B 4-bit, 32K,    by hand
+#                                                 MoE cache + BF16 engram
 #
 #   sudo systemctl start llama-27b-2p40      # stop / status / journalctl -u ...
 #
 # Each unit conflicts with every other that shares its port or any of its
-# cards, so starting one stops those. Since 2026-12-15 llama-dsv41 holds 8081
-# and all four cards from boot (its draft runs on the P4000, so the 9B is by
-# hand now): starting any other unit by hand, or strata-flash-next
-# (services/strata-server.nix), swaps it in for DeepSeek until
-# `sudo systemctl start llama-dsv41` or a reboot. The 8081 units also conflict
-# with Strata, and Strata, which holds all three P40s, with every unit on them
-# (declared in strata-server.nix, from the cards).
+# cards, so starting one stops those. The 8081 units also conflict with
+# strata-flash-next (services/strata-server.nix), which holds 8081 from boot:
+# starting one by hand swaps it in for Strata until Strata is started again
+# or the host reboots. llama-flash-next uses the P4000 too, so it stops the
+# 9B as well. Strata holds all three P40s since 2026-12-01, so it also
+# conflicts with llama-inkling-p40 (declared in strata-server.nix, from the
+# cards), which swaps Inkling in for Strata the same way. llama-dsv41 uses
+# all four cards and 8081, so it conflicts with everything on them.
+# llama-qwen4-35b-p4000 holds only the P4000 (8084), so starting it stops the
+# 9B but leaves Strata alone.
 #
 # CUDA2 was a Tesla P100 (16 GB) until 2026-11-30, when a third P40 replaced
 # it; the P100's 27B unit went with it. Measurements below that name the P100
 # are from before then.
 #
 # Each unit takes the key LiteLLM presents as --api-key-file. Every unit
-# answers 503 until its model has loaded off the HDD.
+# answers 503 until its model has loaded off disk.
 #
 # ── DeepSeek-V4.1-Flash-1214 ─────────────────────────────────────────────────
 #
@@ -90,9 +95,12 @@
 # spill to DDR4 and decoding was ~25% slower.
 #
 # Alongside it is Unsloth's MTP head, a speculative draft. The main GGUF does
-# not carry the MTP layer, so it is a separate 4 GB file.
+# not carry the MTP layer, so it is a separate 4 GB file. Since 2026-12-16
+# the active quant and MTP head live on the NVMe
+# (/nvme/models/qwen3.8-flash-next); the old copy is still on /data until
+# the switch lands, and the unused UD-Q4_K_XL quant stayed on /data.
 #
-#   cd /data/models/qwen3.8-flash-next
+#   cd /nvme/models/qwen3.8-flash-next
 #   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
 #     hf download unsloth/Qwen3.8-Flash-Next-GGUF \
 #       --include "UD-IQ4_XS/*" "mtp-Qwen3.8-Flash-Next-Q8_0.gguf" --local-dir .
@@ -246,9 +254,8 @@
 #
 # ── Qwen3.5-9B ───────────────────────────────────────────────────────────────
 #
-# On the P4000 (8 GB), the one card Strata leaves free, so a small model was
-# always up next to Flash-Next. By hand since DeepSeek-V4.1 became the default
-# (2026-12-15), whose speculative draft needs the P4000. Unsloth's UD-Q4_K_XL (6.0 GB), their most
+# On the P4000 (8 GB), the one card Strata leaves free, so a small model is
+# always up next to Flash-Next. Unsloth's UD-Q4_K_XL (6.0 GB), their most
 # accurate 4-bit, as for the 27B. Like the 27B it is mostly Gated DeltaNet:
 # 8 of its 32 layers keep a KV cache, so context is cheap. Measured
 # 2026-11-16, every layer on the card, q8_0 KV, thinking off:
@@ -269,6 +276,39 @@
 #   cd /data/models/qwen3.5-9b
 #   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
 #     hf download unsloth/Qwen3.5-9B-GGUF Qwen3.5-9B-UD-Q4_K_XL.gguf --local-dir .
+#
+# ── Qwen4-35B-A3B ────────────────────────────────────────────────────────────
+#
+# The Qwen4 open model on 256 experts / 8 active (3B active), 40 layers, 1M
+# native context. It runs on the P4000 (8 GB) alone, beside Strata on the
+# P40s, by hand: the 9B is the default P4000 tenant at boot. UD-Q4_K_XL from
+# Unsloth, 2 shards: a 24.7 GB main shard (experts kept in host RAM and the
+# hot ones cached on the P4000 by llama.cpp's MoE cache) and an 11.5 GB
+# IQ4_NL per-layer n-gram embedding (PLE) table. We instead use the full
+# lossless BF16 table (40.96 GB) with --ple and --lazy-mode on: it is mapped
+# from the NVMe and read on demand (pages touched stay file-backed page
+# cache, not pinned memory). b13304's qwen4exp path is the same build as
+# llama-dsv41 (llama-cpp-dsv41), so the Pascal patches apply.
+#
+#   cd /nvme/models/qwen4-35b-a3b
+#   nix shell nixpkgs#python3Packages.huggingface-hub nixpkgs#python3Packages.hf-xet -c \
+#     hf download unsloth/Qwen4-35B-A3B-GGUF --local-dir . \
+#       --include 'UD-Q4_K_XL/*' 'engram/Qwen4-35B-A3B-engram-BF16.gguf_file'
+#
+# Measured 2026-12-16 (moe-cache 3000 MiB, ctx 32768, q8_0 KV, -ub 512
+# -b 2048 -t 12, CUDA0 P4000):
+#
+#   load ~30 s with the main shard in page cache; VRAM 6.7 GiB without MTP,
+#   7.1 GiB with it
+#   decode (sclient.py, six chats x 400 tok)  19.0 tok/s  (17.8-22.0)
+#   with built-in MTP n=2                     20.7 tok/s  (acceptance 0.68-0.98)
+#   prompt (fresh random words)               ~200 tok/s at 3.8K, ~180 at 15K
+#
+# Flags that matter: -lm none -lzm on puts the experts in pinned RAM and the
+# PLE table on demand (--lazy-mode on is needed because -lm none otherwise
+# turns AUTO lazy off on CUDA); -ot 'ffn_.*_exps\.=CPU' keeps experts off the
+# 8 GB card; --moe-cache-mib 3000 fills the VRAM left by the 2.4 GiB dense
+# weights and KV cache. Full measurements: dandelion0:/home/shamrock/qwen4-work/RESULTS.md.
 #
 # ── Inkling-2-Mini ───────────────────────────────────────────────────────────
 #
@@ -331,10 +371,11 @@
         ...
       }:
       let
-        flashNext = "/data/models/qwen3.8-flash-next";
+        flashNext = "/nvme/models/qwen3.8-flash-next";
         q27b = "/data/models/qwen3.8-27b";
         q9b = "/data/models/qwen3.5-9b";
         dsv41 = "/nvme/models/deepseek-v4.1-flash-1214";
+        qwen4 = "/nvme/models/qwen4-35b-a3b";
         inkling = "/data/models/inkling-2-mini";
 
         # qwen4exp needs llama.cpp b10660 or newer; nixpkgs has b9190. Pinned
@@ -435,8 +476,8 @@
           ];
         });
 
-        # The port llama-dsv41 holds from boot (Strata's before), which the big
-        # by-hand units take over when started. Others bring their own.
+        # The port Strata holds from boot, which the big by-hand units take
+        # over when started. Others bring their own.
         sharedPort = 8081;
 
         # The key LiteLLM presents as `Authorization: Bearer <key>`. Read by
@@ -613,11 +654,11 @@
 
         # Each becomes systemd unit llama-<name>.
         servers = {
-          # Beside Strata, on the card Strata leaves free; by hand, as
-          # llama-dsv41's draft runs there.
+          # Beside Strata, on the card Strata leaves free.
           "9b-p4000" = {
             devices = [ 0 ];
             port = 8082;
+            autostart = true;
             models = q9b;
             model = "${q9b}/Qwen3.5-9B-UD-Q4_K_XL.gguf";
             alias = "Qwen3.5-9B-UD-Q4_K_XL";
@@ -632,6 +673,47 @@
               "q8_0"
               "--cache-type-v"
               "q8_0"
+            ];
+          };
+
+          # The P4000; by hand, swapping out the 9B (and any other unit on
+          # the P4000) while Strata stays on the P40s. Header.
+          qwen4-35b-p4000 = {
+            devices = [ 0 ];
+            port = 8084;
+            package = llama-cpp-dsv41;
+            models = qwen4;
+            model = "${qwen4}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+            alias = "Qwen4-35B-A3B-UD-Q4_K_XL";
+            environment.GGML_CUDA_GRAPHS_PRE_VOLTA = "1";
+            flags = [
+              "--ple"
+              "${qwen4}/engram/Qwen4-35B-A3B-engram-BF16.gguf_file"
+              "--gpu-layers"
+              "all"
+              "--fit"
+              "off"
+              "--load-mode"
+              "none"
+              "--lazy-mode"
+              "on"
+              "--ctx-size"
+              "32768"
+              "--cache-type-k"
+              "q8_0"
+              "--cache-type-v"
+              "q8_0"
+              "--override-tensor"
+              "ffn_.*_exps\\.=CPU"
+              "--moe-cache-mib"
+              "3000"
+              "--ubatch-size"
+              "512"
+              "--batch-size"
+              "2048"
+              "--threads"
+              "12"
+              "--no-webui"
             ];
           };
 
@@ -732,8 +814,7 @@
             ];
           };
 
-          # All four cards, the P4000 for the draft (header). The default
-          # since 2026-12-15: at boot.
+          # All four cards, the P4000 for the draft (header). By hand.
           dsv41 = {
             devices = [
               0
@@ -741,7 +822,6 @@
               2
               3
             ];
-            autostart = true;
             package = llama-cpp-dsv41;
             models = dsv41;
             model = "${dsv41}/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf";
