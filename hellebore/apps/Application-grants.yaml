@@ -1,0 +1,18 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: grants
+  namespace: argocd
+spec:
+  destination:
+    namespace: grants
+    server: https://kubernetes.default.svc
+  project: default
+  source:
+    path: ./hellebore/grants
+    repoURL: git@github.com:ShamrockSystems/infrastructure.git
+    targetRevision: manifests
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

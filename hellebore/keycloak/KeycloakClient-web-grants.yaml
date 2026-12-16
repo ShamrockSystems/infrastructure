@@ -1,0 +1,33 @@
+apiVersion: v1.edp.epam.com/v1
+kind: KeycloakClient
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+  name: web-grants
+  namespace: keycloak
+spec:
+  attributes:
+    pkce.code.challenge.method: S256
+    post.logout.redirect.uris: +
+  clientId: grants
+  directAccess: false
+  implicitFlowEnabled: false
+  name: Agent grants
+  protocolMappers:
+    - config:
+        access.token.claim: "true"
+        id.token.claim: "false"
+        included.custom.audience: openbao
+        introspection.token.claim: "true"
+      name: audience-openbao
+      protocol: openid-connect
+      protocolMapper: oidc-audience-mapper
+  public: true
+  realmRef:
+    kind: KeycloakRealm
+    name: shamrock
+  redirectUris:
+    - https://grants.shamrock.systems/auth/callback
+  standardFlowEnabled: true
+  webOrigins: []

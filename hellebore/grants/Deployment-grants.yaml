@@ -1,0 +1,93 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grants
+  namespace: grants
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grants
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: grants
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - env:
+            - name: GRANTS_API_LISTEN
+              value: :8081
+            - name: GRANTS_BAO_ADDR
+              value: https://bao.lan.shamrock.systems
+            - name: GRANTS_BAO_AUTH_PATH
+              value: keycloak
+            - name: GRANTS_BAO_ROLE
+              value: operator-grants
+            - name: GRANTS_CLIENT_ID
+              value: grants
+            - name: GRANTS_ISSUER
+              value: https://id.shamrock.systems/realms/shamrock
+            - name: GRANTS_K8S_CLUSTER
+              value: hellebore
+            - name: GRANTS_K8S_MOUNT
+              value: kubernetes
+            - name: GRANTS_K8S_NAMESPACE
+              value: grants
+            - name: GRANTS_K8S_ROLE
+              value: agents-admin
+            - name: GRANTS_KEYCLOAK_INTERNAL
+              value: http://keycloak-service.keycloak.svc.cluster.local:8080
+            - name: GRANTS_MAX_AGE
+              value: "300"
+            - name: GRANTS_OPERATOR_SUB
+              value: 9e1e8da3-005c-4c65-80ea-19939077e123
+            - name: GRANTS_PUBLIC_URL
+              value: https://grants.shamrock.systems
+            - name: GRANTS_REQUESTERS
+              value: herdr
+            - name: GRANTS_SSH_HOSTS
+              value: greennet,dandelion0,hellebore0,hellebore1,hellebore2,nut-office,nut-rack-2200,nut-rack-1500,helianthus-gcp-e2micro-000,helianthus-oci-a1flex4-24-000,helianthus-oci-e2-1micro-000,helianthus-oci-e2-1micro-001
+            - name: GRANTS_SSH_MOUNT
+              value: ssh-agent
+            - name: GRANTS_SSH_PUBLIC_KEY
+              value: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINFxGTELkq/dYseRupypdCmsNW8IKhmDN3lHCqNhCF0h herdr-agent@shamrock
+            - name: GRANTS_SSH_ROLE
+              value: agent-ops
+            - name: GRANTS_UI_LISTEN
+              value: :8080
+          image: nix:0/nix/store/f6pf512yxd87jvpxpj6axj188dflf334-nix-image-grants.tar
+          imagePullPolicy: IfNotPresent
+          name: grants
+          ports:
+            - containerPort: 8080
+              name: ui
+              protocol: TCP
+            - containerPort: 8081
+              name: api
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+          resources:
+            limits:
+              memory: 128Mi
+            requests:
+              cpu: 5m
+              memory: 16Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+      securityContext:
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: grants

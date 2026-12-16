@@ -25,6 +25,14 @@ spec:
       name: audience-openbao
       protocol: openid-connect
       protocolMapper: oidc-audience-mapper
+    - config:
+        access.token.claim: "true"
+        id.token.claim: "false"
+        included.custom.audience: grants
+        introspection.token.claim: "true"
+      name: audience-grants
+      protocol: openid-connect
+      protocolMapper: oidc-audience-mapper
   public: false
   realmRef:
     kind: KeycloakRealm

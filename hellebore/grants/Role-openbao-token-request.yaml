@@ -1,0 +1,22 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-token-request
+  namespace: grants
+rules:
+  - apiGroups:
+      - ""
+    resourceNames:
+      - agents-admin
+    resources:
+      - serviceaccounts/token
+    verbs:
+      - create
+  - apiGroups:
+      - ""
+    resourceNames:
+      - agents-admin
+    resources:
+      - serviceaccounts
+    verbs:
+      - get
