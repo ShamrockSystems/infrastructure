@@ -29,6 +29,9 @@ type Config struct {
 	DiscordOperatorRoleID string
 	DiscordOperatorIDs    []string
 
+	// ModelCatalog is the JSON model catalog (internal/catalog), from Nix.
+	ModelCatalog string
+
 	// Runner mode (`projects runner`)
 	ProjectsAPIURL       string
 	KeycloakTokenURL     string
@@ -54,6 +57,11 @@ type Config struct {
 	WorkerMaxRuntime       time.Duration
 	OrchestratorMaxRuntime time.Duration
 	StaleAdoptIdle         time.Duration
+
+	// Quota probes (internal/usage), posted to the server for model
+	// selection. Off where the runner has no subscription logins.
+	UsageProbeInterval time.Duration
+	UsageProbes        bool
 }
 
 func envOr(k, def string) string {
@@ -117,6 +125,7 @@ func LoadServer() Config {
 		DiscordGraveyardMax:   envIntOr("PROJECTS_DISCORD_GRAVEYARD_MAX", 8),
 		DiscordOperatorRoleID: envOr("PROJECTS_DISCORD_OPERATOR_ROLE_ID", "1582681391366152343"),
 		DiscordOperatorIDs:    envList("PROJECTS_DISCORD_OPERATOR_IDS"),
+		ModelCatalog:          os.Getenv("PROJECTS_MODEL_CATALOG"),
 	}
 }
 
@@ -139,5 +148,8 @@ func LoadRunner() Config {
 		WorkerMaxRuntime:       envDurationOr("PROJECTS_RUN_WORKER_MAX", 2*time.Hour),
 		OrchestratorMaxRuntime: envDurationOr("PROJECTS_RUN_ORCHESTRATOR_MAX", 30*time.Minute),
 		StaleAdoptIdle:         envDurationOr("PROJECTS_RUN_STALE_ADOPT_IDLE", 30*time.Minute),
+
+		UsageProbeInterval: envDurationOr("PROJECTS_USAGE_PROBE_INTERVAL", 5*time.Minute),
+		UsageProbes:        envOr("PROJECTS_USAGE_PROBES", "on") != "off",
 	}
 }

@@ -42,7 +42,12 @@ export function RunsPanel(props: { projectSlug: string; onError: (m: string) => 
                 <td class="card-key">{r.id.slice(0, 8)}</td>
                 <td>{r.ticket_key || '-'}</td>
                 <td><span class="pill">{r.assumed_role}</span></td>
-                <td><code>{r.backend}</code></td>
+                <td>
+                  <code>{r.backend}</code>
+                  <Show when={r.model_note}>
+                    <div style={{ 'font-size': '11px', color: 'var(--muted)', 'max-width': '320px' }}>{r.model_note}</div>
+                  </Show>
+                </td>
                 <td class="card-key">{r.hc_addr || '-'}</td>
                 <td>
                   <span class={`pill ${r.status === 'working' || r.status === 'idle' ? 'ok' : ['failed', 'blocked', 'lost', 'abandoned'].includes(r.status) ? 'foreign' : ''}`}>

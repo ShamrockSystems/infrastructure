@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/model"
 )
 
@@ -314,9 +315,6 @@ func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (model.Projec
 }
 
 func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc string, autoChan bool, createdBy *string, orchBackend, orchPrompt string) (model.Project, error) {
-	if strings.TrimSpace(orchBackend) == "" {
-		orchBackend = model.DefaultOrchestratorBackend
-	}
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO projects (slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, created_by)
@@ -1049,14 +1047,14 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
-		       p.repo_url, p.base_branch`
+		       p.repo_url, p.base_branch, r.model_note`
 
 func runScanTargets(r *model.AgentRun) []any {
 	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
 		&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
 		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
-		&r.RepoURL, &r.BaseBranch}
+		&r.RepoURL, &r.BaseBranch, &r.ModelNote}
 }
 
 // activeRunStatuses are the statuses of a run that holds (or waits for) a
@@ -1072,10 +1070,10 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 		r.Status = model.RunQueued
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO agent_runs (project_id, ticket_id, binding_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO agent_runs (project_id, ticket_id, binding_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.BindingID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status)).Scan(&r.ID, &r.CreatedAt)
+	`, r.ProjectID, r.TicketID, r.BindingID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote).Scan(&r.ID, &r.CreatedAt)
 	return r, err
 }
 
@@ -1541,4 +1539,69 @@ func (s *Store) ListStaleRuns(ctx context.Context, cutoff time.Time) ([]model.Ag
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// ActiveRunCounts counts active runs (queued included) per backend spec,
+// for model selection's concurrency limits.
+func (s *Store) ActiveRunCounts(ctx context.Context) (map[string]int, error) {
+	rows, err := s.pool.Query(ctx, `SELECT backend, count(*) FROM agent_runs WHERE status IN `+activeRunStatusesSQL+` GROUP BY backend`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var b string
+		var n int
+		if err := rows.Scan(&b, &n); err != nil {
+			return nil, err
+		}
+		out[b] = n
+	}
+	return out, rows.Err()
+}
+
+// SaveUsage stores the runner's quota probes.
+func (s *Store) SaveUsage(ctx context.Context, reports []catalog.ProviderUsage) error {
+	for _, u := range reports {
+		if u.Provider == "" {
+			continue
+		}
+		raw, _ := json.Marshal(u)
+		if _, err := s.pool.Exec(ctx, `
+			INSERT INTO provider_usage (provider, report, fetched_at) VALUES ($1, $2::jsonb, $3)
+			ON CONFLICT (provider) DO UPDATE SET report = EXCLUDED.report, fetched_at = EXCLUDED.fetched_at
+		`, u.Provider, string(raw), u.FetchedAt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LoadUsage returns the latest probe per provider.
+func (s *Store) LoadUsage(ctx context.Context) (map[string]*catalog.ProviderUsage, error) {
+	rows, err := s.pool.Query(ctx, `SELECT report FROM provider_usage`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]*catalog.ProviderUsage{}
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var u catalog.ProviderUsage
+		if json.Unmarshal(raw, &u) == nil && u.Provider != "" {
+			out[u.Provider] = &u
+		}
+	}
+	return out, rows.Err()
+}
+
+// QueuedRunCount counts runs waiting for a lane.
+func (s *Store) QueuedRunCount(ctx context.Context) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM agent_runs WHERE status = 'queued'`).Scan(&n)
+	return n, err
 }

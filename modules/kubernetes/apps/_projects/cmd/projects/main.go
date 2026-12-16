@@ -17,9 +17,11 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"shamrock.systems/projects/internal/api"
 	"shamrock.systems/projects/internal/auth"
+	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/db"
 	"shamrock.systems/projects/internal/discord"
+	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
 	"shamrock.systems/projects/internal/runner"
@@ -136,18 +138,30 @@ func runServe(ctx context.Context) {
 		signer,
 	)
 
+	var cat *catalog.Catalog
+	if cfg.ModelCatalog != "" {
+		if cat, err = catalog.Parse([]byte(cfg.ModelCatalog)); err != nil {
+			slog.Error("model catalog", "err", err)
+			os.Exit(1)
+		}
+	} else {
+		slog.Warn("no model catalog (PROJECTS_MODEL_CATALOG): runs need explicit backend specs")
+	}
+	dp := dispatch.New(st, cat)
+
 	bot := discord.New(cfg, st)
+	bot.Dispatch = dp
 	go bot.Start(ctx)
 
-	sched := scheduler.New(st)
+	sched := scheduler.New(st, dp)
 	go sched.Start(ctx)
 
 	lc := lifecycle.New(st, bot)
 	go lc.Sweep(ctx)
 
-	mcpSrv := mcp.NewServer(st, bot, lc, cfg.PublicURL)
-	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc)
-	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, cfg.Issuer, cfg.PublicURL)
+	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
+	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp)
+	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)
 
 	errs := make(chan error, 2)
 	uiHTTP := &http.Server{Addr: cfg.UIListen, Handler: uiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}

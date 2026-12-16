@@ -1,5 +1,6 @@
 import { For, Show, createSignal } from 'solid-js';
 import { BOARD_COLUMNS, Epic, Project, Ticket, TicketStatus, api } from '../api';
+import { models } from '../models';
 
 interface Props {
   projects: Project[];
@@ -18,17 +19,6 @@ interface Props {
   defaultOrchPrompt: string;
 }
 
-const ORCH_BACKEND_PRESETS = [
-  'qwen:high',
-  'qwen:low',
-  'qwen4:low',
-  'qwen9b:low',
-  'go:deepseek-v4.1-flash:high',
-  'pi:claude-sonnet-5-5:high',
-  'pi:claude-opus-5-5:medium',
-  'claude:claude-sonnet-5-5',
-  'agy:gemini-4-hydrogen-high',
-];
 
 export function Board(props: Props) {
   const [epicFilter, setEpicFilter] = createSignal('');
@@ -346,13 +336,12 @@ export function Board(props: Props) {
                   placeholder={props.defaultOrchBackend}
                   value={orchBackend()}
                   onInput={(e) => setOrchBackend(e.currentTarget.value)}
-                  required
                 />
                 <datalist id="orchestrator-backends">
-                  <For each={ORCH_BACKEND_PRESETS}>{(b) => <option value={b} />}</For>
+                  <For each={models()}>{(m) => <option value={m.id}>{`${m.label} (tier ${m.tier})`}</option>}</For>
                 </datalist>
                 <span style={{ 'font-size': '12px', color: 'var(--muted)' }}>
-                  Supports <code>qwen:high</code>, <code>qwen:low</code>, <code>qwen4:low</code>, <code>qwen9b:low</code>, <code>go:deepseek-v4.1-flash:high</code>, <code>pi:provider/model:thinking</code>, <code>claude[:model]</code>, <code>agy[:model]</code>.
+                  A model id from the catalog, or a backend spec. Empty: the catalog's orchestrator (<code>{props.defaultOrchBackend}</code>).
                 </span>
               </label>
               <label style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>

@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/db"
+	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/runner"
@@ -180,5 +182,48 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	}
 	if got, _ := st.GetRun(ctx, ab.ID); got.Status != model.RunAbandoned {
 		t.Fatalf("late runner update revived an ended run: %s", got.Status)
+	}
+
+	// Model selection reads quota probes and active runs from the database.
+	cat, err := catalog.Parse([]byte(`{
+	  "models": [
+	    {"id": "opus", "tier": 4, "backend": "pi:claude-bridge/claude-opus-5-5:high", "quota": "claude", "max_concurrent": 1},
+	    {"id": "deepseek", "tier": 2, "backend": "go:deepseek-v4.1-flash:high", "quota": "opencode-go", "max_concurrent": 3}
+	  ],
+	  "policy": {"orchestrator": "deepseek", "reserve_5h_pct": 80, "pace_slack_pct": 10}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dp := dispatch.New(st, cat)
+	reset := time.Now().Add(2 * time.Hour)
+	if err := st.SaveUsage(ctx, []catalog.ProviderUsage{{Provider: "claude", FetchedAt: time.Now(), Windows: []catalog.Window{{Name: "5h", UsedPct: 90, ResetsAt: &reset}}}}); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := dp.Resolve(ctx, catalog.Request{Role: "worker"})
+	if err != nil || ch.ModelID != "deepseek" {
+		t.Fatalf("claude past its reserve: %+v %v", ch, err)
+	}
+	if err := st.SaveUsage(ctx, []catalog.ProviderUsage{{Provider: "claude", FetchedAt: time.Now(), Windows: []catalog.Window{{Name: "5h", UsedPct: 10, ResetsAt: &reset}}}}); err != nil {
+		t.Fatal(err)
+	}
+	ch, err = dp.Resolve(ctx, catalog.Request{Role: "worker"})
+	if err != nil || ch.ModelID != "opus" {
+		t.Fatalf("claude with budget: %+v %v", ch, err)
+	}
+	// One opus run queued fills its concurrency of 1.
+	t4 := newTicket("strong work")
+	if _, err := st.CreateRun(ctx, model.AgentRun{ProjectID: proj.ID, TicketID: &t4.ID, AssumedRole: "worker", Backend: ch.Backend, Prompt: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dp.Resolve(ctx, catalog.Request{Role: "worker", TierMin: 4}); !errors.Is(err, catalog.ErrNoCapacity) {
+		t.Fatalf("opus at its limit: %v", err)
+	}
+	rep, err := dp.Capacity(ctx)
+	if err != nil || len(rep.Models) != 2 || rep.Queued != 1 || len(rep.Providers) != 1 || rep.Unknown[0] != "opencode-go" {
+		t.Fatalf("capacity: %+v %v", rep, err)
+	}
+	if ch, _ := dp.Resolve(ctx, catalog.Request{Role: "orchestrator"}); ch.ModelID != "deepseek" {
+		t.Fatalf("orchestrator default: %+v", ch)
 	}
 }

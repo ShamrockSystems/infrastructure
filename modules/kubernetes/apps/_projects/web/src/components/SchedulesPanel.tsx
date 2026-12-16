@@ -1,22 +1,17 @@
 import { For, Show, createEffect, createSignal } from 'solid-js';
 import { Schedule, api } from '../api';
+import { models } from '../models';
 
-const BACKENDS = [
-  'qwen:low',
-  'qwen:high',
-  'qwen4:low',
-  'go:deepseek-v4.1-flash:high',
-  'pi:claude-sonnet-5-5',
-  'claude:claude-sonnet-5-5',
-  'agy:gemini-4-hydrogen-high',
-];
+// "auto" or a catalog model id, resolved when the schedule fires; a raw
+// backend spec already stored on a schedule stays selectable.
+const BACKENDS = () => ['auto', ...models().map((m) => m.id)];
 
 export function SchedulesPanel(props: { projectSlug: string; onError: (m: string) => void }) {
   const [items, setItems] = createSignal<Schedule[]>([]);
   const [name, setName] = createSignal('');
   const [cronExpr, setCronExpr] = createSignal('0 9 * * *');
   const [nthWeekday, setNthWeekday] = createSignal('');
-  const [backend, setBackend] = createSignal('qwen:low');
+  const [backend, setBackend] = createSignal('auto');
   const [role, setRole] = createSignal('worker');
   const [prompt, setPrompt] = createSignal('');
 
@@ -25,7 +20,7 @@ export function SchedulesPanel(props: { projectSlug: string; onError: (m: string
   const [editCron, setEditCron] = createSignal('');
   const [editTimezone, setEditTimezone] = createSignal('America/New_York');
   const [editNth, setEditNth] = createSignal('');
-  const [editBackend, setEditBackend] = createSignal('qwen:low');
+  const [editBackend, setEditBackend] = createSignal('auto');
   const [editRole, setEditRole] = createSignal('worker');
   const [editOverlap, setEditOverlap] = createSignal('forbid');
   const [editPrompt, setEditPrompt] = createSignal('');
@@ -210,7 +205,7 @@ export function SchedulesPanel(props: { projectSlug: string; onError: (m: string
             <option value="patch-tuesday">2nd Tuesday (Patch Tuesday)</option>
           </select>
           <select value={backend()} onChange={(e) => setBackend(e.currentTarget.value)}>
-            <For each={BACKENDS}>
+            <For each={BACKENDS()}>
               {(b) => <option value={b}>{b}</option>}
             </For>
           </select>
@@ -245,7 +240,7 @@ export function SchedulesPanel(props: { projectSlug: string; onError: (m: string
               </div>
               <div class="row">
                 <select value={editBackend()} onChange={(e) => setEditBackend(e.currentTarget.value)}>
-                  <For each={BACKENDS.includes(editBackend()) ? BACKENDS : [editBackend(), ...BACKENDS]}>
+                  <For each={BACKENDS().includes(editBackend()) ? BACKENDS() : [editBackend(), ...BACKENDS()]}>
                     {(b) => <option value={b}>{b}</option>}
                   </For>
                 </select>

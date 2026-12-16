@@ -51,6 +51,74 @@ let
     graveyardMax = "8";
   };
 
+  # The models dispatched runs may use, strongest first, and how to choose
+  # among them (internal/catalog). Prompts and agents ask for a tier, never
+  # a model, so this is the one place to change when a model is replaced.
+  # Ranking and preferences are the operator's (2026-12-16): use the
+  # strongest model with budget, keep trivial work on DeepSeek (plenty of
+  # OpenCode Go quota, as long as Go's other models aren't used) or the
+  # free local Qwen, and orchestrate with DeepSeek.
+  #   quota: the provider whose subscription the runner probes for it
+  #          (internal/usage); none for local models.
+  #   max_concurrent: Hydrogen is held to one at a time: the antigravity
+  #          bridge warns that automation beyond one person's normal use
+  #          risks the account. Flash Next is Strata's single request lane.
+  modelCatalog = {
+    models = [
+      {
+        id = "opus";
+        label = "Claude Opus 5.5 · high";
+        tier = 4;
+        backend = "pi:claude-bridge/claude-opus-5-5:high";
+        quota = "claude";
+        max_concurrent = 2;
+        notes = "Claude Pro, through Claude Code's login";
+      }
+      {
+        id = "hydrogen";
+        label = "Gemini 4 Hydrogen · high";
+        tier = 3;
+        backend = "pi:antigravity/gemini-4-hydrogen:high";
+        quota = "antigravity";
+        max_concurrent = 1;
+        notes = "Google AI Pro, through agy's login";
+      }
+      {
+        id = "deepseek";
+        label = "DeepSeek V4.1 Flash · high";
+        tier = 2;
+        backend = "go:deepseek-v4.1-flash:high";
+        quota = "opencode-go";
+        max_concurrent = 3;
+        notes = "OpenCode Go";
+      }
+      {
+        id = "flash-next";
+        label = "Qwen3.8 Flash Next · high";
+        tier = 1;
+        backend = "qwen:high";
+        max_concurrent = 1;
+        notes = "local: Strata on dandelion0's P40s, one request at a time, free";
+      }
+    ];
+    tiers = {
+      "4" = "strong";
+      "3" = "high-mid";
+      "2" = "mid";
+      "1" = "low-mid";
+    };
+    policy = {
+      orchestrator = "deepseek";
+      reviewer_min_tier = 3;
+      trivial_max_tier = 2;
+      # Stop handing a provider work at this much of its 5-hour window, and
+      # keep its weekly and monthly use within this much of the window's
+      # elapsed share.
+      reserve_5h_pct = 80;
+      pace_slack_pct = 10;
+    };
+  };
+
   principal = ns: sa: "cluster.local/ns/${ns}/sa/${sa}";
 in
 {
@@ -229,6 +297,7 @@ in
                       PROJECTS_DISCORD_GRAVEYARD_MAX = discordConfig.graveyardMax;
                       PROJECTS_DISCORD_OPERATOR_ROLE_ID = discordConfig.operatorRoleId;
                       PROJECTS_DISCORD_OPERATOR_IDS = keys.operatorDiscordId or "";
+                      PROJECTS_MODEL_CATALOG = builtins.toJSON modelCatalog;
                     };
                     ports = [
                       {

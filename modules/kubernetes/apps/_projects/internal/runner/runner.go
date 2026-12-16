@@ -19,6 +19,7 @@ import (
 
 	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/usage"
 	"shamrock.systems/projects/internal/workspace"
 )
 
@@ -383,6 +384,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	defer ticker.Stop()
 
 	slog.Info("herdr-runner started", "api", r.cfg.ProjectsAPIURL, "workspaces", r.cfg.WorkspaceRoot)
+	if r.cfg.UsageProbes {
+		go r.probeUsage(ctx)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1188,4 +1192,31 @@ func prState(ctx context.Context, prURL string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// probeUsage reports the subscriptions' quota windows to the server, for
+// model selection, every UsageProbeInterval. Only percentages and reset
+// times are sent.
+func (r *Runner) probeUsage(ctx context.Context) {
+	interval := r.cfg.UsageProbeInterval
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	p := usage.NewProber(os.Getenv("HOME"))
+	for {
+		reports := p.All(ctx)
+		for _, u := range reports {
+			if u.Error != "" {
+				slog.Warn("runner: usage probe failed", "provider", u.Provider, "err", u.Error)
+			}
+		}
+		if _, err := r.apiPost(ctx, "/v1/runner/usage", map[string]any{"reports": reports}, nil); err != nil {
+			slog.Warn("runner: posting usage failed", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
+		}
+	}
 }

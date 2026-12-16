@@ -139,6 +139,7 @@ export interface AgentRun {
   hc_addr?: string;
   hc_name?: string;
   status: string;
+  model_note?: string;
   turn_count: number;
   last_error?: string;
   outcome?: string;
@@ -162,6 +163,38 @@ export interface Schedule {
   enabled: boolean;
   last_run_at?: string;
   next_run_at?: string;
+}
+
+export interface ModelAvailability {
+  id: string;
+  label: string;
+  tier: number;
+  tier_name: string;
+  backend: string;
+  quota?: string;
+  max_concurrent?: number;
+  available: boolean;
+  quota_known: boolean;
+  why?: string;
+  active_runs: number;
+}
+
+export interface QuotaWindow {
+  name: string;
+  used_pct: number;
+  resets_at?: string;
+  limited?: boolean;
+  elapsed_pct?: number;
+}
+
+export interface Capacity {
+  generated_at: string;
+  models: ModelAvailability[];
+  providers: { provider: string; windows: QuotaWindow[]; budget_ok: boolean; known: boolean; why?: string; error?: string; age_minutes: number }[];
+  active_runs_by_lane: Record<string, number>;
+  queued_runs: number;
+  policy: { orchestrator: string; trivial_max_tier: number; reviewer_min_tier: number };
+  unprobed_providers?: string[];
 }
 
 let csrfToken = '';
@@ -219,8 +252,9 @@ export const api = {
     req<ChannelMessage[]>(`/api/v1/messages?owner_type=${encodeURIComponent(owner_type)}&owner_id=${encodeURIComponent(owner_id)}`),
   postMessage: (owner_type: string, owner_id: string, content: string) =>
     req<ChannelMessage>('/api/v1/messages', { method: 'POST', body: JSON.stringify({ owner_type, owner_id, content }) }),
+  capacity: () => req<Capacity>('/api/v1/capacity'),
   listRuns: (project?: string) => req<AgentRun[]>(`/api/v1/runs${project ? `?project=${encodeURIComponent(project)}` : ''}`),
-  createRun: (body: { project: string; ticket_key?: string; assumed_role: string; backend: string; prompt: string }) =>
+  createRun: (body: { project: string; ticket_key?: string; assumed_role: string; backend: string; prompt: string; tier_min?: number; trivial?: boolean }) =>
     req<AgentRun>('/api/v1/runs', { method: 'POST', body: JSON.stringify(body) }),
   orchestrate: (slug: string, backend?: string, prompt?: string) =>
     req<AgentRun>(`/api/v1/projects/${slug}/orchestrate`, {

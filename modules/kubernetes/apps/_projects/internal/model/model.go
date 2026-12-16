@@ -189,8 +189,7 @@ type STSSession struct {
 }
 
 const (
-	DefaultOrchestratorBackend = "qwen:high"
-	DefaultOrchestratorPrompt  = "Scan project tickets via `get_board` and inspect candidate `ready`/`triage` tickets via `get_ticket`. Select unblocked next work that does not already have an active lease or active run, dispatch worker runs via `dispatch_run`, and post a concise summary via `post_message` before exiting."
+	DefaultOrchestratorPrompt = "Scan project tickets via `get_board` and inspect candidate `ready`/`triage` tickets via `get_ticket`. Select unblocked next work that does not already have an active lease or active run, dispatch worker runs via `dispatch_run`, and post a concise summary via `post_message` before exiting."
 )
 
 type Project struct {
@@ -368,6 +367,8 @@ type AgentRun struct {
 	// The project's repository, for the runner's worktree.
 	RepoURL    string `json:"repo_url,omitempty"`
 	BaseBranch string `json:"base_branch,omitempty"`
+	// ModelNote says why the run got its model (catalog selection).
+	ModelNote string `json:"model_note,omitempty"`
 }
 
 // RunSessionRef is the STS session_ref of a run's agent; the MCP server

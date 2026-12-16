@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"shamrock.systems/projects/internal/auth"
+	"shamrock.systems/projects/internal/catalog"
+	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
 	"shamrock.systems/projects/internal/model"
@@ -21,10 +23,12 @@ type InternalServer struct {
 	signer    *auth.TokenSigner
 	mcp       *mcp.Server
 	lifecycle *lifecycle.Service
+	dispatch  *dispatch.Dispatcher
 }
 
-func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *auth.TokenSigner, mcpSrv *mcp.Server, lc *lifecycle.Service) *InternalServer {
+func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *auth.TokenSigner, mcpSrv *mcp.Server, lc *lifecycle.Service, dp *dispatch.Dispatcher) *InternalServer {
 	return &InternalServer{
+		dispatch:  dp,
 		store:     st,
 		verifier:  verifier,
 		signer:    signer,
@@ -54,6 +58,7 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runner/runs/{id}/status", s.withRunnerAuth(s.handleRunnerStatus))
 	mux.HandleFunc("POST /v1/runner/runs/{id}/abandon", s.withRunnerAuth(s.handleRunnerAbandon))
 	mux.HandleFunc("POST /v1/runner/heartbeat", s.withRunnerAuth(s.handleRunnerHeartbeat))
+	mux.HandleFunc("POST /v1/runner/usage", s.withRunnerAuth(s.handleRunnerUsage))
 	mux.HandleFunc("POST /v1/runner/tickets/state", s.withRunnerAuth(s.handleRunnerTicketState))
 	mux.HandleFunc("POST /v1/runner/tickets/{key}/merged", s.withRunnerAuth(s.handleRunnerTicketMerged))
 	mux.HandleFunc("POST /v1/runner/tickets/{key}/note", s.withRunnerAuth(s.handleRunnerTicketNote))
@@ -227,20 +232,26 @@ func (s *InternalServer) handleRunnerClaim(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	prefixes := req.AllowedPrefixes
+	backends, err := s.store.LaunchedRunBackends(r.Context())
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if len(req.LaneLimits) > 0 {
-		backends, err := s.store.LaunchedRunBackends(r.Context())
-		if err != nil {
-			apiErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
 		prefixes = runner.PrefixesWithCapacity(prefixes, backends, req.LaneLimits)
+	}
+	// A model's own concurrency limit (catalog max_concurrent) holds at
+	// launch too: queued runs wait for a running one to end.
+	launched := map[string]int{}
+	for _, b := range backends {
+		launched[b]++
 	}
 	if len(prefixes) == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	run, err := s.store.ClaimNextQueuedRun(r.Context(), func(backend string) bool {
-		return runner.BackendAllowed(backend, prefixes)
+		return runner.BackendAllowed(backend, prefixes) && !s.dispatch.AtCapacity(backend, launched[backend])
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		w.WriteHeader(http.StatusNoContent)
@@ -433,5 +444,21 @@ func (s *InternalServer) handleRunnerTicketNote(w http.ResponseWriter, r *http.R
 		return
 	}
 	s.lifecycle.Note(r.Context(), t, req.Content)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleRunnerUsage stores the runner's quota probes.
+func (s *InternalServer) handleRunnerUsage(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reports []catalog.ProviderUsage `json:"reports"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := s.store.SaveUsage(r.Context(), req.Reports); err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
