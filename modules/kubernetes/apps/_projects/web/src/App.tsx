@@ -111,6 +111,8 @@ export function App() {
               onError={setError}
               canManageProject={caps().includes('project:manage')}
               canDispatch={caps().includes('run:dispatch')}
+              canCreateChannel={caps().includes('discord:create_channel')}
+              discordEnabled={Boolean(me()?.discord_enabled)}
             />
           </Show>
           <Show when={tab() === 'runs'}>

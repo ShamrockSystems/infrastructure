@@ -49,6 +49,7 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/projects", s.requireSession(false, s.handleListProjects))
 	mux.HandleFunc("POST /api/v1/projects", s.requireSession(true, s.handleCreateProject))
 	mux.HandleFunc("POST /api/v1/projects/{slug}/archive", s.requireSession(true, s.handleArchiveProject))
+	mux.HandleFunc("POST /api/v1/projects/{slug}/channel", s.requireSession(true, s.handleCreateProjectChannel))
 	mux.HandleFunc("GET /api/v1/projects/{slug}/epics", s.requireSession(false, s.handleListEpics))
 	mux.HandleFunc("POST /api/v1/projects/{slug}/epics", s.requireSession(true, s.handleCreateEpic))
 	mux.HandleFunc("POST /api/v1/epics/{id}/close", s.requireSession(true, s.handleCloseEpic))
@@ -247,6 +248,29 @@ func (s *UIServer) handleArchiveProject(w http.ResponseWriter, r *http.Request, 
 		_ = s.discord.ArchiveChannel(r.Context(), model.OwnerProject, proj.ID)
 	}
 	writeJSON(w, http.StatusOK, proj)
+}
+
+func (s *UIServer) handleCreateProjectChannel(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	slug := r.PathValue("slug")
+	if err := c.RequireCap(model.CapDiscordCreateChan, slug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	proj, err := s.store.GetProjectBySlug(r.Context(), slug)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	if s.discord == nil || !s.discord.Enabled() {
+		apiErr(w, http.StatusServiceUnavailable, "discord bot not connected")
+		return
+	}
+	b, err := s.discord.EnsureChannel(r.Context(), model.OwnerProject, proj.ID, proj.Slug, s.publicURL+"/projects/"+proj.Slug)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
 }
 
 func (s *UIServer) handleListEpics(w http.ResponseWriter, r *http.Request, _ auth.Caller) {

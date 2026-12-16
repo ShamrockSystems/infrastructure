@@ -188,6 +188,7 @@ export const api = {
   createProject: (body: { slug: string; key_prefix: string; name: string; description: string; auto_create_channel: boolean }) =>
     req<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
   archiveProject: (slug: string) => req<Project>(`/api/v1/projects/${slug}/archive`, { method: 'POST' }),
+  createProjectChannel: (slug: string) => req(`/api/v1/projects/${slug}/channel`, { method: 'POST' }),
   listEpics: (slug: string) => req<Epic[]>(`/api/v1/projects/${slug}/epics`),
   createEpic: (slug: string, body: { slug: string; title: string; description: string; create_channel: boolean }) =>
     req<Epic>(`/api/v1/projects/${slug}/epics`, { method: 'POST', body: JSON.stringify(body) }),
