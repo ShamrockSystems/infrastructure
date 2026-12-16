@@ -1327,6 +1327,45 @@ func (s *Store) SetScheduleEnabled(ctx context.Context, id string, enabled bool,
 	return err
 }
 
+func (s *Store) UpdateSchedule(ctx context.Context, sc model.Schedule) (model.Schedule, error) {
+	var nthParam any
+	if sc.NthWeekday != nil {
+		b, _ := json.Marshal(sc.NthWeekday)
+		nthParam = string(b)
+	}
+	if sc.Timezone == "" {
+		sc.Timezone = "America/New_York"
+	}
+	if sc.OverlapPolicy == "" {
+		sc.OverlapPolicy = "forbid"
+	}
+	res, err := s.pool.Exec(ctx, `
+		UPDATE schedules
+		SET name = $2, cron_expr = $3, nth_weekday = $4::jsonb, timezone = $5,
+		    assumed_role = $6, backend = $7, prompt_template = $8, overlap_policy = $9,
+		    next_run_at = $10
+		WHERE id = $1
+	`, sc.ID, sc.Name, sc.CronExpr, nthParam, sc.Timezone, sc.AssumedRole, sc.Backend, sc.PromptTemplate, sc.OverlapPolicy, sc.NextRunAt)
+	if err != nil {
+		return model.Schedule{}, err
+	}
+	if res.RowsAffected() == 0 {
+		return model.Schedule{}, ErrNotFound
+	}
+	return s.GetSchedule(ctx, sc.ID)
+}
+
+func (s *Store) DeleteSchedule(ctx context.Context, id string) error {
+	res, err := s.pool.Exec(ctx, `DELETE FROM schedules WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) UpdateScheduleTimes(ctx context.Context, id string, lastRun *time.Time, nextRun *time.Time) error {
 	_, err := s.pool.Exec(ctx, `UPDATE schedules SET last_run_at = COALESCE($2, last_run_at), next_run_at = $3 WHERE id = $1`, id, lastRun, nextRun)
 	return err
