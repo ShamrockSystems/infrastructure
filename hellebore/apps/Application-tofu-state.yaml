@@ -1,0 +1,18 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tofu-state
+  namespace: argocd
+spec:
+  destination:
+    namespace: tofu-state
+    server: https://kubernetes.default.svc
+  project: default
+  source:
+    path: ./hellebore/tofu-state
+    repoURL: git@github.com:ShamrockSystems/infrastructure.git
+    targetRevision: manifests
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
