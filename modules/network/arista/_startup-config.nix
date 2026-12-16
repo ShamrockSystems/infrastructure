@@ -20,9 +20,9 @@ let
   sw = ipam.switches.arista;
   ca = import ../../ci/_deploy-ca.nix;
   # CI logs in as `nixbot` with a certificate from the deploy CA, which only
-  # an approval in grants can get (../../ci/deploy-ca.nix). The static key
-  # (keys.nixbotArista) stays beside it for one round, then goes.
-  ciUser = keys.deployCa != null || keys.nixbotArista != null;
+  # an approval in grants can get (../../ci/deploy-ca.nix). The user has no
+  # key of its own (a static one, keys.nixbotArista, went on 2026-12-16).
+  ciUser = keys.deployCa != null;
   t = ipam.transit;
   mgmt = ipam.networks.shamrock-mgmt;
   oob = ipam.networks.shamrock-oob;
@@ -232,11 +232,8 @@ in
         ! CI (nixbot) for deploy-arista, through deploy-jump on greennet.
         username nixbot privilege 15 role network-admin nopassword
       ''
-      + lib.optionalString (keys.deployCa != null) ''
+      + ''
         username nixbot ssh principal ${ca.aristaPrincipal}
-      ''
-      + lib.optionalString (keys.nixbotArista != null) ''
-        username nixbot ssh-key ${keys.nixbotArista}
       ''
     )
   }!
