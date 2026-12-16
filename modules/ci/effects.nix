@@ -949,7 +949,17 @@ let
               label="$(jq -r .label <<<"$base")"
               nix --extra-experimental-features nix-command store diff-closures "$prev" "$system" >"$TMPDIR/closure" || true
               n="$(grep -c . "$TMPDIR/closure" || true)"
-              summary="${name}: $n closure change(s) since $label"
+              # diff-closures lists version and size changes only, so a
+              # config-only change (a line in /etc) shows as none: run 3008
+              # said "0 closure change(s)" for a new deploy key line.
+              if [ "$prev" = "$system" ]; then
+                summary="${name}: system unchanged since $label; re-deploy"
+              elif [ "$n" = 0 ]; then
+                summary="${name}: configuration changed since $label (no package changes)"
+                echo "(no package version or size changes: configuration only)" >"$TMPDIR/closure"
+              else
+                summary="${name}: $n package change(s) since $label"
+              fi
               { echo "--- closure, $label -> this commit ---"; cat "$TMPDIR/closure"; } >>"$details"
               echo "--- closure, $label -> this commit"
               cat "$TMPDIR/closure"
