@@ -26,8 +26,9 @@
 #                         "Run now" in nixbot only (manual deploys).
 #
 #   deploy-plan           (onEvent pull_request) a PR comment with what
-#                         merging would deploy, per host and cluster app
-#                         (../ci/deploy-plan.nix).
+#                         merging would deploy: hosts, cluster apps, switch
+#                         config diffs, and read-only OpenTofu plans
+#                         (../ci/deploy-plan.nix, ../ci/_tofu-pr-plan.py).
 #
 # When effects run: nixbot runs `onPush` effects only for the default branch
 # (nixbot.toml, read from main, says no pull request effects), after every
@@ -999,15 +1000,22 @@ let
       ) deployable
     )
   );
+  s3Address = hellebore.loadBalancers.addresses.s3;
   deployPlan = mkEffect {
     name = "deploy-plan";
     when.branches = [ "main" ];
     secretsMap.nixbot-api = "nixbot-api";
+    idTokenAudiences = [ deployCa.audience ];
     inputs = [
       packages.deploy-plan
+      packages.tofu-pr-plan
+      packages.tofu-cloudflare.tofu
+      packages.tofu-openbao.tofu
       pkgs.coreutils
       pkgs.curl
+      pkgs.gnused
       pkgs.jq
+      pkgs.nix
     ];
     effectScript = ''
       export NIXBOT_API_URL=${nixbotLocal}
@@ -1021,6 +1029,32 @@ let
         api "/builds/$1" | jq '[.attributes[]
           | select((.outputs.out // null) != null)
           | { key: (.attr | sub(".*\\."; "")), value: .outputs.out }] | from_entries'
+      }
+
+      bao_login() {
+        local role="$1" hdr="$2" tok
+        JWT="$(NIXBOT_ID_TOKEN_REQUEST_URL=${nixbotLocal}/api/v1/id-token \
+          nixbot-id-token ${deployCa.audience})" || return 1
+        export JWT
+        tok="$(jq -n --arg role "$role" '{role: $role, jwt: env.JWT}' \
+          | curl -fsS --max-time 20 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+              -X POST --data @- ${openbaoUrl}/v1/auth/nixbot/login \
+          | jq -er .auth.client_token)" || { unset JWT; return 1; }
+        unset JWT
+        (umask 077; printf 'X-Vault-Token: %s\n' "$tok" >"$hdr")
+        unset tok
+      }
+      bao_revoke() {
+        local hdr="$1"
+        [ -e "$hdr" ] || return 0
+        curl -fsS --max-time 10 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+          -H @"$hdr" -X POST ${openbaoUrl}/v1/auth/token/revoke-self >/dev/null || true
+        rm -f "$hdr"
+      }
+      bao_kv() {
+        local hdr="$1" path="$2"
+        curl -fsS --max-time 20 --cacert ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+          -H @"$hdr" "${openbaoUrl}/v1/kv/data/$path"
       }
 
       prBuild="$(jq -r .build.number "$NIXBOT_EVENT_JSON")"
@@ -1042,11 +1076,141 @@ let
       echo "PR #$NIXBOT_PR_NUMBER: build $prBuild ($prRev), $(jq length "$TMPDIR/head.json") outputs"
       unset token
 
+      cf_old="$(jq -r '."tofu-cloudflare" // empty' "$TMPDIR/base.json")"
+      cf_new="$(jq -r '."tofu-cloudflare" // empty' "$TMPDIR/head.json")"
+      ob_old="$(jq -r '."tofu-openbao" // empty' "$TMPDIR/base.json")"
+      ob_new="$(jq -r '."tofu-openbao" // empty' "$TMPDIR/head.json")"
+      cf_changed=0
+      ob_changed=0
+      if [ "$cf_old" != "$cf_new" ] && [ -n "$cf_new" ]; then cf_changed=1; fi
+      if [ "$ob_old" != "$ob_new" ] && [ -n "$ob_new" ]; then ob_changed=1; fi
+
+      tofu_dir="$TMPDIR/tofu"
+      mkdir -p "$tofu_dir"
+      plan_failed=0
+
+      if [ "$cf_changed" = 1 ] || [ "$ob_changed" = 1 ]; then
+        secrets_hdr="$TMPDIR/bao-secrets.hdr"
+        bao_ok=0
+        if bao_login deploy-plan-secrets "$secrets_hdr"; then
+          if state_ro_json="$(bao_kv "$secrets_hdr" tofu/state-ro)" \
+             && state_pp_json="$(bao_kv "$secrets_hdr" tofu/state-passphrase)"; then
+            AWS_ACCESS_KEY_ID="$(jq -er '.data.data["access-key-id"]' <<<"$state_ro_json")"
+            AWS_SECRET_ACCESS_KEY="$(jq -er '.data.data["secret-access-key"]' <<<"$state_ro_json")"
+            TOFU_STATE_PASSPHRASE="$(jq -er '.data.data.passphrase' <<<"$state_pp_json")"
+            export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY TOFU_STATE_PASSPHRASE
+            unset state_ro_json state_pp_json
+            bao_ok=1
+          fi
+          if [ "$cf_changed" = 1 ] && [ "$bao_ok" = 1 ]; then
+            if cf_json="$(bao_kv "$secrets_hdr" tofu/cloudflare-ro)"; then
+              CLOUDFLARE_API_TOKEN="$(jq -er '.data.data["api-token"]' <<<"$cf_json")"
+              export CLOUDFLARE_API_TOKEN
+              unset cf_json
+            else
+              echo "missing kv/tofu/cloudflare-ro in OpenBao" >"$tofu_dir/cloudflare.err"
+              plan_failed=1
+              cf_changed=0
+            fi
+          fi
+          bao_revoke "$secrets_hdr"
+        else
+          echo "OpenBao login failed (deploy-plan-secrets)" >"$tofu_dir/secrets.err"
+          if [ "$cf_changed" = 1 ]; then cp "$tofu_dir/secrets.err" "$tofu_dir/cloudflare.err"; fi
+          if [ "$ob_changed" = 1 ]; then cp "$tofu_dir/secrets.err" "$tofu_dir/openbao.err"; fi
+          plan_failed=1
+          cf_changed=0
+          ob_changed=0
+        fi
+
+        if [ "$bao_ok" = 0 ] && [ "$plan_failed" = 0 ]; then
+          echo "missing state credentials in OpenBao (run just tofu ci-setup)" >"$tofu_dir/secrets.err"
+          if [ "$cf_changed" = 1 ]; then cp "$tofu_dir/secrets.err" "$tofu_dir/cloudflare.err"; fi
+          if [ "$ob_changed" = 1 ]; then cp "$tofu_dir/secrets.err" "$tofu_dir/openbao.err"; fi
+          plan_failed=1
+          cf_changed=0
+          ob_changed=0
+        fi
+
+        if [ "$cf_changed" = 1 ]; then
+          if nix-store --realise "$cf_new" >/dev/null 2>&1; then
+            if ! tofu-pr-plan \
+              --stack cloudflare \
+              --pr-config "$cf_new" \
+              --main-config ${packages.tofu-cloudflare.config} \
+              --backend ${packages.tofu-cloudflare.backend} \
+              --tofu ${packages.tofu-cloudflare.tofu}/bin/tofu \
+              --allowed-prefix cloudflare_ \
+              --s3-host ${s3Address.name} \
+              --s3-ipv4 ${s3Address.ipv4} \
+              --encryption-template ${packages.tofu-cloudflare.encryptionTemplate} \
+              --summary-out "$tofu_dir/cloudflare.summary.md" \
+              --details-out "$tofu_dir/cloudflare.details.md" \
+              2>"$TMPDIR/cf.stderr"; then
+              cat "$TMPDIR/cf.stderr" >&2
+              if [ -s "$TMPDIR/cf.stderr" ]; then
+                head -n 1 "$TMPDIR/cf.stderr" >"$tofu_dir/cloudflare.err"
+              else
+                echo "tofu plan failed" >"$tofu_dir/cloudflare.err"
+              fi
+              plan_failed=1
+            fi
+          else
+            echo "could not realise PR tofu-cloudflare output" >"$tofu_dir/cloudflare.err"
+            plan_failed=1
+          fi
+          unset CLOUDFLARE_API_TOKEN
+        fi
+
+        if [ "$ob_changed" = 1 ]; then
+          ob_hdr="$TMPDIR/bao-openbao.hdr"
+          if nix-store --realise "$ob_new" >/dev/null 2>&1; then
+            if bao_login deploy-plan-openbao "$ob_hdr"; then
+              VAULT_TOKEN="$(sed 's/^X-Vault-Token: //' "$ob_hdr")"
+              export VAULT_TOKEN
+              if ! tofu-pr-plan \
+                --stack openbao \
+                --pr-config "$ob_new" \
+                --main-config ${packages.tofu-openbao.config} \
+                --backend ${packages.tofu-openbao.backend} \
+                --tofu ${packages.tofu-openbao.tofu}/bin/tofu \
+                --allowed-prefix vault_ \
+                --s3-host ${s3Address.name} \
+                --s3-ipv4 ${s3Address.ipv4} \
+                --encryption-template ${packages.tofu-openbao.encryptionTemplate} \
+                --summary-out "$tofu_dir/openbao.summary.md" \
+                --details-out "$tofu_dir/openbao.details.md" \
+                2>"$TMPDIR/ob.stderr"; then
+                cat "$TMPDIR/ob.stderr" >&2
+                if [ -s "$TMPDIR/ob.stderr" ]; then
+                  head -n 1 "$TMPDIR/ob.stderr" >"$tofu_dir/openbao.err"
+                else
+                  echo "tofu plan failed" >"$tofu_dir/openbao.err"
+                fi
+                plan_failed=1
+              fi
+              unset VAULT_TOKEN
+              bao_revoke "$ob_hdr"
+            else
+              echo "OpenBao login failed (deploy-plan-openbao)" >"$tofu_dir/openbao.err"
+              plan_failed=1
+            fi
+          else
+            echo "could not realise PR tofu-openbao output" >"$tofu_dir/openbao.err"
+            plan_failed=1
+          fi
+        fi
+
+        unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY TOFU_STATE_PASSPHRASE
+      fi
+
       export DEPLOY_PLAN_BASE="''${mainRev:0:7} (build $mainBuild)"
       export DEPLOY_PLAN_HEAD="''${prRev:0:7} (build $prBuild)"
+      export DEPLOY_PLAN_TOFU_DIR="$tofu_dir"
       deploy-plan "$TMPDIR/base.json" "$TMPDIR/head.json" ${deployModes} >"$TMPDIR/plan.md"
       cat "$TMPDIR/plan.md"
       nixbot-pr-comment --replace-marker deploy-plan <"$TMPDIR/plan.md"
+      exit "$plan_failed"
     '';
   };
 

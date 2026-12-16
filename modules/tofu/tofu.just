@@ -33,3 +33,9 @@ state-setup:
 # should say no changes).
 migrate stack:
     nix run .#tofu-{{stack}}.migrate
+
+# Configure the RGW bucket policy for `tofu-state-ro` and copy the read-only
+# S3 keys + state passphrase into OpenBao kv for CI's PR plans. Needs a
+# cluster-admin kubeconfig and `bao login -method=oidc`.
+ci-setup:
+    nix run .#tofu-ci-setup

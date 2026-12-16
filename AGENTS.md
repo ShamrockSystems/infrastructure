@@ -724,7 +724,7 @@ it.
 | Arista | `just arista diff`, then `just arista apply` (commit timer auto-reverts if verification fails); or CI's manual `deploy-arista` (below) |
 | TL-SG1024DE | `just easysmart diff`, then `just easysmart apply` |
 | CI's manual deploys (greennet, the Arista) | A repository admin in nixbot: "Run now" on the repository's Effects page, schedule `manual`, effect `deploy-greennet` or `deploy-arista`; or `nbo schedule run manual deploy-<name> -f` with an admin API token. Deploys main's head, waits for any running deploy, and the outcome is in the run's log. Agents can't start them. |
-| OpenTofu (Cloudflare, OpenBao) | `just tofu plan <cloudflare\|openbao>`, then `just tofu apply <stack>` (openbao: after `bao login -method=oidc`, operator only). There is deliberately no destroy recipe. State: `s3://tofu-state/<stack>/terraform.tfstate` with S3 locking and OpenTofu encryption; keys and passphrase in `secrets/tofu.yaml` (`just tofu state-setup`, once; `just tofu migrate <stack>` moved each local state). |
+| OpenTofu (Cloudflare, OpenBao) | `just tofu plan <cloudflare\|openbao>`, then `just tofu apply <stack>` (openbao: after `bao login -method=oidc`, operator only). There is deliberately no destroy recipe. State: `s3://tofu-state/<stack>/terraform.tfstate` with S3 locking and OpenTofu encryption; keys and passphrase in `secrets/tofu.yaml` (`just tofu state-setup`, once; `just tofu migrate <stack>` moved each local state; `just tofu ci-setup` wires CI's read-only access into OpenBao). |
 | Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
 | Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
 | mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
@@ -735,7 +735,7 @@ it.
 | Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect and open a PR; once merged, CI renders it into `manifests`. By hand: `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
 | Push day-2 Nix images to the cluster's cache | `just k8s cache-push [cluster]` |
 | CI (nixbot) | open a PR: nixbot posts a check run per `checks` attribute. Run the same set locally with `nix flake check`, or one with `nix build .#checks.x86_64-linux.<name>` |
-| Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
+| Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#easysmart-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
 
 ### Checklists
 
