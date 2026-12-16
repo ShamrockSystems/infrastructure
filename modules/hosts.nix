@@ -210,6 +210,11 @@
               namespace = "grants";
               tcp = [ 8081 ];
             }
+            # The projects control plane API, MCP, and runner stream (modules/kubernetes/apps/projects.nix).
+            {
+              namespace = "projects";
+              tcp = [ 8081 ];
+            }
           ];
           ingress.tcp = [ 22 ];
         };

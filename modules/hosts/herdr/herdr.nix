@@ -130,6 +130,9 @@ in
         # Grants the operator approves (modules/kubernetes/apps/grants.nix):
         # its agent API, in-cluster only.
         shamrock.herdr.grantsUrl = "http://grants.grants.svc.cluster.local:8081";
+        # Projects control plane (modules/kubernetes/apps/projects.nix):
+        # in-cluster API, MCP, STS assume-role, and herdr-runner queue.
+        shamrock.herdr.projectsUrl = "http://projects.projects.svc.cluster.local:8081";
 
         shamrock.herdr = {
           llmBaseUrl = "http://${dandelion0.ipAddress}:8080/v1";

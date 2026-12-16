@@ -432,6 +432,22 @@ let
     exec ${pkgs.gh}/bin/gh "$@"
   '';
 
+  projectsCli = import ../../../kubernetes/apps/_projects/package.nix {
+    inherit pkgs;
+    withFrontend = false;
+  };
+  projectMcp = pkgs.writeShellApplication {
+    name = "project-mcp";
+    text = ''
+      export PROJECTS_API_URL="''${PROJECTS_API_URL:-${
+        lib.escapeShellArg (if cfg.projectsUrl != null then cfg.projectsUrl else "")
+      }}"
+      export PROJECTS_KEYCLOAK_TOKEN_URL="''${PROJECTS_KEYCLOAK_TOKEN_URL:-${lib.escapeShellArg tokens.keycloakTokenUrl}}"
+      export PROJECTS_KEYCLOAK_TOKEN_PATH="''${PROJECTS_KEYCLOAK_TOKEN_PATH:-${lib.escapeShellArg tokens.keycloakTokenPath}}"
+      exec ${lib.getExe projectsCli} mcp-stdio
+    '';
+  };
+
   # Fleet host keys (keys/default.nix), pinned so SSH from herdr checks them
   # instead of trusting whatever answers first (`accept-new`, until
   # 2026-12-05). Matched by the address ssh connects to, and by name.
@@ -525,6 +541,11 @@ in
     grantsUrl = lib.mkOption {
       type = lib.types.str;
       description = "The grants service's agent API (modules/kubernetes/apps/grants.nix), for herdr-grant.";
+    };
+    projectsUrl = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "In-cluster API URL for the Shamrock Projects control plane (modules/kubernetes/apps/projects.nix).";
     };
     githubApp = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
@@ -622,6 +643,34 @@ in
           "ServerAliveCountMax=3"
           "k8s-${k8sDefaultCluster.name}"
         ];
+        Restart = "always";
+        RestartSec = "10s";
+      };
+    };
+
+    systemd.user.services.herdr-runner = lib.mkIf (cfg.projectsUrl != null) {
+      description = "Shamrock Projects herdr session runner (GPU lane & steering daemon)";
+      wantedBy = [ "default.target" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      path = [
+        unstable.herdr-core
+        unstable.pi-coding-agent
+        unstable.claude-code
+        unstable.antigravity-cli
+        unstable.opencode
+        pkgs.git
+        herdrGh
+        pkgs.bash
+        pkgs.coreutils
+      ];
+      environment = {
+        PROJECTS_API_URL = cfg.projectsUrl;
+        PROJECTS_KEYCLOAK_TOKEN_URL = tokens.keycloakTokenUrl;
+        PROJECTS_KEYCLOAK_TOKEN_PATH = tokens.keycloakTokenPath;
+        PROJECTS_HERDR_WORKDIR = "${home}/work/infrastructure";
+      };
+      serviceConfig = {
+        ExecStart = "${lib.getExe projectsCli} runner";
         Restart = "always";
         RestartSec = "10s";
       };
@@ -783,6 +832,7 @@ in
       herdrGh
       herdrGhToken
       herdrGrant
+      (lib.mkIf (cfg.projectsUrl != null) projectMcp)
       ripgrep
       fd
       jq

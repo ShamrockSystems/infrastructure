@@ -206,6 +206,7 @@ let
     nanokvm-hellebore1 = nanokvmHellebore1McpUrl;
     nanokvm-hellebore2 = nanokvmHellebore2McpUrl;
   };
+  hasProjects = cfg.projectsUrl != null;
 
   # Global environment and fleet access guide seeded into every coding
   # agent's global rules location (~/.gemini/config/GEMINI.md,
@@ -584,26 +585,45 @@ in
       # screenshots to disk to look at them; native, they get the images
       # inline. `deferred` keeps the 6 tools per KVM out of every prompt
       # until tool_search loads one.
-      ".pi/agent/mcp.json".force.mcpServers = lib.mapAttrs (name: url: {
-        inherit url;
-        exposure = "deferred";
-        description = "NanoKVM console (screenshot, keyboard, mouse) of ${lib.removePrefix "nanokvm-" name}";
-      }) nanokvmMcpServers;
+      ".pi/agent/mcp.json".force.mcpServers =
+        (lib.mapAttrs (name: url: {
+          inherit url;
+          exposure = "deferred";
+          description = "NanoKVM console (screenshot, keyboard, mouse) of ${lib.removePrefix "nanokvm-" name}";
+        }) nanokvmMcpServers)
+        // lib.optionalAttrs hasProjects {
+          shamrock-projects = {
+            command = "project-mcp";
+            exposure = "deferred";
+            description = "Shamrock Projects Kanban boards, tickets, leases, orchestration, and Discord chat";
+          };
+        };
       ".config/opencode/opencode.json" = {
         defaults = {
           inherit (opencode) "$schema" model;
         };
         force = {
           providers.dandelion0 = opencode.providers.dandelion0;
-          mcp.servers = lib.mapAttrs (_: url: {
-            type = "remote";
-            inherit url;
-          }) nanokvmMcpServers;
+          mcp.servers =
+            (lib.mapAttrs (_: url: {
+              type = "remote";
+              inherit url;
+            }) nanokvmMcpServers)
+            // lib.optionalAttrs hasProjects {
+              shamrock-projects = {
+                type = "local";
+                command = [ "project-mcp" ];
+              };
+            };
         };
       };
-      ".gemini/config/mcp_config.json".force.mcpServers = lib.mapAttrs (_: url: {
-        inherit url;
-      }) nanokvmMcpServers;
+      ".gemini/config/mcp_config.json".force.mcpServers =
+        (lib.mapAttrs (_: url: {
+          inherit url;
+        }) nanokvmMcpServers)
+        // lib.optionalAttrs hasProjects {
+          shamrock-projects.command = "project-mcp";
+        };
       ".gemini/antigravity-cli/settings.json" = {
         mode = "0600";
         unions = [
@@ -621,10 +641,17 @@ in
       ".claude.json" = {
         onlyIfExists = true;
         mode = "0600";
-        force.mcpServers = lib.mapAttrs (_: url: {
-          type = "http";
-          inherit url;
-        }) nanokvmMcpServers;
+        force.mcpServers =
+          (lib.mapAttrs (_: url: {
+            type = "http";
+            inherit url;
+          }) nanokvmMcpServers)
+          // lib.optionalAttrs hasProjects {
+            shamrock-projects = {
+              type = "stdio";
+              command = "project-mcp";
+            };
+          };
       };
       ".claude/settings.json".force.autoMode = claudeAutoMode;
     };
