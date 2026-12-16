@@ -146,6 +146,33 @@ class BuildRequestTests(unittest.TestCase):
         self.assertIn("unchanged since main build 7; re-converge", summary)
 
 
+def _b(id_: int, number: int, tree: str, *, status: str = "succeeded", pr: int | None = None, sha: str = "") -> dict:
+    return {"id": id_, "number": number, "tree_hash": tree, "status": status, "pr_number": pr, "commit_sha": sha}
+
+
+class PickBaseTests(unittest.TestCase):
+    def test_reused_build_is_not_its_own_base(self) -> None:
+        # Run 2693: the merge's push ran on build 110, reused from the PR
+        # head (same tree), so commit matching picked the build itself.
+        items = [_b(1110, 110, "T2", sha="fa4302d"), _b(1108, 108, "T1"), _b(1105, 105, "T0")]
+        self.assertEqual(ec.pick_base(items, 1110)["number"], 108)
+
+    def test_skips_same_tree_failed_and_pr_builds(self) -> None:
+        items = [
+            _b(20, 12, "T3"),
+            _b(19, 11, "T3"),
+            _b(18, 10, "T2", status="failed"),
+            _b(17, 9, "T2", pr=96),
+            _b(16, 8, "T1"),
+        ]
+        self.assertEqual(ec.pick_base(items, 20)["number"], 8)
+
+    def test_never_newer_and_unknown_current(self) -> None:
+        items = [_b(30, 14, "T9"), _b(29, 13, "T8")]
+        self.assertIsNone(ec.pick_base(items, 29))
+        self.assertIsNone(ec.pick_base(items, 999))
+
+
 class EndToEndTests(unittest.TestCase):
     def _serve(self, cp: FakeControlPlane) -> tuple[http.server.ThreadingHTTPServer, str]:
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), cp.handler_cls())
@@ -182,6 +209,52 @@ class EndToEndTests(unittest.TestCase):
             env=self._env(base), capture_output=True, text=True, timeout=60,
         )
         return cp, proc, out
+
+    def test_base_prints_previous_config_path_and_label(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        prev = tmp / "prev-easysmart-config.json"
+        prev.write_text("{}\n")
+        builds = {"items": [_b(1110, 110, "T2", sha="fa4302d"), _b(1108, 108, "T1", sha="dbdc918aa")], "has_next": False}
+        detail = {"attributes": [{"attr": "checks.x86_64-linux.easysmart-config", "outputs": {"out": str(prev)}}]}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a: object) -> None:
+                return
+
+            def _send(self, body: dict) -> None:
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                assert self.headers["Authorization"] == "Bearer api-tok"
+                self._send(detail if self.path.endswith("/builds/108") else builds)
+
+            def do_POST(self) -> None:  # noqa: N802
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self._send({"token": _fake_jwt({"build_id": 1110, "sha": SHA})})
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{srv.server_port}"
+        env = {**self._env(base), "NIXBOT_REPO_API_TOKEN": "api-tok"}
+        proc = subprocess.run(
+            [sys.executable, str(_CI_DIR / "_easysmart-ci.py"), "base", "--repo-api", f"{base}/api/repos/x"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"path": str(prev), "label": "main build 108 (dbdc918)"})
+        # Without an API token: no base, still exit 0.
+        env.pop("NIXBOT_REPO_API_TOKEN")
+        proc = subprocess.run(
+            [sys.executable, str(_CI_DIR / "_easysmart-ci.py"), "base", "--repo-api", f"{base}/api/repos/x"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "{}"))
 
     def test_request_approved_writes_password_0600_and_revokes(self) -> None:
         cp, proc, out = self._request("approved")
