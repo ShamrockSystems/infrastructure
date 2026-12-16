@@ -119,6 +119,9 @@ in
             # The cache exists and its key is in keys/default.nix.
             shamrock.kubernetes.nixCache.substitute = true;
 
+            # Project Discord bot integration
+            shamrock.kubernetes.projects.discordBot = true;
+
             # Keycloak's edp admin client and Access client secrets are there
             # too (`keycloak/*`, 2026-12-03); see
             # modules/kubernetes/apps/keycloak.nix.
