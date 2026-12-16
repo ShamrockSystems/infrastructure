@@ -21,7 +21,7 @@ spec:
             - name: GRANTS_API_LISTEN
               value: :8081
             - name: GRANTS_APPROVAL_RULES
-              value: '{"switch-deploy/easysmart":{"effects":["default.deploy-easysmart","deploy-easysmart"],"role":"approved-switch-easysmart"},"tofu-apply/cloudflare":{"effects":["default.tofu-apply-cloudflare","tofu-apply-cloudflare"],"role":"approved-tofu-cloudflare"}}'
+              value: '{"switch-deploy/arista":{"effects":["default.deploy-arista","deploy-arista"],"role":"approved-switch-arista"},"switch-deploy/easysmart":{"effects":["default.deploy-easysmart","deploy-easysmart"],"role":"approved-switch-easysmart"},"tofu-apply/cloudflare":{"effects":["default.tofu-apply-cloudflare","tofu-apply-cloudflare"],"role":"approved-tofu-cloudflare"}}'
             - name: GRANTS_BAO_ADDR
               value: https://bao.lan.shamrock.systems
             - name: GRANTS_BAO_AUTH_PATH
