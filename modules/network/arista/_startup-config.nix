@@ -260,10 +260,21 @@ in
       ! create: it was copied there by hand (see ../../ci/_deploy-ca.nix), and
       ! a switch reprovisioned by ZTP needs the same before the line takes.
     ''
-  }management ssh
+  }! Keys and certificates only: no keyboard-interactive (the password prompt;
+  ! EOS 4.28's default is `keyboard-interactive public-key`), and no empty
+  ! passwords (default `auto`), since both users are `nopassword`. The serial
+  ! console is unaffected. No SHA-1 key exchange or MACs: what is left of
+  ! EOS's defaults is what any OpenSSH from the last decade picks first.
+  ! (4.28.11M's defaults and forms: `show running-config all section
+  ! management ssh`, 2026-12-16.)
+  management ssh
      ip access-group MGMT-SSH in
      ipv6 access-group MGMT-SSH6 in
      idle-timeout 60
+     authentication protocol public-key
+     authentication empty-passwords deny
+     key-exchange curve25519-sha256@libssh.org ecdh-sha2-nistp521 ecdh-sha2-nistp256 ecdh-sha2-nistp384
+     mac hmac-sha2-512-etm@openssh.com hmac-sha2-256-etm@openssh.com hmac-sha2-512 hmac-sha2-256
   ${
     lib.optionalString (keys.deployCa != null) "   trusted-ca key public ${ca.aristaCaFile}\n"
   }   no shutdown
