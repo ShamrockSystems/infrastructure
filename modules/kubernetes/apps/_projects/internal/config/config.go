@@ -31,6 +31,11 @@ type Config struct {
 
 	// ModelCatalog is the JSON model catalog (internal/catalog), from Nix.
 	ModelCatalog string
+	// ReviewStaleAfter: a PR in review this long without a review is
+	// listed for one. OrchestratorMaxDispatches caps the runs one
+	// orchestrator pass may queue.
+	ReviewStaleAfter          time.Duration
+	OrchestratorMaxDispatches int
 
 	// Runner mode (`projects runner`)
 	ProjectsAPIURL       string
@@ -126,6 +131,9 @@ func LoadServer() Config {
 		DiscordOperatorRoleID: envOr("PROJECTS_DISCORD_OPERATOR_ROLE_ID", "1582681391366152343"),
 		DiscordOperatorIDs:    envList("PROJECTS_DISCORD_OPERATOR_IDS"),
 		ModelCatalog:          os.Getenv("PROJECTS_MODEL_CATALOG"),
+
+		ReviewStaleAfter:          envDurationOr("PROJECTS_REVIEW_STALE_AFTER", 24*time.Hour),
+		OrchestratorMaxDispatches: envIntOr("PROJECTS_ORCHESTRATOR_MAX_DISPATCHES", 3),
 	}
 }
 

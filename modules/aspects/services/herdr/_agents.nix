@@ -613,6 +613,13 @@ in
               "transition_ticket"
               "page_operator"
               "finish_run"
+              # An orchestrator pass's tools.
+              "get_capacity"
+              "get_orchestration_brief"
+              "request_clarification"
+              "update_ticket"
+              "dispatch_run"
+              "dispatch_review"
             ] (_: "direct");
             description = "Shamrock Projects Kanban boards, tickets, leases, orchestration, and Discord chat";
           };

@@ -531,7 +531,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 			"last_error": msg,
 		}, nil)
 		_ = os.Remove(ar.tokenFile)
-		_ = r.ws.RemoveScratch(ar.ws)
+		_ = r.ws.Release(ctx, ar.ws)
 		r.mu.Lock()
 		delete(r.active, run.ID)
 		r.mu.Unlock()
@@ -553,6 +553,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 		TicketKey:  run.TicketKey,
 		RunID:      run.ID,
 		Role:       run.AssumedRole,
+		PRURL:      run.TicketPRURL,
 	})
 	if err != nil {
 		fail("workspace: " + err.Error())
@@ -652,6 +653,8 @@ func workspaceSection(ws workspace.Workspace) string {
 	var b strings.Builder
 	b.WriteString("## Workspace\n")
 	switch {
+	case ws.Review:
+		fmt.Fprintf(&b, "- Your working directory, %s, is a detached checkout of pull request #%s's head in %s, removed when the run ends. Read it, build it, test it; don't commit, push or edit files there.", ws.Dir, ws.PR, ws.Repo)
 	case ws.Scratch && ws.Repo != "":
 		fmt.Fprintf(&b, "- Your working directory, %s, is an empty scratch directory, removed when the run ends. You don't get a checkout: read the repository through the board, the tickets and `gh`, and don't edit any checkout under ~/work.", ws.Dir)
 	case ws.Scratch:
@@ -901,7 +904,7 @@ func (r *Runner) cleanup(ctx context.Context, a *activeRun, kill bool) {
 		_ = r.hc.Rm(ctx, a.hcAddr)
 	}
 	_ = os.Remove(a.tokenFile)
-	_ = r.ws.RemoveScratch(a.ws)
+	_ = r.ws.Release(ctx, a.ws)
 	r.mu.Lock()
 	delete(r.active, a.run.ID)
 	r.mu.Unlock()
@@ -1107,6 +1110,7 @@ func (r *Runner) sweepWorkspaces(ctx context.Context) {
 			_ = os.RemoveAll(dir)
 		}
 	}
+	r.ws.Prune(ctx)
 
 	var keys []string
 	for _, wt := range worktrees {

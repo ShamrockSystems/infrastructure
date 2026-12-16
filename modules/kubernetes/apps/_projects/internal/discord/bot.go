@@ -517,7 +517,7 @@ func (b *Bot) registerCommands(s *discordgo.Session) error {
 			Options: []*discordgo.ApplicationCommandOption{
 				{Type: discordgo.ApplicationCommandOptionString, Name: "prompt", Description: "Task prompt for the agent", Required: true},
 				{Type: discordgo.ApplicationCommandOptionString, Name: "ticket", Description: "Optional ticket key (e.g. INFRA-42)"},
-				{Type: discordgo.ApplicationCommandOptionString, Name: "role", Description: "Virtual assumed role (worker | orchestrator)"},
+				{Type: discordgo.ApplicationCommandOptionString, Name: "role", Description: "Virtual assumed role (worker | orchestrator | reviewer)"},
 				{Type: discordgo.ApplicationCommandOptionString, Name: "backend", Description: b.backendHelp()},
 			},
 		},

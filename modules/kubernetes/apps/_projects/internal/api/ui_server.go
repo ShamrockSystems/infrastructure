@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"shamrock.systems/projects/internal/discord"
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/scheduler"
 	"shamrock.systems/projects/internal/store"
 	"shamrock.systems/projects/internal/workspace"
@@ -27,6 +29,9 @@ type UIServer struct {
 	dispatch  *dispatch.Dispatcher
 	issuer    string
 	publicURL string
+
+	// MaxDispatchesPerPass fills {{max_dispatches}} in orchestrator prompts.
+	MaxDispatchesPerPass int
 }
 
 func NewUIServer(st *store.Store, oidcWeb *auth.OIDCWeb, dc discord.ChannelManager, sched *scheduler.Scheduler, dp *dispatch.Dispatcher, issuer, publicURL string) *UIServer {
@@ -181,7 +186,7 @@ func (s *UIServer) handleMe(w http.ResponseWriter, r *http.Request) {
 			"authenticated":                false,
 			"discord_enabled":              s.discord != nil && s.discord.Enabled(),
 			"default_orchestrator_backend": s.dispatch.DefaultOrchestrator(),
-			"default_orchestrator_prompt":  model.DefaultOrchestratorPrompt,
+			"default_orchestrator_prompt":  orchestration.DefaultOrchestratorPrompt,
 		})
 		return
 	}
@@ -192,7 +197,7 @@ func (s *UIServer) handleMe(w http.ResponseWriter, r *http.Request) {
 		"csrf":                         sess.CSRF,
 		"discord_enabled":              s.discord != nil && s.discord.Enabled(),
 		"default_orchestrator_backend": s.dispatch.DefaultOrchestrator(),
-		"default_orchestrator_prompt":  model.DefaultOrchestratorPrompt,
+		"default_orchestrator_prompt":  orchestration.DefaultOrchestratorPrompt,
 	})
 }
 
@@ -791,13 +796,23 @@ func (s *UIServer) handleOrchestrate(w http.ResponseWriter, r *http.Request, c a
 		apiErr(w, http.StatusConflict, "orchestrator backend: "+err.Error())
 		return
 	}
+	// One pass at a time: two would dispatch the same tickets.
+	if active, err := s.store.ListRuns(r.Context(), proj.Slug, true, 50); err == nil {
+		for _, run := range active {
+			if run.AssumedRole == "orchestrator" {
+				apiErr(w, http.StatusConflict, fmt.Sprintf("an orchestrator pass is already %s (run %s)", run.Status, run.ID[:8]))
+				return
+			}
+		}
+	}
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt == "" {
 		prompt = strings.TrimSpace(proj.OrchestratorPrompt)
 	}
 	if prompt == "" {
-		prompt = model.DefaultOrchestratorPrompt
+		prompt = orchestration.DefaultOrchestratorPrompt
 	}
+	prompt = orchestration.RenderOrchestratorPrompt(prompt, proj.Slug, s.MaxDispatchesPerPass)
 	var bindingID *string
 	if b, err := s.store.GetActiveBinding(r.Context(), model.OwnerProject, proj.ID); err == nil {
 		bindingID = &b.ID

@@ -92,6 +92,15 @@ const (
 	OutcomeUnreported RunOutcome = "unreported"
 )
 
+// ReviewVerdict is what a review run concludes (finish_run's verdict).
+type ReviewVerdict string
+
+const (
+	VerdictApprove          ReviewVerdict = "approve"
+	VerdictChangesRequested ReviewVerdict = "changes_requested"
+	VerdictComment          ReviewVerdict = "comment"
+)
+
 // AgentOutcomes are the outcomes an agent may report itself.
 var AgentOutcomes = []RunOutcome{
 	OutcomePROpened, OutcomeDone, OutcomeNoChange, OutcomeNeedsInfo, OutcomeBlocked, OutcomeFailed,
@@ -188,9 +197,6 @@ type STSSession struct {
 	CreatedAt    time.Time  `json:"created_at"`
 }
 
-const (
-	DefaultOrchestratorPrompt = "Scan project tickets via `get_board` and inspect candidate `ready`/`triage` tickets via `get_ticket`. Select unblocked next work that does not already have an active lease or active run, dispatch worker runs via `dispatch_run`, and post a concise summary via `post_message` before exiting."
-)
 
 type Project struct {
 	ID                  string     `json:"id"`
@@ -369,6 +375,10 @@ type AgentRun struct {
 	BaseBranch string `json:"base_branch,omitempty"`
 	// ModelNote says why the run got its model (catalog selection).
 	ModelNote string `json:"model_note,omitempty"`
+	// ParentRunID is the run (an orchestrator pass) that dispatched it.
+	ParentRunID *string `json:"parent_run_id,omitempty"`
+	// TicketPRURL is the ticket's PR, which a review run checks out.
+	TicketPRURL string `json:"ticket_pr_url,omitempty"`
 }
 
 // RunSessionRef is the STS session_ref of a run's agent; the MCP server
