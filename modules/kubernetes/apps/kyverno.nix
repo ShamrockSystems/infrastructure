@@ -90,7 +90,23 @@
             };
 
             admissionController.replicas = if multiNode then 2 else 1;
-            backgroundController.replicas = if multiNode then 2 else 1;
+            backgroundController = {
+              replicas = if multiNode then 2 else 1;
+              # GeneratingPolicy triggers on Secrets require cluster-scoped
+              # read-only Secret list/watch for RBACPermissionsGranted and
+              # generateExisting; write verbs stay scoped by namespace Roles.
+              rbac.coreClusterRole.extraResources = [
+                {
+                  apiGroups = [ "" ];
+                  resources = [ "secrets" ];
+                  verbs = [
+                    "get"
+                    "list"
+                    "watch"
+                  ];
+                }
+              ];
+            };
             cleanupController.replicas = 1;
             reportsController.replicas = 1;
           };
