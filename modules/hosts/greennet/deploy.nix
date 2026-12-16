@@ -9,12 +9,16 @@
 #
 # The deploy key is accepted only from nixbot's wg-deploy address
 # (ipam.deployOverlay, ../../aspects/services/wg-deploy.nix). The Arista's
-# manual deploy (deploy-arista) runs `health` here to see BGP from
+# deploy (deploy-arista) runs `health` here to see BGP from
 # greennet's side: its deploy CA certificate may do that and nothing else
-# (healthPrincipals).
+# (healthPrincipals), under both of the effect's names: `deploy-arista`
+# from "Run now", `default.deploy-arista` from a push to main. Only the
+# first was listed while the effect was manual-only, so the first push run
+# (2026-12-16) was refused here and its commit reverted on its timer.
 { den, ipam, ... }:
 let
   t = ipam.transit;
+  ca = import ../../ci/_deploy-ca.nix;
 in
 {
   den.aspects.greennet-deploy = {
@@ -24,7 +28,7 @@ in
       {
         shamrock.deployTarget = {
           from = [ ipam.deployOverlay.peers.nixbot.ipAddress ];
-          healthPrincipals = [ "deploy-arista" ];
+          healthPrincipals = ca.hostPrincipals "arista";
 
           healthInputs = with pkgs; [
             dnsutils
