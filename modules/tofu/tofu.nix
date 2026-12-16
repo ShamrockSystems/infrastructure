@@ -69,9 +69,10 @@ let
   stacks = config.shamrock.tofu.stacks;
 
   # Where every stack's state lives (../kubernetes/apps/tofu-state.nix).
+  s3Address = ipam.kubernetes.clusters.hellebore.loadBalancers.addresses.s3;
   state = {
     bucket = "tofu-state";
-    endpoint = "https://${ipam.kubernetes.clusters.hellebore.loadBalancers.addresses.s3.name}";
+    endpoint = "https://${s3Address.name}";
     secretsFile = "secrets/tofu.yaml";
   };
   # OpenTofu's encryption config, for TF_ENCRYPTION. `$passphrase` is filled in
@@ -176,6 +177,20 @@ let
             '') stack.secretEnv
           )}
 
+          # Never through Cloudflare: its edge rewrites headers the S3
+          # backend signs (Accept-Encoding, the SDK's amz-sdk-* headers), so
+          # RGW answers SignatureDoesNotMatch (the first migration over WARP,
+          # 2026-12-15; hashicorp/terraform#36412). The name must resolve to
+          # the load balancer: greennet's RPZ, at home, in the cluster, or
+          # over WARP, whose local domain fallback sends this name to
+          # greennet (../aspects/services/greennet-tunnel.nix).
+          s3addr="$(getent ahostsv4 ${s3Address.name} | awk 'NR == 1 { print $1 }')"
+          if [ "$s3addr" != ${s3Address.ipv4} ]; then
+            echo "${s3Address.name} resolves to ''${s3addr:-nothing} here, not the load balancer ${s3Address.ipv4}:" >&2
+            echo "the state backend must not go through Cloudflare. Use greennet's DNS (at home) or WARP." >&2
+            exit 1
+          fi
+
           # The state bucket and the state's encryption (see the header).
           state="$(sops decrypt --output-type json --extract '["state"]' ${state.secretsFile})" || {
             echo "no state credentials in ${state.secretsFile}: just tofu state-setup" >&2
@@ -209,6 +224,8 @@ let
         pkgs.jq
         pkgs.coreutils
         pkgs.findutils
+        pkgs.getent
+        pkgs.gawk
       ];
 
       mkScript =
