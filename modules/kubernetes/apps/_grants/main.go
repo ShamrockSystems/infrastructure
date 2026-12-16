@@ -1,24 +1,26 @@
-// grants: agents ask for elevated access, the operator approves it in a
-// browser, and OpenBao signs it as the operator. See ../grants.nix for the
-// design; this file is the service.
+// grants: agents and CI effects ask for elevated access or deploy approval,
+// the operator approves in a browser, and OpenBao signs or mints a token as
+// the operator. See ../grants.nix for the design; this file is the service.
 //
 // Two listeners:
 //
 //	UI  (GRANTS_UI_LISTEN, public through the ingress Gateway and Access)
 //	    /            pending requests
-//	    /r/<id>      one request: approve (with a TTL no longer than asked) or deny
+//	    /r/<id>      one request: approve or deny
 //	    /auth/callback
-//	API (GRANTS_API_LISTEN, in-cluster only: herdr reaches it by its Service)
-//	    POST /v1/requests        {kind, target, ttl, reason} -> {id, url, ...}
-//	    GET  /v1/requests/<id>   status; the credential once, when approved
+//	API (GRANTS_API_LISTEN, in-cluster only: herdr and nixbot reach it by Service)
+//	    POST /v1/requests        agent grant or CI approval request
+//	    GET  /v1/requests/<id>   status; the credential/token once, when approved
 //
 // Agents authenticate with a Keycloak access token whose aud includes the
-// client id and whose azp is one of GRANTS_REQUESTERS. The operator logs in
-// with the authorization code flow (PKCE, max_age), and approving logs into
-// OpenBao with the operator's own access token: the service holds no
-// signing power of its own, and OpenBao's role admits only the operator's
-// `sub`. Everything is in memory: a restart forgets pending requests, and
-// agents ask again.
+// client id and whose azp is one of GRANTS_REQUESTERS. CI effects authenticate
+// with a nixbot ID token whose aud is the client id, sub is in
+// GRANTS_NIXBOT_SUBS, and effect matches the target rule in
+// GRANTS_APPROVAL_RULES. The operator logs in with the authorization code flow
+// (PKCE, max_age), and approving logs into OpenBao with the operator's own
+// access token: the service holds no signing power of its own, and OpenBao's
+// role admits only the operator's `sub`. Everything is in memory: a restart
+// forgets pending requests, and requesters ask again.
 package main
 
 import (
@@ -27,6 +29,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,21 +51,35 @@ import (
 
 const (
 	pendingFor    = time.Hour        // an unanswered request expires
-	collectFor    = 30 * time.Minute // an approved credential waits this long for its agent
+	collectFor    = 30 * time.Minute // an approved credential waits this long for its requester
 	forgetAfter   = 24 * time.Hour   // finished requests stay listed this long
 	loginFor      = 10 * time.Minute // a login must come back within this
 	freshFor      = 15 * time.Minute // approving needs a passkey login this recent
-	maxPending    = 10               // per requester
+	approvalTTL   = 30 * time.Minute // lifetime of an OpenBao token minted for CI approvals
+	maxPending    = 10               // per agent requester
 	maxReason     = 500
+	maxSummary    = 1000
+	maxDetails    = 256 << 10
+	maxAPIBody    = 512 << 10
 	sessionCookie = "__Host-grants"
 	loginCookie   = "__Host-grants-login"
 )
 
+type approvalRule struct {
+	Role    string   `json:"role"`
+	Effects []string `json:"effects"`
+}
+
 type config struct {
 	uiListen, apiListen string
 	publicURL           string
+	repoURL             string
 	issuer              string // public; `iss` and the browser's authorize endpoint
 	keycloakInternal    string // in-cluster base URL: token endpoint and JWKS
+	nixbotIssuer        string // public `iss` of nixbot workload-identity tokens
+	nixbotInternal      string // in-cluster base URL for nixbot JWKS
+	nixbotSubs          []string
+	approvalRules       map[string]approvalRule // "kind/target" -> OpenBao token role + allowed effects
 	clientID            string
 	operatorSub         string
 	requesters          []string
@@ -98,18 +115,44 @@ func envList(name string) []string {
 	return out
 }
 
+func parseApprovalRules(raw string) (map[string]approvalRule, error) {
+	if strings.TrimSpace(raw) == "" {
+		return map[string]approvalRule{}, nil
+	}
+	var rules map[string]approvalRule
+	if err := json.Unmarshal([]byte(raw), &rules); err != nil {
+		return nil, err
+	}
+	for k, r := range rules {
+		if !strings.Contains(k, "/") || r.Role == "" || len(r.Effects) == 0 {
+			return nil, fmt.Errorf("invalid approval rule %q", k)
+		}
+	}
+	return rules, nil
+}
+
 func loadConfig() config {
 	maxAge, err := strconv.Atoi(env("GRANTS_MAX_AGE"))
 	if err != nil || maxAge <= 0 {
 		fmt.Fprintln(os.Stderr, "grants: GRANTS_MAX_AGE must be a positive number of seconds")
 		os.Exit(2)
 	}
+	rules, err := parseApprovalRules(env("GRANTS_APPROVAL_RULES"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "grants: GRANTS_APPROVAL_RULES: %v\n", err)
+		os.Exit(2)
+	}
 	return config{
 		uiListen:         env("GRANTS_UI_LISTEN"),
 		apiListen:        env("GRANTS_API_LISTEN"),
 		publicURL:        strings.TrimRight(env("GRANTS_PUBLIC_URL"), "/"),
+		repoURL:          strings.TrimRight(env("GRANTS_REPO_URL"), "/"),
 		issuer:           env("GRANTS_ISSUER"),
 		keycloakInternal: strings.TrimRight(env("GRANTS_KEYCLOAK_INTERNAL"), "/"),
+		nixbotIssuer:     strings.TrimRight(env("GRANTS_NIXBOT_ISSUER"), "/"),
+		nixbotInternal:   strings.TrimRight(env("GRANTS_NIXBOT_INTERNAL"), "/"),
+		nixbotSubs:       envList("GRANTS_NIXBOT_SUBS"),
+		approvalRules:    rules,
 		clientID:         env("GRANTS_CLIENT_ID"),
 		operatorSub:      env("GRANTS_OPERATOR_SUB"),
 		requesters:       envList("GRANTS_REQUESTERS"),
@@ -134,12 +177,16 @@ func loadConfig() config {
 type request struct {
 	ID        string
 	Requester string
-	Kind      string // "ssh" or "k8s"
-	Target    string // host or cluster
+	Kind      string // "ssh", "k8s", "tofu-apply", "switch-deploy"
+	Target    string // host, cluster, stack, or switch
 	TTL       time.Duration
 	Reason    string
+	Commit    string
+	PRNumber  int
+	Summary   string
+	Details   string
 	Created   time.Time
-	Status    string // pending, approved, delivered, denied, expired
+	Status    string // pending, approved, delivered, denied, expired, superseded
 	Decider   string
 	Decided   time.Time
 	Granted   time.Duration
@@ -161,12 +208,13 @@ type pendingLogin struct {
 }
 
 type server struct {
-	cfg        config
-	oauth      oauth2.Config
-	idVerify   *oidc.IDTokenVerifier
-	tokVerify  *oidc.IDTokenVerifier // agents' access tokens: same checks, then typ and azp
-	httpClient *http.Client
-	discord    *discord
+	cfg          config
+	oauth        oauth2.Config
+	idVerify     *oidc.IDTokenVerifier
+	tokVerify    *oidc.IDTokenVerifier // agents' Keycloak access tokens: same checks, then typ and azp
+	nixbotVerify *oidc.IDTokenVerifier // nixbot effects' ID tokens
+	httpClient   *http.Client
+	discord      *discord
 
 	mu       sync.Mutex
 	requests map[string]*request
@@ -196,7 +244,7 @@ func (s *server) janitor() {
 				r.Status, r.cred, r.Decided = "expired", "", now
 				slog.Info("approved credential never collected", "id", id)
 				s.discord.notify(r, "Approved but never collected; dropped.")
-			case (r.Status == "denied" || r.Status == "delivered" || r.Status == "expired") && now.Sub(r.Decided) > forgetAfter:
+			case (r.Status == "denied" || r.Status == "delivered" || r.Status == "expired" || r.Status == "superseded") && now.Sub(r.Decided) > forgetAfter:
 				delete(s.requests, id)
 			}
 		}
@@ -242,14 +290,38 @@ func (s *server) checkAsk(kind, target string, ttl time.Duration) error {
 	return nil
 }
 
-func describe(r *request) string {
-	if r.Kind == "ssh" {
-		return fmt.Sprintf("SSH as shamrock (wheel, passwordless sudo) on %s", r.Target)
-	}
-	return fmt.Sprintf("cluster-admin on the %s cluster", r.Target)
+func isApprovalKind(kind string) bool {
+	return kind == "tofu-apply" || kind == "switch-deploy"
 }
 
-// ── API (agents)
+func isHexSHA(s string) bool {
+	if len(s) < 7 || len(s) > 40 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func describe(r *request) string {
+	switch r.Kind {
+	case "ssh":
+		return fmt.Sprintf("SSH as shamrock (wheel, passwordless sudo) on %s", r.Target)
+	case "k8s":
+		return fmt.Sprintf("cluster-admin on the %s cluster", r.Target)
+	case "tofu-apply":
+		return fmt.Sprintf("Apply OpenTofu stack %s", r.Target)
+	case "switch-deploy":
+		return fmt.Sprintf("Deploy switch configuration (%s)", r.Target)
+	default:
+		return fmt.Sprintf("%s %s", r.Kind, r.Target)
+	}
+}
+
+// ── API (agents & CI effects)
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -262,30 +334,85 @@ func apiError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
-// agent returns the requester (azp) of a valid agent token, or "".
-func (s *server) agent(r *http.Request) (string, error) {
+type caller struct {
+	kind string // "agent" or "nixbot"
+	name string // azp (agent) or effect (nixbot)
+	sha  string // from nixbot JWT when present
+}
+
+// unverifiedIssuer peeks the JWT `iss` solely to select the OIDC verifier;
+// cryptographic verification still checks signature, iss, aud, and expiry.
+func unverifiedIssuer(raw string) string {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	b, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var p struct {
+		Iss string `json:"iss"`
+	}
+	if json.Unmarshal(b, &p) != nil {
+		return ""
+	}
+	return strings.TrimRight(p.Iss, "/")
+}
+
+func (s *server) effectAllowed(effect string) bool {
+	for _, rule := range s.cfg.approvalRules {
+		if slices.Contains(rule.Effects, effect) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *server) authenticate(r *http.Request) (caller, error) {
 	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok {
-		return "", errors.New("no bearer token")
+		return caller{}, errors.New("no bearer token")
+	}
+	if s.nixbotVerify != nil && s.cfg.nixbotIssuer != "" && unverifiedIssuer(raw) == s.cfg.nixbotIssuer {
+		tok, err := s.nixbotVerify.Verify(r.Context(), raw)
+		if err != nil {
+			return caller{}, err
+		}
+		var c struct {
+			Sub    string `json:"sub"`
+			Effect string `json:"effect"`
+			Sha    string `json:"sha"`
+		}
+		if err := tok.Claims(&c); err != nil {
+			return caller{}, err
+		}
+		if !slices.Contains(s.cfg.nixbotSubs, c.Sub) {
+			return caller{}, fmt.Errorf("subject %q may not ask for approvals", c.Sub)
+		}
+		if c.Effect == "" || !s.effectAllowed(c.Effect) {
+			return caller{}, fmt.Errorf("effect %q may not ask for approvals", c.Effect)
+		}
+		return caller{kind: "nixbot", name: c.Effect, sha: strings.ToLower(c.Sha)}, nil
 	}
 	tok, err := s.tokVerify.Verify(r.Context(), raw)
 	if err != nil {
-		return "", err
+		return caller{}, err
 	}
 	var c struct {
 		Azp string `json:"azp"`
 		Typ string `json:"typ"`
 	}
 	if err := tok.Claims(&c); err != nil {
-		return "", err
+		return caller{}, err
 	}
 	if c.Typ != "Bearer" {
-		return "", errors.New("not an access token")
+		return caller{}, errors.New("not an access token")
 	}
 	if !slices.Contains(s.cfg.requesters, c.Azp) {
-		return "", fmt.Errorf("client %q may not ask for grants", c.Azp)
+		return caller{}, fmt.Errorf("client %q may not ask for grants", c.Azp)
 	}
-	return c.Azp, nil
+	return caller{kind: "agent", name: c.Azp}, nil
 }
 
 type requestView struct {
@@ -297,6 +424,9 @@ type requestView struct {
 	TTL        string `json:"ttl"`
 	Granted    string `json:"granted_ttl,omitempty"`
 	Reason     string `json:"reason"`
+	Commit     string `json:"commit,omitempty"`
+	PRNumber   int    `json:"pr_number,omitempty"`
+	Summary    string `json:"summary,omitempty"`
 	ExpiresAt  string `json:"pending_until,omitempty"`
 	ValidUntil string `json:"valid_until,omitempty"`
 	Credential string `json:"credential,omitempty"`
@@ -306,6 +436,7 @@ func (s *server) view(r *request) requestView {
 	v := requestView{
 		ID: r.ID, URL: s.cfg.publicURL + "/r/" + r.ID, Status: r.Status,
 		Kind: r.Kind, Target: r.Target, TTL: r.TTL.String(), Reason: r.Reason,
+		Commit: r.Commit, PRNumber: r.PRNumber, Summary: r.Summary,
 	}
 	if r.Status == "pending" {
 		v.ExpiresAt = r.Created.Add(pendingFor).UTC().Format(time.RFC3339)
@@ -318,59 +449,131 @@ func (s *server) view(r *request) requestView {
 }
 
 func (s *server) apiCreate(w http.ResponseWriter, r *http.Request) {
-	who, err := s.agent(r)
+	who, err := s.authenticate(r)
 	if err != nil {
 		slog.Warn("api: refused", "err", err, "remote", r.RemoteAddr)
 		apiError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
 	var body struct {
-		Kind, Target, TTL, Reason string
+		Kind     string `json:"kind"`
+		Target   string `json:"target"`
+		TTL      string `json:"ttl"`
+		Reason   string `json:"reason"`
+		Commit   string `json:"commit"`
+		PRNumber int    `json:"pr_number"`
+		Summary  string `json:"summary"`
+		Details  string `json:"details"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxAPIBody)).Decode(&body); err != nil {
 		apiError(w, http.StatusBadRequest, "body: "+err.Error())
 		return
 	}
-	ttl, err := time.ParseDuration(body.TTL)
-	if err != nil {
-		apiError(w, http.StatusBadRequest, "ttl: "+err.Error())
+
+	if who.kind == "agent" {
+		if body.Kind != "ssh" && body.Kind != "k8s" {
+			apiError(w, http.StatusForbidden, "agents may only ask for ssh or k8s grants")
+			return
+		}
+		ttl, err := time.ParseDuration(body.TTL)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, "ttl: "+err.Error())
+			return
+		}
+		body.Reason = strings.TrimSpace(body.Reason)
+		if body.Reason == "" || len(body.Reason) > maxReason {
+			apiError(w, http.StatusBadRequest, fmt.Sprintf("reason: say why, in at most %d bytes", maxReason))
+			return
+		}
+		if err := s.checkAsk(body.Kind, body.Target, ttl); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.mu.Lock()
+		n := 0
+		for _, q := range s.requests {
+			if q.Requester == who.name && q.Status == "pending" {
+				n++
+			}
+		}
+		if n >= maxPending {
+			s.mu.Unlock()
+			apiError(w, http.StatusTooManyRequests, "too many pending requests")
+			return
+		}
+		q := &request{
+			ID: randomID(15), Requester: who.name, Kind: body.Kind, Target: body.Target,
+			TTL: ttl, Reason: body.Reason, Created: time.Now(), Status: "pending",
+		}
+		s.requests[q.ID] = q
+		v := s.view(q)
+		s.discord.notify(q, "")
+		s.mu.Unlock()
+		slog.Info("request", "id", q.ID, "requester", who.name, "kind", q.Kind, "target", q.Target, "ttl", ttl.String(), "reason", q.Reason)
+		writeJSON(w, http.StatusCreated, v)
 		return
 	}
-	body.Reason = strings.TrimSpace(body.Reason)
-	if body.Reason == "" || len(body.Reason) > maxReason {
-		apiError(w, http.StatusBadRequest, fmt.Sprintf("reason: say why, in at most %d bytes", maxReason))
+
+	// nixbot effect approval request
+	body.Commit = strings.ToLower(strings.TrimSpace(body.Commit))
+	if !isHexSHA(body.Commit) {
+		apiError(w, http.StatusBadRequest, "commit: must be a 7-40 char hex SHA")
 		return
 	}
-	if err := s.checkAsk(body.Kind, body.Target, ttl); err != nil {
-		apiError(w, http.StatusBadRequest, err.Error())
+	if who.sha != "" && body.Commit != who.sha {
+		apiError(w, http.StatusBadRequest, "commit does not match token sha")
 		return
 	}
+	if body.PRNumber < 0 {
+		apiError(w, http.StatusBadRequest, "pr_number must be non-negative")
+		return
+	}
+	body.Summary = strings.TrimSpace(body.Summary)
+	if body.Summary == "" || len(body.Summary) > maxSummary {
+		apiError(w, http.StatusBadRequest, fmt.Sprintf("summary: required, at most %d bytes", maxSummary))
+		return
+	}
+
+	if !isApprovalKind(body.Kind) {
+		apiError(w, http.StatusBadRequest, `kind must be "tofu-apply" or "switch-deploy"`)
+		return
+	}
+	rule, ok := s.cfg.approvalRules[body.Kind+"/"+body.Target]
+	if !ok || !slices.Contains(rule.Effects, who.name) {
+		apiError(w, http.StatusForbidden, fmt.Sprintf("effect %q may not ask for %s/%s", who.name, body.Kind, body.Target))
+		return
+	}
+	body.Details = strings.TrimSpace(body.Details)
+	if body.Details == "" || len(body.Details) > maxDetails {
+		apiError(w, http.StatusBadRequest, fmt.Sprintf("details: required, at most %d bytes", maxDetails))
+		return
+	}
+
+	now := time.Now()
 	s.mu.Lock()
-	n := 0
-	for _, q := range s.requests {
-		if q.Requester == who && q.Status == "pending" {
-			n++
+	for _, old := range s.requests {
+		if old.Requester == who.name && old.Kind == body.Kind && old.Target == body.Target && old.Status == "pending" {
+			old.Status, old.Decided = "superseded", now
+			s.discord.notify(old, "Superseded by a newer run.")
+			slog.Info("superseded", "id", old.ID, "requester", who.name, "kind", old.Kind, "target", old.Target)
 		}
 	}
-	if n >= maxPending {
-		s.mu.Unlock()
-		apiError(w, http.StatusTooManyRequests, "too many pending requests")
-		return
-	}
 	q := &request{
-		ID: randomID(15), Requester: who, Kind: body.Kind, Target: body.Target,
-		TTL: ttl, Reason: body.Reason, Created: time.Now(), Status: "pending",
+		ID: randomID(15), Requester: who.name, Kind: body.Kind, Target: body.Target,
+		TTL: approvalTTL, Reason: body.Summary, Commit: body.Commit,
+		PRNumber: body.PRNumber, Summary: body.Summary, Details: body.Details,
+		Created: now, Status: "pending",
 	}
 	s.requests[q.ID] = q
 	v := s.view(q)
 	s.discord.notify(q, "")
 	s.mu.Unlock()
-	slog.Info("request", "id", q.ID, "requester", who, "kind", q.Kind, "target", q.Target, "ttl", ttl.String(), "reason", q.Reason)
+	slog.Info("request", "id", q.ID, "requester", who.name, "kind", q.Kind, "target", q.Target, "commit", q.Commit, "summary", q.Summary)
 	writeJSON(w, http.StatusCreated, v)
 }
 
 func (s *server) apiGet(w http.ResponseWriter, r *http.Request) {
-	who, err := s.agent(r)
+	who, err := s.authenticate(r)
 	if err != nil {
 		apiError(w, http.StatusUnauthorized, err.Error())
 		return
@@ -378,7 +581,7 @@ func (s *server) apiGet(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	q, ok := s.requests[r.PathValue("id")]
-	if !ok || q.Requester != who {
+	if !ok || q.Requester != who.name {
 		apiError(w, http.StatusNotFound, "no such request")
 		return
 	}
@@ -386,7 +589,7 @@ func (s *server) apiGet(w http.ResponseWriter, r *http.Request) {
 	if q.Status == "approved" {
 		// Handed over once, then forgotten.
 		cred, q.cred, q.Status = q.cred, "", "delivered"
-		slog.Info("delivered", "id", q.ID, "requester", who)
+		slog.Info("delivered", "id", q.ID, "requester", who.name)
 		s.discord.notify(q, "")
 	}
 	v := s.view(q)
@@ -512,43 +715,52 @@ var page = template.Must(template.New("page").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{.Title}}</title>
 <style>
-body{font:16px/1.45 system-ui,sans-serif;max-width:40em;margin:1.5em auto;padding:0 1em;color:#111}
+body{font:16px/1.45 system-ui,sans-serif;max-width:54em;margin:1.5em auto;padding:0 1em;color:#111}
 dt{font-weight:600;margin-top:.6em}dd{margin:0}
 .reason{white-space:pre-wrap;background:#f4f4f4;padding:.5em;border-radius:4px}
+.plan{white-space:pre;overflow-x:auto;max-height:70vh;background:#f4f4f4;padding:.75em;border-radius:4px;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
 button{font-size:1.05em;padding:.5em 1.2em;margin:.8em .6em 0 0;border-radius:4px;border:1px solid #888}
 .ok{background:#1a7f37;color:#fff;border-color:#1a7f37}.no{background:#fff}
 .status{font-weight:600}.warn{color:#9a6700}
-@media(prefers-color-scheme:dark){body{background:#111;color:#eee}.reason{background:#222}.no{background:#222;color:#eee}}
+@media(prefers-color-scheme:dark){body{background:#111;color:#eee}.reason,.plan{background:#222}.no{background:#222;color:#eee}a{color:#58a6ff}}
 </style></head><body>
 <h1>{{.Title}}</h1>
 {{with .Message}}<p class="status">{{.}}</p>{{end}}
 {{with .Request}}
 <dl>
-<dt>Grant</dt><dd>{{$.What}}</dd>
+<dt>Request</dt><dd>{{$.What}}</dd>
 <dt>Asked by</dt><dd>{{.Requester}}, {{.Created.UTC.Format "2006-01-02 15:04:05"}} UTC</dd>
+{{if $.IsApproval}}
+{{if .Commit}}<dt>Commit</dt><dd>{{if $.RepoURL}}<a href="{{$.RepoURL}}/commit/{{.Commit}}"><code>{{$.ShortCommit}}</code></a>{{else}}<code>{{$.ShortCommit}}</code>{{end}}{{if .PRNumber}}{{if $.RepoURL}} · <a href="{{$.RepoURL}}/pull/{{.PRNumber}}">PR #{{.PRNumber}}</a>{{else}} · PR #{{.PRNumber}}{{end}}{{end}}</dd>{{end}}
+<dt>Token lifetime</dt><dd>{{.TTL}}</dd>
+<dt>Summary</dt><dd class="reason">{{.Summary}}</dd>
+{{if .Details}}<dt>Plan / Diff</dt><dd><pre class="plan">{{.Details}}</pre></dd>{{end}}
+{{else}}
 <dt>Duration asked</dt><dd>{{.TTL}}</dd>
 <dt>Reason</dt><dd class="reason">{{.Reason}}</dd>
+{{end}}
 <dt>Status</dt><dd class="status">{{.Status}}{{if .Decider}} ({{.Decider}}, {{.Decided.UTC.Format "15:04:05"}} UTC){{end}}{{if .Granted}}, for {{.Granted}}, until {{.Until.UTC.Format "15:04"}} UTC{{end}}</dd>
 </dl>
 {{if eq .Status "pending"}}
 <form method="post" action="/r/{{.ID}}">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
-<label>Grant for <select name="ttl">{{range $.TTLs}}<option>{{.}}</option>{{end}}</select></label><br>
+{{if not $.IsApproval}}<label>Grant for <select name="ttl">{{range $.TTLs}}<option>{{.}}</option>{{end}}</select></label><br>{{end}}
 <button class="ok" name="action" value="approve">Approve</button>
 <button class="no" name="action" value="deny">Deny</button>
 </form>
 {{end}}
 {{end}}
-{{with .List}}<ul>{{range .}}<li><a href="/r/{{.ID}}">{{.Kind}} {{.Target}}, {{.TTL}}</a>: {{.Reason}}</li>{{end}}</ul>{{end}}
+{{with .List}}<ul>{{range .}}<li><a href="/r/{{.ID}}">{{.Kind}} {{.Target}}{{if .Commit}} ({{printf "%.7s" .Commit}}){{else}}, {{.TTL}}{{end}}</a>: {{.Reason}}</li>{{end}}</ul>{{end}}
 {{if .Empty}}<p>No pending requests.</p>{{end}}
 </body></html>`))
 
 type pageData struct {
-	Title, Message, What, CSRF string
-	Request                    *request
-	TTLs                       []string
-	List                       []*request
-	Empty                      bool
+	Title, Message, What, CSRF, RepoURL, ShortCommit string
+	IsApproval                                       bool
+	Request                                          *request
+	TTLs                                             []string
+	List                                             []*request
+	Empty                                            bool
 }
 
 func render(w http.ResponseWriter, code int, d pageData) {
@@ -558,6 +770,9 @@ func render(w http.ResponseWriter, code int, d pageData) {
 }
 
 func ttlChoices(r *request) []string {
+	if isApprovalKind(r.Kind) {
+		return nil
+	}
 	min := time.Minute
 	if r.Kind == "k8s" {
 		min = 10 * time.Minute
@@ -570,6 +785,13 @@ func ttlChoices(r *request) []string {
 		}
 	}
 	return out
+}
+
+func shortSHA(commit string) string {
+	if len(commit) > 7 {
+		return commit[:7]
+	}
+	return commit
 }
 
 func (s *server) index(w http.ResponseWriter, r *http.Request) {
@@ -587,7 +809,7 @@ func (s *server) index(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	slices.SortFunc(list, func(a, b *request) int { return a.Created.Compare(b.Created) })
-	render(w, http.StatusOK, pageData{Title: "Pending grants", List: list, Empty: len(list) == 0})
+	render(w, http.StatusOK, pageData{Title: "Pending requests", List: list, Empty: len(list) == 0})
 }
 
 func (s *server) show(w http.ResponseWriter, r *http.Request) {
@@ -605,10 +827,23 @@ func (s *server) show(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	if !ok {
-		render(w, http.StatusNotFound, pageData{Title: "No such request", Message: "It expired, or the service restarted since; the agent can ask again."})
+		render(w, http.StatusNotFound, pageData{Title: "No such request", Message: "It expired, or the service restarted since; the requester can ask again."})
 		return
 	}
-	render(w, http.StatusOK, pageData{Title: "Grant request", What: describe(&c), Request: &c, CSRF: se.csrf, TTLs: ttlChoices(&c)})
+	title := "Grant request"
+	if isApprovalKind(c.Kind) {
+		title = "Approval request"
+	}
+	render(w, http.StatusOK, pageData{
+		Title:       title,
+		What:        describe(&c),
+		CSRF:        se.csrf,
+		RepoURL:     s.cfg.repoURL,
+		ShortCommit: shortSHA(c.Commit),
+		IsApproval:  isApprovalKind(c.Kind),
+		Request:     &c,
+		TTLs:        ttlChoices(&c),
+	})
 }
 
 func (s *server) decide(w http.ResponseWriter, r *http.Request) {
@@ -649,11 +884,17 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown action", http.StatusBadRequest)
 		return
 	}
-	ttl, err := time.ParseDuration(r.PostForm.Get("ttl"))
-	if err != nil || ttl > q.TTL || s.checkAsk(q.Kind, q.Target, ttl) != nil {
-		s.mu.Unlock()
-		http.Error(w, "bad duration", http.StatusBadRequest)
-		return
+	var ttl time.Duration
+	var err error
+	if isApprovalKind(q.Kind) {
+		ttl = q.TTL
+	} else {
+		ttl, err = time.ParseDuration(r.PostForm.Get("ttl"))
+		if err != nil || ttl > q.TTL || s.checkAsk(q.Kind, q.Target, ttl) != nil {
+			s.mu.Unlock()
+			http.Error(w, "bad duration", http.StatusBadRequest)
+			return
+		}
 	}
 	// Approving needs a recent passkey login, not only a live session.
 	if time.Since(se.authTime) > freshFor || time.Until(se.accessUntil) < 20*time.Second {
@@ -665,10 +906,10 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q.Status = "signing" // no second approval while this one runs
-	kind, target := q.Kind, q.Target
+	reqCopy := *q
 	s.mu.Unlock()
 
-	cred, err := s.sign(r.Context(), se, kind, target, id, ttl)
+	cred, err := s.sign(r.Context(), se, &reqCopy, ttl)
 
 	s.mu.Lock()
 	if err != nil {
@@ -677,14 +918,28 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request) {
 		s.discord.notify(q, "Approval failed: OpenBao refused ("+err.Error()+").")
 		s.mu.Unlock()
 		slog.Error("signing failed", "id", id, "err", err)
-		render(w, http.StatusBadGateway, pageData{Title: "Grant request", Message: "OpenBao refused: " + err.Error(), What: describe(&c), Request: &c, CSRF: se.csrf, TTLs: ttlChoices(&c)})
+		title := "Grant request"
+		if isApprovalKind(c.Kind) {
+			title = "Approval request"
+		}
+		render(w, http.StatusBadGateway, pageData{
+			Title:       title,
+			Message:     "OpenBao refused: " + err.Error(),
+			What:        describe(&c),
+			CSRF:        se.csrf,
+			RepoURL:     s.cfg.repoURL,
+			ShortCommit: shortSHA(c.Commit),
+			IsApproval:  isApprovalKind(c.Kind),
+			Request:     &c,
+			TTLs:        ttlChoices(&c),
+		})
 		return
 	}
 	now := time.Now()
 	q.Status, q.Decider, q.Decided, q.Granted, q.Until, q.cred = "approved", se.name, now, ttl, now.Add(ttl), cred
 	s.discord.notify(q, "")
 	s.mu.Unlock()
-	slog.Info("approved", "id", id, "by", se.name, "kind", kind, "target", target, "ttl", ttl.String())
+	slog.Info("approved", "id", id, "by", se.name, "kind", reqCopy.Kind, "target", reqCopy.Target, "ttl", ttl.String())
 	http.Redirect(w, r, "/r/"+url.PathEscape(id), http.StatusSeeOther)
 }
 
@@ -717,7 +972,7 @@ func (s *server) bao(ctx context.Context, token, path string, body any, out any)
 	return nil
 }
 
-func (s *server) sign(ctx context.Context, se *session, kind, target, id string, ttl time.Duration) (string, error) {
+func (s *server) sign(ctx context.Context, se *session, r *request, ttl time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var login struct {
@@ -735,17 +990,17 @@ func (s *server) sign(ctx context.Context, se *session, kind, target, id string,
 			slog.Warn("revoke-self failed", "err", err)
 		}
 	}()
-	var out struct {
-		Data map[string]any
-	}
-	switch kind {
+	switch r.Kind {
 	case "ssh":
+		var out struct {
+			Data map[string]any
+		}
 		err = s.bao(ctx, tok, s.cfg.sshMount+"/sign/"+s.cfg.sshRole, map[string]string{
 			"public_key":       s.cfg.sshPublicKey,
-			"valid_principals": "agent-ops-" + target,
+			"valid_principals": "agent-ops-" + r.Target,
 			"cert_type":        "user",
 			"ttl":              ttl.String(),
-			"key_id":           fmt.Sprintf("agent-grant:%s:%s:%s", target, id, se.name),
+			"key_id":           fmt.Sprintf("agent-grant:%s:%s:%s", r.Target, r.ID, se.name),
 		}, &out)
 		if err != nil {
 			return "", err
@@ -756,6 +1011,9 @@ func (s *server) sign(ctx context.Context, se *session, kind, target, id string,
 		}
 		return strings.TrimSpace(cert), nil
 	case "k8s":
+		var out struct {
+			Data map[string]any
+		}
 		err = s.bao(ctx, tok, s.cfg.k8sMount+"/creds/"+s.cfg.k8sRole, map[string]string{
 			"kubernetes_namespace": s.cfg.k8sNamespace,
 			"ttl":                  ttl.String(),
@@ -768,8 +1026,54 @@ func (s *server) sign(ctx context.Context, se *session, kind, target, id string,
 			return "", errors.New("no service_account_token in OpenBao's answer")
 		}
 		return t, nil
+	case "tofu-apply", "switch-deploy":
+		rule, ok := s.cfg.approvalRules[r.Kind+"/"+r.Target]
+		if !ok {
+			return "", fmt.Errorf("no OpenBao role configured for %s/%s", r.Kind, r.Target)
+		}
+		var out struct {
+			Auth struct {
+				ClientToken string `json:"client_token"`
+			} `json:"auth"`
+		}
+		err = s.bao(ctx, tok, "auth/token/create/"+rule.Role, map[string]any{
+			"ttl": ttl.String(),
+			"meta": map[string]string{
+				"grant_id": r.ID,
+				"kind":     r.Kind,
+				"target":   r.Target,
+				"commit":   r.Commit,
+			},
+		}, &out)
+		if err != nil {
+			return "", err
+		}
+		if out.Auth.ClientToken == "" {
+			return "", errors.New("no client_token in OpenBao's answer")
+		}
+		return out.Auth.ClientToken, nil
 	}
 	return "", errors.New("unknown kind")
+}
+
+func (s *server) uiHandler() http.Handler {
+	health := func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") }
+	ui := http.NewServeMux()
+	ui.HandleFunc("GET /{$}", s.index)
+	ui.HandleFunc("GET /r/{id}", s.show)
+	ui.HandleFunc("POST /r/{id}", s.decide)
+	ui.HandleFunc("GET /auth/callback", s.callback)
+	ui.HandleFunc("GET /healthz", health)
+	return securityHeaders(ui)
+}
+
+func (s *server) apiHandler() http.Handler {
+	health := func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") }
+	api := http.NewServeMux()
+	api.HandleFunc("POST /v1/requests", s.apiCreate)
+	api.HandleFunc("GET /v1/requests/{id}", s.apiGet)
+	api.HandleFunc("GET /healthz", health)
+	return api
 }
 
 // ── main
@@ -788,6 +1092,13 @@ func main() {
 		JWKSURL:    realm + "/protocol/openid-connect/certs",
 		Algorithms: []string{oidc.RS256},
 	}).NewProvider(ctx)
+
+	nixbotProvider := (&oidc.ProviderConfig{
+		IssuerURL:  cfg.nixbotIssuer,
+		JWKSURL:    cfg.nixbotInternal + "/.well-known/jwks.json",
+		Algorithms: []string{oidc.RS256},
+	}).NewProvider(ctx)
+
 	s := &server{
 		cfg: cfg,
 		oauth: oauth2.Config{
@@ -796,37 +1107,24 @@ func main() {
 			RedirectURL: cfg.publicURL + "/auth/callback",
 			Scopes:      []string{oidc.ScopeOpenID, "profile"},
 		},
-		idVerify:   provider.Verifier(&oidc.Config{ClientID: cfg.clientID}),
-		tokVerify:  provider.Verifier(&oidc.Config{ClientID: cfg.clientID}),
-		httpClient: httpClient,
-		discord:    newDiscord(cfg.discordFile, cfg.publicURL),
-		requests:   map[string]*request{},
-		sessions:   map[string]*session{},
-		logins:     map[string]*pendingLogin{},
+		idVerify:     provider.Verifier(&oidc.Config{ClientID: cfg.clientID}),
+		tokVerify:    provider.Verifier(&oidc.Config{ClientID: cfg.clientID}),
+		nixbotVerify: nixbotProvider.Verifier(&oidc.Config{ClientID: cfg.clientID}),
+		httpClient:   httpClient,
+		discord:      newDiscord(cfg.discordFile, cfg.publicURL, cfg.repoURL),
+		requests:     map[string]*request{},
+		sessions:     map[string]*session{},
+		logins:       map[string]*pendingLogin{},
 	}
 	go s.janitor()
 
-	health := func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") }
-
-	ui := http.NewServeMux()
-	ui.HandleFunc("GET /{$}", s.index)
-	ui.HandleFunc("GET /r/{id}", s.show)
-	ui.HandleFunc("POST /r/{id}", s.decide)
-	ui.HandleFunc("GET /auth/callback", s.callback)
-	ui.HandleFunc("GET /healthz", health)
-
-	api := http.NewServeMux()
-	api.HandleFunc("POST /v1/requests", s.apiCreate)
-	api.HandleFunc("GET /v1/requests/{id}", s.apiGet)
-	api.HandleFunc("GET /healthz", health)
-
 	errs := make(chan error, 2)
 	go func() {
-		srv := &http.Server{Addr: cfg.uiListen, Handler: securityHeaders(ui), ReadHeaderTimeout: 10 * time.Second}
+		srv := &http.Server{Addr: cfg.uiListen, Handler: s.uiHandler(), ReadHeaderTimeout: 10 * time.Second}
 		errs <- srv.ListenAndServe()
 	}()
 	go func() {
-		srv := &http.Server{Addr: cfg.apiListen, Handler: api, ReadHeaderTimeout: 10 * time.Second}
+		srv := &http.Server{Addr: cfg.apiListen, Handler: s.apiHandler(), ReadHeaderTimeout: 10 * time.Second}
 		errs <- srv.ListenAndServe()
 	}()
 	slog.Info("listening", "ui", cfg.uiListen, "api", cfg.apiListen, "public", cfg.publicURL)

@@ -1,11 +1,12 @@
-// Discord: one message per request, posted when an agent asks (with the
-// approval link) and edited in place as its state changes, so the channel
-// reads as the list of grants and where each one stands.
+// Discord: one message per request, posted when an agent or CI effect asks
+// (with the approval link) and edited in place as its state changes, so the
+// channel reads as the list of grants and where each one stands.
 //
 // The webhook URL is a secret (anyone holding it can post), so it is read
 // from a file (a Secret volume, optional): the service runs without it, and
 // picks it up, or a new one, without a restart. Never posted: credentials.
-// The agent's reason is posted, with mentions disabled so it can't ping.
+// The requester's reason/summary is posted, with mentions disabled so it
+// can't ping.
 package main
 
 import (
@@ -29,17 +30,20 @@ type notice struct {
 type discord struct {
 	file     string
 	public   string
+	repoURL  string
 	client   *http.Client
 	queue    chan notice
 	messages map[string]string // request id -> message id; the worker's own
 }
 
-func newDiscord(file, public string) *discord {
+func newDiscord(file, public, repoURL string) *discord {
 	if file == "" {
 		return nil
 	}
 	d := &discord{
-		file: file, public: public,
+		file:     file,
+		public:   public,
+		repoURL:  strings.TrimRight(repoURL, "/"),
 		client:   &http.Client{Timeout: 15 * time.Second},
 		queue:    make(chan notice, 256),
 		messages: map[string]string{},
@@ -55,8 +59,9 @@ func (d *discord) notify(r *request, what string) {
 	}
 	c := *r
 	c.cred = ""
+	c.Details = ""
 	select {
-	case d.queue <- notice{c, what}:
+	case d.queue <- notice{r: c, what: what}:
 	default:
 		slog.Warn("discord: queue full, notice dropped", "id", r.ID)
 	}
@@ -82,12 +87,13 @@ func (d *discord) url() string {
 var webhookPrefixes = []string{"https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/"}
 
 var colours = map[string]int{
-	"pending":   0xd4a72c,
-	"signing":   0xd4a72c,
-	"approved":  0x1a7f37,
-	"delivered": 0x1a7f37,
-	"denied":    0xcf222e,
-	"expired":   0x6e7781,
+	"pending":    0xd4a72c,
+	"signing":    0xd4a72c,
+	"approved":   0x1a7f37,
+	"delivered":  0x1a7f37,
+	"denied":     0xcf222e,
+	"expired":    0x6e7781,
+	"superseded": 0x6e7781,
 }
 
 func clip(s string, n int) string {
@@ -97,34 +103,86 @@ func clip(s string, n int) string {
 	return s[:n-1] + "…"
 }
 
+func (d *discord) commitContext(r *request) string {
+	if r.Commit == "" {
+		return ""
+	}
+	short := r.Commit
+	if len(short) > 7 {
+		short = short[:7]
+	}
+	var parts []string
+	if d.repoURL != "" {
+		parts = append(parts, fmt.Sprintf("[`%s`](%s/commit/%s)", short, d.repoURL, r.Commit))
+		if r.PRNumber > 0 {
+			parts = append(parts, fmt.Sprintf("[PR #%d](%s/pull/%d)", r.PRNumber, d.repoURL, r.PRNumber))
+		}
+	} else {
+		parts = append(parts, "`"+short+"`")
+		if r.PRNumber > 0 {
+			parts = append(parts, fmt.Sprintf("PR #%d", r.PRNumber))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (d *discord) payload(n notice) map[string]any {
 	r := n.r
+
 	link := d.public + "/r/" + r.ID
 	status := r.Status
+	isApproval := r.Kind == "tofu-apply" || r.Kind == "switch-deploy"
 	switch r.Status {
 	case "pending":
 		status = fmt.Sprintf("pending, until <t:%d:t>", r.Created.Add(pendingFor).Unix())
 	case "approved":
-		status = fmt.Sprintf("approved by %s for %s, waiting for %s to collect it", r.Decider, r.Granted, r.Requester)
+		if isApproval {
+			status = fmt.Sprintf("approved by %s, waiting for %s", r.Decider, r.Requester)
+		} else {
+			status = fmt.Sprintf("approved by %s for %s, waiting for %s to collect it", r.Decider, r.Granted, r.Requester)
+		}
 	case "delivered":
-		status = fmt.Sprintf("approved by %s for %s, in use until <t:%d:t>", r.Decider, r.Granted, r.Until.Unix())
+		if isApproval {
+			status = fmt.Sprintf("approved by %s, token delivered (valid until <t:%d:t>)", r.Decider, r.Until.Unix())
+		} else {
+			status = fmt.Sprintf("approved by %s for %s, in use until <t:%d:t>", r.Decider, r.Granted, r.Until.Unix())
+		}
 	case "denied":
 		status = "denied by " + r.Decider
+	case "superseded":
+		status = "superseded by a newer run"
 	}
-	fields := []map[string]any{
-		{"name": "Asked by", "value": r.Requester, "inline": true},
-		{"name": "For", "value": r.TTL.String(), "inline": true},
-		{"name": "Status", "value": clip(status, 1000)},
+	var fields []map[string]any
+	if isApproval {
+		fields = []map[string]any{
+			{"name": "Asked by", "value": r.Requester, "inline": true},
+			{"name": "Status", "value": clip(status, 1000)},
+		}
+	} else {
+		fields = []map[string]any{
+			{"name": "Asked by", "value": r.Requester, "inline": true},
+			{"name": "For", "value": r.TTL.String(), "inline": true},
+			{"name": "Status", "value": clip(status, 1000)},
+		}
 	}
 	if n.what != "" {
 		fields = append(fields, map[string]any{"name": "Latest", "value": clip(n.what, 1000)})
 	}
+	bodyText := r.Reason
+	if isApproval {
+		bodyText = r.Summary
+	}
+	desc := describe(&r)
+	if ctx := d.commitContext(&r); ctx != "" {
+		desc += "\n" + ctx
+	}
+	desc += "\n\n" + bodyText
 	return map[string]any{
 		"allowed_mentions": map[string]any{"parse": []string{}},
 		"embeds": []map[string]any{{
 			"title":       clip(fmt.Sprintf("%s %s", r.Kind, r.Target), 250),
 			"url":         link,
-			"description": clip(describe(&r)+"\n\n"+r.Reason, 3500),
+			"description": clip(desc, 3500),
 			"color":       colours[r.Status],
 			"fields":      fields,
 			"footer":      map[string]any{"text": r.ID},
@@ -138,7 +196,7 @@ func (d *discord) worker() {
 		d.deliver(n)
 		// Nothing changes a request after these: forget its message.
 		switch n.r.Status {
-		case "delivered", "denied", "expired":
+		case "delivered", "denied", "expired", "superseded":
 			delete(d.messages, n.r.ID)
 		}
 	}
