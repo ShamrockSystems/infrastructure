@@ -77,6 +77,13 @@ spec:
         - ports:
             - port: "8081"
               protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: projects
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
   endpointSelector:
     matchLabels:
       kubevirt.io/vm: herdr

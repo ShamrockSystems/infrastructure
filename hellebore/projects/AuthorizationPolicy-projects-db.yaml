@@ -1,0 +1,29 @@
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: projects-db
+  namespace: projects
+spec:
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/projects/sa/projects
+              - cluster.local/ns/projects/sa/projects-db
+      to:
+        - operation:
+            ports:
+              - "5432"
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/cnpg-system/sa/cnpg
+              - cluster.local/ns/projects/sa/projects-db
+      to:
+        - operation:
+            ports:
+              - "8000"
+  selector:
+    matchLabels:
+      cnpg.io/cluster: projects-db

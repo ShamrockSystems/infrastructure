@@ -1,0 +1,22 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: projects-db
+  namespace: projects
+spec:
+  bootstrap:
+    initdb:
+      database: projects
+      owner: projects
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f
+  instances: 3
+  resources:
+    limits:
+      memory: 1Gi
+    requests:
+      cpu: 50m
+      memory: 256Mi
+  smartShutdownTimeout: 15
+  storage:
+    size: 10Gi
+    storageClass: ceph-block

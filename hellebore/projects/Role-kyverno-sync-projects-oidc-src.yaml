@@ -1,0 +1,14 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kyverno-sync-projects-oidc-src
+  namespace: keycloak
+rules:
+  - apiGroups:
+      - ""
+    resourceNames:
+      - keycloak-client-web-projects-secret
+    resources:
+      - secrets
+    verbs:
+      - get

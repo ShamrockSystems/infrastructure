@@ -1,0 +1,24 @@
+apiVersion: v1.edp.epam.com/v1
+kind: KeycloakClient
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+  name: web-projects
+  namespace: keycloak
+spec:
+  attributes:
+    pkce.code.challenge.method: S256
+    post.logout.redirect.uris: +
+  clientId: projects
+  directAccess: false
+  implicitFlowEnabled: false
+  name: Shamrock Projects
+  public: false
+  realmRef:
+    kind: KeycloakRealm
+    name: shamrock
+  redirectUris:
+    - https://project.shamrock.systems/auth/callback
+  standardFlowEnabled: true
+  webOrigins: []

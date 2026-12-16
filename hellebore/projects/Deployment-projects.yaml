@@ -1,0 +1,112 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: projects
+  namespace: projects
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: projects
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: projects
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - args:
+            - serve
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  key: uri
+                  name: projects-db-app
+            - name: PROJECTS_API_LISTEN
+              value: :8081
+            - name: PROJECTS_CLIENT_ID
+              value: projects
+            - name: PROJECTS_CLIENT_SECRET_FILE
+              value: /run/oidc/clientSecret
+            - name: PROJECTS_DISCORD_ACTIVE_CATEGORY_ID
+              value: "1582630696546082856"
+            - name: PROJECTS_DISCORD_APP_ID
+              value: "1582674648691114139"
+            - name: PROJECTS_DISCORD_BOT_TOKEN_FILE
+              value: /run/projects-discord/bot-token
+            - name: PROJECTS_DISCORD_GRAVEYARD_CATEGORY_ID
+              value: "1582672610964283422"
+            - name: PROJECTS_DISCORD_GRAVEYARD_MAX
+              value: "8"
+            - name: PROJECTS_DISCORD_GUILD_ID
+              value: "1090406981153591307"
+            - name: PROJECTS_DISCORD_OPERATOR_IDS
+              value: ""
+            - name: PROJECTS_DISCORD_OPERATOR_ROLE_ID
+              value: "1582681391366152343"
+            - name: PROJECTS_ISSUER
+              value: https://id.shamrock.systems/realms/shamrock
+            - name: PROJECTS_KEYCLOAK_INTERNAL
+              value: http://keycloak-service.keycloak.svc.cluster.local:8080
+            - name: PROJECTS_OPERATOR_SUB
+              value: 9e1e8da3-005c-4c65-80ea-19939077e123
+            - name: PROJECTS_PUBLIC_URL
+              value: https://project.shamrock.systems
+            - name: PROJECTS_UI_LISTEN
+              value: :8080
+          image: nix:0/nix/store/1rq7kpi2x7g676xnb5jj6njgz148k9sh-nix-image-projects.tar
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+          name: projects
+          ports:
+            - containerPort: 8080
+              name: ui
+              protocol: TCP
+            - containerPort: 8081
+              name: api
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 20m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - mountPath: /run/oidc
+              name: oidc
+              readOnly: true
+            - mountPath: /run/projects-discord
+              name: discord
+              readOnly: true
+      securityContext:
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: projects
+      volumes:
+        - name: oidc
+          secret:
+            optional: true
+            secretName: keycloak-client-web-projects-secret
+        - name: discord
+          secret:
+            optional: true
+            secretName: projects-discord

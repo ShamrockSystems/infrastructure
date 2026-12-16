@@ -33,6 +33,14 @@ spec:
       name: audience-grants
       protocol: openid-connect
       protocolMapper: oidc-audience-mapper
+    - config:
+        access.token.claim: "true"
+        id.token.claim: "false"
+        included.custom.audience: projects
+        introspection.token.claim: "true"
+      name: audience-projects
+      protocol: openid-connect
+      protocolMapper: oidc-audience-mapper
   public: false
   realmRef:
     kind: KeycloakRealm
