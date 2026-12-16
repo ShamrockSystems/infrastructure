@@ -9,7 +9,8 @@
 #
 #   - Secrets: sops-nix from secrets/hosts/herdr.yaml, whose keys are named
 #     as the guest expects them in /run/secrets (llm-api-key, ssh-agent-key,
-#     github-app-key, wg-herdr-{private,preshared}-key, kubeconfig-<cluster>).
+#     wg-herdr-{private,preshared}-key, kubeconfig-<cluster>). GitHub tokens
+#     come from OpenBao instead (the app key left herdr.yaml on 2026-12-15).
 #     Declared only once the file exists, so the host builds before the
 #     operator has made it.
 #   - Home: the `home` data disk at /home/shamrock, so the root disk can be
@@ -152,7 +153,6 @@ in
               mode = "0440";
             };
             ssh-agent-key = shamrock;
-            github-app-key = shamrock;
             wg-herdr-private-key = network;
             wg-herdr-preshared-key = network;
           }
