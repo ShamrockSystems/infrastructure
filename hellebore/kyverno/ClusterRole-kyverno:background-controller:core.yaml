@@ -142,45 +142,10 @@ rules:
       - watch
       - deletecollection
   - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingresses
-      - ingressclasses
-      - networkpolicies
-    verbs:
-      - create
-      - update
-      - patch
-      - delete
-  - apiGroups:
-      - rbac.authorization.k8s.io
-    resources:
-      - rolebindings
-      - roles
-    verbs:
-      - create
-      - update
-      - patch
-      - delete
-  - apiGroups:
       - ""
     resources:
-      - configmaps
-      - resourcequotas
-      - limitranges
+      - secrets
     verbs:
-      - create
-      - update
-      - patch
-      - delete
-  - apiGroups:
-      - resource.k8s.io
-    resources:
-      - resourceclaims
-      - resourceclaimtemplates
-    verbs:
-      - create
-      - delete
-      - update
-      - patch
-      - deletecollection
+      - get
+      - list
+      - watch
