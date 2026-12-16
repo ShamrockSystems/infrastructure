@@ -18,6 +18,11 @@
 let
   inherit (builtins) concatStringsSep map;
   sw = ipam.switches.arista;
+  ca = import ../../ci/_deploy-ca.nix;
+  # CI logs in as `nixbot` with a certificate from the deploy CA, which only
+  # an approval in grants can get (../../ci/deploy-ca.nix). The static key
+  # (keys.nixbotArista) stays beside it for one round, then goes.
+  ciUser = keys.deployCa != null || keys.nixbotArista != null;
   t = ipam.transit;
   mgmt = ipam.networks.shamrock-mgmt;
   oob = ipam.networks.shamrock-oob;
@@ -222,15 +227,31 @@ in
   username admin privilege 15 role network-admin nopassword
   username admin ssh-key ${keys.shamrock}
   ${
-    lib.optionalString (keys.nixbotArista != null) ''
-      ! CI (nixbot) for `/deploy arista`, through deploy-jump on greennet.
-      username nixbot privilege 15 role network-admin nopassword
-      username nixbot ssh-key ${keys.nixbotArista}
-    ''
+    lib.optionalString ciUser (
+      ''
+        ! CI (nixbot) for deploy-arista, through deploy-jump on greennet.
+        username nixbot privilege 15 role network-admin nopassword
+      ''
+      + lib.optionalString (keys.deployCa != null) ''
+        username nixbot ssh principal ${ca.aristaPrincipal}
+      ''
+      + lib.optionalString (keys.nixbotArista != null) ''
+        username nixbot ssh-key ${keys.nixbotArista}
+      ''
+    )
   }!
-  management ssh
+  ${
+    lib.optionalString (keys.deployCa != null) ''
+      ! trusted-ca: the deploy CA (keys.deployCa), for CI's certificates. EOS
+      ! reads it from a file in its ssh-ca-key: store, which config can't
+      ! create: it was copied there by hand (see ../../ci/_deploy-ca.nix), and
+      ! a switch reprovisioned by ZTP needs the same before the line takes.
+    ''
+  }management ssh
      idle-timeout 60
-     no shutdown
+  ${
+    lib.optionalString (keys.deployCa != null) "   trusted-ca key public ${ca.aristaCaFile}\n"
+  }   no shutdown
   !
   management api http-commands
      protocol https

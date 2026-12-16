@@ -25,4 +25,22 @@
   # deploy-jump on greennet (the NUT Pis' and the Arista's path): a fixed
   # principal every deploy certificate may also ask for.
   jumpPrincipal = "deploy-jump";
+
+  # The Arista's CI login: a second signing role on the same CA, whose one
+  # principal the switch maps to its user `nixbot`. Only the token grants
+  # mints when the operator approves a deploy-arista run may use it
+  # (approved-switch-arista); the `deploy` role above can't sign this
+  # principal, which is not an effect name. The switch reads the CA's
+  # public key from this file in its ssh-ca-key: store, put there once by
+  # hand (../network/arista/_startup-config.nix), as admin on the switch:
+  #   arista-7050tx# bash
+  #   $ echo '<keys.deployCa>' > /mnt/flash/shamrock-deploy-ca.pub
+  #   $ exit
+  #   arista-7050tx# copy flash:shamrock-deploy-ca.pub ssh-ca-key:
+  #   arista-7050tx# dir ssh-ca-key:
+  # EOS 4.28.11M has the commands (`show running-config all` lists `no
+  # trusted-ca key public` and `no username root ssh principal`, 2026-12-16).
+  aristaRole = "arista-approved";
+  aristaPrincipal = "arista-approved";
+  aristaCaFile = "shamrock-deploy-ca.pub";
 }

@@ -15,9 +15,11 @@
 # the correct response and the switch reverts itself.
 #
 # Run by hand (`just arista`, as `admin` with the operator's key, jumping
-# through greennet) or by CI (the manual `deploy-arista`, modules/ci/effects.nix), which
-# sets:
-#   ARISTA_USER=nixbot, ARISTA_KEY      its own switch account and key
+# through greennet) or by CI (`deploy-arista`, approved in grants,
+# modules/ci/effects.nix), which sets:
+#   ARISTA_USER=nixbot, ARISTA_KEY      its own switch account, and a key
+#                                       with a 10-minute certificate
+#                                       (ARISTA_KEY-cert.pub, loaded by ssh)
 #   ARISTA_JUMP= (empty), ARISTA_SSH_CONFIG
 #                                       no -J; an ssh config whose
 #                                       ProxyCommand goes through

@@ -95,6 +95,31 @@ in
       depends_on = [ "vault_ssh_secret_backend_ca.deploy" ];
     };
 
+    # The Arista's (./_deploy-ca.nix): one fixed principal, no extensions
+    # (arista-deploy pipes the EOS CLI without a pty, and nothing forwards
+    # through the switch). No policy here grants it: only grants'
+    # approved-switch-arista token role does (../kubernetes/apps/grants.nix).
+    resource.vault_ssh_secret_backend_role.arista_approved = {
+      backend = "\${vault_mount.ssh_deploy.path}";
+      name = ca.aristaRole;
+      key_type = "ca";
+      allow_user_certificates = true;
+      allow_host_certificates = false;
+      allowed_users = ca.aristaPrincipal;
+      default_user = ca.aristaPrincipal;
+      allowed_extensions = "";
+      default_extensions = { };
+      allowed_user_key_config = [
+        {
+          type = "ed25519";
+          lengths = [ 0 ];
+        }
+      ];
+      ttl = "600";
+      max_ttl = "600";
+      depends_on = [ "vault_ssh_secret_backend_ca.deploy" ];
+    };
+
     resource.vault_policy.ssh_deploy = {
       name = "ssh-deploy";
       policy = ''

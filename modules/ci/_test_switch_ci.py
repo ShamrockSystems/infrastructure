@@ -1,4 +1,4 @@
-"""Unit tests for modules/ci/_easysmart-ci.py (deploy-easysmart's driver)."""
+"""Unit tests for modules/ci/_switch-ci.py (deploy-easysmart's and deploy-arista's driver)."""
 
 from __future__ import annotations
 
@@ -17,14 +17,15 @@ from pathlib import Path
 
 _CI_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_CI_DIR))
-_spec = importlib.util.spec_from_file_location("_easysmart_ci", _CI_DIR / "_easysmart-ci.py")
+_spec = importlib.util.spec_from_file_location("_switch_ci", _CI_DIR / "_switch-ci.py")
 assert _spec is not None and _spec.loader is not None
 ec = importlib.util.module_from_spec(_spec)
-sys.modules["_easysmart_ci"] = ec
+sys.modules["_switch_ci"] = ec
 _spec.loader.exec_module(ec)
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 PASSWORD = "s3cret-switch-pw"
+SIGNED = "ssh-ed25519-cert-v01@openssh.com AAAAfakecert"
 
 
 def _fake_jwt(claims: dict) -> str:
@@ -44,6 +45,7 @@ class FakeControlPlane:
         self.notifies: list[dict] = []
         self.grants_requests: list[dict] = []
         self.kv_reads: list[tuple[str, str]] = []
+        self.signs: list[tuple[str, str, dict]] = []
 
     def handler_cls(self) -> type[http.server.BaseHTTPRequestHandler]:
         cp = self
@@ -93,6 +95,14 @@ class FakeControlPlane:
                 if self.path == "/api/v1/id-token":
                     self._send(200, {"token": _fake_jwt({"aud": body["audience"], "sha": SHA})})
                     return
+                if self.path.startswith("/v1/ssh-deploy/sign/"):
+                    tok = self.headers.get("X-Vault-Token", "")
+                    cp.signs.append((self.path, tok, body))
+                    if tok != "approved-bao-tok" or self.path != "/v1/ssh-deploy/sign/arista-approved":
+                        self._send(403, {"errors": ["permission denied"]})
+                        return
+                    self._send(200, {"data": {"signed_key": SIGNED, "serial_number": "1"}})
+                    return
                 if self.path == "/v1/auth/token/revoke-self":
                     cp.revoked.append(self.headers.get("X-Vault-Token", ""))
                     self._send(204, {})
@@ -122,6 +132,7 @@ class BuildRequestTests(unittest.TestCase):
         summary, details = ec.build_request(
             switch="tl-sg1024de", host="10.63.0.2", current=self.cur,
             previous=prev, previous_label="main build 7 (abc1234)",
+            note="Never --cut-uplink from CI.", config_name="easysmart-config",
         )
         self.assertIn("generated config changed (2 line(s)) since main build 7", summary)
         self.assertIn('-  "pvids": [63, 62]', details)
@@ -132,7 +143,7 @@ class BuildRequestTests(unittest.TestCase):
     def test_without_base(self) -> None:
         summary, details = ec.build_request(
             switch="tl-sg1024de", host="10.63.0.2", current=self.cur,
-            previous=None, previous_label="x",
+            previous=None, previous_label="x", note="", config_name="easysmart-config",
         )
         self.assertIn("no base to diff against", summary)
         self.assertIn("was not available", details)
@@ -141,7 +152,7 @@ class BuildRequestTests(unittest.TestCase):
     def test_unchanged_base(self) -> None:
         summary, _ = ec.build_request(
             switch="tl-sg1024de", host="10.63.0.2", current=self.cur,
-            previous=self.cur, previous_label="main build 7",
+            previous=self.cur, previous_label="main build 7", note="", config_name="easysmart-config",
         )
         self.assertIn("unchanged since main build 7; re-converge", summary)
 
@@ -191,25 +202,6 @@ class EndToEndTests(unittest.TestCase):
             "NIXBOT_API_TOKEN": "task-tok",
         }
 
-    def _request(self, scenario: str) -> tuple[FakeControlPlane, subprocess.CompletedProcess, Path]:
-        cp = FakeControlPlane(scenario=scenario)
-        _, base = self._serve(cp)
-        tmp = Path(tempfile.mkdtemp())
-        cfg = tmp / "cfg.json"
-        cfg.write_text('{"pvids": [63]}\n')
-        out = tmp / "pw"
-        proc = subprocess.run(
-            [
-                sys.executable, str(_CI_DIR / "_easysmart-ci.py"), "request",
-                "--config", str(cfg), "--switch-name", "tl-sg1024de",
-                "--switch-host", "10.63.0.2", "--openbao-url", base,
-                "--grants-url", base, "--password-out", str(out),
-                "--poll-interval", "0.05", "--approval-timeout", "10",
-            ],
-            env=self._env(base), capture_output=True, text=True, timeout=60,
-        )
-        return cp, proc, out
-
     def test_base_prints_previous_config_path_and_label(self) -> None:
         tmp = Path(tempfile.mkdtemp())
         prev = tmp / "prev-easysmart-config.json"
@@ -243,7 +235,7 @@ class EndToEndTests(unittest.TestCase):
         base = f"http://127.0.0.1:{srv.server_port}"
         env = {**self._env(base), "NIXBOT_REPO_API_TOKEN": "api-tok"}
         proc = subprocess.run(
-            [sys.executable, str(_CI_DIR / "_easysmart-ci.py"), "base", "--repo-api", f"{base}/api/repos/x"],
+            [sys.executable, str(_CI_DIR / "_switch-ci.py"), "base", "--repo-api", f"{base}/api/repos/x", "--attr", "easysmart-config"],
             env=env, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -251,29 +243,108 @@ class EndToEndTests(unittest.TestCase):
         # Without an API token: no base, still exit 0.
         env.pop("NIXBOT_REPO_API_TOKEN")
         proc = subprocess.run(
-            [sys.executable, str(_CI_DIR / "_easysmart-ci.py"), "base", "--repo-api", f"{base}/api/repos/x"],
+            [sys.executable, str(_CI_DIR / "_switch-ci.py"), "base", "--repo-api", f"{base}/api/repos/x", "--attr", "easysmart-config"],
             env=env, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "{}"))
 
-    def test_request_approved_writes_password_0600_and_revokes(self) -> None:
-        cp, proc, out = self._request("approved")
+    def _run(self, base: str, *argv: str, stdin: str | None = None, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(_CI_DIR / "_switch-ci.py"), *argv],
+            env={**self._env(base), **(extra_env or {})}, input=stdin,
+            capture_output=True, text=True, timeout=60,
+        )
+
+    def _request(self, scenario: str, target: str = "easysmart") -> tuple[FakeControlPlane, str, subprocess.CompletedProcess, Path]:
+        cp = FakeControlPlane(scenario=scenario)
+        _, base = self._serve(cp)
+        tmp = Path(tempfile.mkdtemp())
+        cfg = tmp / "cfg.json"
+        cfg.write_text('{"pvids": [63]}\n')
+        note = tmp / "note"
+        note.write_text("applied with a commit timer\n")
+        tok = tmp / "tok"
+        proc = self._run(
+            base, "request", "--target", target, "--config", str(cfg),
+            "--config-name", "cfg", "--switch-name", "sw", "--switch-host", "10.0.0.1",
+            "--note-file", str(note), "--grants-url", base, "--token-out", str(tok),
+            "--poll-interval", "0.05", "--approval-timeout", "10",
+        )
+        return cp, base, proc, tok
+
+    def test_request_approved_writes_token_0600(self) -> None:
+        cp, _, proc, tok = self._request("approved", "arista")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(tok.read_text(), "approved-bao-tok")
+        self.assertEqual(stat.S_IMODE(tok.stat().st_mode), 0o600)
+        self.assertNotIn("approved-bao-tok", proc.stdout + proc.stderr)
+        (req,) = cp.grants_requests
+        self.assertEqual((req["kind"], req["target"], req["commit"]), ("switch-deploy", "arista", SHA))
+        self.assertIn("applied with a commit timer", req["details"])
+        self.assertIn("awaiting approval", cp.notifies[0]["summary"])
+        self.assertEqual(cp.revoked, [])  # the token is for the next step
+
+    def test_request_denied_releases_nothing(self) -> None:
+        cp, _, proc, tok = self._request("denied")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("was denied", proc.stderr)
+        self.assertFalse(tok.exists())
+
+    def test_kv_read_releases_password_and_revokes(self) -> None:
+        cp, base, proc, tok = self._request("approved")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = tok.parent / "pw"
+        proc = self._run(base, "kv-read", "--openbao-url", base, "--token-file", str(tok),
+                         "--path", "switches/easysmart", "--field", "admin-password", "--out", str(out))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(out.read_text(), PASSWORD)
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+        self.assertFalse(tok.exists())
         self.assertNotIn(PASSWORD, proc.stdout + proc.stderr)
-        self.assertEqual(cp.revoked, ["approved-bao-tok"])
         self.assertEqual(cp.kv_reads, [("switches/easysmart", "approved-bao-tok")])
-        (req,) = cp.grants_requests
-        self.assertEqual((req["kind"], req["target"], req["commit"]), ("switch-deploy", "easysmart", SHA))
-        self.assertIn("awaiting approval", cp.notifies[0]["summary"])
+        self.assertEqual(cp.revoked, ["approved-bao-tok"])
 
-    def test_request_denied_releases_nothing(self) -> None:
-        cp, proc, out = self._request("denied")
+    def test_ssh_sign_writes_certificate_and_revokes(self) -> None:
+        cp, base, proc, tok = self._request("approved", "arista")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        pub = tok.parent / "k.pub"
+        pub.write_text("ssh-ed25519 AAAAkey deploy-arista\n")
+        cert = tok.parent / "k-cert.pub"
+        proc = self._run(base, "ssh-sign", "--openbao-url", base, "--token-file", str(tok),
+                         "--sign-path", "ssh-deploy/sign/arista-approved",
+                         "--principal", "arista-approved", "--public-key", str(pub), "--out", str(cert))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(cert.read_text(), SIGNED + "\n")
+        self.assertFalse(tok.exists())
+        ((path, used, body),) = cp.signs
+        self.assertEqual((path, used), ("/v1/ssh-deploy/sign/arista-approved", "approved-bao-tok"))
+        self.assertEqual(body, {"public_key": "ssh-ed25519 AAAAkey deploy-arista\n",
+                                "valid_principals": "arista-approved", "cert_type": "user"})
+        self.assertEqual(cp.revoked, ["approved-bao-tok"])
+
+    def test_ssh_sign_refused_still_revokes(self) -> None:
+        cp, base, proc, tok = self._request("approved", "arista")
+        pub = tok.parent / "k.pub"
+        pub.write_text("ssh-ed25519 AAAAkey\n")
+        proc = self._run(base, "ssh-sign", "--openbao-url", base, "--token-file", str(tok),
+                         "--sign-path", "ssh-deploy/sign/deploy",
+                         "--principal", "arista-approved", "--public-key", str(pub),
+                         "--out", str(tok.parent / "c"))
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("was denied", proc.stderr)
-        self.assertFalse(out.exists())
-        self.assertEqual(cp.kv_reads, [])
+        self.assertIn("HTTP 403", proc.stderr)
+        self.assertFalse((tok.parent / "c").exists())
+        self.assertEqual(cp.revoked, ["approved-bao-tok"])
+
+    def test_revoke_leftover_token(self) -> None:
+        cp, base, proc, tok = self._request("approved", "arista")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self._run(base, "revoke", "--openbao-url", base, "--token-file", str(tok))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(tok.exists())
+        self.assertEqual(cp.revoked, ["approved-bao-tok"])
+        # Nothing left: a no-op.
+        proc = self._run(base, "revoke", "--openbao-url", base, "--token-file", str(tok))
+        self.assertEqual((proc.returncode, cp.revoked), (0, ["approved-bao-tok"]))
 
     def _apply(self, engine_rc: int) -> tuple[FakeControlPlane, subprocess.CompletedProcess, Path, Path]:
         cp = FakeControlPlane()
@@ -290,17 +361,11 @@ class EndToEndTests(unittest.TestCase):
         engine.chmod(0o755)
         pw = tmp / "pw"
         pw.write_text(PASSWORD)
-        proc = subprocess.run(
-            [
-                sys.executable, str(_CI_DIR / "_easysmart-ci.py"), "apply",
-                "--engine", str(engine), "--url", "http://127.0.0.1:4242",
-                "--password-file", str(pw), "--switch-name", "tl-sg1024de",
-            ],
-            env=self._env(base), capture_output=True, text=True, timeout=60,
-        )
+        proc = self._run(base, "easysmart-apply", "--engine", str(engine), "--url", "http://127.0.0.1:4242",
+                         "--password-file", str(pw), "--switch-name", "tl-sg1024de")
         return cp, proc, seen, pw
 
-    def test_apply_success(self) -> None:
+    def test_easysmart_apply_success(self) -> None:
         cp, proc, seen, pw = self._apply(0)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(seen.read_text(), f"apply|http://127.0.0.1:4242|{PASSWORD}")
@@ -311,12 +376,22 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(n["status"], "succeeded")
         self.assertIn("PVID 1 -> 60", n["details"])
 
-    def test_apply_failure_propagates_and_notifies(self) -> None:
+    def test_easysmart_apply_failure_propagates_and_notifies(self) -> None:
         cp, proc, _, pw = self._apply(1)
         self.assertEqual(proc.returncode, 1)
         self.assertFalse(pw.exists())
         (n,) = cp.notifies
         self.assertEqual(n["status"], "failed")
+
+    def test_notify_reports_arista_outcome(self) -> None:
+        cp = FakeControlPlane()
+        _, base = self._serve(cp)
+        proc = self._run(base, "notify", "--switch-name", "arista-7050tx", "--effect", "deploy-arista",
+                         "--rc", "1", stdin="==> CHECKS FAILED - not confirming.\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (n,) = cp.notifies
+        self.assertEqual((n["status"], n["title"]), ("failed", "arista-7050tx (deploy-arista)"))
+        self.assertIn("CHECKS FAILED", n["details"])
 
 
 if __name__ == "__main__":

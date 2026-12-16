@@ -356,9 +356,9 @@ let
   #              live-migrate nixbot's VM, which cuts every connection the
   #              VM has open: build 23 lost the cloud VMs' ssh sessions
   #              mid-switch that way, 4 s after nixbot moved), and the
-  #              manual deploys of greennet and the Arista, which the other
-  #              deploys' paths go through (the Pis' deploy-jump, the
-  #              cloud VMs' NAT).
+  #              deploys of greennet (manual) and the Arista (approved),
+  #              which the other deploys' paths go through (the Pis'
+  #              deploy-jump, the cloud VMs' NAT).
   #   shared     side by side: everything else (dandelion0, the cloud VMs,
   #              vm-canary, the Pis). One at a time, #63's round took an
   #              hour, most of it the Pis' 12-19 minutes each (2026-12-10).
@@ -367,8 +367,11 @@ let
   deployLockFile = "/run/nixbot-deploy/lock";
   # Without the file (nixbot not yet switched to a system that makes it and
   # binds it in), deploys go ahead unlocked rather than all failing.
-  holdDeployLock =
-    mode:
+  holdDeployLock = mode: holdDeployLockWithin mode 3600;
+  # A shorter wait for the switch deploys, which take the lock after an
+  # approval whose token lives 30 minutes.
+  holdDeployLockWithin =
+    mode: secs:
     let
       flag =
         {
@@ -382,7 +385,7 @@ let
         exec 8<${deployLockFile}
         if ! flock ${flag} -n 8; then
           echo "--- waiting for the deploy lock (${mode})"
-          flock ${flag} -w 3600 8 || { echo "still busy after an hour; giving up"; exit 1; }
+          flock ${flag} -w ${toString secs} 8 || { echo "still busy after ${toString secs}s; giving up"; exit 1; }
         fi
       else
         echo "--- no ${deployLockFile} in the sandbox (nixbot not switched yet?): not locking"
@@ -859,7 +862,7 @@ let
     };
 
   # --- Manual deploys -----------------------------------------------------
-  # greennet and the Arista deploy only when a repository admin starts them
+  # greennet deploys only when a repository admin starts it
   # in nixbot: "Run now" on the repository's Effects page (schedule
   # `manual`), or `nbo schedule run manual deploy-<name> -f` (an admin API
   # token). They were `/deploy <name>` PR comments until 2026-12-09, but
@@ -895,94 +898,100 @@ let
       '';
     };
 
-  # --- The Arista, manually ------------------------------------------------
-  # A manual deploy like greennet's (decided with the operator, 2026-12-09):
-  # converge the switch to main's generated config with the
-  # same tool as `just arista apply` (../network/arista/_deploy.nix), which
-  # commits with the switch's 5-minute auto-revert timer and confirms only
-  # once BGP is up and greennet has every shamrock prefix. The path:
-  #   nixbot --wg-deploy--> deploy-jump@greennet -W 10.61.0.2:22 (out of band)
-  #     --> nixbot@arista (keys.nixbotArista, network-admin on the switch)
-  # and greennet's view of the result through its own `health` over the
-  # deploy key (the BGP and prefix checks in ../hosts/greennet/deploy.nix),
-  # since CI has no sudo there. holdDeployLock: never beside a greennet or
-  # host deploy. The run's log has the session's diff and the checks.
-  # Inert until keys.nixbotArista is set.
-  aristaSwitch = ipam.switches.arista;
-  deployArista = mkEffect {
-    name = "deploy-arista";
-    secretsMap = lib.optionalAttrs useStaticKey { deploy = "deploy"; } // {
-      arista = "arista";
-    };
-    idTokenAudiences = deployAudiences;
-    inputs = deployInputs ++ [ packages.arista-deploy ];
-    effectScript = ''
-      ${holdDeployLock "exclusive"}
-
-      # greennet's deploy user and deploy-jump, over wg-deploy, with the
-      # deploy key: $NIX_SSHOPTS carries the key and greennet's pinned host key.
-      ${sshSetup {
-        name = "greennet";
-        claim = "deploy-arista";
-        principals = [
-          "deploy-arista"
-          deployCa.jumpPrincipal
-        ];
-      }}
-      cat >"$TMPDIR/greennet-health" <<EOF
-      #!${pkgs.runtimeShell}
-      exec ssh $NIX_SSHOPTS deploy@${ipam.deployOverlay.greennet} health
-      EOF
-      chmod +x "$TMPDIR/greennet-health"
-      cat >"$TMPDIR/ssh_config-arista" <<EOF
-      Host ${aristaSwitch.oobIpv4}
-        ProxyCommand ssh $NIX_SSHOPTS -W %h:%p deploy-jump@${ipam.deployOverlay.greennet}
-      EOF
-
-      aristaKey="$TMPDIR/arista-key"
-      (umask 077; readSecretString arista .privateKey >"$aristaKey")
-      export ARISTA_USER=nixbot ARISTA_KEY="$aristaKey" ARISTA_JUMP="" \
-        ARISTA_SSH_CONFIG="$TMPDIR/ssh_config-arista" \
-        ARISTA_GREENNET_HEALTH="$TMPDIR/greennet-health"
-
-      config=${packages.arista-startup-config}
-      echo "--- arista-deploy apply ($(basename "$config"))"
-      rc=0
-      arista-deploy apply || rc=$?
-      rm -f "$key" "$aristaKey"
-      if [ "$rc" = 0 ]; then
-        echo "--- applied and confirmed (saved to startup-config)"
-      else
-        echo "--- NOT confirmed: a commit that went in reverts by itself when the switch's ${aristaSwitch.commitTimer} timer runs out; \`just arista abort\` reverts now"
+  # --- Switches, on merge with approval ------------------------------------
+  # Phase 5 of ~/plans/iac-deploys.md (the Easy Smart) and its Arista
+  # follow-up. On a push to main that changes a switch's generated config,
+  # and on "Run now" (schedule `manual`): ask grants for a
+  # `switch-deploy/<switch>` approval, then converge the switch with the same
+  # tool as its just recipe. Neither switch's credential exists in CI before
+  # approval (./switch-ci.nix), so the request shows the generated config's
+  # change since main's previous build with another tree (`switch-ci base`,
+  # with the nixbot-api token; best effort) and the whole target config;
+  # the live diff is in the run's log. The deploy lock is taken only after
+  # approval: held through the wait (up to an hour) it would hold off every
+  # node deploy. Inert until keys.deployCa is set.
+  grantsUrl = "http://grants.grants.svc.${hellebore.domain}:8081";
+  switchApproval =
+    {
+      target,
+      attr,
+      name,
+      host,
+      note,
+    }:
+    ''
+      export NIXBOT_API_URL=${nixbotLocal}
+      export NIXBOT_ID_TOKEN_REQUEST_URL=${nixbotLocal}/api/v1/id-token
+      config=${packages.${attr}}
+      prev="" prevLabel="main's previous build"
+      if token="$(readSecretString nixbot-api .token 2>/dev/null)"; then
+        base="$(NIXBOT_REPO_API_TOKEN="$token" switch-ci base --repo-api ${repoApi} --attr ${attr})"
+        unset token
+        prev="$(jq -r '.path // empty' <<<"$base")"
+        [ -z "$prev" ] || prevLabel="$(jq -r .label <<<"$base")"
       fi
-      exit "$rc"
-    '';
-  };
+      if [ -n "$prev" ]; then
+        echo "--- generated config, $prevLabel -> this commit"
+        diff -u "$prev" "$config" || true
+      fi
 
-  # --- The Easy Smart, on merge with approval ------------------------------
-  # Phase 5 of ~/plans/iac-deploys.md. On a push to main that changes the
-  # generated config (and on "Run now", schedule `manual`): ask grants for a
-  # `switch-deploy/easysmart` approval, then converge the TL-SG1024DE with
-  # the same engine as `just easysmart apply` (../network/easysmart/).
-  #
-  #   nixbot --wg-deploy--> deploy-jump@greennet -L <switch>:80
-  #     (this effect's own certificate principal, which deploy-jump
-  #     forwards to the switch's web UI and nowhere else; ../aspects/
-  #     services/wg-deploy.nix)
-  #
-  # The switch has one account, so nothing reads it before approval: the
-  # request shows the generated config's change since main's previous
-  # green build with another tree (easysmart-ci base, with the nixbot-api
-  # token; best effort) and the
-  # whole target config. Approval mints a one-shot OpenBao token that reads
-  # kv/switches/easysmart; the driver reads the password at once and
-  # revokes it (the token lives 30 minutes; the lock wait can be longer).
-  # The deploy lock is taken only after approval: held through an hour's
-  # wait, it would hold off every node deploy (exclusive). Shared, so never
-  # beside greennet's or the Arista's manual deploys, which carry its path.
-  # No --cut-uplink from CI: the engine refuses to move the uplink's native
-  # VLAN, and so the run fails; that cutover is done by hand.
-  # Inert until keys.deployCa is set (deploy-jump takes certificates only).
+      echo "--- approval"
+      switch-ci request \
+        --target ${target} \
+        --config "$config" \
+        --config-name ${attr} \
+        --previous-config "$prev" \
+        --previous-label "$prevLabel" \
+        --switch-name ${name} \
+        --switch-host ${host} \
+        --note-file ${pkgs.writeText "${target}-approval-note" note} \
+        --grants-url ${grantsUrl} \
+        --commit "$rev" \
+        --token-out "$tok"
+    '';
+  switchEffect =
+    {
+      target,
+      attr,
+      rev,
+      withChanged,
+      inputs,
+      effectScript,
+    }:
+    mkEffect (
+      {
+        name = "deploy-${target}";
+        lock = target;
+        secretsMap = lib.optionalAttrs useStaticKey { deploy = "deploy"; } // {
+          nixbot-api = "nixbot-api";
+        };
+        idTokenAudiences = deployAudiences ++ [ "grants" ];
+        inputs =
+          deployInputs
+          ++ [
+            packages.switch-ci
+            pkgs.diffutils
+          ]
+          ++ inputs;
+        effectScript = ''
+          rev=${lib.escapeShellArg rev}
+          tok="$TMPDIR/approval-token"
+          ${effectScript}
+        '';
+      }
+      // lib.optionalAttrs withChanged {
+        when.changed.config = "${packages.${attr}}";
+      }
+    );
+
+  # The Easy Smart (TL-SG1024DE): the approval token reads the web UI's one
+  # password (kv/switches/easysmart) at once and is revoked, since the lock
+  # wait can outlast it. Then deploy-jump forwards this effect's own
+  # certificate principal to the switch's :80 and nowhere else
+  # (../aspects/services/wg-deploy.nix); shared lock, so never beside
+  # greennet's or the Arista's manual deploys, which carry its path. No
+  # --cut-uplink: the engine refuses to move the uplink's native VLAN, and
+  # the run fails; that cutover is done by hand.
   easysmartSwitch = ipam.switches.easysmart;
   deployEasysmart =
     {
@@ -990,86 +999,154 @@ let
       rev ? "",
       withChanged ? true,
     }:
-    mkEffect (
-      {
-        name = "deploy-easysmart";
-        lock = "easysmart";
-        secretsMap = lib.optionalAttrs useStaticKey { deploy = "deploy"; } // {
-          nixbot-api = "nixbot-api";
-        };
-        idTokenAudiences = deployAudiences ++ [ "grants" ];
-        inputs = deployInputs ++ [
-          packages.easysmart-ci
-          pkgs.diffutils
-        ];
-        effectScript = ''
-          export NIXBOT_API_URL=${nixbotLocal}
-          export NIXBOT_ID_TOKEN_REQUEST_URL=${nixbotLocal}/api/v1/id-token
-          config=${packages.easysmart-config}
-          rev=${lib.escapeShellArg rev}
-          pw="$TMPDIR/easysmart-password"
-          sock="$TMPDIR/easysmart-ssh.sock"
-          cleanup() {
-            [ -S "$sock" ] && ssh -S "$sock" -O exit forward 2>/dev/null
-            rm -f "$pw"
-          }
-          trap cleanup EXIT
+    switchEffect {
+      target = "easysmart";
+      attr = "easysmart-config";
+      inherit rev withChanged;
+      inputs = [ ];
+      effectScript = ''
+        pw="$TMPDIR/easysmart-password"
+        sock="$TMPDIR/easysmart-ssh.sock"
+        cleanup() {
+          [ -S "$sock" ] && ssh -S "$sock" -O exit forward 2>/dev/null
+          switch-ci revoke --openbao-url ${openbaoUrl} --token-file "$tok" || true
+          rm -f "$pw"
+        }
+        trap cleanup EXIT
 
-          # The generated config to diff against on the approval page:
-          # main's newest older green build with another tree (easysmart-ci
-          # base; best effort).
-          prev="" prevLabel="main's previous build"
-          if token="$(readSecretString nixbot-api .token 2>/dev/null)"; then
-            base="$(NIXBOT_REPO_API_TOKEN="$token" easysmart-ci base --repo-api ${repoApi})"
-            unset token
-            prev="$(jq -r '.path // empty' <<<"$base")"
-            [ -z "$prev" ] || prevLabel="$(jq -r .label <<<"$base")"
-          fi
-          if [ -n "$prev" ]; then
-            echo "--- generated config, $prevLabel -> this commit"
-            diff -u "$prev" "$config" || true
-          fi
+        ${switchApproval {
+          target = "easysmart";
+          attr = "easysmart-config";
+          name = easysmartSwitch.hostname;
+          host = easysmartSwitch.mgmtIpv4;
+          note = ''
+            The switch has a single admin account, released by this approval, so its live
+            state is read only afterwards: the effect log shows the live diff, apply re-reads
+            and fails on anything that did not take, and a change of the uplink's native
+            VLAN (--cut-uplink) is refused from CI. The management IP is never written.
+          '';
+        }}
+        switch-ci kv-read --openbao-url ${openbaoUrl} --token-file "$tok" \
+          --path switches/easysmart --field admin-password --out "$pw"
 
-          echo "--- approval"
-          easysmart-ci request \
-            --config "$config" \
-            --previous-config "$prev" \
-            --previous-label "$prevLabel" \
-            --switch-name ${easysmartSwitch.hostname} \
-            --switch-host ${easysmartSwitch.mgmtIpv4} \
-            --openbao-url ${openbaoUrl} \
-            --grants-url http://grants.grants.svc.${hellebore.domain}:8081 \
-            --commit "$rev" \
-            --password-out "$pw"
+        ${holdDeployLock "shared"}
 
-          ${holdDeployLock "shared"}
+        # deploy-jump with this effect's own principal only: the line that
+        # forwards to the switch's web UI (wg-deploy.nix).
+        ${sshSetup {
+          name = "greennet";
+          inherit claim;
+          principals = [ claim ];
+        }}
+        port="$(shuf -i 20000-60000 -n 1)"
+        echo "--- forward 127.0.0.1:$port -> ${easysmartSwitch.mgmtIpv4}:80 via deploy-jump"
+        # shellcheck disable=SC2086
+        ssh $NIX_SSHOPTS -o ExitOnForwardFailure=yes -f -N -M -S "$sock" \
+          -L "127.0.0.1:$port:${easysmartSwitch.mgmtIpv4}:80" \
+          deploy-jump@${ipam.deployOverlay.greennet}
 
-          # deploy-jump with this effect's own principal only: the line that
-          # forwards to the switch's web UI (wg-deploy.nix).
-          ${sshSetup {
-            name = "greennet";
-            inherit claim;
-            principals = [ claim ];
-          }}
-          port="$(shuf -i 20000-60000 -n 1)"
-          echo "--- forward 127.0.0.1:$port -> ${easysmartSwitch.mgmtIpv4}:80 via deploy-jump"
-          # shellcheck disable=SC2086
-          ssh $NIX_SSHOPTS -o ExitOnForwardFailure=yes -f -N -M -S "$sock" \
-            -L "127.0.0.1:$port:${easysmartSwitch.mgmtIpv4}:80" \
-            deploy-jump@${ipam.deployOverlay.greennet}
+        echo "--- easysmart apply"
+        switch-ci easysmart-apply \
+          --engine ${packages.easysmart-engine}/bin/easysmart-engine \
+          --url "http://127.0.0.1:$port" \
+          --password-file "$pw" \
+          --switch-name ${easysmartSwitch.hostname}
+      '';
+    };
 
-          echo "--- easysmart apply"
-          easysmart-ci apply \
-            --engine ${packages.easysmart-engine}/bin/easysmart-engine \
-            --url "http://127.0.0.1:$port" \
-            --password-file "$pw" \
-            --switch-name ${easysmartSwitch.hostname}
-        '';
-      }
-      // lib.optionalAttrs withChanged {
-        when.changed.config = "${packages.easysmart-config}";
-      }
-    );
+  # The Arista: the same tool as `just arista apply`
+  # (../network/arista/_deploy.nix), which commits with the switch's
+  # 5-minute auto-revert timer and confirms only once BGP is up and
+  # greennet has every shamrock prefix. The path:
+  #   nixbot --wg-deploy--> deploy-jump@greennet -W 10.61.0.2:22 (out of band)
+  #     --> nixbot@arista with a 10-minute certificate for `arista-approved`
+  # and greennet's view of the result through its own `health` over the
+  # deploy user. The certificate is signed after the lock, with the
+  # approval token (approved-switch-arista: it may only sign that principal,
+  # ./deploy-ca.nix), which is then revoked; the token lives 30 minutes, so
+  # the exclusive lock (never beside a node, greennet or Easy Smart deploy)
+  # is waited for 20 at most. A run that times out there is rerun from
+  # nixbot ("Run now") and approved again. The run's log has the session's
+  # diff and the checks; #nixbot gets the outcome.
+  aristaSwitch = ipam.switches.arista;
+  deployArista =
+    {
+      claim,
+      rev ? "",
+      withChanged ? true,
+    }:
+    switchEffect {
+      target = "arista";
+      attr = "arista-startup-config";
+      inherit rev withChanged;
+      inputs = [ packages.arista-deploy ];
+      effectScript = ''
+        aristaKey="$TMPDIR/arista-key"
+        cleanup() {
+          switch-ci revoke --openbao-url ${openbaoUrl} --token-file "$tok" || true
+          rm -f "$aristaKey" "$aristaKey.pub" "$aristaKey-cert.pub"
+        }
+        trap cleanup EXIT
+
+        ${switchApproval {
+          target = "arista";
+          attr = "arista-startup-config";
+          name = aristaSwitch.hostname;
+          host = aristaSwitch.oobIpv4;
+          note = ''
+            Applied in an EOS config session from `rollback clean-config` (anything not in
+            the file is removed), committed with a ${aristaSwitch.commitTimer} auto-revert timer, and confirmed
+            only once both BGP sessions are up and greennet's health checks pass (every
+            shamrock prefix learned); otherwise the switch reverts by itself. The live
+            session diff is in the effect log. Approval signs one 10-minute certificate.
+          '';
+        }}
+
+        ${holdDeployLockWithin "exclusive" 1200}
+
+        # greennet's deploy user (its health checks) and deploy-jump (the
+        # out-of-band path), with this effect's deploy certificate.
+        ${sshSetup {
+          name = "greennet";
+          inherit claim;
+          principals = [
+            claim
+            deployCa.jumpPrincipal
+          ];
+        }}
+        cat >"$TMPDIR/greennet-health" <<EOF
+        #!${pkgs.runtimeShell}
+        exec ssh $NIX_SSHOPTS deploy@${ipam.deployOverlay.greennet} health
+        EOF
+        chmod +x "$TMPDIR/greennet-health"
+        cat >"$TMPDIR/ssh_config-arista" <<EOF
+        Host ${aristaSwitch.oobIpv4}
+          ProxyCommand ssh $NIX_SSHOPTS -W %h:%p deploy-jump@${ipam.deployOverlay.greennet}
+        EOF
+
+        ssh-keygen -q -t ed25519 -N "" -C ${lib.escapeShellArg claim} -f "$aristaKey"
+        switch-ci ssh-sign --openbao-url ${openbaoUrl} --token-file "$tok" \
+          --sign-path ${deployCa.mount}/sign/${deployCa.aristaRole} \
+          --principal ${deployCa.aristaPrincipal} \
+          --public-key "$aristaKey.pub" --out "$aristaKey-cert.pub"
+        export ARISTA_USER=nixbot ARISTA_KEY="$aristaKey" ARISTA_JUMP="" \
+          ARISTA_SSH_CONFIG="$TMPDIR/ssh_config-arista" \
+          ARISTA_GREENNET_HEALTH="$TMPDIR/greennet-health"
+
+        echo "--- arista-deploy apply ($(basename "$config"))"
+        set +e
+        arista-deploy apply 2>&1 | tee "$TMPDIR/arista.log"
+        rc="''${PIPESTATUS[0]}"
+        set -e
+        if [ "$rc" = 0 ]; then
+          echo "--- applied and confirmed (saved to startup-config)" | tee -a "$TMPDIR/arista.log"
+        else
+          echo "--- NOT confirmed: a commit that went in reverts by itself when the switch's ${aristaSwitch.commitTimer} timer runs out; \`just arista abort\` reverts now" | tee -a "$TMPDIR/arista.log"
+        fi
+        switch-ci notify --switch-name ${aristaSwitch.hostname} --effect deploy-arista --rc "$rc" <"$TMPDIR/arista.log"
+        exit "$rc"
+      '';
+    };
 
   # --- Deploy plan ---------------------------------------------------------
   # P5 step 4: on every pull request that builds green, a comment saying
@@ -1400,6 +1477,10 @@ in
             claim = pushClaim "easysmart";
             rev = primaryRepo.rev or "";
           });
+          deploy-arista = onMain (deployArista {
+            claim = pushClaim "arista";
+            rev = primaryRepo.rev or "";
+          });
         }
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) (
           lib.filterAttrs (
@@ -1437,8 +1518,12 @@ in
               rev = primaryRepo.rev or "";
               withChanged = false;
             };
-          }
-          // lib.optionalAttrs (keys.nixbotArista != null) { deploy-arista = deployArista; };
+            deploy-arista = deployArista {
+              claim = scheduleClaim "arista";
+              rev = primaryRepo.rev or "";
+              withChanged = false;
+            };
+          };
       };
     };
 }
