@@ -1033,6 +1033,29 @@ func (s *Store) CheckAndTouchPingCooldown(ctx context.Context, ticketID, roleNam
 
 // ── Runs, Steering & Schedules ───────────────────────────────────────────────
 
+// runColumns and runScanTargets keep every agent_runs query reading the same
+// columns in the same order. Queries alias agent_runs as r, projects as p and
+// tickets as t (LEFT JOIN).
+const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.binding_id, r.schedule_id,
+		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
+		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
+		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at`
+
+func runScanTargets(r *model.AgentRun) []any {
+	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
+		&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
+		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
+		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt}
+}
+
+// activeRunStatuses are the statuses of a run that holds (or waits for) a
+// lane. Keep in step with model.RunStatus.IsActive.
+const activeRunStatusesSQL = `('queued','booting','working','idle','blocked')`
+
+// launchedRunStatusesSQL are the active statuses of a run the runner has
+// claimed: everything active but queued.
+const launchedRunStatusesSQL = `('booting','working','idle','blocked')`
+
 func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun, error) {
 	if r.Status == "" {
 		r.Status = model.RunQueued
@@ -1048,16 +1071,12 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 func (s *Store) GetRun(ctx context.Context, id string) (model.AgentRun, error) {
 	var r model.AgentRun
 	err := s.pool.QueryRow(ctx, `
-		SELECT r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.binding_id, r.schedule_id,
-		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
-		       r.status, r.turn_count, r.last_error, r.created_at, r.started_at, r.finished_at
+		SELECT `+runColumns+`
 		FROM agent_runs r
 		JOIN projects p ON p.id = r.project_id
 		LEFT JOIN tickets t ON t.id = r.ticket_id
 		WHERE r.id = $1
-	`, id).Scan(&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
-		&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
-		&r.Status, &r.TurnCount, &r.LastError, &r.CreatedAt, &r.StartedAt, &r.FinishedAt)
+	`, id).Scan(runScanTargets(&r)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.AgentRun{}, ErrNotFound
 	}
@@ -1085,9 +1104,7 @@ func (s *Store) ListRuns(ctx context.Context, projectSlug string, activeOnly boo
 	}
 	args = append(args, limit)
 	q := fmt.Sprintf(`
-		SELECT r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.binding_id, r.schedule_id,
-		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
-		       r.status, r.turn_count, r.last_error, r.created_at, r.started_at, r.finished_at
+		SELECT `+runColumns+`
 		FROM agent_runs r
 		JOIN projects p ON p.id = r.project_id
 		LEFT JOIN tickets t ON t.id = r.ticket_id
@@ -1103,9 +1120,7 @@ func (s *Store) ListRuns(ctx context.Context, projectSlug string, activeOnly boo
 	var out []model.AgentRun
 	for rows.Next() {
 		var r model.AgentRun
-		if err := rows.Scan(&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
-			&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
-			&r.Status, &r.TurnCount, &r.LastError, &r.CreatedAt, &r.StartedAt, &r.FinishedAt); err != nil {
+		if err := rows.Scan(runScanTargets(&r)...); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1115,9 +1130,7 @@ func (s *Store) ListRuns(ctx context.Context, projectSlug string, activeOnly boo
 
 func (s *Store) ListActiveRunsForBinding(ctx context.Context, bindingID string) ([]model.AgentRun, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.binding_id, r.schedule_id,
-		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
-		       r.status, r.turn_count, r.last_error, r.created_at, r.started_at, r.finished_at
+		SELECT `+runColumns+`
 		FROM agent_runs r
 		JOIN projects p ON p.id = r.project_id
 		LEFT JOIN tickets t ON t.id = r.ticket_id
@@ -1131,9 +1144,7 @@ func (s *Store) ListActiveRunsForBinding(ctx context.Context, bindingID string) 
 	var out []model.AgentRun
 	for rows.Next() {
 		var r model.AgentRun
-		if err := rows.Scan(&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
-			&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
-			&r.Status, &r.TurnCount, &r.LastError, &r.CreatedAt, &r.StartedAt, &r.FinishedAt); err != nil {
+		if err := rows.Scan(runScanTargets(&r)...); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1141,11 +1152,9 @@ func (s *Store) ListActiveRunsForBinding(ctx context.Context, bindingID string) 
 	return out, rows.Err()
 }
 
-// ClaimNextQueuedRun atomically claims one queued run whose backend matches one of the available lanes.
-func (s *Store) ClaimNextQueuedRun(ctx context.Context, allowedPrefixes []string) (model.AgentRun, error) {
-	if len(allowedPrefixes) == 0 {
-		return model.AgentRun{}, ErrNotFound
-	}
+// ClaimNextQueuedRun atomically claims the oldest queued run whose backend
+// allow admits (a lane with capacity).
+func (s *Store) ClaimNextQueuedRun(ctx context.Context, allow func(backend string) bool) (model.AgentRun, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.AgentRun{}, err
@@ -1169,13 +1178,8 @@ func (s *Store) ClaimNextQueuedRun(ctx context.Context, allowedPrefixes []string
 			rows.Close()
 			return model.AgentRun{}, err
 		}
-		for _, pref := range allowedPrefixes {
-			if strings.HasPrefix(backend, pref) {
-				chosenID = id
-				break
-			}
-		}
-		if chosenID != "" {
+		if allow(backend) {
+			chosenID = id
 			break
 		}
 	}
@@ -1195,6 +1199,9 @@ func (s *Store) ClaimNextQueuedRun(ctx context.Context, allowedPrefixes []string
 	return s.GetRun(ctx, chosenID)
 }
 
+// UpdateRunStatus records the runner's view of a run that is still active;
+// a run that already ended (finish_run, abandon, the sweeper) keeps its
+// final status.
 func (s *Store) UpdateRunStatus(ctx context.Context, runID string, status model.RunStatus, hcAddr, hcName string, turnCount int, lastErr string) error {
 	finishedSQL := "finished_at"
 	if !status.IsActive() {
@@ -1208,7 +1215,7 @@ func (s *Store) UpdateRunStatus(ctx context.Context, runID string, status model.
 		    turn_count = CASE WHEN $5 > 0 THEN $5 ELSE turn_count END,
 		    last_error = CASE WHEN $6 <> '' THEN $6 ELSE last_error END,
 		    finished_at = %s
-		WHERE id = $1
+		WHERE id = $1 AND status IN `+activeRunStatusesSQL+`
 	`, finishedSQL), runID, string(status), hcAddr, hcName, turnCount, lastErr)
 	return err
 }
@@ -1407,4 +1414,120 @@ func (s *Store) HasActiveRunForSchedule(ctx context.Context, scheduleID string) 
 		)
 	`, scheduleID).Scan(&exists)
 	return exists, err
+}
+
+// RunnerHeartbeat records that the runner still tracks these runs, and
+// returns every launched run (booting..blocked) plus the listed ones in any
+// status, so the runner can adopt runs it lost track of and drop runs that
+// ended server-side (finish_run, a stop from the UI, the stale sweeper).
+func (s *Store) RunnerHeartbeat(ctx context.Context, seenIDs []string) ([]model.AgentRun, error) {
+	if len(seenIDs) > 0 {
+		if _, err := s.pool.Exec(ctx, `UPDATE agent_runs SET runner_seen_at = now() WHERE id = ANY($1)`, seenIDs); err != nil {
+			return nil, err
+		}
+	}
+	if seenIDs == nil {
+		seenIDs = []string{}
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+runColumns+`
+		FROM agent_runs r
+		JOIN projects p ON p.id = r.project_id
+		LEFT JOIN tickets t ON t.id = r.ticket_id
+		WHERE r.status IN `+launchedRunStatusesSQL+` OR r.id = ANY($1)
+		ORDER BY r.created_at ASC
+	`, seenIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.AgentRun
+	for rows.Next() {
+		var r model.AgentRun
+		if err := rows.Scan(runScanTargets(&r)...); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// LaunchedRunBackends returns the backend of every launched run, for lane
+// accounting that survives runner restarts.
+func (s *Store) LaunchedRunBackends(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT backend FROM agent_runs WHERE status IN `+launchedRunStatusesSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var b string
+		if err := rows.Scan(&b); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// TouchRunMCP records an MCP call by a run's agent.
+func (s *Store) TouchRunMCP(ctx context.Context, runID string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE agent_runs SET last_mcp_at = now() WHERE id = $1`, runID)
+	return err
+}
+
+// SetRunNudges records how many times the watchdog has nudged a run.
+func (s *Store) SetRunNudges(ctx context.Context, runID string, n int) error {
+	_, err := s.pool.Exec(ctx, `UPDATE agent_runs SET nudge_count = GREATEST(nudge_count, $2) WHERE id = $1`, runID, n)
+	return err
+}
+
+// CloseRun ends an active run with an outcome. It returns ErrConflict if
+// the run already ended (or already has an outcome), so two closers (the
+// agent's finish_run racing the watchdog) settle on exactly one.
+func (s *Store) CloseRun(ctx context.Context, runID string, status model.RunStatus, outcome model.RunOutcome, summary, lastErr string) (model.AgentRun, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE agent_runs
+		SET status = $2,
+		    outcome = $3,
+		    outcome_summary = $4,
+		    last_error = CASE WHEN $5 <> '' THEN $5 ELSE last_error END,
+		    reported_at = now(),
+		    finished_at = COALESCE(finished_at, now())
+		WHERE id = $1 AND outcome = '' AND status IN `+activeRunStatusesSQL+`
+	`, runID, string(status), string(outcome), summary, lastErr)
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return model.AgentRun{}, ErrConflict
+	}
+	return s.GetRun(ctx, runID)
+}
+
+// ListStaleRuns returns launched runs the runner has not reported on since
+// cutoff (or, never seen, that started before it).
+func (s *Store) ListStaleRuns(ctx context.Context, cutoff time.Time) ([]model.AgentRun, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+runColumns+`
+		FROM agent_runs r
+		JOIN projects p ON p.id = r.project_id
+		LEFT JOIN tickets t ON t.id = r.ticket_id
+		WHERE r.status IN `+launchedRunStatusesSQL+`
+		  AND COALESCE(r.runner_seen_at, r.started_at, r.created_at) < $1
+	`, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.AgentRun
+	for rows.Next() {
+		var r model.AgentRun
+		if err := rows.Scan(runScanTargets(&r)...); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

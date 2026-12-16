@@ -585,6 +585,14 @@ in
       # screenshots to disk to look at them; native, they get the images
       # inline. `deferred` keeps the 6 tools per KVM out of every prompt
       # until tool_search loads one.
+      #
+      # shamrock-projects' reporting tools are `direct`: a dispatched run
+      # must be able to call them without a search. On 2026-12-16 a worker
+      # on claude-bridge (INFRA-2) loaded them with tool_search, called the
+      # names tool_search printed (`mcp__shamrock_projects__...`), got "No
+      # such tool available" every time (through the bridge they are
+      # declared under another prefix), gave up, and wrote its report into
+      # its own terminal, which nobody reads. The rest stay deferred.
       ".pi/agent/mcp.json".force.mcpServers =
         (lib.mapAttrs (name: url: {
           inherit url;
@@ -595,6 +603,17 @@ in
           shamrock-projects = {
             command = "project-mcp";
             exposure = "deferred";
+            toolExposure = lib.genAttrs [
+              "whoami"
+              "get_board"
+              "get_ticket"
+              "claim_ticket"
+              "post_message"
+              "read_messages"
+              "transition_ticket"
+              "page_operator"
+              "finish_run"
+            ] (_: "direct");
             description = "Shamrock Projects Kanban boards, tickets, leases, orchestration, and Discord chat";
           };
         };

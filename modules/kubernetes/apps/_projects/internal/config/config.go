@@ -4,6 +4,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -18,14 +19,14 @@ type Config struct {
 	OperatorSub      string
 
 	// Discord (Phase 3; optional until bot token file exists)
-	DiscordBotTokenFile    string
-	DiscordAppID           string
-	DiscordGuildID         string
-	DiscordActiveCategory  string
-	DiscordGraveyardCat    string
-	DiscordGraveyardMax    int
-	DiscordOperatorRoleID  string
-	DiscordOperatorIDs     []string
+	DiscordBotTokenFile   string
+	DiscordAppID          string
+	DiscordGuildID        string
+	DiscordActiveCategory string
+	DiscordGraveyardCat   string
+	DiscordGraveyardMax   int
+	DiscordOperatorRoleID string
+	DiscordOperatorIDs    []string
 
 	// Runner mode (`projects runner`)
 	ProjectsAPIURL       string
@@ -37,6 +38,21 @@ type Config struct {
 	P4000MaxConcurrent   int
 	CloudMaxConcurrent   int
 	RunnerPollIntervalMs int
+
+	// Run watchdog (runner mode). An agent that goes idle without calling
+	// finish_run is nudged in its own session after IdleNudgeAfter, again
+	// every NudgeInterval up to MaxNudges, then closed as unreported. One
+	// stuck on an interactive dialog is closed after BlockedTimeout. A run
+	// past its role's runtime is told to wrap up, then closed one
+	// NudgeInterval later. A run re-adopted after a runner restart that has
+	// already been idle for StaleAdoptIdle is closed at once.
+	IdleNudgeAfter         time.Duration
+	NudgeInterval          time.Duration
+	MaxNudges              int
+	BlockedTimeout         time.Duration
+	WorkerMaxRuntime       time.Duration
+	OrchestratorMaxRuntime time.Duration
+	StaleAdoptIdle         time.Duration
 }
 
 func envOr(k, def string) string {
@@ -56,6 +72,18 @@ func envIntOr(k string, def int) int {
 		return def
 	}
 	return n
+}
+
+func envDurationOr(k string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return def
+	}
+	return d
 }
 
 func envList(k string) []string {
@@ -102,5 +130,13 @@ func LoadRunner() Config {
 		P4000MaxConcurrent:   envIntOr("PROJECTS_LANE_P4000_MAX", 1),
 		CloudMaxConcurrent:   envIntOr("PROJECTS_LANE_CLOUD_MAX", 3),
 		RunnerPollIntervalMs: envIntOr("PROJECTS_RUNNER_POLL_MS", 2000),
+
+		IdleNudgeAfter:         envDurationOr("PROJECTS_RUN_IDLE_NUDGE_AFTER", 90*time.Second),
+		NudgeInterval:          envDurationOr("PROJECTS_RUN_NUDGE_INTERVAL", 4*time.Minute),
+		MaxNudges:              envIntOr("PROJECTS_RUN_MAX_NUDGES", 2),
+		BlockedTimeout:         envDurationOr("PROJECTS_RUN_BLOCKED_TIMEOUT", 15*time.Minute),
+		WorkerMaxRuntime:       envDurationOr("PROJECTS_RUN_WORKER_MAX", 2*time.Hour),
+		OrchestratorMaxRuntime: envDurationOr("PROJECTS_RUN_ORCHESTRATOR_MAX", 30*time.Minute),
+		StaleAdoptIdle:         envDurationOr("PROJECTS_RUN_STALE_ADOPT_IDLE", 30*time.Minute),
 	}
 }

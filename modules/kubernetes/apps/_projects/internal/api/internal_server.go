@@ -8,24 +8,28 @@ import (
 	"time"
 
 	"shamrock.systems/projects/internal/auth"
+	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/runner"
 	"shamrock.systems/projects/internal/store"
 )
 
 type InternalServer struct {
-	store    *store.Store
-	verifier auth.WorkloadVerifier
-	signer   *auth.TokenSigner
-	mcp      *mcp.Server
+	store     *store.Store
+	verifier  auth.WorkloadVerifier
+	signer    *auth.TokenSigner
+	mcp       *mcp.Server
+	lifecycle *lifecycle.Service
 }
 
-func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *auth.TokenSigner, mcpSrv *mcp.Server) *InternalServer {
+func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *auth.TokenSigner, mcpSrv *mcp.Server, lc *lifecycle.Service) *InternalServer {
 	return &InternalServer{
-		store:    st,
-		verifier: verifier,
-		signer:   signer,
-		mcp:      mcpSrv,
+		store:     st,
+		verifier:  verifier,
+		signer:    signer,
+		mcp:       mcpSrv,
+		lifecycle: lc,
 	}
 }
 
@@ -48,6 +52,8 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.Handle("/mcp", s.withSTSCaller(s.mcp.HTTPHandler()))
 	mux.HandleFunc("POST /v1/runner/claim", s.withRunnerAuth(s.handleRunnerClaim))
 	mux.HandleFunc("POST /v1/runner/runs/{id}/status", s.withRunnerAuth(s.handleRunnerStatus))
+	mux.HandleFunc("POST /v1/runner/runs/{id}/abandon", s.withRunnerAuth(s.handleRunnerAbandon))
+	mux.HandleFunc("POST /v1/runner/heartbeat", s.withRunnerAuth(s.handleRunnerHeartbeat))
 	mux.HandleFunc("POST /v1/runner/steering/poll", s.withRunnerAuth(s.handleRunnerSteerPoll))
 	mux.HandleFunc("POST /v1/runner/steering/{id}/ack", s.withRunnerAuth(s.handleRunnerSteerAck))
 	return mux
@@ -176,6 +182,9 @@ func (s *InternalServer) withSTSCaller(next http.Handler) http.Handler {
 			apiErr(w, http.StatusForbidden, "role not found")
 			return
 		}
+		if runID := model.RunIDFromSessionRef(sess.SessionRef); runID != "" {
+			_ = s.store.TouchRunMCP(r.Context(), runID)
+		}
 		caller := auth.Caller{
 			Principal:    p,
 			Role:         role,
@@ -205,12 +214,31 @@ func (s *InternalServer) withRunnerAuth(next http.HandlerFunc) http.HandlerFunc 
 func (s *InternalServer) handleRunnerClaim(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AllowedPrefixes []string `json:"allowed_prefixes"`
+		// LaneLimits, when sent, caps launched runs per lane counted from
+		// the database, so a restarted runner can't overfill a lane with
+		// runs it hasn't re-adopted yet.
+		LaneLimits map[runner.Lane]int `json:"lane_limits"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	run, err := s.store.ClaimNextQueuedRun(r.Context(), req.AllowedPrefixes)
+	prefixes := req.AllowedPrefixes
+	if len(req.LaneLimits) > 0 {
+		backends, err := s.store.LaunchedRunBackends(r.Context())
+		if err != nil {
+			apiErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		prefixes = runner.PrefixesWithCapacity(prefixes, backends, req.LaneLimits)
+	}
+	if len(prefixes) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	run, err := s.store.ClaimNextQueuedRun(r.Context(), func(backend string) bool {
+		return runner.BackendAllowed(backend, prefixes)
+	})
 	if errors.Is(err, store.ErrNotFound) {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -230,16 +258,84 @@ func (s *InternalServer) handleRunnerStatus(w http.ResponseWriter, r *http.Reque
 		HCName    string          `json:"hc_name"`
 		TurnCount int             `json:"turn_count"`
 		LastError string          `json:"last_error"`
+		Nudges    int             `json:"nudge_count"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	// A run that already ended server-side (finish_run, abandon, a stop)
+	// keeps its final status: the runner's view of the terminal lags.
+	if cur, err := s.store.GetRun(r.Context(), id); err == nil && !cur.Status.IsActive() {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ended", "run_status": string(cur.Status)})
 		return
 	}
 	if err := s.store.UpdateRunStatus(r.Context(), id, req.Status, req.HCAddr, req.HCName, req.TurnCount, req.LastError); err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if req.Nudges > 0 {
+		_ = s.store.SetRunNudges(r.Context(), id, req.Nudges)
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleRunnerHeartbeat: the runner lists the runs it tracks; the reply is
+// every launched run plus those, so it can adopt and drop runs.
+func (s *InternalServer) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RunIDs []string `json:"run_ids"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	runs, err := s.store.RunnerHeartbeat(r.Context(), req.RunIDs)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if runs == nil {
+		runs = []model.AgentRun{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+// handleRunnerAbandon: the watchdog closes a run whose agent never called
+// finish_run.
+func (s *InternalServer) handleRunnerAbandon(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Status model.RunStatus `json:"status"`
+		Reason string          `json:"reason"`
+		Tail   string          `json:"transcript_tail"`
+		Nudges int             `json:"nudge_count"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Status == "" {
+		req.Status = model.RunAbandoned
+	}
+	if req.Nudges > 0 {
+		_ = s.store.SetRunNudges(r.Context(), id, req.Nudges)
+	}
+	run, err := s.store.GetRun(r.Context(), id)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	closed, err := s.lifecycle.Abandon(r.Context(), run, req.Status, req.Reason, req.Tail)
+	if errors.Is(err, lifecycle.ErrAlreadyClosed) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ended", "run_status": string(run.Status)})
+		return
+	}
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, closed)
 }
 
 func (s *InternalServer) handleRunnerSteerPoll(w http.ResponseWriter, r *http.Request) {

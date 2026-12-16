@@ -13,7 +13,7 @@ import (
 )
 
 func TestMCPWhoamiAndExtractJSON(t *testing.T) {
-	srv := NewServer(nil, nil, "https://project.shamrock.systems")
+	srv := NewServer(nil, nil, nil, "https://project.shamrock.systems")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller := auth.Caller{
 			Principal:    model.Principal{ID: "p1", DisplayName: "herdr VM", TrustTier: model.TrustInternal},
@@ -43,5 +43,26 @@ func TestMCPWhoamiAndExtractJSON(t *testing.T) {
 	var parsed map[string]any
 	if err := json.Unmarshal(got, &parsed); err != nil {
 		t.Fatalf("extractJSONPayload invalid json: %v (%q)", err, string(got))
+	}
+}
+
+func TestFinishRunNeedsRunSession(t *testing.T) {
+	srv := NewServer(nil, nil, nil, "https://project.shamrock.systems")
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller := auth.Caller{
+			Principal:  model.Principal{ID: "p1", DisplayName: "herdr VM", TrustTier: model.TrustInternal},
+			Role:       model.VirtualRole{Name: "worker"},
+			SessionRef: "hc:t14",
+		}
+		srv.HTTPHandler().ServeHTTP(w, r.WithContext(auth.WithCaller(r.Context(), caller)))
+	})
+	reqBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"finish_run","arguments":{"outcome":"done","summary":"x"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "only for sessions dispatched as runs") {
+		t.Fatalf("expected a non-run session to be refused: %s", rec.Body.String())
 	}
 }
