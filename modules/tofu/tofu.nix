@@ -397,10 +397,11 @@ in
         '';
       };
 
-      # Populate OpenBao kv and the RGW bucket policy for CI's read-only PR plans
-      # (phase 2 of ~/plans/iac-deploys.md): grants `tofu-state-ro` read-only
-      # access to the state bucket and copies its S3 keys plus the state
-      # passphrase into kv/tofu/{state-ro,state-passphrase}. Re-runnable.
+      # Populate OpenBao kv and the RGW bucket policy for CI's PR plans and
+      # Cloudflare applies (phases 2 and 4 of ~/plans/iac-deploys.md): grants
+      # `tofu-state-ro` read-only access to the bucket, `tofu-state-rw`
+      # read/write/delete on `cloudflare/*`, and copies both S3 keys plus the
+      # state passphrase into kv/tofu/{state-ro,state-rw,state-passphrase}. Re-runnable.
       tofu-ci-setup = pkgs.writeShellApplication {
         name = "tofu-ci-setup";
         runtimeInputs = with pkgs; [
@@ -453,15 +454,41 @@ in
           ro_secret_key="$(jq -r '.data.SecretKey | @base64d' <<<"$ro_secret" | tr -d '\n')"
           unset ro_secret
 
+          rw_secret_name="$(kubectl -n tofu-state get cephobjectstoreuser tofu-state-rw -o jsonpath='{.status.info.secretName}' 2>/dev/null || true)"
+          [ -n "$rw_secret_name" ] || rw_secret_name="rook-ceph-object-user-shamrock-tofu-state-rw"
+          rw_secret="$(kubectl -n tofu-state get secret "$rw_secret_name" -o json)" || {
+            echo "can't read Secret tofu-state/$rw_secret_name (cluster-admin kubeconfig? has Argo synced tofu-state?)" >&2
+            exit 1
+          }
+          rw_key="$(jq -r '.data.AccessKey | @base64d' <<<"$rw_secret" | tr -d '\n')"
+          rw_secret_key="$(jq -r '.data.SecretKey | @base64d' <<<"$rw_secret" | tr -d '\n')"
+          unset rw_secret
+
           policy="$(jq -cn '{
             Version: "2012-10-17",
-            Statement: [{
-              Sid: "TofuStateReadOnly",
-              Effect: "Allow",
-              Principal: { AWS: ["arn:aws:iam:::user/tofu-state-ro"] },
-              Action: ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
-              Resource: ["arn:aws:s3:::${state.bucket}", "arn:aws:s3:::${state.bucket}/*"]
-            }]
+            Statement: [
+              {
+                Sid: "TofuStateReadOnly",
+                Effect: "Allow",
+                Principal: { AWS: ["arn:aws:iam:::user/tofu-state-ro"] },
+                Action: ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+                Resource: ["arn:aws:s3:::${state.bucket}", "arn:aws:s3:::${state.bucket}/*"]
+              },
+              {
+                Sid: "TofuStateCloudflareList",
+                Effect: "Allow",
+                Principal: { AWS: ["arn:aws:iam:::user/tofu-state-rw"] },
+                Action: ["s3:ListBucket", "s3:GetBucketLocation"],
+                Resource: ["arn:aws:s3:::${state.bucket}"]
+              },
+              {
+                Sid: "TofuStateCloudflareRW",
+                Effect: "Allow",
+                Principal: { AWS: ["arn:aws:iam:::user/tofu-state-rw"] },
+                Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                Resource: ["arn:aws:s3:::${state.bucket}/cloudflare/*"]
+              }
+            ]
           }')"
           AWS_ACCESS_KEY_ID="$owner_key" AWS_SECRET_ACCESS_KEY="$owner_secret" AWS_DEFAULT_REGION=us-east-1 \
             aws --endpoint-url ${state.endpoint} s3api put-bucket-policy --bucket ${state.bucket} --policy "$policy"
@@ -469,22 +496,28 @@ in
 
           AWS_ACCESS_KEY_ID="$ro_key" AWS_SECRET_ACCESS_KEY="$ro_secret_key" AWS_DEFAULT_REGION=us-east-1 \
             aws --endpoint-url ${state.endpoint} s3api list-objects-v2 --bucket ${state.bucket} --max-keys 1 >/dev/null
-          echo "bucket policy: tofu-state-ro read-only verified"
+          AWS_ACCESS_KEY_ID="$rw_key" AWS_SECRET_ACCESS_KEY="$rw_secret_key" AWS_DEFAULT_REGION=us-east-1 \
+            aws --endpoint-url ${state.endpoint} s3api list-objects-v2 --bucket ${state.bucket} --prefix cloudflare/ --max-keys 1 >/dev/null
+          echo "bucket policy: tofu-state-ro (read) and tofu-state-rw (cloudflare/* rw) verified"
 
-          export ro_key ro_secret_key passphrase
+          export ro_key ro_secret_key rw_key rw_secret_key passphrase
           jq -n '{data: {"access-key-id": env.ro_key, "secret-access-key": env.ro_secret_key}}' \
             | bao write kv/data/tofu/state-ro - >/dev/null
+          jq -n '{data: {"access-key-id": env.rw_key, "secret-access-key": env.rw_secret_key}}' \
+            | bao write kv/data/tofu/state-rw - >/dev/null
           jq -n '{data: {passphrase: env.passphrase}}' \
             | bao write kv/data/tofu/state-passphrase - >/dev/null
-          unset ro_key ro_secret_key passphrase
-          echo "openbao: wrote kv/tofu/state-ro and kv/tofu/state-passphrase"
+          unset ro_key ro_secret_key rw_key rw_secret_key passphrase
+          echo "openbao: wrote kv/tofu/state-ro, kv/tofu/state-rw, and kv/tofu/state-passphrase"
 
-          if bao kv get -format=json kv/tofu/cloudflare-ro >/dev/null 2>&1; then
-            echo "openbao: kv/tofu/cloudflare-ro already set"
-          else
-            echo "next: store the read-only Cloudflare API token in OpenBao:"
-            echo "  IFS= read -rs tok && jq -n --arg t \"\$tok\" '{data: {\"api-token\": \$t}}' | BAO_ADDR=$BAO_ADDR bao write kv/data/tofu/cloudflare-ro - && unset tok"
-          fi
+          for tok_name in cloudflare-ro cloudflare-auto cloudflare-full; do
+            if bao kv get -format=json "kv/tofu/$tok_name" >/dev/null 2>&1; then
+              echo "openbao: kv/tofu/$tok_name already set"
+            else
+              echo "next: store $tok_name in OpenBao:"
+              echo "  IFS= read -rs tok && jq -n --arg t \"\$tok\" '{data: {\"api-token\": \$t}}' | BAO_ADDR=$BAO_ADDR bao write kv/data/tofu/$tok_name - && unset tok"
+            fi
+          done
         '';
       };
     };

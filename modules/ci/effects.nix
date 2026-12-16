@@ -30,6 +30,12 @@
 #                         config diffs, and read-only OpenTofu plans
 #                         (../ci/deploy-plan.nix, ../ci/_tofu-pr-plan.py).
 #
+#   tofu-apply-cloudflare (onPush main when config changes, and manual Run now)
+#                         plan read-only, classify safe vs privileged changes,
+#                         auto-apply DNS/zone-setting additions/updates or wait
+#                         up to 1 h for grants approval before applying the
+#                         saved plan (../ci/tofu-apply.nix, ../ci/_tofu-apply.py).
+#
 # When effects run: nixbot runs `onPush` effects only for the default branch
 # (nixbot.toml, read from main, says no pull request effects), after every
 # check built. A pull request still builds each effect's inputs and evaluates
@@ -1214,6 +1220,51 @@ let
     '';
   };
 
+  # --- Cloudflare OpenTofu apply ------------------------------------------
+  # Phase 4 of ~/plans/iac-deploys.md: plan read-only, auto-apply creates/
+  # updates of safe zone types (`cloudflare_dns_record`,
+  # `cloudflare_zone_setting`), or gate anything else via grants.shamrock.systems.
+  tofuApplyCloudflare =
+    {
+      rev ? "",
+      withChanged ? true,
+    }:
+    mkEffect (
+      {
+        name = "tofu-apply-cloudflare";
+        lock = "tofu-cloudflare";
+        idTokenAudiences = [
+          deployCa.audience
+          "grants"
+        ];
+        inputs = [
+          packages.tofu-apply
+          packages.tofu-cloudflare.tofu
+          pkgs.coreutils
+        ];
+        effectScript = ''
+          export NIXBOT_API_URL=${nixbotLocal}
+          exec tofu-apply \
+            --stack cloudflare \
+            --config ${packages.tofu-cloudflare.config} \
+            --backend ${packages.tofu-cloudflare.backend} \
+            --tofu ${packages.tofu-cloudflare.tofu}/bin/tofu \
+            --s3-host ${s3Address.name} \
+            --s3-ipv4 ${s3Address.ipv4} \
+            --encryption-template ${packages.tofu-cloudflare.encryptionTemplate} \
+            --safe-types cloudflare_dns_record,cloudflare_zone_setting \
+            --openbao-url ${openbaoUrl} \
+            --plan-role tofu-apply-cloudflare-plan \
+            --auto-role tofu-apply-cloudflare-auto \
+            --grants-url http://grants.grants.svc.${hellebore.domain}:8081 \
+            --commit ${lib.escapeShellArg rev}
+        '';
+      }
+      // lib.optionalAttrs withChanged {
+        when.changed.config = "${packages.tofu-cloudflare.config}";
+      }
+    );
+
 in
 {
   flake.herculesCI =
@@ -1226,6 +1277,11 @@ in
         lib.mapAttrs' (
           name: cluster: lib.nameValuePair "k8s-render-${name}" (onMain (render cluster))
         ) renderable
+        // {
+          tofu-apply-cloudflare = onMain (tofuApplyCloudflare {
+            rev = primaryRepo.rev or "";
+          });
+        }
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) (
           lib.filterAttrs (
             name: _: !lib.elem name (nodeNames ++ manualHosts ++ safeHosts ++ selfHosts) && !viaJump name
@@ -1250,6 +1306,12 @@ in
           lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (deployManual name c)) (
             lib.filterAttrs (name: _: lib.elem name manualHosts) deployable
           )
+          // {
+            tofu-apply-cloudflare = tofuApplyCloudflare {
+              rev = primaryRepo.rev or "";
+              withChanged = false;
+            };
+          }
           // lib.optionalAttrs (keys.nixbotArista != null) { deploy-arista = deployArista; };
       };
     };

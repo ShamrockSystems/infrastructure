@@ -22,11 +22,19 @@ import argparse
 import json
 import os
 import re
-import socket
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from _tofu_common import (
+    PlanError,
+    check_s3_resolution,
+    collect_resource_changes,
+    extract_keycloak_secret,
+    render_encryption_config,
+    run_cmd,
+    truncate_lines,
+)
 
 ALLOWED_TOP_LEVEL = {
     "terraform",
@@ -47,10 +55,6 @@ ALLOWED_VAR_PATH = (
 )
 MAX_SUMMARY_ROWS = 50
 MAX_DETAILS_BYTES = 24000
-
-
-class PlanError(RuntimeError):
-    pass
 
 
 def as_list(val: object) -> list[object]:
@@ -183,103 +187,9 @@ def sanitize_config(
     return sanitized, substituted_blocks
 
 
-def check_s3_resolution(host: str, expected_ipv4: str) -> None:
-    try:
-        infos = socket.getaddrinfo(host, 443, socket.AF_INET)
-    except socket.gaierror as e:
-        raise PlanError(f"cannot resolve {host}: {e}") from e
-    addrs = sorted({info[4][0] for info in infos})
-    if addrs != [expected_ipv4]:
-        raise PlanError(
-            f"{host} resolves to {addrs or 'nothing'} instead of {expected_ipv4}"
-        )
-
-
-def extract_keycloak_secret(state_json: dict[str, object]) -> str:
-    resources = state_json.get("resources")
-    if not isinstance(resources, list):
-        return ""
-    for res in resources:
-        if not isinstance(res, dict):
-            continue
-        if (
-            res.get("type") == "cloudflare_zero_trust_access_identity_provider"
-            and res.get("name") == "idp_keycloak"
-        ):
-            for inst in res.get("instances", []):
-                if not isinstance(inst, dict):
-                    continue
-                attrs = inst.get("attributes")
-                if not isinstance(attrs, dict):
-                    continue
-                cfg = attrs.get("config")
-                if isinstance(cfg, dict):
-                    secret = cfg.get("client_secret")
-                    if isinstance(secret, str):
-                        return secret
-    return ""
-
-
-def format_action(actions: list[str]) -> tuple[str, str]:
-    if actions == ["create"]:
-        return ("+", "create")
-    if actions == ["update"]:
-        return ("~", "update")
-    if actions == ["delete"]:
-        return ("-", "destroy")
-    if actions in (["delete", "create"], ["create", "delete"]):
-        return ("-/+", "replace")
-    if actions == ["forget"]:
-        return ("-", "forget")
-    return ("?", "/".join(actions))
-
-
 def fence_for(text: str) -> str:
     runs = [len(m.group(0)) for m in re.finditer(r"`+", text)]
     return "`" * max(3, (max(runs) + 1) if runs else 3)
-
-
-def truncate_lines(text: str, max_bytes: int) -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    lines = text.splitlines(keepends=True)
-    kept: list[str] = []
-    used = 0
-    suffix = "\n... (truncated; see nixbot effect log for full output)"
-    budget = max_bytes - len(suffix.encode("utf-8"))
-    for i, line in enumerate(lines):
-        b = len(line.encode("utf-8"))
-        if used + b > budget:
-            remaining = len(lines) - i
-            return "".join(kept).rstrip("\n") + f"\n... ({remaining} more line(s); see nixbot effect log for full output)"
-        kept.append(line)
-        used += b
-    return text
-
-
-def run_cmd(
-    cmd: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str],
-    label: str,
-    include_stdout: bool = True,
-) -> subprocess.CompletedProcess[str]:
-    res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
-    if res.returncode != 0:
-        parts = [res.stdout, res.stderr] if include_stdout else [res.stderr]
-        detail = "\n".join(part.strip() for part in parts if part and part.strip())
-        tail = "\n".join(detail.splitlines()[-40:])
-        err_line = next(
-            (ln.strip() for ln in tail.splitlines() if ln.strip().startswith("Error:")),
-            "",
-        )
-        header = f"{label} failed (exit {res.returncode})"
-        if err_line:
-            header = f"{header} ({err_line})"
-        raise PlanError(f"{header}:\n{tail}")
-    return res
 
 
 def main() -> int:
@@ -312,8 +222,7 @@ def main() -> int:
         pr_cfg, main_cfg, args.allowed_prefix
     )
 
-    tpl = Path(args.encryption_template).read_text(encoding="utf-8")
-    tf_encryption = tpl.replace("__PASSPHRASE__", json.dumps(passphrase))
+    tf_encryption = render_encryption_config(Path(args.encryption_template), passphrase)
 
     sub_env = {k: v for k, v in os.environ.items() if k != "TOFU_STATE_PASSPHRASE"}
     sub_env["TF_ENCRYPTION"] = tf_encryption
@@ -385,18 +294,7 @@ def main() -> int:
     print(f"=== OpenTofu plan ({args.stack}) ===")
     print(show_text)
 
-    changes: list[tuple[str, str, str]] = []
-    counts = {"create": 0, "update": 0, "replace": 0, "destroy": 0, "forget": 0}
-    for rc in show_json.get("resource_changes") or []:
-        if not isinstance(rc, dict):
-            continue
-        actions = (rc.get("change") or {}).get("actions")
-        if not actions or actions in (["no-op"], ["read"]):
-            continue
-        sym, label = format_action(actions)
-        if label in counts:
-            counts[label] += 1
-        changes.append((sym, label, str(rc.get("address", "?"))))
+    changes, summary_str = collect_resource_changes(show_json)
 
     summary_lines: list[str] = []
     if not changes:
@@ -411,24 +309,7 @@ def main() -> int:
         Path(args.details_out).write_text("", encoding="utf-8")
         return 0
 
-    parts: list[str] = []
-    if counts["create"]:
-        parts.append(f"+{counts['create']} to add")
-    if counts["update"]:
-        parts.append(f"~{counts['update']} to change")
-    if counts["replace"]:
-        parts.append(f"-/+ {counts['replace']} to replace")
-    if counts["destroy"]:
-        parts.append(f"-{counts['destroy']} to destroy")
-    if counts["forget"]:
-        parts.append(f"- {counts['forget']} to forget")
-    other = len(changes) - sum(counts.values())
-    if other:
-        parts.append(f"{other} other")
-
-    summary_lines.append(
-        f"- **OpenTofu (`{args.stack}`)**: {', '.join(parts)}"
-    )
+    summary_lines.append(f"- **OpenTofu (`{args.stack}`)**: {summary_str}")
     if substituted_blocks:
         summary_lines.append(
             "  _Planned using `main`'s `provider`/`terraform` config._"
