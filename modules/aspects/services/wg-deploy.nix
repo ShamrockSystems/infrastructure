@@ -25,6 +25,17 @@
 # only from 172.27.68.2, no shell, no tty, local forwards to exactly the NUT Pis' and
 # the Arista's out-of-band port 22. What they then accept is their own
 # business (a Pi's deploy user; the switch's `nixbot` user, with its own key).
+#
+# One more line for the TL-SG1024DE's web UI (port 80 on shamrock-swmgmt),
+# for CI's deploy-easysmart (../../ci/effects.nix): its certificate carries
+# only the effect's own principal (`default.deploy-easysmart`, or
+# `deploy-easysmart` from "Run now"), which the deploy CA signs for that
+# effect alone, and its line may open the switch's :80 and nothing else.
+# Each line carries its own `permitopen`, and sshd allows a forward only
+# if both those and the Match block's PermitOpen do, so the `deploy-jump`
+# principal every deploy certificate may ask for still reaches only port
+# 22 on the Pis and the Arista. The switch's password is the real gate
+# (released by an approval in grants); this only keeps the path narrow.
 {
   ipam,
   keys,
@@ -37,8 +48,12 @@ let
   nixbot = wg.peers.nixbot;
   enabled = wg.greennetPublicKey != null && nixbot.publicKey != null;
   ca = import ../../ci/_deploy-ca.nix;
-  jumpOptions = ''from="${nixbot.ipAddress}",restrict,port-forwarding'';
   nutNodes = ipam.networks.shamrock-power.peers ++ ipam.networks.shamrock-power.members;
+  sshTargets = map (a: "${a}:22") (map (n: n.ipAddress) nutNodes ++ [ ipam.switches.arista.oobIpv4 ]);
+  easysmartTarget = "${ipam.switches.easysmart.mgmtIpv4}:80";
+  permitOpen = targets: builtins.concatStringsSep "," (map (t: ''permitopen="${t}"'') targets);
+  jumpOptions =
+    targets: ''from="${nixbot.ipAddress}",restrict,port-forwarding,${permitOpen targets}'';
 in
 {
   den.aspects.wg-deploy.nixos =
@@ -104,10 +119,13 @@ in
         # A certificate needs the permit-port-forwarding extension too (sshd
         # takes the intersection); the CA's role adds it.
         openssh.authorizedKeys.keys =
-          lib.optional (
-            keys.deployCa != null
-          ) ''cert-authority,principals="${ca.jumpPrincipal}",${jumpOptions} ${keys.deployCa}''
-          ++ lib.optional (keys.nixbotDeploy != null) "${jumpOptions} ${keys.nixbotDeploy}";
+          lib.optionals (keys.deployCa != null) [
+            ''cert-authority,principals="${ca.jumpPrincipal}",${jumpOptions sshTargets} ${keys.deployCa}''
+            ''cert-authority,principals="${builtins.concatStringsSep "," (ca.hostPrincipals "easysmart")}",${
+              jumpOptions [ easysmartTarget ]
+            } ${keys.deployCa}''
+          ]
+          ++ lib.optional (keys.nixbotDeploy != null) "${jumpOptions sshTargets} ${keys.nixbotDeploy}";
       };
 
       services.openssh.extraConfig = lib.mkAfter ''
@@ -117,11 +135,7 @@ in
           X11Forwarding no
           AllowAgentForwarding no
           ForceCommand ${pkgs.shadow}/bin/nologin
-          PermitOpen ${
-            lib.concatMapStringsSep " " (a: "${a}:22") (
-              map (n: n.ipAddress) nutNodes ++ [ ipam.switches.arista.oobIpv4 ]
-            )
-          }
+          PermitOpen ${lib.concatStringsSep " " (sshTargets ++ [ easysmartTarget ])}
       '';
     };
 }

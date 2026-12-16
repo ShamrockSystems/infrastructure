@@ -4,6 +4,10 @@
 #
 #   nix build .#easysmart-config && cat result
 #   just easysmart diff  /  just easysmart apply      (./easysmart.just)
+#
+# easysmart-engine is the engine alone, with the generated config baked in:
+# EASYSMART_URL and EASYSMART_PASSWORD come from whoever runs it
+# (easysmart-deploy on the workstation; CI's deploy-easysmart, ../../ci/effects.nix).
 {
   config,
   inputs,
@@ -25,6 +29,15 @@ in
       ''
         jq . "$jsonPath" >"$out"
       '';
+
+  flake.packages.x86_64-linux.easysmart-engine = pkgs.writeShellApplication {
+    name = "easysmart-engine";
+    runtimeInputs = [ pkgs.nodejs ];
+    text = ''
+      export EASYSMART_EXPECTED="''${EASYSMART_EXPECTED:-${config.flake.packages.x86_64-linux.easysmart-config}}"
+      exec node ${./easysmart.mjs} "$@"
+    '';
+  };
 
   flake.packages.x86_64-linux.easysmart-deploy = import ./_deploy.nix {
     inherit pkgs ipam;

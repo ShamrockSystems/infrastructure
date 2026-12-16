@@ -138,6 +138,7 @@ in
       scripts = inputs.nixpkgs.lib.fileset.toSource {
         root = ./.;
         fileset = inputs.nixpkgs.lib.fileset.unions [
+          ./_ci_common.py
           ./_tofu_common.py
           ./_tofu-apply.py
         ];

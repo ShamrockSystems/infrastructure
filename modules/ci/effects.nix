@@ -959,6 +959,127 @@ let
     '';
   };
 
+  # --- The Easy Smart, on merge with approval ------------------------------
+  # Phase 5 of ~/plans/iac-deploys.md. On a push to main that changes the
+  # generated config (and on "Run now", schedule `manual`): ask grants for a
+  # `switch-deploy/easysmart` approval, then converge the TL-SG1024DE with
+  # the same engine as `just easysmart apply` (../network/easysmart/).
+  #
+  #   nixbot --wg-deploy--> deploy-jump@greennet -L <switch>:80
+  #     (this effect's own certificate principal, which deploy-jump
+  #     forwards to the switch's web UI and nowhere else; ../aspects/
+  #     services/wg-deploy.nix)
+  #
+  # The switch has one account, so nothing reads it before approval: the
+  # request shows the generated config's change since main's previous
+  # green build (fetched with the nixbot-api token, best effort) and the
+  # whole target config. Approval mints a one-shot OpenBao token that reads
+  # kv/switches/easysmart; the driver reads the password at once and
+  # revokes it (the token lives 30 minutes; the lock wait can be longer).
+  # The deploy lock is taken only after approval: held through an hour's
+  # wait, it would hold off every node deploy (exclusive). Shared, so never
+  # beside greennet's or the Arista's manual deploys, which carry its path.
+  # No --cut-uplink from CI: the engine refuses to move the uplink's native
+  # VLAN, and so the run fails; that cutover is done by hand.
+  # Inert until keys.deployCa is set (deploy-jump takes certificates only).
+  easysmartSwitch = ipam.switches.easysmart;
+  deployEasysmart =
+    {
+      claim,
+      rev ? "",
+      withChanged ? true,
+    }:
+    mkEffect (
+      {
+        name = "deploy-easysmart";
+        lock = "easysmart";
+        secretsMap = lib.optionalAttrs useStaticKey { deploy = "deploy"; } // {
+          nixbot-api = "nixbot-api";
+        };
+        idTokenAudiences = deployAudiences ++ [ "grants" ];
+        inputs = deployInputs ++ [
+          packages.easysmart-ci
+          pkgs.diffutils
+        ];
+        effectScript = ''
+          export NIXBOT_API_URL=${nixbotLocal}
+          export NIXBOT_ID_TOKEN_REQUEST_URL=${nixbotLocal}/api/v1/id-token
+          config=${packages.easysmart-config}
+          rev=${lib.escapeShellArg rev}
+          pw="$TMPDIR/easysmart-password"
+          sock="$TMPDIR/easysmart-ssh.sock"
+          cleanup() {
+            [ -S "$sock" ] && ssh -S "$sock" -O exit forward 2>/dev/null
+            rm -f "$pw"
+          }
+          trap cleanup EXIT
+
+          # main's previous green build's config, for the approval page.
+          prev="" prevLabel="main's previous build"
+          if token="$(readSecretString nixbot-api .token 2>/dev/null)"; then
+            api() { curl -fsS --max-time 60 -H "Authorization: Bearer $token" "${repoApi}$1"; }
+            base="$(api "/builds?branch=main&status=succeeded&page=1" | jq -c --arg rev "$rev" '
+              [.items[] | select(.pr_number == null)] as $b
+              | ([$b[] | select(.commit_sha == $rev) | .number] | first) as $cur
+              | [$b[] | select(.commit_sha != $rev and ($cur == null or .number < $cur))][0]')" \
+              || base=null
+            if [ -n "$base" ] && [ "$base" != null ]; then
+              n="$(jq -r .number <<<"$base")"
+              sha="$(jq -r .commit_sha <<<"$base")"
+              p="$(api "/builds/$n" | jq -r '[.attributes[]
+                | select(.attr | endswith(".easysmart-config")) | .outputs.out][0] // empty')" || p=""
+              if [ -n "$p" ] && { [ -e "$p" ] || nix-store -r "$p" >/dev/null 2>&1; }; then
+                prev="$p" prevLabel="main build $n (''${sha:0:7})"
+              fi
+            fi
+            unset token
+          fi
+          if [ -n "$prev" ]; then
+            echo "--- generated config, $prevLabel -> this commit"
+            diff -u "$prev" "$config" || true
+          fi
+
+          echo "--- approval"
+          easysmart-ci request \
+            --config "$config" \
+            --previous-config "$prev" \
+            --previous-label "$prevLabel" \
+            --switch-name ${easysmartSwitch.hostname} \
+            --switch-host ${easysmartSwitch.mgmtIpv4} \
+            --openbao-url ${openbaoUrl} \
+            --grants-url http://grants.grants.svc.${hellebore.domain}:8081 \
+            --commit "$rev" \
+            --password-out "$pw"
+
+          ${holdDeployLock "shared"}
+
+          # deploy-jump with this effect's own principal only: the line that
+          # forwards to the switch's web UI (wg-deploy.nix).
+          ${sshSetup {
+            name = "greennet";
+            inherit claim;
+            principals = [ claim ];
+          }}
+          port="$(shuf -i 20000-60000 -n 1)"
+          echo "--- forward 127.0.0.1:$port -> ${easysmartSwitch.mgmtIpv4}:80 via deploy-jump"
+          # shellcheck disable=SC2086
+          ssh $NIX_SSHOPTS -o ExitOnForwardFailure=yes -f -N -M -S "$sock" \
+            -L "127.0.0.1:$port:${easysmartSwitch.mgmtIpv4}:80" \
+            deploy-jump@${ipam.deployOverlay.greennet}
+
+          echo "--- easysmart apply"
+          easysmart-ci apply \
+            --engine ${packages.easysmart-engine}/bin/easysmart-engine \
+            --url "http://127.0.0.1:$port" \
+            --password-file "$pw" \
+            --switch-name ${easysmartSwitch.hostname}
+        '';
+      }
+      // lib.optionalAttrs withChanged {
+        when.changed.config = "${packages.easysmart-config}";
+      }
+    );
+
   # --- Deploy plan ---------------------------------------------------------
   # P5 step 4: on every pull request that builds green, a comment saying
   # what merging it would deploy (../ci/deploy-plan.nix renders it), edited
@@ -1283,6 +1404,12 @@ in
             rev = primaryRepo.rev or "";
           });
         }
+        // lib.optionalAttrs useCa {
+          deploy-easysmart = onMain (deployEasysmart {
+            claim = pushClaim "easysmart";
+            rev = primaryRepo.rev or "";
+          });
+        }
         // lib.mapAttrs' (name: c: lib.nameValuePair "deploy-${name}" (onMain (deploy name c))) (
           lib.filterAttrs (
             name: _: !lib.elem name (nodeNames ++ manualHosts ++ safeHosts ++ selfHosts) && !viaJump name
@@ -1309,6 +1436,13 @@ in
           )
           // {
             tofu-apply-cloudflare = tofuApplyCloudflare {
+              rev = primaryRepo.rev or "";
+              withChanged = false;
+            };
+          }
+          // lib.optionalAttrs useCa {
+            deploy-easysmart = deployEasysmart {
+              claim = scheduleClaim "easysmart";
               rev = primaryRepo.rev or "";
               withChanged = false;
             };
