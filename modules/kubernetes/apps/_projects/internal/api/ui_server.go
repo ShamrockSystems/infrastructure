@@ -191,7 +191,7 @@ func (s *UIServer) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authenticated":                false,
 			"discord_enabled":              s.discord != nil && s.discord.Enabled(),
-			"default_orchestrator_backend": s.dispatch.DefaultOrchestrator(),
+			"default_orchestrator_backend": s.dispatch.DefaultOrchestrator(r.Context()),
 			"default_orchestrator_prompt":  orchestration.DefaultOrchestratorPrompt,
 		})
 		return
@@ -202,7 +202,7 @@ func (s *UIServer) handleMe(w http.ResponseWriter, r *http.Request) {
 		"role":                         caller.Role,
 		"csrf":                         sess.CSRF,
 		"discord_enabled":              s.discord != nil && s.discord.Enabled(),
-		"default_orchestrator_backend": s.dispatch.DefaultOrchestrator(),
+		"default_orchestrator_backend": s.dispatch.DefaultOrchestrator(r.Context()),
 		"default_orchestrator_prompt":  orchestration.DefaultOrchestratorPrompt,
 	})
 }
@@ -242,7 +242,7 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	orchBackend := strings.TrimSpace(req.OrchestratorBackend)
-	if err := s.dispatch.ValidBackendSetting(orchBackend); err != nil {
+	if err := s.dispatch.ValidBackendSetting(r.Context(), orchBackend); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid orchestrator_backend: "+err.Error())
 		return
 	}
@@ -285,10 +285,10 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 	if req.OrchestratorBackend != nil {
 		// "" means the catalog's orchestrator.
 		trimmed := strings.TrimSpace(*req.OrchestratorBackend)
-		if trimmed == s.dispatch.DefaultOrchestrator() {
+		if trimmed == s.dispatch.DefaultOrchestrator(r.Context()) {
 			trimmed = ""
 		}
-		if err := s.dispatch.ValidBackendSetting(trimmed); err != nil {
+		if err := s.dispatch.ValidBackendSetting(r.Context(), trimmed); err != nil {
 			apiErr(w, http.StatusBadRequest, "invalid orchestrator_backend: "+err.Error())
 			return
 		}
@@ -932,7 +932,7 @@ func (s *UIServer) handleCreateSchedule(w http.ResponseWriter, r *http.Request, 
 		apiErr(w, http.StatusNotFound, "project not found")
 		return
 	}
-	if err := s.dispatch.ValidBackendSetting(strings.TrimSpace(req.Backend)); err != nil {
+	if err := s.dispatch.ValidBackendSetting(r.Context(), strings.TrimSpace(req.Backend)); err != nil {
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1015,7 +1015,7 @@ func (s *UIServer) handleUpdateSchedule(w http.ResponseWriter, r *http.Request, 
 	}
 	if req.Backend != nil {
 		sc.Backend = strings.TrimSpace(*req.Backend)
-		if err := s.dispatch.ValidBackendSetting(sc.Backend); err != nil {
+		if err := s.dispatch.ValidBackendSetting(r.Context(), sc.Backend); err != nil {
 			apiErr(w, http.StatusBadRequest, err.Error())
 			return
 		}

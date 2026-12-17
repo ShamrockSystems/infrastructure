@@ -253,8 +253,15 @@ func (s *InternalServer) handleRunnerClaim(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	// The limits are the catalog's with the operator's overrides, read
+	// once for this claim rather than once per queued run.
+	ctx, err := s.dispatch.WithEffective(r.Context())
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	run, err := s.store.ClaimNextQueuedRun(r.Context(), func(backend string) bool {
-		return runner.BackendAllowed(backend, prefixes) && !s.dispatch.AtCapacity(backend, launched[backend])
+		return runner.BackendAllowed(backend, prefixes) && !s.dispatch.AtCapacity(ctx, backend, launched[backend])
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		w.WriteHeader(http.StatusNoContent)

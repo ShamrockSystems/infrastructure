@@ -8,6 +8,7 @@ package dispatch
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"time"
 
@@ -16,17 +17,83 @@ import (
 	"shamrock.systems/projects/internal/store"
 )
 
+// Dispatcher resolves against the effective catalog: the Nix catalog
+// (base, PROJECTS_MODEL_CATALOG) with the operator's overrides from the
+// database laid over it (catalog.Apply). The overrides are read on every
+// call, not cached: one replica, two small SELECTs, and a save applies to
+// the very next dispatch, capacity report and runner claim.
 type Dispatcher struct {
 	store *store.Store
-	cat   *catalog.Catalog
+	base  *catalog.Catalog
 	now   func() time.Time
+	// loadOverrides reads the saved overrides; the store's, but for tests.
+	loadOverrides func(context.Context) (catalog.Overrides, error)
 }
 
 func New(st *store.Store, cat *catalog.Catalog) *Dispatcher {
-	return &Dispatcher{store: st, cat: cat, now: time.Now}
+	d := &Dispatcher{store: st, base: cat, now: time.Now}
+	if st != nil {
+		d.loadOverrides = st.LoadCatalogOverrides
+	}
+	return d
 }
 
-func (d *Dispatcher) Catalog() *catalog.Catalog { return d.cat }
+// Catalog is the Nix catalog, without overrides. Overrides change tiers,
+// concurrency and policy, never the set of model ids, so it is right for
+// listing models.
+func (d *Dispatcher) Catalog() *catalog.Catalog { return d.base }
+
+// Effective is the catalog as selection sees it now, the overrides it was
+// built from, and the warnings for overrides it skipped.
+type Effective struct {
+	Catalog   *catalog.Catalog
+	Overrides catalog.Overrides
+	Warnings  []string
+}
+
+type effectiveKey struct{}
+
+// WithEffective loads the effective catalog once and pins it to the
+// returned context, so a burst of calls (the runner's claim, which checks
+// every queued run's model) reads the overrides once, not once per call.
+func (d *Dispatcher) WithEffective(ctx context.Context) (context.Context, error) {
+	e, err := d.effective(ctx)
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, effectiveKey{}, e), nil
+}
+
+// effective is the catalog pinned to ctx (WithEffective), or else the base
+// with the overrides read now. With no catalog configured it is empty.
+func (d *Dispatcher) effective(ctx context.Context) (*Effective, error) {
+	if e, ok := ctx.Value(effectiveKey{}).(*Effective); ok && e != nil {
+		return e, nil
+	}
+	if d.base == nil {
+		return &Effective{}, nil
+	}
+	var o catalog.Overrides
+	if d.loadOverrides != nil {
+		var err error
+		if o, err = d.loadOverrides(ctx); err != nil {
+			return nil, fmt.Errorf("catalog overrides: %w", err)
+		}
+	}
+	cat, warnings := d.base.Apply(o)
+	return &Effective{Catalog: cat, Overrides: o, Warnings: warnings}, nil
+}
+
+// effectiveOrBase is for the callers that can't return an error: on a
+// failed read they fall back to the Nix defaults, as before overrides.
+func (d *Dispatcher) effectiveOrBase(ctx context.Context) *catalog.Catalog {
+	e, err := d.effective(ctx)
+	if err != nil {
+		slog.Warn("dispatch: reading catalog overrides failed; using the Nix catalog", "err", err)
+		return d.base
+	}
+	return e.Catalog
+}
 
 func (d *Dispatcher) state(ctx context.Context) (catalog.State, error) {
 	active, err := d.store.ActiveRunCounts(ctx)
@@ -42,17 +109,21 @@ func (d *Dispatcher) state(ctx context.Context) (catalog.State, error) {
 
 // Resolve picks a backend and checks the runner can start it.
 func (d *Dispatcher) Resolve(ctx context.Context, req catalog.Request) (catalog.Choice, error) {
-	if d.cat == nil {
+	if d.base == nil {
 		if req.Backend == "" || req.Backend == "auto" {
 			return catalog.Choice{}, fmt.Errorf("no model catalog configured: name a backend spec")
 		}
 		return catalog.Choice{Backend: req.Backend, Note: "no model catalog configured"}, validSpec(req.Backend)
 	}
+	e, err := d.effective(ctx)
+	if err != nil {
+		return catalog.Choice{}, err
+	}
 	st, err := d.state(ctx)
 	if err != nil {
 		return catalog.Choice{}, err
 	}
-	ch, err := d.cat.Resolve(req, st)
+	ch, err := e.Catalog.Resolve(req, st)
 	if err != nil {
 		return catalog.Choice{}, err
 	}
@@ -68,31 +139,39 @@ func validSpec(spec string) error {
 
 // ValidBackendSetting accepts what a project or schedule may store: "",
 // "auto", a model id, or a backend spec.
-func (d *Dispatcher) ValidBackendSetting(b string) error {
+func (d *Dispatcher) ValidBackendSetting(ctx context.Context, b string) error {
 	if b == "" || b == "auto" {
 		return nil
 	}
 	if catalog.IsSpec(b) {
 		return validSpec(b)
 	}
-	if _, ok := d.cat.ByID(b); !ok {
+	e, err := d.effective(ctx)
+	if err != nil {
+		return err
+	}
+	if _, ok := e.Catalog.ByID(b); !ok {
 		return fmt.Errorf("unknown model %q", b)
 	}
 	return nil
 }
 
 // DefaultOrchestrator is the model id orchestrator runs default to.
-func (d *Dispatcher) DefaultOrchestrator() string {
-	if d.cat == nil {
+func (d *Dispatcher) DefaultOrchestrator(ctx context.Context) string {
+	if d.base == nil {
 		return ""
 	}
-	return d.cat.Policy.Orchestrator
+	return d.effectiveOrBase(ctx).Policy.Orchestrator
 }
 
 // AtCapacity reports whether a launched-run count has filled a model's
 // concurrency, for the runner's claims (queued runs don't count there).
-func (d *Dispatcher) AtCapacity(backend string, launched int) bool {
-	m, ok := d.cat.ByBackend(backend)
+// Pin the catalog with WithEffective first when checking many runs.
+func (d *Dispatcher) AtCapacity(ctx context.Context, backend string, launched int) bool {
+	if d.base == nil {
+		return false
+	}
+	m, ok := d.effectiveOrBase(ctx).ByBackend(backend)
 	return ok && m.MaxConcurrent > 0 && launched >= m.MaxConcurrent
 }
 
@@ -103,10 +182,16 @@ type Report struct {
 	Providers   []ProviderReport       `json:"providers"`
 	Lanes       map[runner.Lane]int    `json:"active_runs_by_lane"`
 	Queued      int                    `json:"queued_runs"`
-	Policy      catalog.Policy         `json:"policy"`
-	Tiers       map[int]string         `json:"tiers"`
-	Guidance    string                 `json:"guidance"`
-	Unknown     []string               `json:"unprobed_providers,omitempty"`
+	// Policy is what selection uses: the Nix defaults with Overrides
+	// applied. Warnings name the overrides that were skipped (they no
+	// longer fit the catalog) or that lift a model's concurrency above
+	// its Nix default.
+	Policy    catalog.Policy    `json:"policy"`
+	Overrides catalog.Overrides `json:"overrides"`
+	Warnings  []string          `json:"warnings"`
+	Tiers     map[int]string    `json:"tiers"`
+	Guidance  string            `json:"guidance"`
+	Unknown   []string          `json:"unprobed_providers,omitempty"`
 }
 
 type ProviderReport struct {
@@ -126,15 +211,23 @@ type WindowReport struct {
 const guidance = "Choose by tier, not by model: dispatch_run with tier_min (the least strength the task needs) and, optionally, tier_pref; set trivial for mechanical work so it stays on the cheap tiers. Selection prefers the strongest model with budget. A model is unavailable when its provider's 5h window is past the reserve, a longer window is ahead of pace, or it is at its concurrency limit. If nothing at the tier you need is available, defer the ticket to a later pass instead of lowering the tier."
 
 func (d *Dispatcher) Capacity(ctx context.Context) (Report, error) {
+	e, err := d.effective(ctx)
+	if err != nil {
+		return Report{}, err
+	}
+	cat := e.Catalog
 	st, err := d.state(ctx)
 	if err != nil {
 		return Report{}, err
 	}
-	r := Report{GeneratedAt: st.Now, Lanes: map[runner.Lane]int{}, Guidance: guidance}
-	if d.cat != nil {
-		r.Models = d.cat.All(st)
-		r.Policy = d.cat.Policy
-		r.Tiers = d.cat.Tiers
+	r := Report{GeneratedAt: st.Now, Lanes: map[runner.Lane]int{}, Guidance: guidance, Overrides: e.Overrides, Warnings: e.Warnings}
+	if r.Warnings == nil {
+		r.Warnings = []string{}
+	}
+	if cat != nil {
+		r.Models = cat.All(st)
+		r.Policy = cat.Policy
+		r.Tiers = cat.Tiers
 	}
 	for b, n := range st.Active {
 		r.Lanes[runner.ClassifyLane(b)] += n
@@ -143,8 +236,8 @@ func (d *Dispatcher) Capacity(ctx context.Context) (Report, error) {
 		r.Queued = q
 	}
 	quotas := map[string]bool{}
-	if d.cat != nil {
-		for _, m := range d.cat.Models {
+	if cat != nil {
+		for _, m := range cat.Models {
 			if m.Quota != "" {
 				quotas[m.Quota] = true
 			}
@@ -156,7 +249,7 @@ func (d *Dispatcher) Capacity(ctx context.Context) (Report, error) {
 			r.Unknown = append(r.Unknown, name)
 			continue
 		}
-		ok, known, why := d.cat.Budget(u, st.Now)
+		ok, known, why := cat.Budget(u, st.Now)
 		pr := ProviderReport{ProviderUsage: *u, BudgetOK: ok, Known: known, Why: why, AgeMinute: int(st.Now.Sub(u.FetchedAt).Minutes())}
 		for _, w := range u.Windows {
 			wr := WindowReport{Window: w}
