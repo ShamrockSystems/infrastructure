@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -152,16 +154,28 @@ func runServe(ctx context.Context) {
 	}
 	dp := dispatch.New(st, cat)
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	bot := discord.New(cfg, st)
 	bot.Dispatch = dp
-	go bot.Start(ctx)
 
 	sched := scheduler.New(st, dp)
 	sched.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
-	go sched.Start(ctx)
 
 	lc := lifecycle.New(st, bot)
-	go lc.Sweep(ctx)
+
+	var workers sync.WaitGroup
+	startWorker := func(fn func(context.Context)) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			fn(runCtx)
+		}()
+	}
+	startWorker(bot.Start)
+	startWorker(sched.Start)
+	startWorker(lc.Sweep)
 
 	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
 	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter
@@ -174,18 +188,71 @@ func runServe(ctx context.Context) {
 	uiHTTP := &http.Server{Addr: cfg.UIListen, Handler: uiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	intHTTP := &http.Server{Addr: cfg.APIListen, Handler: internalSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
-	go func() { errs <- uiHTTP.ListenAndServe() }()
-	go func() { errs <- intHTTP.ListenAndServe() }()
+	serve := func(name string, srv *http.Server) {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs <- fmt.Errorf("%s server: %w", name, err)
+			return
+		}
+		errs <- nil
+	}
+	go serve("ui", uiHTTP)
+	go serve("api", intHTTP)
 
 	slog.Info("projects control plane listening", "ui", cfg.UIListen, "api", cfg.APIListen, "public", cfg.PublicURL)
+	var serveErr error
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = uiHTTP.Shutdown(shutCtx)
-		_ = intHTTP.Shutdown(shutCtx)
-	case err := <-errs:
-		slog.Error("http server exited", "err", err)
+		slog.Info("shutting down")
+	case serveErr = <-errs:
+		if serveErr != nil {
+			slog.Error("http server exited", "err", serveErr)
+		}
+	}
+	cancelRun()
+
+	// The pod's termination grace is 30s; stop taking requests, let in-flight
+	// handlers finish, and drain the background loops within 20s so the
+	// process still exits cleanly before kubelet sends SIGKILL.
+	const shutdownGrace = 20 * time.Second
+	shutCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancelShutdown()
+
+	workersDone := make(chan struct{})
+	go func() {
+		workers.Wait()
+		close(workersDone)
+	}()
+
+	var shutWG sync.WaitGroup
+	shutErrs := make(chan error, 2)
+	for _, srv := range []*http.Server{uiHTTP, intHTTP} {
+		shutWG.Add(1)
+		go func(srv *http.Server) {
+			defer shutWG.Done()
+			if err := srv.Shutdown(shutCtx); err != nil {
+				shutErrs <- fmt.Errorf("%s shutdown: %w", srv.Addr, err)
+			}
+		}(srv)
+	}
+	shutWG.Wait()
+	close(shutErrs)
+	failed := serveErr != nil
+	for err := range shutErrs {
+		slog.Error("http server shutdown failed", "err", err)
+		failed = true
+	}
+
+	select {
+	case <-workersDone:
+	case <-shutCtx.Done():
+		select {
+		case <-workersDone:
+		default:
+			slog.Error("background workers did not stop before shutdown grace", "grace", shutdownGrace)
+			failed = true
+		}
+	}
+	if failed {
 		os.Exit(1)
 	}
 }

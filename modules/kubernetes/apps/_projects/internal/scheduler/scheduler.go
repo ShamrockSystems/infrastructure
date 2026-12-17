@@ -2,10 +2,13 @@ package scheduler
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/model"
@@ -15,16 +18,78 @@ import (
 
 const advisoryLockID int64 = 7482910451
 
+// lockConn is the one pooled connection the tick holds the advisory lock on:
+// a PostgreSQL session lock belongs to its connection, so releasing the
+// connection between acquire and unlock can leave the lock held by a pooled
+// session (and unlock runs on another session, silently doing nothing).
+type lockConn interface {
+	tryLock(ctx context.Context, key int64) (bool, error)
+	unlock(ctx context.Context, key int64) error
+	Release()
+}
+
+type pgxLockConn struct{ conn *pgxpool.Conn }
+
+func (c pgxLockConn) tryLock(ctx context.Context, key int64) (bool, error) {
+	var acquired bool
+	err := c.conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&acquired)
+	return acquired, err
+}
+
+func (c pgxLockConn) unlock(ctx context.Context, key int64) error {
+	var released bool
+	if err := c.conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, key).Scan(&released); err != nil {
+		return err
+	}
+	if !released {
+		return fmt.Errorf("advisory lock %d was not held by this connection", key)
+	}
+	return nil
+}
+
+func (c pgxLockConn) Release() { c.conn.Release() }
+
+// schedulerStore is what the scheduler reads and writes. It is an interface
+// so the ordering of a trigger's writes is testable without a database.
+type schedulerStore interface {
+	ListSchedules(ctx context.Context, projectSlug string) ([]model.Schedule, error)
+	UpdateScheduleTimes(ctx context.Context, id string, lastRun *time.Time, nextRun *time.Time) error
+	CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun, error)
+	HasActiveRunForSchedule(ctx context.Context, scheduleID string) (bool, error)
+	ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error)
+	GetProjectBySlug(ctx context.Context, slug string) (model.Project, error)
+}
+
 type Scheduler struct {
-	store    *store.Store
+	store    schedulerStore
 	dispatch *dispatch.Dispatcher
+	acquire  func(context.Context) (lockConn, error)
+	now      func() time.Time
 
 	// MaxDispatchesPerPass fills {{max_dispatches}} in orchestrator prompts.
 	MaxDispatchesPerPass int
 }
 
 func New(st *store.Store, dp *dispatch.Dispatcher) *Scheduler {
-	return &Scheduler{store: st, dispatch: dp}
+	s := &Scheduler{dispatch: dp, now: time.Now}
+	if st != nil {
+		s.store = st
+		s.acquire = func(ctx context.Context) (lockConn, error) {
+			conn, err := st.Pool().Acquire(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return pgxLockConn{conn: conn}, nil
+		}
+	}
+	return s
+}
+
+func (s *Scheduler) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
@@ -43,8 +108,19 @@ func (s *Scheduler) Start(ctx context.Context) {
 }
 
 func (s *Scheduler) tick(ctx context.Context) {
-	var acquired bool
-	if err := s.store.Pool().QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, advisoryLockID).Scan(&acquired); err != nil {
+	if s.acquire == nil {
+		slog.Warn("scheduler: no database pool for advisory lock")
+		return
+	}
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		slog.Warn("scheduler: acquire connection for advisory lock failed", "err", err)
+		return
+	}
+	defer conn.Release()
+
+	acquired, err := conn.tryLock(ctx, advisoryLockID)
+	if err != nil {
 		slog.Warn("scheduler: advisory lock error", "err", err)
 		return
 	}
@@ -52,7 +128,13 @@ func (s *Scheduler) tick(ctx context.Context) {
 		return
 	}
 	defer func() {
-		_, _ = s.store.Pool().Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, advisoryLockID)
+		// Unlock even if ctx was cancelled by shutdown; the connection is
+		// still pinned to this goroutine until the defer above releases it.
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := conn.unlock(unlockCtx, advisoryLockID); err != nil {
+			slog.Warn("scheduler: advisory unlock failed", "err", err)
+		}
 	}()
 
 	schedules, err := s.store.ListSchedules(ctx, "")
@@ -60,7 +142,7 @@ func (s *Scheduler) tick(ctx context.Context) {
 		slog.Warn("scheduler: list schedules failed", "err", err)
 		return
 	}
-	now := time.Now().UTC()
+	now := s.currentTime().UTC()
 	for _, sc := range schedules {
 		if !sc.Enabled {
 			continue
@@ -71,7 +153,9 @@ func (s *Scheduler) tick(ctx context.Context) {
 				slog.Warn("scheduler: bad cron", "schedule", sc.Name, "err", err)
 				continue
 			}
-			_ = s.store.UpdateScheduleTimes(ctx, sc.ID, nil, &next)
+			if err := s.store.UpdateScheduleTimes(ctx, sc.ID, nil, &next); err != nil {
+				slog.Warn("scheduler: update next run failed", "schedule", sc.Name, "err", err)
+			}
 			continue
 		}
 		if sc.NextRunAt.After(now) {
@@ -84,10 +168,16 @@ func (s *Scheduler) tick(ctx context.Context) {
 }
 
 func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy *string) (model.AgentRun, error) {
-	now := time.Now().UTC()
+	now := s.currentTime().UTC()
 	next, err := NextAfter(sc.CronExpr, sc.NthWeekday, sc.Timezone, now)
-	if err == nil {
-		_ = s.store.UpdateScheduleTimes(ctx, sc.ID, &now, &next)
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	stampTimes := func() error {
+		if err := s.store.UpdateScheduleTimes(ctx, sc.ID, &now, &next); err != nil {
+			return fmt.Errorf("update schedule times: %w", err)
+		}
+		return nil
 	}
 
 	if sc.OverlapPolicy == "forbid" {
@@ -97,7 +187,7 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 		}
 		if active {
 			slog.Info("scheduler: skipping overlapping run", "schedule", sc.Name)
-			return model.AgentRun{}, nil
+			return model.AgentRun{}, stampTimes()
 		}
 	}
 
@@ -113,7 +203,7 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 		for _, r := range active {
 			if r.AssumedRole == "orchestrator" {
 				slog.Info("scheduler: an orchestrator pass is already running", "schedule", sc.Name, "run_id", r.ID)
-				return model.AgentRun{}, nil
+				return model.AgentRun{}, stampTimes()
 			}
 		}
 		if strings.TrimSpace(prompt) == "" {
@@ -132,9 +222,16 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 	// at the tier, this firing is skipped.
 	choice, err := s.dispatch.Resolve(ctx, catalog.Request{Backend: sc.Backend, Role: sc.AssumedRole})
 	if err != nil {
+		if stampErr := stampTimes(); stampErr != nil {
+			return model.AgentRun{}, errors.Join(err, stampErr)
+		}
 		return model.AgentRun{}, err
 	}
 
+	// Create the run before advancing the schedule: a crash between the two
+	// writes then leaves the due firing with its queued run (and the next
+	// tick sees the active run), rather than stamping the schedule past a
+	// firing whose run was never created.
 	run, err := s.store.CreateRun(ctx, model.AgentRun{
 		ProjectID:              sc.ProjectID,
 		ScheduleID:             &sc.ID,
@@ -147,6 +244,9 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 	})
 	if err != nil {
 		return model.AgentRun{}, err
+	}
+	if err := stampTimes(); err != nil {
+		return run, err
 	}
 	slog.Info("scheduler: queued run", "schedule", sc.Name, "run_id", run.ID, "backend", run.Backend)
 	return run, nil
