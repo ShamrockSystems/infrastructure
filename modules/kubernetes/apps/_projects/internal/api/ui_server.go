@@ -83,6 +83,7 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/messages", s.requireSession(true, s.handlePostMessage))
 
 	mux.HandleFunc("GET /api/v1/events", s.requireSession(false, s.handleListEvents))
+	mux.HandleFunc("GET /api/v1/subscriptions", s.requireSession(false, s.handleListSubscriptions))
 
 	mux.HandleFunc("GET /api/v1/runs", s.requireSession(false, s.handleListRuns))
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.requireSession(false, s.handleGetRun))

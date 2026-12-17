@@ -14,9 +14,9 @@
 // of events an hour) that is cheap.
 //
 // Wake-up: Emit sends pg_notify('events', seq) inside the same transaction, so
-// the notification is delivered on commit. Later (INFRA-37-B) the matcher
-// LISTENs on a dedicated connection and also polls seq > cursor every 5 s
-// because NOTIFY is lost across a reconnect.
+// the notification is delivered on commit. The subscriptions matcher
+// (internal/subscriptions) LISTENs on a dedicated connection and also polls
+// seq > cursor every 5 s because NOTIFY is lost across a reconnect.
 //
 // Emit only writes typed, normalized data (see data.go); raw webhook bodies
 // and message text are never stored in events.

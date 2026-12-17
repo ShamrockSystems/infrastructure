@@ -30,6 +30,7 @@ import (
 	"shamrock.systems/projects/internal/runner/observe"
 	"shamrock.systems/projects/internal/scheduler"
 	"shamrock.systems/projects/internal/store"
+	"shamrock.systems/projects/internal/subscriptions"
 )
 
 func lastSegment(u string) string {
@@ -176,6 +177,7 @@ func runServe(ctx context.Context) {
 	startWorker(bot.Start)
 	startWorker(sched.Start)
 	startWorker(lc.Sweep)
+	startWorker(subscriptions.NewMatcher(pool, subscriptions.LogAction{}).Run)
 
 	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
 	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter
