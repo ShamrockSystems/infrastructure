@@ -63,12 +63,4 @@ func TestDefaultVirtualRolesTicketCreate(t *testing.T) {
 	if slices.Contains(reviewer.Capabilities, model.CapTicketCreate) {
 		t.Fatal("reviewer seed unexpectedly gained ticket:create")
 	}
-
-	cve, ok := roles["cve-triage"]
-	if !ok {
-		t.Fatal("cve-triage role missing from seed")
-	}
-	if !slices.Equal(cve.AllowedCreateStatuses, []model.TicketStatus{model.StatusTriage}) {
-		t.Fatalf("cve-triage create statuses changed: %v", cve.AllowedCreateStatuses)
-	}
 }

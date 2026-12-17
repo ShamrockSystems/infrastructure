@@ -23,7 +23,7 @@
 #                    projects-db (3 instances, ceph-block), AuthorizationPolicy,
 #                    Keycloak confidential webClient + Kyverno GeneratingPolicy
 #                    syncing keycloak/keycloak-client-web-projects-secret into
-#                    projects/, HTTPRoute, and isolated cve-scanner CronJob.
+#                    projects/, and HTTPRoute.
 #   projects-node    (nixos, every node) optional Discord bot token from sops
 #                    (`projects/discord-bot-token` -> projects/projects-discord)
 #                    behind shamrock.kubernetes.projects.discordBot; optional
@@ -203,78 +203,6 @@ in
         };
       };
 
-      cveScannerScript = pkgs.writeShellApplication {
-        name = "projects-cve-scan";
-        runtimeInputs = [
-          pkgs.curl
-          pkgs.jq
-          pkgs.coreutils
-        ];
-        text = ''
-          set -euo pipefail
-          API="http://${app}.${namespace}.svc.cluster.local:${toString apiPort}"
-
-          kc_tok="$(curl -fsS --max-time 20 "${wi.tokenUrl}" \
-            --data-urlencode grant_type=client_credentials \
-            --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
-            --data-urlencode "client_assertion@${wi.tokenPath}" \
-            | jq -er .access_token)"
-
-          sts_tok="$(jq -nc '{role:"cve-triage",projects:["infrastructure"],session_ref:"cron:cve-scanner",ttl:"30m"}' \
-            | curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $kc_tok" -H 'Content-Type: application/json' --data @- "$API/v1/sts/assume" \
-            | jq -er .token)"
-
-          mcp_call() {
-            local name=$1 args=$2
-            jq -nc --arg n "$name" --argjson a "$args" \
-              '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$n,arguments:$a}}' \
-              | curl -fsS --max-time 30 -X POST \
-                  -H "Authorization: Bearer $sts_tok" \
-                  -H 'Content-Type: application/json' \
-                  -H 'Accept: application/json, text/event-stream' \
-                  --data @- "$API/mcp" \
-              | jq -er '.result.content[0].text | fromjson'
-          }
-
-          existing="$(mcp_call search_tickets '{"project":"infrastructure","label":"cve"}')"
-
-          advisories="$(curl -fsS --max-time 30 \
-            -H 'Accept: application/vnd.github+json' \
-            'https://api.github.com/advisories?severity=critical,high&per_page=25')"
-
-          # Filter advisories mentioning core estate components.
-          echo "$advisories" | jq -c '.[] | select(.summary + " " + (.description // "") | test("keycloak|istio|cilium|kyverno|kubernetes|openbao|kubevirt|cloudnative-pg|postgresql|golang|containerd"; "i"))' \
-          | while IFS= read -r adv; do
-              ghsa="$(jq -r '.ghsa_id' <<<"$adv")"
-              cve="$(jq -r '.cve_id // empty' <<<"$adv")"
-              id="''${cve:-$ghsa}"
-              summary="$(jq -r '.summary' <<<"$adv")"
-              sev="$(jq -r '.severity' <<<"$adv")"
-              url="$(jq -r '.html_url' <<<"$adv")"
-
-              if echo "$existing" | jq -e --arg id "$id" 'any(.[]; (.title | contains($id)) or (.body_md | contains($id)))' >/dev/null; then
-                continue
-              fi
-
-              prio="high"
-              [ "$sev" = "critical" ] && prio="urgent"
-              body="Automated CVE scan match for **$id** ($ghsa, severity: $sev).\n\nSource: $url\n\n$summary"
-              args="$(jq -nc --arg t "[$id] $summary" --arg b "$body" --arg p "$prio" \
-                '{project:"infrastructure",title:($t[0:140]),body_md:$b,status:"triage",priority:$p,labels:["cve","security"]}')"
-              mcp_call create_ticket "$args" >/dev/null
-              echo "created CVE ticket for $id"
-            done
-        '';
-      };
-
-      cveImage = buildNixImage {
-        name = "projects-cve-scanner";
-        config = {
-          entrypoint = [ (pkgs.lib.getExe cveScannerScript) ];
-          env = [ "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" ];
-        };
-      };
-
       labels.app = app;
       uid = 65532;
     in
@@ -288,11 +216,6 @@ in
       };
 
       shamrock.keycloak.workloads.herdr.audiences = [ app ];
-      shamrock.keycloak.workloads.cve-scanner = {
-        inherit namespace;
-        serviceAccount = "cve-scanner";
-        audiences = [ app ];
-      };
 
       applications.${app} = {
         inherit namespace;
@@ -310,7 +233,6 @@ in
           namespaces.${namespace}.metadata.labels."istio.io/dataplane-mode" = "ambient";
 
           serviceAccounts.${app}.automountServiceAccountToken = false;
-          serviceAccounts.cve-scanner.automountServiceAccountToken = false;
 
           deployments.${app}.spec = {
             # Single replica while Discord gateway runs in-process.
@@ -454,45 +376,6 @@ in
                 targetPort = "api";
               }
             ];
-          };
-
-          cronJobs.cve-scanner.spec = {
-            schedule = "0 8 * * *";
-            concurrencyPolicy = "Forbid";
-            successfulJobsHistoryLimit = 3;
-            failedJobsHistoryLimit = 3;
-            jobTemplate.spec.template.spec = {
-              serviceAccountName = "cve-scanner";
-              automountServiceAccountToken = false;
-              restartPolicy = "OnFailure";
-              securityContext = {
-                runAsNonRoot = true;
-                runAsUser = uid;
-                runAsGroup = uid;
-                seccompProfile.type = "RuntimeDefault";
-              };
-              containers = [
-                {
-                  name = "cve-scanner";
-                  image = "nix:0${cveImage}";
-                  imagePullPolicy = "IfNotPresent";
-                  volumeMounts = [ wi.volumeMount ];
-                  securityContext = {
-                    allowPrivilegeEscalation = false;
-                    capabilities.drop = [ "ALL" ];
-                    readOnlyRootFilesystem = true;
-                  };
-                  resources = {
-                    requests = {
-                      cpu = "10m";
-                      memory = "32Mi";
-                    };
-                    limits.memory = "128Mi";
-                  };
-                }
-              ];
-              volumes = [ wi.volume ];
-            };
           };
         };
 

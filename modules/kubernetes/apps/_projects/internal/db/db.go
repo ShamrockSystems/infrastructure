@@ -173,13 +173,7 @@ func SeedDefaults(ctx context.Context, pool *pgxpool.Pool, cfg SeedConfig) error
 				sub:   "workload:herdr",
 				azp:   "herdr",
 				name:  "herdr VM",
-				roles: []string{"orchestrator", "worker", "reviewer", "cve-triage"},
-			},
-			{
-				sub:   "workload:cve-scanner",
-				azp:   "cve-scanner",
-				name:  "CVE Scanner CronJob",
-				roles: []string{"cve-triage"},
+				roles: []string{"orchestrator", "worker", "reviewer"},
 			},
 		}
 		for _, w := range workloads {
@@ -356,19 +350,6 @@ func defaultVirtualRoles() []model.VirtualRole {
 			},
 			MaxTTLSeconds:       7200,
 			PingCooldownSeconds: 300,
-		},
-		{
-			Name:        "cve-triage",
-			Description: "Restricted scanner role that can only file/update CVE tickets in Triage and post status notes.",
-			Capabilities: []string{
-				model.CapTicketCreate,
-				model.CapTicketEdit,
-				model.CapDiscordPost,
-			},
-			AllowedCreateStatuses: []model.TicketStatus{model.StatusTriage},
-			AllowedTransitions:    nil,
-			MaxTTLSeconds:         1800,
-			PingCooldownSeconds:   0,
 		},
 		{
 			Name:        "foreign-contributor",
