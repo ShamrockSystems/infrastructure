@@ -1,0 +1,161 @@
+package events
+
+import "shamrock.systems/projects/internal/model"
+
+// Event types (first set, from the INFRA-37 plan).
+const (
+	TypeTicketCreated      = "ticket.created"
+	TypeTicketTransitioned = "ticket.transitioned"
+	TypeTicketUpdated      = "ticket.updated"
+
+	TypeRunQueued    = "run.queued"
+	TypeRunStarted   = "run.started"
+	TypeRunWaiting   = "run.waiting"
+	TypeRunWoken     = "run.woken"
+	TypeRunFinished  = "run.finished"
+	TypeRunAbandoned = "run.abandoned"
+
+	TypeMessagePosted = "message.posted"
+
+	TypeGithubPullRequestOpened          = "github.pull_request.opened"
+	TypeGithubPullRequestClosed          = "github.pull_request.closed"
+	TypeGithubPullRequestReopened        = "github.pull_request.reopened"
+	TypeGithubPullRequestSynchronize     = "github.pull_request.synchronize"
+	TypeGithubPullRequestReadyForReview  = "github.pull_request.ready_for_review"
+	TypeGithubPullRequestReviewSubmitted = "github.pull_request_review.submitted"
+	TypeGithubCheckRunCompleted          = "github.check_run.completed"
+	TypeGithubCheckSuiteCompleted        = "github.check_suite.completed"
+	TypeGithubIssueCommentCreated        = "github.issue_comment.created"
+	TypeGithubPush                       = "github.push"
+
+	TypeTimerFired      = "timer.fired"
+	TypeWaitTimeout     = "wait.timeout"
+	TypeCapacityChanged = "capacity.changed"
+)
+
+// Event sources. Store-emitted ticket, run and message events come from
+// Projects itself; the other sources arrive in later tickets.
+const (
+	SourceProjects = "projects"
+	SourceGitHub   = "github"
+	SourceTimer    = "timer"
+	SourceDiscord  = "discord"
+)
+
+// TicketCreatedData is the normalized payload of ticket.created.
+type TicketCreatedData struct {
+	Title    string             `json:"title"`
+	Status   model.TicketStatus `json:"status"`
+	Priority string             `json:"priority,omitempty"`
+	Labels   []string           `json:"labels,omitempty"`
+}
+
+// TicketTransitionedData is the payload of ticket.transitioned.
+type TicketTransitionedData struct {
+	From model.TicketStatus `json:"from"`
+	To   model.TicketStatus `json:"to"`
+}
+
+// TicketUpdatedData is the payload of ticket.updated: the names of the fields
+// that changed, labels added/removed, and the ticket's current PR URL.
+type TicketUpdatedData struct {
+	Fields        []string `json:"fields"`
+	LabelsAdded   []string `json:"labels_added,omitempty"`
+	LabelsRemoved []string `json:"labels_removed,omitempty"`
+	PRURL         string   `json:"pr_url,omitempty"`
+}
+
+// RunQueuedData is the payload of run.queued.
+type RunQueuedData struct {
+	Role       string `json:"role,omitempty"`
+	Backend    string `json:"backend,omitempty"`
+	ScheduleID string `json:"schedule_id,omitempty"`
+}
+
+// RunStartedData is the payload of run.started.
+type RunStartedData struct {
+	Role    string `json:"role,omitempty"`
+	Backend string `json:"backend,omitempty"`
+}
+
+// RunWaitingData is the payload of run.waiting.
+type RunWaitingData struct {
+	SubscriptionID string `json:"subscription_id,omitempty"`
+}
+
+// RunWokenData is the payload of run.woken.
+type RunWokenData struct {
+	SubscriptionID string `json:"subscription_id,omitempty"`
+	EventSeq       int64  `json:"event_seq,omitempty"`
+}
+
+// RunFinishedData is the payload of run.finished.
+type RunFinishedData struct {
+	Outcome model.RunOutcome    `json:"outcome"`
+	Verdict model.ReviewVerdict `json:"verdict,omitempty"`
+}
+
+// RunAbandonedData is the payload of run.abandoned.
+type RunAbandonedData struct {
+	Status model.RunStatus `json:"status,omitempty"`
+	Reason string          `json:"reason,omitempty"`
+}
+
+// MessagePostedData is the payload of message.posted. The message text stays
+// in channel_messages; owner is the owner type (project, epic or ticket) and
+// owner_id its id.
+type MessagePostedData struct {
+	Owner     string          `json:"owner"`
+	OwnerID   string          `json:"owner_id,omitempty"`
+	Source    string          `json:"source"`
+	Trust     model.TrustTier `json:"trust"`
+	MessageID string          `json:"message_id"`
+}
+
+// PullRequestData is the payload of github.pull_request.*.
+type PullRequestData struct {
+	Number  int    `json:"number,omitempty"`
+	Merged  bool   `json:"merged,omitempty"`
+	HeadSHA string `json:"head_sha,omitempty"`
+	Branch  string `json:"branch,omitempty"`
+}
+
+// PullRequestReviewData is the payload of github.pull_request_review.submitted.
+type PullRequestReviewData struct {
+	State string `json:"state"`
+}
+
+// CheckData is the payload of github.check_run.completed and
+// github.check_suite.completed.
+type CheckData struct {
+	Name       string `json:"name,omitempty"`
+	Conclusion string `json:"conclusion,omitempty"`
+	HeadSHA    string `json:"head_sha,omitempty"`
+}
+
+// IssueCommentData is the payload of github.issue_comment.created.
+type IssueCommentData struct {
+	Author            string `json:"author,omitempty"`
+	AuthorAssociation string `json:"author_association,omitempty"`
+}
+
+// PushData is the payload of github.push.
+type PushData struct {
+	Ref   string `json:"ref,omitempty"`
+	After string `json:"after,omitempty"`
+}
+
+// TimerFiredData is the payload of timer.fired.
+type TimerFiredData struct {
+	TimerID string `json:"timer_id"`
+}
+
+// WaitTimeoutData is the payload of wait.timeout.
+type WaitTimeoutData struct {
+	SubscriptionID string `json:"subscription_id"`
+}
+
+// CapacityChangedData is the payload of capacity.changed.
+type CapacityChangedData struct {
+	TiersAvailable []int `json:"tiers_available"`
+}

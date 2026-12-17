@@ -33,9 +33,11 @@ type Config struct {
 	ModelCatalog string
 	// ReviewStaleAfter: a PR in review this long without a review is
 	// listed for one. OrchestratorMaxDispatches caps the runs one
-	// orchestrator pass may queue.
+	// orchestrator pass may queue. EventRetention is how long the event log
+	// keeps rows before the scheduler's daily prune (default 30 days).
 	ReviewStaleAfter          time.Duration
 	OrchestratorMaxDispatches int
+	EventRetention            time.Duration
 
 	// Runner mode (`projects runner`)
 	ProjectsAPIURL       string
@@ -134,7 +136,30 @@ func LoadServer() Config {
 
 		ReviewStaleAfter:          envDurationOr("PROJECTS_REVIEW_STALE_AFTER", 24*time.Hour),
 		OrchestratorMaxDispatches: envIntOr("PROJECTS_ORCHESTRATOR_MAX_DISPATCHES", 3),
+		EventRetention:            EventRetentionFromEnv(),
 	}
+}
+
+// EventRetentionFromEnv reads PROJECTS_EVENT_RETENTION (a Go duration such as
+// 720h, or a number of days such as 7d or 30), defaulting to 30 days.
+func EventRetentionFromEnv() time.Duration {
+	const def = 30 * 24 * time.Hour
+	v := strings.TrimSpace(os.Getenv("PROJECTS_EVENT_RETENTION"))
+	if v == "" {
+		return def
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d
+	}
+	if days, ok := strings.CutSuffix(v, "d"); ok {
+		if n, err := strconv.Atoi(days); err == nil && n > 0 {
+			return time.Duration(n) * 24 * time.Hour
+		}
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return time.Duration(n) * 24 * time.Hour
+	}
+	return def
 }
 
 func LoadRunner() Config {

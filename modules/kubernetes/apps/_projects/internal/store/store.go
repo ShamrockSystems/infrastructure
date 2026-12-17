@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"shamrock.systems/projects/internal/catalog"
+	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/model"
 )
 
@@ -550,6 +551,29 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 		return model.Ticket{}, err
 	}
 
+	trust := p.SourceTrust
+	if trust == "" {
+		trust = eventTrust(ctx, model.TrustInternal)
+	}
+	if _, err := events.Emit(ctx, tx, events.Event{
+		Type:             events.TypeTicketCreated,
+		Source:           events.SourceProjects,
+		ProjectID:        t.ProjectID,
+		TicketID:         t.ID,
+		Subject:          t.Key,
+		ActorPrincipalID: ptrString(p.CreatedBy),
+		TrustTier:        trust,
+		CausedByRunID:    eventCausedByRunID(ctx),
+		Data: events.TicketCreatedData{
+			Title:    t.Title,
+			Status:   t.Status,
+			Priority: t.Priority,
+			Labels:   t.Labels,
+		},
+	}); err != nil {
+		return model.Ticket{}, err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return model.Ticket{}, err
 	}
@@ -756,6 +780,20 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 		return model.Ticket{}, err
 	}
 
+	if _, err := events.Emit(ctx, tx, events.Event{
+		Type:             events.TypeTicketUpdated,
+		Source:           events.SourceProjects,
+		ProjectID:        cur.ProjectID,
+		TicketID:         cur.ID,
+		Subject:          cur.Key,
+		ActorPrincipalID: ptrString(actorID),
+		TrustTier:        eventTrust(ctx, model.TrustInternal),
+		CausedByRunID:    eventCausedByRunID(ctx),
+		Data:             ticketUpdatedEventData(before, cur),
+	}); err != nil {
+		return model.Ticket{}, err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return model.Ticket{}, err
 	}
@@ -840,6 +878,20 @@ func (s *Store) TransitionTicket(ctx context.Context, ticketID string, from, to 
 		INSERT INTO ticket_events (ticket_id, actor_principal_id, assumed_role, kind, payload)
 		VALUES ($1, $2, $3, 'transition', $4::jsonb)
 	`, cur.ID, actorID, assumedRole, string(ev)); err != nil {
+		return model.Ticket{}, err
+	}
+
+	if _, err := events.Emit(ctx, tx, events.Event{
+		Type:             events.TypeTicketTransitioned,
+		Source:           events.SourceProjects,
+		ProjectID:        cur.ProjectID,
+		TicketID:         cur.ID,
+		Subject:          cur.Key,
+		ActorPrincipalID: ptrString(actorID),
+		TrustTier:        eventTrust(ctx, model.TrustInternal),
+		CausedByRunID:    eventCausedByRunID(ctx),
+		Data:             events.TicketTransitionedData{From: from, To: to},
+	}); err != nil {
 		return model.Ticket{}, err
 	}
 
@@ -1032,16 +1084,59 @@ func (s *Store) AppendMessage(ctx context.Context, m model.ChannelMessage) (mode
 	if len(m.Attachments) == 0 {
 		m.Attachments = json.RawMessage(`[]`)
 	}
-	err := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.ChannelMessage{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var inserted bool
+	err = tx.QueryRow(ctx, `
 		INSERT INTO channel_messages (
 			binding_id, owner_type, owner_id, source, discord_message_id,
 			actor_principal_id, assumed_role, session_id, author_display, trust_tier, content, attachments
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
 		ON CONFLICT (discord_message_id) DO UPDATE SET content = EXCLUDED.content
-		RETURNING id, created_at
+		RETURNING id, created_at, (xmax = 0)
 	`, m.BindingID, string(m.OwnerType), m.OwnerID, m.Source, m.DiscordMessageID,
-		m.ActorPrincipalID, m.AssumedRole, m.SessionID, m.AuthorDisplay, string(m.TrustTier), m.Content, string(m.Attachments)).Scan(&m.ID, &m.CreatedAt)
-	return m, err
+		m.ActorPrincipalID, m.AssumedRole, m.SessionID, m.AuthorDisplay, string(m.TrustTier), m.Content, string(m.Attachments)).Scan(&m.ID, &m.CreatedAt, &inserted)
+	if err != nil {
+		return model.ChannelMessage{}, err
+	}
+
+	// A duplicate Discord message delivery upserts the existing row; only a
+	// new message is a message.posted event.
+	if inserted {
+		projectID, ticketID, subject := messageEventTarget(ctx, tx, m)
+		trust := m.TrustTier
+		if trust == "" {
+			trust = eventTrust(ctx, model.TrustInternal)
+		}
+		if _, err := events.Emit(ctx, tx, events.Event{
+			Type:             events.TypeMessagePosted,
+			Source:           events.SourceProjects,
+			ProjectID:        projectID,
+			TicketID:         ticketID,
+			RunID:            ptrString(m.SessionID),
+			Subject:          subject,
+			ActorPrincipalID: ptrString(m.ActorPrincipalID),
+			TrustTier:        trust,
+			CausedByRunID:    eventCausedByRunID(ctx),
+			Data: events.MessagePostedData{
+				Owner:     string(m.OwnerType),
+				OwnerID:   m.OwnerID,
+				Source:    m.Source,
+				Trust:     trust,
+				MessageID: m.ID,
+			},
+		}); err != nil {
+			return model.ChannelMessage{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.ChannelMessage{}, err
+	}
+	return m, nil
 }
 
 func (s *Store) UpdateMessageByDiscordID(ctx context.Context, discordMsgID, content string) error {
@@ -1152,15 +1247,47 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 	if r.Status == "" {
 		r.Status = model.RunQueued
 	}
-	err := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := tx.QueryRow(ctx, `
 		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID).Scan(&r.ID, &r.CreatedAt)
-	if err == nil {
-		s.notifyRunsChanged()
+	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID).Scan(&r.ID, &r.CreatedAt); err != nil {
+		return model.AgentRun{}, err
 	}
-	return r, err
+
+	subject := ""
+	if r.TicketID != nil && *r.TicketID != "" {
+		_ = tx.QueryRow(ctx, `SELECT key FROM tickets WHERE id = $1`, *r.TicketID).Scan(&subject)
+	}
+	if _, err := events.Emit(ctx, tx, events.Event{
+		Type:             events.TypeRunQueued,
+		Source:           events.SourceProjects,
+		ProjectID:        r.ProjectID,
+		TicketID:         ptrString(r.TicketID),
+		RunID:            r.ID,
+		Subject:          subject,
+		ActorPrincipalID: ptrString(r.RequestedByPrincipalID),
+		TrustTier:        eventTrust(ctx, model.TrustInternal),
+		CausedByRunID:    eventCausedByRunID(ctx),
+		Data: events.RunQueuedData{
+			Role:       r.AssumedRole,
+			Backend:    r.Backend,
+			ScheduleID: ptrString(r.ScheduleID),
+		},
+	}); err != nil {
+		return model.AgentRun{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.AgentRun{}, err
+	}
+	s.notifyRunsChanged()
+	return r, nil
 }
 
 func (s *Store) GetRun(ctx context.Context, id string) (model.AgentRun, error) {
@@ -1342,9 +1469,33 @@ func (s *Store) ClaimNextQueuedRun(ctx context.Context, allow func(backend strin
 		return model.AgentRun{}, ErrNotFound
 	}
 
-	if _, err := tx.Exec(ctx, `
+	var projectID, role, backend string
+	var ticketID *string
+	if err := tx.QueryRow(ctx, `
 		UPDATE agent_runs SET status = 'booting', started_at = now() WHERE id = $1
-	`, chosenID); err != nil {
+		RETURNING project_id, ticket_id, assumed_role, backend
+	`, chosenID).Scan(&projectID, &ticketID, &role, &backend); err != nil {
+		return model.AgentRun{}, err
+	}
+	subject := ""
+	if ticketID != nil && *ticketID != "" {
+		_ = tx.QueryRow(ctx, `SELECT key FROM tickets WHERE id = $1`, *ticketID).Scan(&subject)
+	}
+	if _, err := events.Emit(ctx, tx, events.Event{
+		Type:             events.TypeRunStarted,
+		Source:           events.SourceProjects,
+		ProjectID:        projectID,
+		TicketID:         ptrString(ticketID),
+		RunID:            chosenID,
+		Subject:          subject,
+		ActorPrincipalID: eventCallerPrincipalID(ctx),
+		TrustTier:        eventTrust(ctx, model.TrustInternal),
+		CausedByRunID:    eventCausedByRunID(ctx),
+		Data: events.RunStartedData{
+			Role:    role,
+			Backend: backend,
+		},
+	}); err != nil {
 		return model.AgentRun{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1667,8 +1818,16 @@ func (s *Store) SetRunNudges(ctx context.Context, runID string, n int) error {
 // CloseRun ends an active run with an outcome. It returns ErrConflict if
 // the run already ended (or already has an outcome), so two closers (the
 // agent's finish_run racing the watchdog) settle on exactly one.
-func (s *Store) CloseRun(ctx context.Context, runID string, status model.RunStatus, outcome model.RunOutcome, summary, lastErr string) (model.AgentRun, error) {
-	tag, err := s.pool.Exec(ctx, `
+func (s *Store) CloseRun(ctx context.Context, runID string, status model.RunStatus, outcome model.RunOutcome, summary, lastErr string, verdict ...model.ReviewVerdict) (model.AgentRun, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var projectID string
+	var ticketID *string
+	err = tx.QueryRow(ctx, `
 		UPDATE agent_runs
 		SET status = $2,
 		    outcome = $3,
@@ -1677,12 +1836,43 @@ func (s *Store) CloseRun(ctx context.Context, runID string, status model.RunStat
 		    reported_at = now(),
 		    finished_at = COALESCE(finished_at, now())
 		WHERE id = $1 AND outcome = '' AND status IN `+activeRunStatusesSQL+`
-	`, runID, string(status), string(outcome), summary, lastErr)
+		RETURNING project_id, ticket_id
+	`, runID, string(status), string(outcome), summary, lastErr).Scan(&projectID, &ticketID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.AgentRun{}, ErrConflict
+	}
 	if err != nil {
 		return model.AgentRun{}, err
 	}
-	if tag.RowsAffected() == 0 {
-		return model.AgentRun{}, ErrConflict
+
+	subject := ""
+	if ticketID != nil && *ticketID != "" {
+		_ = tx.QueryRow(ctx, `SELECT key FROM tickets WHERE id = $1`, *ticketID).Scan(&subject)
+	}
+	ev := events.Event{
+		Type:             events.TypeRunFinished,
+		Source:           events.SourceProjects,
+		ProjectID:        projectID,
+		TicketID:         ptrString(ticketID),
+		RunID:            runID,
+		Subject:          subject,
+		ActorPrincipalID: eventCallerPrincipalID(ctx),
+		TrustTier:        eventTrust(ctx, model.TrustInternal),
+		CausedByRunID:    eventCausedByRunID(ctx),
+		Data:             events.RunFinishedData{Outcome: outcome},
+	}
+	if len(verdict) > 0 {
+		ev.Data = events.RunFinishedData{Outcome: outcome, Verdict: verdict[0]}
+	}
+	if status != model.RunFinished {
+		ev.Type = events.TypeRunAbandoned
+		ev.Data = events.RunAbandonedData{Status: status, Reason: lastErr}
+	}
+	if _, err := events.Emit(ctx, tx, ev); err != nil {
+		return model.AgentRun{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.AgentRun{}, err
 	}
 	s.notifyRunsChanged()
 	return s.GetRun(ctx, runID)
