@@ -613,13 +613,16 @@ in
               "transition_ticket"
               "page_operator"
               "finish_run"
-              # An orchestrator pass's tools.
+              # An orchestrator pass's tools. create_ticket is direct too:
+              # a pass files sub-tickets from a refinement plan without a
+              # tool_search detour.
               "get_capacity"
               "get_orchestration_brief"
               "request_clarification"
               "update_ticket"
               "dispatch_run"
               "dispatch_review"
+              "create_ticket"
             ] (_: "direct");
             description = "Shamrock Projects Kanban boards, tickets, leases, orchestration, and Discord chat";
           };
