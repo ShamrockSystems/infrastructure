@@ -118,9 +118,10 @@ type MessagePostedData struct {
 	MessageID string          `json:"message_id"`
 }
 
-// PullRequestData is the payload of github.pull_request.*. Reconciled marks
-// a synthetic event emitted by the runner's gh pr view sweep when it observed
-// a state a missed webhook delivery never logged.
+// PullRequestData is the payload of github.pull_request.*. Reconciled marks a
+// recovered event: either a synthetic event emitted by the runner's gh pr view
+// sweep when it observed a state a missed webhook delivery never logged, or a
+// signed webhook delivery the recovery reconciler redelivered.
 type PullRequestData struct {
 	Number     int    `json:"number,omitempty"`
 	Merged     bool   `json:"merged,omitempty"`
@@ -143,28 +144,37 @@ type PullRequestMergeabilityData struct {
 }
 
 // PullRequestReviewData is the payload of github.pull_request_review.submitted.
+// Reconciled is true when the event came from a reconciler-requested webhook
+// redelivery (INFRA-93-B).
 type PullRequestReviewData struct {
-	State string `json:"state"`
+	State      string `json:"state"`
+	Reconciled bool   `json:"reconciled,omitempty"`
 }
 
 // CheckData is the payload of github.check_run.completed and
-// github.check_suite.completed.
+// github.check_suite.completed. Reconciled is true when the event came from a
+// reconciler-requested webhook redelivery.
 type CheckData struct {
 	Name       string `json:"name,omitempty"`
 	Conclusion string `json:"conclusion,omitempty"`
 	HeadSHA    string `json:"head_sha,omitempty"`
+	Reconciled bool   `json:"reconciled,omitempty"`
 }
 
-// IssueCommentData is the payload of github.issue_comment.created.
+// IssueCommentData is the payload of github.issue_comment.created. Reconciled
+// is true when the event came from a reconciler-requested webhook redelivery.
 type IssueCommentData struct {
 	Author            string `json:"author,omitempty"`
 	AuthorAssociation string `json:"author_association,omitempty"`
+	Reconciled        bool   `json:"reconciled,omitempty"`
 }
 
-// PushData is the payload of github.push.
+// PushData is the payload of github.push. Reconciled is true when the event
+// came from a reconciler-requested webhook redelivery.
 type PushData struct {
-	Ref   string `json:"ref,omitempty"`
-	After string `json:"after,omitempty"`
+	Ref        string `json:"ref,omitempty"`
+	After      string `json:"after,omitempty"`
+	Reconciled bool   `json:"reconciled,omitempty"`
 }
 
 // TimerFiredData is the payload of timer.fired.

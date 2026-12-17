@@ -34,6 +34,12 @@ type fakeGitHubStore struct {
 	inserted []bool
 	emitErr  error
 
+	redeliveryRequested map[string]bool
+	markerErr           error
+	markerHits          int
+	gotMarkerProjectID  string
+	gotMarkerGUID       string
+
 	findProjectErr error
 	findTicketErr  error
 
@@ -61,6 +67,15 @@ func (f *fakeGitHubStore) FindGitHubTicket(_ context.Context, projectID, prURL, 
 		return model.Ticket{}, false, nil
 	}
 	return f.ticket, f.hasTicket, nil
+}
+
+func (f *fakeGitHubStore) WebhookDeliveryRedeliveryRequested(_ context.Context, projectID, guid string) (bool, error) {
+	f.markerHits++
+	f.gotMarkerProjectID, f.gotMarkerGUID = projectID, guid
+	if f.markerErr != nil {
+		return false, f.markerErr
+	}
+	return f.redeliveryRequested[guid], nil
 }
 
 func (f *fakeGitHubStore) EmitEventOnce(_ context.Context, ev events.Event) (events.Event, bool, error) {
@@ -190,8 +205,8 @@ func TestGitHubWebhookPing(t *testing.T) {
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("ping status = %d %s, want 202", rec.Code, rec.Body.String())
 	}
-	if len(st.events) != 0 || st.lookupHits != 0 {
-		t.Fatalf("ping touched the store: events=%d lookups=%d", len(st.events), st.lookupHits)
+	if len(st.events) != 0 || st.lookupHits != 0 || st.markerHits != 0 {
+		t.Fatalf("ping touched the store: events=%d lookups=%d markers=%d", len(st.events), st.lookupHits, st.markerHits)
 	}
 }
 
@@ -241,6 +256,9 @@ func TestGitHubWebhookRecordsClosedMergedAndMapsTicket(t *testing.T) {
 	if len(merger.calls) != 1 || merger.calls[0] != "INFRA-55 "+prURL {
 		t.Fatalf("MarkMerged calls = %v", merger.calls)
 	}
+	if st.markerHits != 1 || st.gotMarkerProjectID != "proj-1" || st.gotMarkerGUID != "delivery-closed-1" {
+		t.Fatalf("marker lookup = hits %d project %q guid %q", st.markerHits, st.gotMarkerProjectID, st.gotMarkerGUID)
+	}
 }
 
 func TestGitHubWebhookReplayDedupes(t *testing.T) {
@@ -268,6 +286,211 @@ func TestGitHubWebhookReplayDedupes(t *testing.T) {
 	}
 	if len(merger.calls) != 0 {
 		t.Fatalf("non-merge event called MarkMerged: %v", merger.calls)
+	}
+}
+
+// eventReconciledFlag marshals event data and reports the reconciled boolean
+// and whether the JSON key is present at all (omitempty drops false).
+func eventReconciledFlag(t *testing.T, data any) (value, present bool) {
+	t.Helper()
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	raw, ok := fields["reconciled"]
+	if !ok {
+		return false, false
+	}
+	v, ok := raw.(bool)
+	if !ok {
+		t.Fatalf("reconciled field = %T %v, want bool (%s)", raw, raw, encoded)
+	}
+	return v, true
+}
+
+func TestGitHubWebhookReconciledAcrossFixtures(t *testing.T) {
+	const prURL = "https://github.com/ShamrockSystems/infrastructure/pull/135"
+	cases := []struct {
+		fixture string
+		event   string
+	}{
+		{"pull_request_opened.json", "pull_request"},
+		{"pull_request_closed_merged.json", "pull_request"},
+		{"pull_request_closed_unmerged.json", "pull_request"},
+		{"pull_request_reopened.json", "pull_request"},
+		{"pull_request_synchronize.json", "pull_request"},
+		{"pull_request_ready_for_review.json", "pull_request"},
+		{"pull_request_review_submitted.json", "pull_request_review"},
+		{"check_run_completed.json", "check_run"},
+		{"check_suite_completed.json", "check_suite"},
+		{"issue_comment_created.json", "issue_comment"},
+		{"push.json", "push"},
+	}
+	for _, tc := range cases {
+		for _, marked := range []bool{false, true} {
+			name := tc.fixture + "/normal"
+			if marked {
+				name = tc.fixture + "/redelivered"
+			}
+			t.Run(name, func(t *testing.T) {
+				delivery := "delivery-fixture-" + tc.fixture
+				st := &fakeGitHubStore{
+					project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+					hasProject: true,
+					ticket:     model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+					hasTicket:  true,
+				}
+				if marked {
+					st.redeliveryRequested = map[string]bool{delivery: true}
+				}
+				merger := &fakeMerger{}
+				s := newWebhookServer(webhookTestSecret, st, merger)
+				body := webhookFixture(t, tc.fixture)
+				rec := postWebhook(t, s, tc.event, delivery, body, signWebhook(body, webhookTestSecret))
+				if rec.Code != http.StatusAccepted {
+					t.Fatalf("status = %d %s, want 202", rec.Code, rec.Body.String())
+				}
+				if len(st.events) != 1 {
+					t.Fatalf("stored %d events, want 1", len(st.events))
+				}
+				if st.markerHits != 1 || st.gotMarkerProjectID != "proj-1" || st.gotMarkerGUID != delivery {
+					t.Fatalf("marker lookup = hits %d project %q guid %q", st.markerHits, st.gotMarkerProjectID, st.gotMarkerGUID)
+				}
+				got, present := eventReconciledFlag(t, st.events[0].Data)
+				if marked {
+					if !present || !got {
+						t.Fatalf("redelivered data reconciled = %v (present %v), want present true", got, present)
+					}
+				} else if present {
+					t.Fatalf("normal delivery has reconciled flag = %v", got)
+				}
+				wantMergedCalls := 0
+				if tc.fixture == "pull_request_closed_merged.json" {
+					wantMergedCalls = 1
+				}
+				if len(merger.calls) != wantMergedCalls {
+					t.Fatalf("MarkMerged calls = %v, want %d", merger.calls, wantMergedCalls)
+				}
+				if wantMergedCalls == 1 && merger.calls[0] != "INFRA-55 "+prURL {
+					t.Fatalf("MarkMerged call = %q", merger.calls[0])
+				}
+			})
+		}
+	}
+}
+
+func TestGitHubWebhookReconciledReplayInsertsOnce(t *testing.T) {
+	const delivery = "delivery-reconciled-replay"
+	st := &fakeGitHubStore{
+		project:             model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject:          true,
+		ticket:              model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+		hasTicket:           true,
+		redeliveryRequested: map[string]bool{delivery: true},
+	}
+	merger := &fakeMerger{closed: true}
+	s := newWebhookServer(webhookTestSecret, st, merger)
+	body := webhookFixture(t, "pull_request_closed_merged.json")
+	sig := signWebhook(body, webhookTestSecret)
+	for i := 0; i < 2; i++ {
+		rec := postWebhook(t, s, "pull_request", delivery, body, sig)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("attempt %d status = %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if len(st.events) != 1 {
+		t.Fatalf("replay stored %d events, want 1", len(st.events))
+	}
+	if len(st.inserted) != 2 || !st.inserted[0] || st.inserted[1] {
+		t.Fatalf("inserted flags = %v, want [true false]", st.inserted)
+	}
+	if got, present := eventReconciledFlag(t, st.events[0].Data); !present || !got {
+		t.Fatalf("stored data reconciled = %v (present %v), want present true", got, present)
+	}
+	if st.markerHits != 2 {
+		t.Fatalf("marker lookups = %d, want 2", st.markerHits)
+	}
+	// A merged pull_request.closed still drives MarkMerged on the replay.
+	if len(merger.calls) != 2 {
+		t.Fatalf("MarkMerged calls = %v, want 2", merger.calls)
+	}
+}
+
+func TestGitHubWebhookReplayKeepsFirstWriteWhenMarkerAppearsLater(t *testing.T) {
+	const delivery = "delivery-first-write"
+	st := &fakeGitHubStore{
+		project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject: true,
+		ticket:     model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+		hasTicket:  true,
+	}
+	merger := &fakeMerger{}
+	s := newWebhookServer(webhookTestSecret, st, merger)
+	body := webhookFixture(t, "pull_request_closed_merged.json")
+	sig := signWebhook(body, webhookTestSecret)
+	rec := postWebhook(t, s, "pull_request", delivery, body, sig)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("original status = %d %s", rec.Code, rec.Body.String())
+	}
+	if got, present := eventReconciledFlag(t, st.events[0].Data); present || got {
+		t.Fatalf("original data reconciled = %v (present %v), want absent", got, present)
+	}
+	// The reconciler later marks the delivery; a replay is deduped by GUID and
+	// the already-recorded event stays reconciled=false (first-write-wins).
+	st.redeliveryRequested = map[string]bool{delivery: true}
+	rec = postWebhook(t, s, "pull_request", delivery, body, sig)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("replay status = %d %s", rec.Code, rec.Body.String())
+	}
+	if len(st.events) != 1 || len(st.inserted) != 2 || !st.inserted[0] || st.inserted[1] {
+		t.Fatalf("stored=%d inserted=%v, want one event with [true false]", len(st.events), st.inserted)
+	}
+	if got, present := eventReconciledFlag(t, st.events[0].Data); present || got {
+		t.Fatalf("existing event changed reconciled = %v (present %v), want absent", got, present)
+	}
+	if len(merger.calls) != 2 {
+		t.Fatalf("MarkMerged calls = %v, want 2", merger.calls)
+	}
+}
+
+func TestGitHubWebhookRecoveryMarkerLookupErrorContinues(t *testing.T) {
+	old := slog.Default()
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	st := &fakeGitHubStore{
+		project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject: true,
+		ticket:     model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+		hasTicket:  true,
+		markerErr:  errors.New("recovery store unavailable"),
+	}
+	s := newWebhookServer(webhookTestSecret, st, &fakeMerger{})
+	body := webhookFixture(t, "issue_comment_created.json")
+	rec := postWebhook(t, s, "issue_comment", "delivery-marker-error", body, signWebhook(body, webhookTestSecret))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d %s, want 202 despite marker lookup error", rec.Code, rec.Body.String())
+	}
+	if st.markerHits != 1 {
+		t.Fatalf("marker lookups = %d, want 1", st.markerHits)
+	}
+	if len(st.events) != 1 {
+		t.Fatalf("stored %d events, want 1", len(st.events))
+	}
+	if got, present := eventReconciledFlag(t, st.events[0].Data); present || got {
+		t.Fatalf("data reconciled = %v (present %v), want absent after lookup error", got, present)
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, `"level":"WARN"`) || !strings.Contains(logs, "recovery marker lookup failed") {
+		t.Fatalf("marker lookup error was not logged as a warning: %s", logs)
+	}
+	if strings.Contains(logs, webhookTestSecret) || strings.Contains(logs, "SECRET_COMMENT_MARKER") {
+		t.Fatalf("secret or raw payload appeared in logs: %s", logs)
 	}
 }
 
@@ -326,6 +549,9 @@ func TestGitHubWebhookIgnoresUnknownRepositoryAndUnsupported(t *testing.T) {
 	}
 	if len(st.events) != 0 {
 		t.Fatalf("unsupported action stored event")
+	}
+	if st.markerHits != 0 {
+		t.Fatalf("ignored events looked up recovery marker %d time(s)", st.markerHits)
 	}
 }
 

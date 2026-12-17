@@ -145,6 +145,66 @@ func TestNormalizeFixtures(t *testing.T) {
 	}
 }
 
+func TestMarkReconciledFixtures(t *testing.T) {
+	cases := []struct {
+		fixture string
+		event   string
+	}{
+		{"pull_request_opened.json", EventPullRequest},
+		{"pull_request_closed_merged.json", EventPullRequest},
+		{"pull_request_closed_unmerged.json", EventPullRequest},
+		{"pull_request_reopened.json", EventPullRequest},
+		{"pull_request_synchronize.json", EventPullRequest},
+		{"pull_request_ready_for_review.json", EventPullRequest},
+		{"pull_request_review_submitted.json", EventPullRequestReview},
+		{"check_run_completed.json", EventCheckRun},
+		{"check_suite_completed.json", EventCheckSuite},
+		{"issue_comment_created.json", EventIssueComment},
+		{"push.json", EventPush},
+	}
+	for _, tc := range cases {
+		t.Run(tc.fixture, func(t *testing.T) {
+			raw := readFixture(t, tc.fixture)
+			n, handled, err := Normalize(tc.event, raw, testOperatorLogin)
+			if err != nil || !handled {
+				t.Fatalf("Normalize: handled=%v err=%v", handled, err)
+			}
+			normal, err := json.Marshal(n.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(normal), `"reconciled"`) {
+				t.Fatalf("normal delivery data has reconciled flag: %s", normal)
+			}
+			if !MarkReconciled(&n) {
+				t.Fatal("MarkReconciled returned false")
+			}
+			reconciled, err := json.Marshal(n.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]any
+			if err := json.Unmarshal(reconciled, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := fields["reconciled"]; !ok || got != true {
+				t.Fatalf("reconciled data = %s, want reconciled=true", reconciled)
+			}
+		})
+	}
+
+	ping, handled, err := Normalize(EventPing, readFixture(t, "ping.json"), testOperatorLogin)
+	if err != nil || !handled {
+		t.Fatalf("ping: handled=%v err=%v", handled, err)
+	}
+	if MarkReconciled(&ping) {
+		t.Fatal("MarkReconciled marked ping data")
+	}
+	if MarkReconciled(nil) {
+		t.Fatal("MarkReconciled(nil) = true")
+	}
+}
+
 func TestNormalizePingAndUnsupported(t *testing.T) {
 	raw := readFixture(t, "ping.json")
 	n, handled, err := Normalize(EventPing, raw, testOperatorLogin)

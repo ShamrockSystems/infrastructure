@@ -30,6 +30,7 @@ const MaxGitHubWebhookBody = 10 << 20
 type githubEventStore interface {
 	FindGitHubProject(ctx context.Context, repo string) (model.Project, bool, error)
 	FindGitHubTicket(ctx context.Context, projectID, prURL, branch string) (model.Ticket, bool, error)
+	WebhookDeliveryRedeliveryRequested(ctx context.Context, projectID, guid string) (bool, error)
 	EmitEventOnce(ctx context.Context, ev events.Event) (events.Event, bool, error)
 }
 
@@ -140,6 +141,24 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A reconciler-requested redelivery shares the original X-GitHub-Delivery
+	// GUID; the server writes the recovery marker before the runner asks GitHub
+	// to redeliver, so a marked delivery is the recovered event. A marker
+	// lookup failure must not reject the webhook: record it unreconciled. If the
+	// original delivery was already stored, EmitEventOnce dedupes on the same
+	// GUID and the earlier row keeps reconciled=false (first-write-wins).
+	deliveryGUID := strings.TrimSpace(r.Header.Get("X-GitHub-Delivery"))
+	reconciled := false
+	if deliveryGUID != "" {
+		requested, markerErr := st.WebhookDeliveryRedeliveryRequested(r.Context(), proj.ID, deliveryGUID)
+		if markerErr != nil {
+			slog.Warn("github webhook: recovery marker lookup failed",
+				"type", normalized.Type, "project", proj.Slug, "err", markerErr)
+		} else if requested {
+			reconciled = github.MarkReconciled(&normalized)
+		}
+	}
+
 	ticket, hasTicket, err := st.FindGitHubTicket(r.Context(), proj.ID, normalized.PRURL, normalized.Branch)
 	if err != nil {
 		slog.Error("github webhook: ticket lookup failed", "type", normalized.Type, "project", proj.Slug, "err", err)
@@ -158,7 +177,7 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		Subject:   subject,
 		TrustTier: normalized.TrustTier,
 		Data:      normalized.Data,
-		DedupeKey: strings.TrimSpace(r.Header.Get("X-GitHub-Delivery")),
+		DedupeKey: deliveryGUID,
 	}
 	ticketKey := ""
 	if hasTicket {
@@ -173,7 +192,7 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("github webhook: event recorded",
 		"type", normalized.Type, "project", proj.Slug, "ticket", ticketKey,
-		"trust", string(normalized.TrustTier), "inserted", inserted)
+		"trust", string(normalized.TrustTier), "reconciled", reconciled, "inserted", inserted)
 
 	// A merged pull_request.closed drives MarkMerged. Call it even on a
 	// replayed delivery: MarkMerged is idempotent, so a retry after a crash
