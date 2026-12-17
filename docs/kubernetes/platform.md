@@ -85,8 +85,12 @@
   VMSingle's 40-label limit and VMAgent's old 1Gi memory limit), kube-apiserver
   (`job="apiserver"`) via the default `kubernetes` Service, the VM
   components' own metrics (serviceMonitor and auto-created self-scrapes),
-  and one cluster-wide VMPodScrape for
-  `prometheus.io/scrape`, `/port` and `/path` annotations. Kept as two apps
+  one cluster-wide VMPodScrape for
+  `prometheus.io/scrape`, `/port` and `/path` annotations, and the app
+  charts' own ServiceMonitors: cert-manager's (controller, webhook and
+  cainjector on `targetPort: http-metrics`, 9402) and Kyverno's four
+  (admission, background, cleanup and reports controllers on `metrics-port`,
+  8000), all converted by the VM operator. Kept as two apps
   so deleting the CRs never strands finalizers without the operator. Argo
   CD 3.6.3 has a built-in wildcard health check for all
   `operator.victoriametrics.com` kinds (`status.updateStatus`), so
@@ -95,8 +99,8 @@
   (or `* | stats by (kubernetes.pod_namespace) count() rows` for volume). Host
   push (INFRA-9/10/11), UPS (INFRA-12), the remaining per-app monitors
   (INFRA-13; CNPG operator and databases are in place through
-  `_monitoring.nix`), alerting (INFRA-14) and Kubernetes Events are
-  separate tickets.
+  `_monitoring.nix`, as are cert-manager and Kyverno through their charts),
+  alerting (INFRA-14) and Kubernetes Events are separate tickets.
 
 - **Host telemetry ingest** (`modules/kubernetes/apps/victoria-metrics.nix`,
   INFRA-9): a write-only VMAuth (`ingest`, 2 replicas spread over nodes) at
