@@ -119,9 +119,10 @@ type fakeRunnerHC struct {
 	gets    int
 	lists   int
 	read    string
+	runBG   []byte
 }
 
-func (f *fakeRunnerHC) RunBG(context.Context, []string) ([]byte, error) { return nil, nil }
+func (f *fakeRunnerHC) RunBG(context.Context, []string) ([]byte, error) { return f.runBG, nil }
 func (f *fakeRunnerHC) Get(context.Context, string) (hcStatus, error) {
 	f.gets++
 	return f.get, f.getErr

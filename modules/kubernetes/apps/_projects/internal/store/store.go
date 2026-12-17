@@ -1929,6 +1929,35 @@ func (s *Store) DeleteRoleBinding(ctx context.Context, id string) (model.Princip
 	return b, err
 }
 
+// RequeueOrphanedClaims puts runs back in the queue whose claim response was
+// lost (or whose launch never reached the runner): still booting, no hc
+// terminal recorded, never seen by a heartbeat, and claimed over two minutes
+// ago. Requeue rather than block so no triage is needed; a tracked run is
+// heartbeat-stamped within seconds even while launching, so only lost claims
+// match.
+func (s *Store) RequeueOrphanedClaims(ctx context.Context) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE agent_runs
+		SET status = 'queued',
+		    started_at = NULL,
+		    hc_addr = '',
+		    hc_name = '',
+		    runner_seen_at = NULL
+		WHERE status = 'booting'
+		  AND hc_addr = ''
+		  AND hc_name = ''
+		  AND runner_seen_at IS NULL
+		  AND started_at < now() - interval '2 minutes'
+	`)
+	if err != nil {
+		return 0, err
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyRunsChanged()
+	}
+	return tag.RowsAffected(), nil
+}
+
 // ListStaleRuns returns launched runs the runner has not reported on since
 // cutoff (or, never seen, that started before it).
 func (s *Store) ListStaleRuns(ctx context.Context, cutoff time.Time) ([]model.AgentRun, error) {

@@ -360,8 +360,9 @@ func (s *Service) post(ctx context.Context, run model.AgentRun, actor Actor, con
 // deploy) takes seconds; ten minutes is a runner that is down.
 const StaleAfter = 10 * time.Minute
 
-// Sweep marks launched runs the runner stopped reporting on as lost, once a
-// minute. The runner kills their terminals if it comes back.
+// Sweep requeues orphaned never-launched claims and marks launched runs the
+// runner stopped reporting on as lost, once a minute. The runner kills their
+// terminals if it comes back.
 func (s *Service) Sweep(ctx context.Context) {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -371,15 +372,27 @@ func (s *Service) Sweep(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		runs, err := s.store.ListStaleRuns(ctx, time.Now().Add(-StaleAfter))
-		if err != nil {
-			slog.Warn("lifecycle: stale sweep failed", "err", err)
-			continue
-		}
-		for _, r := range runs {
-			if _, err := s.Abandon(ctx, r, model.RunLost, fmt.Sprintf("the herdr runner stopped reporting on it for %s", StaleAfter), "", nil); err != nil && !errors.Is(err, ErrAlreadyClosed) {
-				slog.Warn("lifecycle: mark lost failed", "run", r.ID, "err", err)
-			}
+		s.SweepOnce(ctx)
+	}
+}
+
+// SweepOnce runs one reconciliation pass: lost claim responses go back to
+// queued (so they are never stuck or needing triage), then launched runs the
+// runner has not reported on for StaleAfter are marked lost.
+func (s *Service) SweepOnce(ctx context.Context) {
+	if n, err := s.store.RequeueOrphanedClaims(ctx); err != nil {
+		slog.Warn("lifecycle: requeue orphaned claims failed", "err", err)
+	} else if n > 0 {
+		slog.Info("lifecycle: requeued orphaned claims", "runs", n)
+	}
+	runs, err := s.store.ListStaleRuns(ctx, time.Now().Add(-StaleAfter))
+	if err != nil {
+		slog.Warn("lifecycle: stale sweep failed", "err", err)
+		return
+	}
+	for _, r := range runs {
+		if _, err := s.Abandon(ctx, r, model.RunLost, fmt.Sprintf("the herdr runner stopped reporting on it for %s", StaleAfter), "", nil); err != nil && !errors.Is(err, ErrAlreadyClosed) {
+			slog.Warn("lifecycle: mark lost failed", "run", r.ID, "err", err)
 		}
 	}
 }

@@ -469,6 +469,89 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	}
 }
 
+// TestSweepRequeuesOrphanedClaims covers the lost-claim case: a booting run
+// with no hc terminal, never seen by the runner, still unclaimed after two
+// minutes goes back to queued (not blocked); tracked or fresh claims stay.
+func TestSweepRequeuesOrphanedClaims(t *testing.T) {
+	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SeedDefaults(ctx, pool, db.SeedConfig{Issuer: "https://id.example/realms/x", OperatorSub: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	lc := lifecycle.New(st, nil)
+	proj, err := st.CreateProject(ctx, "lc-sweep-test", "LCS", "Lifecycle sweep test", "", nil, "qwen:high", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := func(b string) bool { return runner.BackendAllowed(b, []string{"qwen"}) }
+	newClaimed := func(backend string) model.AgentRun {
+		r, err := st.CreateRun(ctx, model.AgentRun{ProjectID: proj.ID, AssumedRole: "worker", Backend: backend, Prompt: "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err = st.ClaimNextQueuedRun(ctx, allow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	backdate := func(id string) {
+		if _, err := pool.Exec(ctx, `UPDATE agent_runs SET started_at = now() - interval '3 minutes' WHERE id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	orphan := newClaimed("qwen:high")
+	backdate(orphan.ID)
+	tracked := newClaimed("qwen:high")
+	backdate(tracked.ID)
+	if _, err := pool.Exec(ctx, `UPDATE agent_runs SET hc_addr = 't1', hc_name = 'proj-tracked' WHERE id = $1`, tracked.ID); err != nil {
+		t.Fatal(err)
+	}
+	seen := newClaimed("qwen:high")
+	backdate(seen.ID)
+	if _, err := st.RunnerHeartbeat(ctx, []string{seen.ID}); err != nil {
+		t.Fatal(err)
+	}
+	fresh := newClaimed("qwen:high")
+
+	lc.SweepOnce(ctx)
+
+	got, err := st.GetRun(ctx, orphan.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.RunQueued || got.StartedAt != nil || got.HCAddr != "" || got.HCName != "" || got.RunnerSeenAt != nil {
+		t.Fatalf("orphaned claim not requeued: status=%s started=%v hc=%q/%q seen=%v", got.Status, got.StartedAt, got.HCAddr, got.HCName, got.RunnerSeenAt)
+	}
+	for _, id := range []string{tracked.ID, seen.ID, fresh.ID} {
+		got, err := st.GetRun(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != model.RunBooting {
+			t.Fatalf("run %s should stay booting, got %s", id, got.Status)
+		}
+	}
+	// Requeued means takeable again, not blocked waiting for triage.
+	again, err := st.ClaimNextQueuedRun(ctx, allow)
+	if err != nil || again.ID != orphan.ID || again.Status != model.RunBooting {
+		t.Fatalf("requeued claim not reclaimable: %+v %v", again, err)
+	}
+}
+
 func containsKey(xs []string, x string) bool {
 	for _, v := range xs {
 		if v == x {
