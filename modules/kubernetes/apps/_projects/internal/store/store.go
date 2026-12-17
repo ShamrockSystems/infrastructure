@@ -657,6 +657,7 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 		return model.Ticket{}, err
 	}
 	_ = json.Unmarshal(curLabels, &cur.Labels)
+	before := cur
 
 	if p.Title != nil {
 		cur.Title = *p.Title
@@ -699,7 +700,7 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 		return model.Ticket{}, err
 	}
 
-	ev, _ := json.Marshal(map[string]any{"title": cur.Title, "priority": cur.Priority, "pr_url": cur.PRURL})
+	ev, _ := json.Marshal(map[string]any{"title": cur.Title, "priority": cur.Priority, "pr_url": cur.PRURL, "changes": ticketChanges(before, cur)})
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO ticket_events (ticket_id, actor_principal_id, assumed_role, kind, payload)
 		VALUES ($1, $2, $3, 'updated', $4::jsonb)
@@ -711,6 +712,42 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 		return model.Ticket{}, err
 	}
 	return cur, nil
+}
+
+// ticketChanges lists the fields an update changed, as {"from", "to"}
+// (the description only as changed: it can be long).
+func ticketChanges(a, b model.Ticket) map[string]any {
+	ch := map[string]any{}
+	add := func(k string, from, to any) { ch[k] = map[string]any{"from": from, "to": to} }
+	if a.Title != b.Title {
+		add("title", a.Title, b.Title)
+	}
+	if a.BodyMD != b.BodyMD {
+		ch["body_md"] = true
+	}
+	if a.Priority != b.Priority {
+		add("priority", a.Priority, b.Priority)
+	}
+	if strings.Join(a.Labels, "\x00") != strings.Join(b.Labels, "\x00") {
+		add("labels", a.Labels, b.Labels)
+	}
+	ae, be := "", ""
+	if a.EpicID != nil {
+		ae = *a.EpicID
+	}
+	if b.EpicID != nil {
+		be = *b.EpicID
+	}
+	if ae != be {
+		add("epic_id", ae, be)
+	}
+	if a.PRURL != b.PRURL {
+		add("pr_url", a.PRURL, b.PRURL)
+	}
+	if a.AssigneeRole != b.AssigneeRole {
+		add("assignee_role", a.AssigneeRole, b.AssigneeRole)
+	}
+	return ch
 }
 
 func (s *Store) TransitionTicket(ctx context.Context, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
@@ -1093,18 +1130,34 @@ func (s *Store) GetRun(ctx context.Context, id string) (model.AgentRun, error) {
 }
 
 func (s *Store) ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error) {
+	return s.ListRunsFiltered(ctx, RunFilter{Project: projectSlug, ActiveOnly: activeOnly, Limit: limit})
+}
+
+// RunFilter narrows ListRunsFiltered; empty fields don't filter.
+type RunFilter struct {
+	Project    string
+	TicketKey  string
+	ParentID   string
+	ActiveOnly bool
+	Limit      int
+}
+
+func (s *Store) ListRunsFiltered(ctx context.Context, f RunFilter) ([]model.AgentRun, error) {
+	limit := f.Limit
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	var conds []string
 	var args []any
 	idx := 1
-	if projectSlug != "" {
-		conds = append(conds, fmt.Sprintf("p.slug = $%d", idx))
-		args = append(args, projectSlug)
-		idx++
+	for _, c := range []struct{ col, val string }{{"p.slug", f.Project}, {"t.key", f.TicketKey}, {"r.parent_run_id::text", f.ParentID}} {
+		if c.val != "" {
+			conds = append(conds, fmt.Sprintf("%s = $%d", c.col, idx))
+			args = append(args, c.val)
+			idx++
+		}
 	}
-	if activeOnly {
+	if f.ActiveOnly {
 		conds = append(conds, "r.status IN ('queued','booting','working','idle','blocked')")
 	}
 	where := ""
@@ -1513,6 +1566,56 @@ func (s *Store) CloseRun(ctx context.Context, runID string, status model.RunStat
 		return model.AgentRun{}, ErrConflict
 	}
 	return s.GetRun(ctx, runID)
+}
+
+// CancelQueuedRun abandons a run the runner hasn't claimed yet. ErrConflict:
+// it was claimed (or ended) first, and has to be stopped through the runner.
+func (s *Store) CancelQueuedRun(ctx context.Context, runID, why string) (model.AgentRun, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE agent_runs
+		SET status = 'abandoned', outcome_summary = $2, reported_at = now(), finished_at = now()
+		WHERE id = $1 AND status = 'queued'
+	`, runID, why)
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return model.AgentRun{}, ErrConflict
+	}
+	return s.GetRun(ctx, runID)
+}
+
+// ListRunSteering returns the messages queued for a run, oldest first.
+func (s *Store) ListRunSteering(ctx context.Context, runID string) ([]model.SteeringMessage, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, run_id, sender_discord_id, mode, message, status, error, created_at, delivered_at
+		FROM steering_queue WHERE run_id = $1 ORDER BY created_at
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.SteeringMessage
+	for rows.Next() {
+		var m model.SteeringMessage
+		if err := rows.Scan(&m.ID, &m.RunID, &m.SenderDiscordID, &m.Mode, &m.Message, &m.Status, &m.Error, &m.CreatedAt, &m.DeliveredAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteRoleBinding(ctx context.Context, id string) (model.PrincipalRoleBinding, error) {
+	var b model.PrincipalRoleBinding
+	err := s.pool.QueryRow(ctx, `
+		DELETE FROM principal_role_bindings WHERE id = $1
+		RETURNING id, principal_id, role_name, project_id, created_at
+	`, id).Scan(&b.ID, &b.PrincipalID, &b.RoleName, &b.ProjectID, &b.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return b, ErrNotFound
+	}
+	return b, err
 }
 
 // ListStaleRuns returns launched runs the runner has not reported on since

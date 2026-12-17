@@ -78,6 +78,12 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/messages", s.requireSession(true, s.handlePostMessage))
 
 	mux.HandleFunc("GET /api/v1/runs", s.requireSession(false, s.handleListRuns))
+	mux.HandleFunc("GET /api/v1/runs/{id}", s.requireSession(false, s.handleGetRun))
+	mux.HandleFunc("POST /api/v1/runs/{id}/stop", s.requireSession(true, s.handleStopRun))
+	mux.HandleFunc("POST /api/v1/runs/{id}/steer", s.requireSession(true, s.handleSteerRun))
+	mux.HandleFunc("GET /api/v1/tickets/{key}/brief", s.requireSession(false, s.handleTicketBrief))
+	mux.HandleFunc("GET /api/v1/schedules/preview", s.requireSession(false, s.handleSchedulePreview))
+	mux.HandleFunc("DELETE /api/v1/admin/bindings/{id}", s.requireSession(true, s.handleDeleteBinding))
 	mux.HandleFunc("GET /api/v1/capacity", s.requireSession(false, s.handleCapacity))
 	mux.HandleFunc("POST /api/v1/runs", s.requireSession(true, s.handleCreateRun))
 
@@ -549,13 +555,44 @@ func (s *UIServer) handleUpdateTicket(w http.ResponseWriter, r *http.Request, c 
 		PRURL        *string  `json:"pr_url"`
 		CommitSHA    *string  `json:"commit_sha"`
 		AssigneeRole *string  `json:"assignee_role"`
+		// EpicID: absent leaves it, "" or null clears it.
+		EpicID json.RawMessage `json:"epic_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	var epicID *string
+	clearEpic := false
+	if len(req.EpicID) > 0 {
+		var e *string
+		if err := json.Unmarshal(req.EpicID, &e); err != nil {
+			apiErr(w, http.StatusBadRequest, "epic_id: a string or null")
+			return
+		}
+		if e == nil || *e == "" {
+			clearEpic = true
+		} else {
+			ep, err := s.store.GetEpic(r.Context(), *e)
+			if err != nil || ep.ProjectID != t.ProjectID {
+				apiErr(w, http.StatusBadRequest, "epic not found in this project")
+				return
+			}
+			epicID = e
+		}
+	}
+	if req.Priority != nil && !validPriority(*req.Priority) {
+		apiErr(w, http.StatusBadRequest, "priority: low, medium, high or urgent")
+		return
+	}
+	if req.Title != nil && strings.TrimSpace(*req.Title) == "" {
+		apiErr(w, http.StatusBadRequest, "title can't be empty")
+		return
+	}
 	pid := c.Principal.ID
 	updated, err := s.store.UpdateTicket(r.Context(), t.ID, store.UpdateTicketParams{
+		EpicID:      epicID,
+		ClearEpic:   clearEpic,
 		Title:       req.Title,
 		BodyMD:      req.BodyMD,
 		Priority:    req.Priority,
@@ -696,7 +733,14 @@ func (s *UIServer) handlePostMessage(w http.ResponseWriter, r *http.Request, c a
 
 func (s *UIServer) handleListRuns(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
 	q := r.URL.Query()
-	list, err := s.store.ListRuns(r.Context(), q.Get("project"), q.Get("active") == "1", 50)
+	limit := 50
+	if n, err := fmt.Sscan(q.Get("limit"), &limit); n != 1 || err != nil {
+		limit = 50
+	}
+	list, err := s.store.ListRunsFiltered(r.Context(), store.RunFilter{
+		Project: q.Get("project"), TicketKey: q.Get("ticket"), ParentID: q.Get("parent"),
+		ActiveOnly: q.Get("active") == "1", Limit: limit,
+	})
 	if err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -749,8 +793,23 @@ func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c aut
 		if b, _, _, err := s.store.ResolveChannelForTicket(r.Context(), t); err == nil {
 			bindingID = &b.ID
 		}
+		if strings.TrimSpace(req.Prompt) == "" {
+			prompt, err := defaultBrief(t, req.AssumedRole)
+			if err != nil {
+				apiErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			req.Prompt = prompt
+		} else if req.AssumedRole == "reviewer" && workspace.PRNumber(t.PRURL) == "" {
+			apiErr(w, http.StatusBadRequest, t.Key+" has no pull request to review")
+			return
+		}
 	} else if b, err := s.store.GetActiveBinding(r.Context(), model.OwnerProject, proj.ID); err == nil {
 		bindingID = &b.ID
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		apiErr(w, http.StatusBadRequest, "a run without a ticket needs a prompt")
+		return
 	}
 	pid := c.Principal.ID
 	run, err := s.store.CreateRun(r.Context(), model.AgentRun{
@@ -877,6 +936,10 @@ func (s *UIServer) handleCreateSchedule(w http.ResponseWriter, r *http.Request, 
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if strings.TrimSpace(req.Name) == "" || (strings.TrimSpace(req.PromptTemplate) == "" && req.AssumedRole != "orchestrator") {
+		apiErr(w, http.StatusBadRequest, "name and prompt_template (optional for orchestrator schedules) are required")
+		return
+	}
 	next, err := scheduler.NextAfter(req.CronExpr, req.NthWeekday, req.Timezone, time.Now().UTC())
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid cron: "+err.Error())
@@ -963,8 +1026,8 @@ func (s *UIServer) handleUpdateSchedule(w http.ResponseWriter, r *http.Request, 
 	if req.OverlapPolicy != nil {
 		sc.OverlapPolicy = strings.TrimSpace(*req.OverlapPolicy)
 	}
-	if sc.Name == "" || sc.CronExpr == "" || strings.TrimSpace(sc.PromptTemplate) == "" {
-		apiErr(w, http.StatusBadRequest, "name, cron_expr, and prompt_template are required")
+	if sc.Name == "" || sc.CronExpr == "" || (strings.TrimSpace(sc.PromptTemplate) == "" && sc.AssumedRole != "orchestrator") {
+		apiErr(w, http.StatusBadRequest, "name, cron_expr, and prompt_template (optional for orchestrator schedules) are required")
 		return
 	}
 	next, err := scheduler.NextAfter(sc.CronExpr, sc.NthWeekday, sc.Timezone, time.Now().UTC())
@@ -1101,4 +1164,208 @@ func (s *UIServer) handleCapacity(w http.ResponseWriter, r *http.Request, _ auth
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
+}
+
+func validPriority(p string) bool {
+	switch p {
+	case "low", "medium", "high", "urgent":
+		return true
+	}
+	return false
+}
+
+// defaultBrief is the prompt a run on a ticket gets when none is given.
+func defaultBrief(t model.Ticket, role string) (string, error) {
+	switch role {
+	case "", "worker":
+		return orchestration.WorkerPrompt(t), nil
+	case "reviewer":
+		n := workspace.PRNumber(t.PRURL)
+		if n == "" {
+			return "", fmt.Errorf("%s has no pull request to review", t.Key)
+		}
+		return orchestration.ReviewPrompt(t, n), nil
+	}
+	return "", fmt.Errorf("no standard brief for role %q: write a prompt", role)
+}
+
+func (s *UIServer) handleTicketBrief(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "ticket not found")
+		return
+	}
+	p, err := defaultBrief(t, r.URL.Query().Get("role"))
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"prompt": p})
+}
+
+func (s *UIServer) handleGetRun(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	run, err := s.store.GetRun(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	steering, _ := s.store.ListRunSteering(r.Context(), run.ID)
+	children, _ := s.store.ListRunsFiltered(r.Context(), store.RunFilter{ParentID: run.ID, Limit: 50})
+	if steering == nil {
+		steering = []model.SteeringMessage{}
+	}
+	if children == nil {
+		children = []model.AgentRun{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"run": run, "steering": steering, "children": children})
+}
+
+// handleStopRun cancels a queued run outright, and asks the runner to
+// interrupt (stop the current turn) or kill (end the run, close its
+// terminal) a launched one.
+func (s *UIServer) handleStopRun(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	run, err := s.store.GetRun(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err := c.RequireCap(model.CapRunStop, run.ProjectSlug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		Kill bool `json:"kill"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req)
+	if !run.Status.IsActive() {
+		apiErr(w, http.StatusConflict, "the run already ended ("+string(run.Status)+")")
+		return
+	}
+	if run.Status == model.RunQueued {
+		if req.Kill {
+			if got, err := s.store.CancelQueuedRun(r.Context(), run.ID, "cancelled by "+c.Principal.DisplayName+" before it started"); err == nil {
+				writeJSON(w, http.StatusOK, map[string]any{"run": got, "action": "cancelled"})
+				return
+			} else if !errors.Is(err, store.ErrConflict) {
+				apiErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			// Claimed meanwhile: stop it through the runner.
+		} else {
+			apiErr(w, http.StatusConflict, "the run hasn't started: nothing to interrupt")
+			return
+		}
+	}
+	msg, action := "__interrupt__", "interrupt requested"
+	if req.Kill {
+		msg, action = "__kill__", "stop requested"
+	}
+	if _, err := s.store.EnqueueSteering(r.Context(), run.ID, "", model.SteerInterrupt, msg); err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"run": run, "action": action})
+}
+
+func (s *UIServer) handleSteerRun(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	run, err := s.store.GetRun(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err := c.RequireCap(model.CapHerdrSteer, run.ProjectSlug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		Message string             `json:"message"`
+		Mode    model.SteeringMode `json:"mode"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Message = strings.TrimSpace(req.Message)
+	if req.Message == "" || strings.HasPrefix(req.Message, "__") {
+		apiErr(w, http.StatusBadRequest, "message required")
+		return
+	}
+	switch req.Mode {
+	case "":
+		req.Mode = model.SteerQueue
+	case model.SteerQueue, model.SteerInterrupt, model.SteerImmediate:
+	default:
+		apiErr(w, http.StatusBadRequest, "mode: queue, interrupt or immediate")
+		return
+	}
+	if !run.Status.IsActive() {
+		apiErr(w, http.StatusConflict, "the run already ended ("+string(run.Status)+")")
+		return
+	}
+	m, err := s.store.EnqueueSteering(r.Context(), run.ID, "", req.Mode, req.Message)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, m)
+}
+
+// handleSchedulePreview returns a cadence's next five times, for the
+// schedule form.
+func (s *UIServer) handleSchedulePreview(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
+	q := r.URL.Query()
+	tz := q.Get("tz")
+	if tz == "" {
+		tz = "UTC"
+	}
+	var nth *model.NthWeekday
+	if v := q.Get("nth"); v != "" {
+		var wd, n int
+		if _, err := fmt.Sscanf(v, "%d:%d", &n, &wd); err != nil {
+			apiErr(w, http.StatusBadRequest, "nth: <n>:<weekday>")
+			return
+		}
+		nth = &model.NthWeekday{Nth: n, Weekday: wd}
+	}
+	next := []time.Time{}
+	from := time.Now()
+	for i := 0; i < 5; i++ {
+		t, err := scheduler.NextAfter(q.Get("cron"), nth, tz, from)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"error": err.Error(), "next": next})
+			return
+		}
+		next = append(next, t)
+		from = t
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"next": next})
+}
+
+func (s *UIServer) handleDeleteBinding(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	if err := c.RequireCap(model.CapProjectManage, ""); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	id := r.PathValue("id")
+	bindings, err := s.store.ListRoleBindings(r.Context())
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, b := range bindings {
+		if b.ID == id && b.PrincipalID == c.Principal.ID && b.RoleName == c.Role.Name {
+			apiErr(w, http.StatusConflict, "that is the binding you are signed in with: removing it would lock you out")
+			return
+		}
+	}
+	b, err := s.store.DeleteRoleBinding(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		apiErr(w, http.StatusNotFound, "binding not found")
+		return
+	}
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
 }

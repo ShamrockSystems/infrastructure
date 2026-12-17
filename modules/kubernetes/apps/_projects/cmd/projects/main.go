@@ -154,6 +154,7 @@ func runServe(ctx context.Context) {
 	go bot.Start(ctx)
 
 	sched := scheduler.New(st, dp)
+	sched.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	go sched.Start(ctx)
 
 	lc := lifecycle.New(st, bot)

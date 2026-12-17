@@ -70,12 +70,12 @@ type Bot struct {
 	// Dispatch resolves /run's backend; set before Start.
 	Dispatch *dispatch.Dispatcher
 
-	mu          sync.RWMutex
-	session     *discordgo.Session
-	botUserID   string
-	webhookMu   sync.Mutex
-	webhooks    map[string]*discordgo.Webhook // channelID -> webhook
-	webhookIDs  map[string]bool               // webhookID -> true (ignore own echoes)
+	mu         sync.RWMutex
+	session    *discordgo.Session
+	botUserID  string
+	webhookMu  sync.Mutex
+	webhooks   map[string]*discordgo.Webhook // channelID -> webhook
+	webhookIDs map[string]bool               // webhookID -> true (ignore own echoes)
 }
 
 func New(cfg config.Config, st *store.Store) *Bot {
