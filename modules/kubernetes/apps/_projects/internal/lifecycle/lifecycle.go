@@ -110,14 +110,18 @@ func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, o
 	if prURL != "" && !ValidPRURL(prURL) {
 		return model.AgentRun{}, "", errors.New("pr_url must be a https://github.com/<owner>/<repo>/pull/<n> link")
 	}
-	closed, err := s.store.CloseRun(ctx, run.ID, model.RunFinished, outcome, summary, "", verdict)
+	var ticketNote string
+	closed, err := s.store.CloseRunWithEffects(ctx, run.ID, model.RunFinished, outcome, summary, "", func(ctx context.Context, tx *store.Tx, closed model.AgentRun) error {
+		var err error
+		ticketNote, err = applyTicket(ctx, tx, closed, actor, outcome, prURL, verdict)
+		return err
+	}, verdict)
 	if errors.Is(err, store.ErrConflict) {
 		return model.AgentRun{}, "", ErrAlreadyClosed
 	}
 	if err != nil {
 		return model.AgentRun{}, "", err
 	}
-	ticketNote := s.applyTicket(ctx, closed, actor, outcome, prURL, verdict)
 
 	var b strings.Builder
 	head := string(outcome)
@@ -143,14 +147,18 @@ func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.
 	if status != model.RunAbandoned && status != model.RunFailed && status != model.RunLost {
 		return model.AgentRun{}, fmt.Errorf("invalid abandon status %q", status)
 	}
-	closed, err := s.store.CloseRun(ctx, run.ID, status, model.OutcomeUnreported, "", reason)
+	var ticketNote string
+	closed, err := s.store.CloseRunWithEffects(ctx, run.ID, status, model.OutcomeUnreported, "", reason, func(ctx context.Context, tx *store.Tx, closed model.AgentRun) error {
+		var err error
+		ticketNote, err = applyTicket(ctx, tx, closed, systemActor, model.OutcomeUnreported, "", "")
+		return err
+	})
 	if errors.Is(err, store.ErrConflict) {
 		return model.AgentRun{}, ErrAlreadyClosed
 	}
 	if err != nil {
 		return model.AgentRun{}, err
 	}
-	ticketNote := s.applyTicket(ctx, closed, systemActor, model.OutcomeUnreported, "", "")
 	s.post(ctx, closed, systemActor, abandonMessage(closed, status, reason, ticketNote, tail, activity), false)
 	return closed, nil
 }
@@ -187,23 +195,32 @@ func abandonMessage(run model.AgentRun, status model.RunStatus, reason, ticketNo
 }
 
 // applyTicket moves a worker run's ticket and labels it, and releases the
-// run's lease. It returns a line for the message, or "".
-func (s *Service) applyTicket(ctx context.Context, run model.AgentRun, actor Actor, outcome model.RunOutcome, prURL string, verdict model.ReviewVerdict) string {
+// run's lease, inside the close transaction. It returns a line for the
+// message, or "". A missing ticket is a no-op (the close still commits); any
+// other failure aborts the transaction so the close can be retried whole.
+func applyTicket(ctx context.Context, tx *store.Tx, run model.AgentRun, actor Actor, outcome model.RunOutcome, prURL string, verdict model.ReviewVerdict) (string, error) {
 	if run.TicketID == nil || run.TicketKey == "" {
-		return ""
+		return "", nil
 	}
-	t, err := s.store.GetTicketByKey(ctx, run.TicketKey)
+	t, err := tx.GetTicketByKey(ctx, run.TicketKey)
+	if errors.Is(err, store.ErrNotFound) {
+		return "", nil
+	}
 	if err != nil {
-		return ""
+		return "", err
 	}
 	// Drop the lease the run's agent took: claim_ticket labels it with the
 	// run's session_ref; the agent finishing may also hold it under its
 	// principal.
-	if l, err := s.store.GetActiveLease(ctx, t.ID); err == nil {
+	if l, err := tx.GetActiveLease(ctx, t.ID); err == nil {
 		mine := strings.Contains(l.HolderLabel, model.RunSessionRef(run.ID))
 		if mine || (actor.PrincipalID != nil && l.HolderPrincipalID == *actor.PrincipalID) {
-			_ = s.store.ReleaseLease(ctx, t.ID, "", true)
+			if err := tx.ReleaseLease(ctx, t.ID, "", true); err != nil {
+				return "", err
+			}
 		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return "", err
 	}
 
 	var (
@@ -239,33 +256,36 @@ func (s *Service) applyTicket(ctx context.Context, run model.AgentRun, actor Act
 			add, remove = []string{"review-approved"}, []string{"changes-requested"}
 		}
 	default:
-		return ""
+		return "", nil
 	}
 
 	var notes []string
 	if labels, changed := relabel(t.Labels, add, remove); changed {
-		if _, err := s.store.UpdateTicket(ctx, t.ID, store.UpdateTicketParams{Labels: labels, HasLabels: true}, actor.PrincipalID, actor.Role); err == nil {
-			for _, l := range add {
-				if !contains(t.Labels, l) {
-					notes = append(notes, "labelled `"+l+"`")
-				}
+		if _, err := tx.UpdateTicket(ctx, t.ID, store.UpdateTicketParams{Labels: labels, HasLabels: true}, actor.PrincipalID, actor.Role); err != nil {
+			return "", err
+		}
+		for _, l := range add {
+			if !contains(t.Labels, l) {
+				notes = append(notes, "labelled `"+l+"`")
 			}
 		}
 	}
 	if to != "" && t.Status != to {
-		if _, err := s.store.TransitionTicket(ctx, t.ID, t.Status, to, prURL, actor.PrincipalID, actor.Role); err == nil {
-			notes = append(notes, fmt.Sprintf("%s: %s → %s", t.Key, t.Status, to))
-		} else {
+		if _, err := tx.TransitionTicket(ctx, t.ID, t.Status, to, prURL, actor.PrincipalID, actor.Role); err != nil {
 			slog.Warn("lifecycle: ticket transition failed", "ticket", t.Key, "err", err)
+			return "", err
 		}
+		notes = append(notes, fmt.Sprintf("%s: %s → %s", t.Key, t.Status, to))
 	} else if prURL != "" && t.PRURL != prURL {
 		pr := prURL
-		_, _ = s.store.UpdateTicket(ctx, t.ID, store.UpdateTicketParams{PRURL: &pr}, actor.PrincipalID, actor.Role)
+		if _, err := tx.UpdateTicket(ctx, t.ID, store.UpdateTicketParams{PRURL: &pr}, actor.PrincipalID, actor.Role); err != nil {
+			return "", err
+		}
 	}
 	if len(notes) == 0 {
-		return ""
+		return "", nil
 	}
-	return "Ticket " + strings.Join(notes, ", ") + "."
+	return "Ticket " + strings.Join(notes, ", ") + ".", nil
 }
 
 // relabel adds and removes labels, keeping order; changed reports a change.

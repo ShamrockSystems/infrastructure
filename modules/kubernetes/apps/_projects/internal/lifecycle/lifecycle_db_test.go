@@ -7,15 +7,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"shamrock.systems/projects/internal/api"
+	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/db"
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
+	"shamrock.systems/projects/internal/mcp"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/runner"
@@ -550,6 +555,300 @@ func TestSweepRequeuesOrphanedClaims(t *testing.T) {
 	if err != nil || again.ID != orphan.ID || again.Status != model.RunBooting {
 		t.Fatalf("requeued claim not reclaimable: %+v %v", again, err)
 	}
+}
+
+// TestCloseAtomicAndRetryIdempotentAgainstPostgres covers INFRA-66 against a
+// real PostgreSQL: a close whose ticket effects fail commits nothing and a
+// retry applies close + ticket effects + message atomically; a retried
+// finish_run with the same outcome/summary succeeds idempotently while a
+// different report or a watchdog-closed run reports the actual final state;
+// and a retried runner abandon returns the final closed status, not the
+// pre-close active status.
+func TestCloseAtomicAndRetryIdempotentAgainstPostgres(t *testing.T) {
+	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	const issuer = "https://id.example/realms/x"
+	if err := db.SeedDefaults(ctx, pool, db.SeedConfig{Issuer: issuer, OperatorSub: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	lc := lifecycle.New(st, nil)
+
+	var herdrID string
+	if err := pool.QueryRow(ctx, `SELECT id FROM principals WHERE azp = 'herdr'`).Scan(&herdrID); err != nil {
+		t.Fatal(err)
+	}
+	proj, err := st.CreateProject(ctx, "lc-atomic", "LCA", "LC atomic test", "", nil, "qwen4:high", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTicket := func(title string) model.Ticket {
+		t.Helper()
+		tk, err := st.CreateTicket(ctx, store.CreateTicketParams{ProjectID: proj.ID, Title: title, Status: model.StatusReady, SourceTrust: model.TrustInternal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	// claimRun creates a run and claims it through the queue on the qwen4
+	// lane (no other test leaves a queued qwen4 run behind).
+	claimRun := func(tk model.Ticket, role string) model.AgentRun {
+		t.Helper()
+		r, err := st.CreateRun(ctx, model.AgentRun{ProjectID: proj.ID, TicketID: &tk.ID, AssumedRole: role, Backend: "qwen4:atomic", Prompt: "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := st.ClaimNextQueuedRun(ctx, func(b string) bool { return runner.BackendAllowed(b, []string{"qwen4"}) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claimed.ID != r.ID {
+			t.Fatalf("claimed run %s, want %s", claimed.ID, r.ID)
+		}
+		return claimed
+	}
+	actor := lifecycle.Actor{PrincipalID: &herdrID, Role: "worker", Display: "herdr VM", Trust: model.TrustInternal}
+	eventCount := func(ticketID string) int {
+		t.Helper()
+		evs, err := st.ListTicketEvents(ctx, ticketID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(evs)
+	}
+	messageCount := func(ticketID string) int {
+		t.Helper()
+		msgs, err := st.ListMessages(ctx, model.OwnerTicket, ticketID, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(msgs)
+	}
+
+	// ── An interrupted close rolls back whole; the retry applies it once. ──
+	t1 := newTicket("close interrupted before ticket effects")
+	r1 := claimRun(t1, "worker")
+	if _, err := st.ClaimLease(ctx, t1.ID, nil, herdrID, "herdr VM (worker) "+model.RunSessionRef(r1.ID), 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionTicket(ctx, t1.ID, model.StatusReady, model.StatusInProgress, "", &herdrID, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	eventsBefore := eventCount(t1.ID)
+	crash := errors.New("injected crash after a partial ticket effect")
+	_, err = st.CloseRunWithEffects(ctx, r1.ID, model.RunFinished, model.OutcomePROpened, "did it", "", func(ctx context.Context, tx *store.Tx, closed model.AgentRun) error {
+		// Simulate a close whose effects start writing and then the server is
+		// killed: the rollback must take the run update and the partial
+		// ticket/label write with it.
+		if _, err := tx.UpdateTicket(ctx, t1.ID, store.UpdateTicketParams{Labels: []string{"partial"}, HasLabels: true}, &herdrID, "worker"); err != nil {
+			return err
+		}
+		return crash
+	})
+	if err == nil || !strings.Contains(err.Error(), crash.Error()) {
+		t.Fatalf("interrupted close: %v", err)
+	}
+	if got, _ := st.GetRun(ctx, r1.ID); !got.Status.IsActive() || got.Outcome != "" || got.OutcomeSummary != "" {
+		t.Fatalf("rollback left a closed run: %+v", got)
+	}
+	if got, _ := st.GetTicketByKey(ctx, t1.Key); got.Status != model.StatusInProgress || len(got.Labels) != 0 {
+		t.Fatalf("rollback left partial ticket effects: %s %v", got.Status, got.Labels)
+	}
+	if _, err := st.GetActiveLease(ctx, t1.ID); err != nil {
+		t.Fatalf("rollback released the lease: %v", err)
+	}
+	if got := eventCount(t1.ID); got != eventsBefore {
+		t.Fatalf("rollback left ticket events: %d, want %d", got, eventsBefore)
+	}
+	if got := messageCount(t1.ID); got != 0 {
+		t.Fatalf("rollback posted messages: %d", got)
+	}
+	// The retry commits the close and every ticket effect together, then posts.
+	pr1 := "https://github.com/ShamrockSystems/infrastructure/pull/661"
+	r1, _ = st.GetRun(ctx, r1.ID)
+	done, note, err := lc.Finish(ctx, r1, actor, model.OutcomePROpened, "did it", pr1, "")
+	if err != nil || done.Status != model.RunFinished || done.Outcome != model.OutcomePROpened || note == "" {
+		t.Fatalf("retry finish: %+v %q %v", done, note, err)
+	}
+	if got, _ := st.GetTicketByKey(ctx, t1.Key); got.Status != model.StatusInReview || got.PRURL != pr1 || len(got.Labels) != 0 {
+		t.Fatalf("ticket after retry finish: %s %q %v", got.Status, got.PRURL, got.Labels)
+	}
+	if _, err := st.GetActiveLease(ctx, t1.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("retry did not release the lease: %v", err)
+	}
+	if got := eventCount(t1.ID); got != eventsBefore+1 {
+		t.Fatalf("retry ticket events: %d, want %d", got, eventsBefore+1)
+	}
+	if got := messageCount(t1.ID); got != 1 {
+		t.Fatalf("retry messages: %d, want 1", got)
+	}
+
+	// ── Double finish_run over MCP: same report is idempotent, different ──
+	// report or watchdog close reports the actual final status/outcome.
+	t2 := newTicket("finish_run retried")
+	r2 := claimRun(t2, "worker")
+	if _, err := st.ClaimLease(ctx, t2.ID, nil, herdrID, "herdr VM (worker) "+model.RunSessionRef(r2.ID), 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionTicket(ctx, t2.ID, model.StatusReady, model.StatusInProgress, "", &herdrID, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	mcpSrv := mcp.NewServer(st, nil, lc, nil, "https://project.shamrock.systems")
+	callFinish := func(runID, outcome, summary, prURL string) (bool, string) {
+		t.Helper()
+		handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			caller := auth.Caller{
+				Principal:    model.Principal{ID: herdrID, DisplayName: "herdr VM", TrustTier: model.TrustInternal},
+				Role:         model.VirtualRole{Name: "worker"},
+				ProjectScope: []string{proj.Slug},
+				SessionRef:   model.RunSessionRef(runID),
+			}
+			mcpSrv.HTTPHandler().ServeHTTP(w, req.WithContext(auth.WithCaller(req.Context(), caller)))
+		})
+		args, _ := json.Marshal(map[string]string{"outcome": outcome, "summary": summary, "pr_url": prURL})
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"finish_run","arguments":` + string(args) + `}}`
+		return callMCPTool(t, handler, body)
+	}
+	pr2 := "https://github.com/ShamrockSystems/infrastructure/pull/662"
+	isErr, text := callFinish(r2.ID, "pr_opened", "opened the PR", pr2)
+	if isErr || !strings.Contains(text, `"status": "finished"`) || !strings.Contains(text, `"outcome": "pr_opened"`) {
+		t.Fatalf("first finish_run: err=%v %s", isErr, text)
+	}
+	t2Events, t2Msgs := eventCount(t2.ID), messageCount(t2.ID)
+	t2Before, _ := st.GetTicketByKey(ctx, t2.Key)
+	// Same outcome and summary: idempotent success, no duplicate effects.
+	isErr, text = callFinish(r2.ID, "pr_opened", "opened the PR", pr2)
+	if isErr || !strings.Contains(text, `"idempotent": true`) || !strings.Contains(text, `"status": "finished"`) || !strings.Contains(text, `"outcome": "pr_opened"`) {
+		t.Fatalf("idempotent finish_run: err=%v %s", isErr, text)
+	}
+	if got := eventCount(t2.ID); got != t2Events {
+		t.Fatalf("idempotent finish_run added events: %d, want %d", got, t2Events)
+	}
+	if got := messageCount(t2.ID); got != t2Msgs {
+		t.Fatalf("idempotent finish_run posted messages: %d, want %d", got, t2Msgs)
+	}
+	if got, _ := st.GetTicketByKey(ctx, t2.Key); got.Status != t2Before.Status || got.PRURL != t2Before.PRURL || len(got.Labels) != len(t2Before.Labels) {
+		t.Fatalf("idempotent finish_run changed the ticket: %+v, want %+v", got, t2Before)
+	}
+	// A different report is refused and names the actual final state.
+	isErr, text = callFinish(r2.ID, "failed", "something else", "")
+	if !isErr || !strings.Contains(text, "status finished") || !strings.Contains(text, "outcome pr_opened") {
+		t.Fatalf("different finish_run report: err=%v %s", isErr, text)
+	}
+	// A run closed by the watchdog reports its actual final status/outcome.
+	t3 := newTicket("finished after watchdog close")
+	r3 := claimRun(t3, "worker")
+	if _, err := lc.Abandon(ctx, r3, model.RunAbandoned, "it went idle", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	isErr, text = callFinish(r3.ID, "done", "late report", "")
+	if !isErr || !strings.Contains(text, "status abandoned") || !strings.Contains(text, "outcome unreported") {
+		t.Fatalf("finish_run after watchdog: err=%v %s", isErr, text)
+	}
+
+	// ── Abandon retry returns the final closed run/status, not the stale pre-close one. ──
+	t4 := newTicket("abandon retried")
+	r4 := claimRun(t4, "worker")
+	if _, err := st.ClaimLease(ctx, t4.ID, nil, herdrID, "herdr VM (worker) "+model.RunSessionRef(r4.ID), 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionTicket(ctx, t4.ID, model.StatusReady, model.StatusInProgress, "", &herdrID, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	apiSrv := api.NewInternalServer(st, testWorkloadVerifier{issuer, "workload:herdr", "herdr"}, nil, mcpSrv, lc, nil)
+	apiHandler := apiSrv.Handler()
+	postAbandon := func(runID string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/runner/runs/"+runID+"/abandon",
+			strings.NewReader(`{"status":"abandoned","reason":"it went idle","transcript_tail":""}`))
+		req.Header.Set("Authorization", "Bearer test")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		apiHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("abandon HTTP %d: %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("abandon response: %v (%s)", err, rec.Body.String())
+		}
+		return out
+	}
+	first := postAbandon(r4.ID)
+	if first["status"] != string(model.RunAbandoned) || first["outcome"] != string(model.OutcomeUnreported) {
+		t.Fatalf("first abandon response: %v", first)
+	}
+	retry := postAbandon(r4.ID)
+	if retry["status"] != "ended" || retry["run_status"] != string(model.RunAbandoned) || retry["outcome"] != string(model.OutcomeUnreported) {
+		t.Fatalf("abandon retry response (stale status?): %v", retry)
+	}
+	if final, ok := retry["run"].(map[string]any); !ok || final["status"] != string(model.RunAbandoned) {
+		t.Fatalf("abandon retry lacks the final closed run: %v", retry)
+	}
+	if got, _ := st.GetTicketByKey(ctx, t4.Key); got.Status != model.StatusBlocked || !containsKey(got.Labels, "needs-triage") {
+		t.Fatalf("ticket after abandon retry: %s %v", got.Status, got.Labels)
+	}
+	if _, err := st.GetActiveLease(ctx, t4.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("abandon retry left the lease: %v", err)
+	}
+	// Abandon retrying after finish_run also reports the final finished state.
+	t5 := newTicket("abandon after finish")
+	r5 := claimRun(t5, "worker")
+	if _, _, err := lc.Finish(ctx, r5, actor, model.OutcomeDone, "done already", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	retry = postAbandon(r5.ID)
+	if retry["status"] != "ended" || retry["run_status"] != string(model.RunFinished) || retry["outcome"] != string(model.OutcomeDone) {
+		t.Fatalf("abandon after finish response: %v", retry)
+	}
+}
+
+type testWorkloadVerifier struct{ issuer, subject, azp string }
+
+func (v testWorkloadVerifier) VerifyWorkload(context.Context, string) (string, string, string, error) {
+	return v.issuer, v.subject, v.azp, nil
+}
+
+type mcpRPCResponse struct {
+	Result struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"result"`
+	Error any `json:"error"`
+}
+
+func callMCPTool(t *testing.T, h http.Handler, body string) (bool, string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mcp HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var rpc mcpRPCResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &rpc); err != nil {
+		t.Fatalf("mcp response: %v (%s)", err, rec.Body.String())
+	}
+	text := ""
+	if len(rpc.Result.Content) > 0 {
+		text = rpc.Result.Content[0].Text
+	}
+	return rpc.Result.IsError, text
 }
 
 func containsKey(xs []string, x string) bool {
