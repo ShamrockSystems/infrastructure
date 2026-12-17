@@ -1,0 +1,32 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAgent
+metadata:
+  name: hellebore
+  namespace: monitoring
+spec:
+  externalLabels:
+    cluster: hellebore
+  remoteWrite:
+    - url: http://vmsingle-hellebore.monitoring.svc:8428/api/v1/write
+  replicaCount: 1
+  resources:
+    limits:
+      memory: 1Gi
+    requests:
+      cpu: 200m
+      memory: 256Mi
+  scrapeInterval: 30s
+  scrapeTimeout: 15s
+  selectAllByDefault: true
+  statefulMode: true
+  statefulRollingUpdateStrategy: OnDelete
+  statefulStorage:
+    volumeClaimTemplate:
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+        storageClassName: ceph-block
+  useDefaultResources: false

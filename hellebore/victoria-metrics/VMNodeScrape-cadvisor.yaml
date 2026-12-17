@@ -1,0 +1,23 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMNodeScrape
+metadata:
+  name: cadvisor
+  namespace: monitoring
+spec:
+  bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+  interval: 30s
+  path: /metrics/cadvisor
+  port: "10250"
+  relabelConfigs:
+    - action: labelmap
+      regex: __meta_kubernetes_node_label_(.+)
+    - sourceLabels:
+        - __metrics_path__
+      targetLabel: metrics_path
+    - action: replace
+      replacement: cadvisor
+      targetLabel: job
+  scheme: https
+  scrapeTimeout: 10s
+  tlsConfig:
+    caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt

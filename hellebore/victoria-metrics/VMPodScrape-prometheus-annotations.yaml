@@ -1,0 +1,36 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: prometheus-annotations
+  namespace: monitoring
+spec:
+  jobLabel: app.kubernetes.io/name
+  namespaceSelector:
+    any: true
+  podMetricsEndpoints:
+    - interval: 30s
+      path: /metrics
+      relabelConfigs:
+        - action: drop
+          regex: "true"
+          sourceLabels:
+            - __meta_kubernetes_pod_container_init
+        - action: keep_if_equal
+          sourceLabels:
+            - __meta_kubernetes_pod_annotation_prometheus_io_port
+            - __meta_kubernetes_pod_container_port_number
+        - action: keep
+          regex: "true"
+          sourceLabels:
+            - __meta_kubernetes_pod_annotation_prometheus_io_scrape
+        - action: replace
+          regex: (.+)
+          replacement: $1
+          sourceLabels:
+            - __meta_kubernetes_pod_annotation_prometheus_io_path
+          targetLabel: __metrics_path__
+        - sourceLabels:
+            - __meta_kubernetes_pod_node_name
+          targetLabel: node
+      scrapeTimeout: 10s
+  selector: {}

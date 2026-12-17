@@ -1,0 +1,21 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMSingle
+metadata:
+  name: hellebore
+  namespace: monitoring
+spec:
+  resources:
+    limits:
+      memory: 4Gi
+    requests:
+      cpu: 250m
+      memory: 1Gi
+  retentionPeriod: 90d
+  storage:
+    accessModes:
+      - ReadWriteOnce
+    resources:
+      requests:
+        storage: 50Gi
+    storageClassName: ceph-block
+  useDefaultResources: false

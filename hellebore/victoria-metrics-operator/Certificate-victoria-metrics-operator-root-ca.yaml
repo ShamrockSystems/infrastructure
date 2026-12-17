@@ -1,0 +1,18 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  labels:
+    app.kubernetes.io/instance: victoria-metrics-operator
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: victoria-metrics-operator
+    app.kubernetes.io/version: v0.76.0
+    helm.sh/chart: victoria-metrics-operator-0.69.0
+  name: victoria-metrics-operator-root-ca
+  namespace: monitoring
+spec:
+  commonName: ca.validation.victoriametrics
+  duration: 63800h0m0s
+  isCA: true
+  issuerRef:
+    name: victoria-metrics-operator-root
+  secretName: victoria-metrics-operator-root-ca
