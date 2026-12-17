@@ -216,6 +216,36 @@ func (s *Server) registerTools() {
 		return jsonResult(tickets)
 	})
 
+	type listEventsArgs struct {
+		Types    []string `json:"types,omitempty" jsonschema:"Event types to include: exact names or globs such as ticket.transitioned or github.pull_request.*"`
+		Ticket   string   `json:"ticket,omitempty" jsonschema:"Only events for this ticket key (e.g. INFRA-42)"`
+		AfterSeq int64    `json:"after_seq,omitempty" jsonschema:"Only events with seq greater than this cursor (from a previous call)"`
+		Limit    int      `json:"limit,omitempty" jsonschema:"Max events to return (default 100, max 500)"`
+	}
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name:        "list_events",
+		Description: "Read the append-only event log for the session's project scope (ticket, run and message changes), oldest first. Filter by event types, ticket key and after_seq; returns events and the cursor for the next call.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args listEventsArgs) (*sdkmcp.CallToolResult, any, error) {
+		c, err := requireCaller(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		evs, cursor, err := s.store.ListEvents(ctx, store.EventFilter{
+			Scope:     c.ProjectScope,
+			TicketKey: args.Ticket,
+			Types:     args.Types,
+			AfterSeq:  args.AfterSeq,
+			Limit:     args.Limit,
+		})
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(map[string]any{
+			"events": evs,
+			"cursor": cursor,
+		})
+	})
+
 	type keyArgs struct {
 		Key string `json:"key" jsonschema:"Ticket key, e.g. INFRA-42"`
 	}

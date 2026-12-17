@@ -110,7 +110,7 @@ func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, o
 	if prURL != "" && !ValidPRURL(prURL) {
 		return model.AgentRun{}, "", errors.New("pr_url must be a https://github.com/<owner>/<repo>/pull/<n> link")
 	}
-	closed, err := s.store.CloseRun(ctx, run.ID, model.RunFinished, outcome, summary, "")
+	closed, err := s.store.CloseRun(ctx, run.ID, model.RunFinished, outcome, summary, "", verdict)
 	if errors.Is(err, store.ErrConflict) {
 		return model.AgentRun{}, "", ErrAlreadyClosed
 	}

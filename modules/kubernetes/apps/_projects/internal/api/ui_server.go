@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +75,8 @@ func (s *UIServer) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/messages", s.requireSession(false, s.handleListMessages))
 	mux.HandleFunc("POST /api/v1/messages", s.requireSession(true, s.handlePostMessage))
+
+	mux.HandleFunc("GET /api/v1/events", s.requireSession(false, s.handleListEvents))
 
 	mux.HandleFunc("GET /api/v1/runs", s.requireSession(false, s.handleListRuns))
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.requireSession(false, s.handleGetRun))
@@ -179,7 +182,7 @@ func (s *UIServer) requireSession(checkCSRF bool, next func(http.ResponseWriter,
 				return
 			}
 		}
-		next(w, r, caller)
+		next(w, r.WithContext(auth.WithCaller(r.Context(), caller)), caller)
 	}
 }
 
@@ -665,6 +668,41 @@ func (s *UIServer) handlePostMessage(w http.ResponseWriter, r *http.Request, c a
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
+}
+
+func (s *UIServer) handleListEvents(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	q := r.URL.Query()
+	limit := store.DefaultEventLimit
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			limit = n
+		}
+	}
+	afterSeq, _ := strconv.ParseInt(q.Get("after_seq"), 10, 64)
+	var types []string
+	for _, raw := range append(q["types"], q["type"]...) {
+		for _, t := range strings.Split(raw, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				types = append(types, t)
+			}
+		}
+	}
+	evs, cursor, err := s.store.ListEvents(r.Context(), store.EventFilter{
+		Scope:     c.ProjectScope,
+		Project:   q.Get("project"),
+		TicketKey: q.Get("ticket"),
+		Types:     types,
+		AfterSeq:  afterSeq,
+		Limit:     limit,
+	})
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events": evs,
+		"cursor": cursor,
+	})
 }
 
 func (s *UIServer) handleListRuns(w http.ResponseWriter, r *http.Request, _ auth.Caller) {

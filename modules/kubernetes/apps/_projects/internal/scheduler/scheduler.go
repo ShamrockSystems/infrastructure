@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"shamrock.systems/projects/internal/catalog"
+	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/orchestration"
@@ -21,6 +22,9 @@ type Scheduler struct {
 
 	// MaxDispatchesPerPass fills {{max_dispatches}} in orchestrator prompts.
 	MaxDispatchesPerPass int
+	// EventRetention is the event log retention for the daily prune; zero
+	// reads PROJECTS_EVENT_RETENTION (default 30 days).
+	EventRetention time.Duration
 }
 
 func New(st *store.Store, dp *dispatch.Dispatcher) *Scheduler {
@@ -28,6 +32,14 @@ func New(st *store.Store, dp *dispatch.Dispatcher) *Scheduler {
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
+	retention := s.EventRetention
+	if retention <= 0 {
+		retention = config.EventRetentionFromEnv()
+	}
+	prune := time.NewTicker(24 * time.Hour)
+	defer prune.Stop()
+	s.pruneEvents(ctx, retention)
+
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 
@@ -38,7 +50,23 @@ func (s *Scheduler) Start(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.tick(ctx)
+		case <-prune.C:
+			s.pruneEvents(ctx, retention)
 		}
+	}
+}
+
+// pruneEvents deletes events past retention, once a day. Later, events an
+// open subscription still references (INFRA-37-B) are exempted.
+func (s *Scheduler) pruneEvents(ctx context.Context, retention time.Duration) {
+	cutoff := time.Now().Add(-retention)
+	n, err := s.store.PruneEvents(ctx, cutoff)
+	if err != nil {
+		slog.Warn("scheduler: prune events failed", "err", err)
+		return
+	}
+	if n > 0 {
+		slog.Info("scheduler: pruned events", "count", n, "before", cutoff, "retention", retention.String())
 	}
 }
 
