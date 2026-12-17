@@ -698,7 +698,14 @@ control plane and workloads.
   `victoria-metrics` holds VMSingle (`vmsingle-hellebore`, 90d, 50Gi on
   `ceph-block`), VLSingle (`vlsingle-hellebore`, 30d, 50Gi, 45GB disk cap),
   VMAgent (`vmagent-hellebore`, StatefulSet, 10Gi persistent queue,
-  `selectAllByDefault`, external label `cluster=hellebore`), the pinned
+  `selectAllByDefault`, external label `cluster=hellebore`), VLAgent
+  (`vlagent-hellebore`, DaemonSet from `spec.k8sCollector.enabled`, one pod
+  per node tailing `/var/log/pods` into VLSingle at `/insert/native`; stream
+  fields `kubernetes.pod_namespace`, `kubernetes.pod_name`,
+  `kubernetes.container_name` and `kubernetes.pod_node_name`; queue and
+  checkpoints on a `/var/lib/vlagent-data` hostPath with a 1 GiB cap; no
+  namespace filtered and no Kubernetes Events, which has no VLAgent
+  collector), the pinned
   kube-state-metrics chart 9.2.0 / v2.21.0 with its VMServiceScrape, and
   the core scrapes: kubelet + cAdvisor VMNodeScrapes over HTTPS verified
   against the service-account CA (`nodes/metrics` RBAC comes from the
@@ -709,9 +716,11 @@ control plane and workloads.
   so deleting the CRs never strands finalizers without the operator. Argo
   CD 3.6.3 has a built-in wildcard health check for all
   `operator.victoriametrics.com` kinds (`status.updateStatus`), so
-  `argocd.nix` needs no custom Lua. Grafana (INFRA-7), pod logs (INFRA-8),
-  host push (INFRA-9/10/11), UPS (INFRA-12), per-app monitors (INFRA-13) and
-  alerting (INFRA-14) are separate tickets.
+  `argocd.nix` needs no custom Lua. Query pod logs after a merge with
+  `{kubernetes.pod_namespace="argocd", kubernetes.pod_node_name="hellebore0"}`
+  (or `* | stats by (kubernetes.pod_namespace) count() rows` for volume). Grafana
+  (INFRA-7), host push (INFRA-9/10/11), UPS (INFRA-12), per-app monitors
+  (INFRA-13), alerting (INFRA-14) and Kubernetes Events are separate tickets.
 - **Adding a node**: IPAM statics on 30/40/50 and a `serverPorts` trunk +
   storage port, append it to `nodes`, add its age key to the
   `secrets/clusters/hellebore.yaml` rule and rekey. etcd membership is
@@ -746,7 +755,7 @@ control plane and workloads.
 | KubeVirt + CDI (VMs, their disks; Keycloak identity for VMs) | hellebore cluster, namespaces `kubevirt`, `cdi`, VMs in their own | `virtctl` through the API server; VMs exposed by Services | `modules/kubernetes/apps/kubevirt.nix`, `virtctl.nix` |
 | nixbot (CI: builds `checks` on every PR and push to main, reports GitHub check runs as the Shamrock CI app, pushes to attic; on main, effects: the day-2 render into `manifests`, and `deploy-<host>` for hosts with the `deploy-target` aspect (vm-canary, the cloud VMs, dandelion0, the hellebores, the NUT Pis, herdr; nixbot itself by a switch it schedules for once CI is idle; `tofu-apply-cloudflare`, `deploy-easysmart`, `deploy-arista` and `deploy-greennet`, which ask grants for approval where a change needs one; greennet's deploy user accepts only `greennet-approved`, a certificate only that approval can get), logging in with 10-minute OpenBao deploy certificates (`keys.deployCa`; the static `keys.nixbotDeploy` was retired on 2026-12-10, so deploys need OpenBao up)) | hellebore cluster, KubeVirt VM in namespace `ci`; builds offload to hellebore0-2 as `nix-builder` | `nixbot.shamrock.systems` via the `hellebore` tunnel, behind Access (operator), except `/webhooks/github`; login with Keycloak | `modules/hosts/nixbot/`, `modules/kubernetes/apps/nixbot.nix`, `modules/aspects/nix-builder.nix`, `modules/ci/` |
 | metrics-server (`metrics.k8s.io`, TLS verified both ways: kubelets against the cluster CA, the APIService through cert-manager's cainjector) | hellebore cluster, namespace `kube-system` | `kubectl top`, HPAs (istiod's) | `modules/kubernetes/apps/metrics-server.nix` |
-| VictoriaMetrics monitoring core (operator v0.76.0 with prometheus-operator CRDs, VMSingle metrics 90d/50Gi, VLSingle logs 30d/50Gi, VMAgent in-cluster scraping, kube-state-metrics v2.21.0) | hellebore cluster, namespace `monitoring` | in-cluster scrapes (kubelet/cAdvisor, kube-apiserver, kube-state-metrics, VM components) and `prometheus.io/*` annotated pods; vmui and API by `kubectl -n monitoring port-forward svc/vmsingle-hellebore 8428` (and `svc/vlsingle-hellebore 9428` for VictoriaLogs); remote write `http://vmsingle-hellebore.monitoring.svc:8428/api/v1/write` | `modules/kubernetes/apps/victoria-metrics.nix` |
+| VictoriaMetrics monitoring core (operator v0.76.0 with prometheus-operator CRDs, VMSingle metrics 90d/50Gi, VLSingle logs 30d/50Gi, VMAgent in-cluster scraping, VLAgent pod-log DaemonSet to VLSingle, kube-state-metrics v2.21.0) | hellebore cluster, namespace `monitoring` | in-cluster scrapes (kubelet/cAdvisor, kube-apiserver, kube-state-metrics, VM components) and `prometheus.io/*` annotated pods; pod logs from every node in VLSingle (`{kubernetes.pod_namespace="argocd"}` in LogsQL); vmui and API by `kubectl -n monitoring port-forward svc/vmsingle-hellebore 8428` (and `svc/vlsingle-hellebore 9428` for VictoriaLogs); remote write `http://vmsingle-hellebore.monitoring.svc:8428/api/v1/write`, log write `http://vlsingle-hellebore.monitoring.svc:9428/insert/native` | `modules/kubernetes/apps/victoria-metrics.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr/` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | greennet Cloudflare tunnel + WARP routing (`ipam.warp`) | greennet | WARP client enrolled through the `warp` Access app; split tunnel includes only the WARP targets, `lan.*` names resolved by greennet | `services/greennet-tunnel.nix`, `router/firewall.nix` |
