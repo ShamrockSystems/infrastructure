@@ -1,143 +1,338 @@
-import { Show, createEffect, createSignal } from 'solid-js';
-import { Epic, MeResponse, Project, Ticket, api, setCSRF } from './api';
-import { Board } from './components/Board';
-import { TicketModal } from './components/TicketModal';
-import { RunsPanel } from './components/RunsPanel';
-import { SchedulesPanel } from './components/SchedulesPanel';
-import { AdminPanel } from './components/AdminPanel';
-
-type Tab = 'board' | 'runs' | 'schedules' | 'rbac';
+// The app shell: a sidebar with the projects (and, for the open one, its
+// pages and epics), a top bar with where you are, quota and "New", and the
+// page for the URL. Routes:
+//   /p/:slug                board (filters in the query string)
+//   /p/:slug/t/:key         a ticket, over the board
+//   /p/:slug/runs[/:id]     runs, and one run
+//   /p/:slug/schedules      schedules
+//   /p/:slug/settings       project settings
+//   /admin                  access (principals and roles)
+//   /t/:key                 a ticket by key (links from Discord, markdown)
+import { For, JSX, Match, Show, Switch, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
+import { api } from './api';
+import { CapacityWidget } from './components/Capacity';
+import { CreateDialogs, openCreate } from './components/CreateDialogs';
+import { A, match, navigate, path, query, withQuery } from './lib/router';
+import { Toaster } from './lib/toast';
+import { ConfirmHost, Menu, PromptHost } from './lib/ui';
+import { startCapacityPolling } from './models';
+import { AdminPage } from './pages/Admin';
+import { BoardPage } from './pages/Board';
+import { RunsPage } from './pages/Runs';
+import { SchedulesPage } from './pages/Schedules';
+import { SettingsPage } from './pages/Settings';
+import { TicketPanel } from './pages/TicketPanel';
+import {
+  activeRuns,
+  boardSlug,
+  can,
+  epics,
+  lastProject,
+  loadBoard,
+  loadMe,
+  loadProjects,
+  me,
+  projectBySlug,
+  projectForKey,
+  projects,
+  rememberProject,
+  startPolling,
+  tickets,
+} from './state';
 
 export function App() {
-  const [me, setMe] = createSignal<MeResponse | null>(null);
-  const [tab, setTab] = createSignal<Tab>('board');
-  const [projects, setProjects] = createSignal<Project[]>([]);
-  const [activeSlug, setActiveSlug] = createSignal('');
-  const [epics, setEpics] = createSignal<Epic[]>([]);
-  const [tickets, setTickets] = createSignal<Ticket[]>([]);
-  const [openTicketKey, setOpenTicketKey] = createSignal('');
-  const [error, setError] = createSignal('');
-
-  async function loadAll() {
-    try {
-      const m = await api.me();
-      setMe(m);
-      if (!m.authenticated) return;
-      if (m.csrf) setCSRF(m.csrf);
-      const projs = await api.listProjects();
-      setProjects(projs);
-      const slug = activeSlug() || projs[0]?.slug || '';
-      if (slug && slug !== activeSlug()) setActiveSlug(slug);
-      if (slug) {
-        const [eps, tix] = await Promise.all([api.listEpics(slug), api.listTickets(slug)]);
-        setEpics(eps);
-        setTickets(tix);
-      }
-    } catch (err: any) {
-      setError(err.message);
+  const [ready, setReady] = createSignal(false);
+  onMount(async () => {
+    await loadMe();
+    if (me()?.authenticated) {
+      await loadProjects();
+      startPolling();
+      startCapacityPolling();
     }
-  }
-
-  createEffect(() => {
-    loadAll();
+    setReady(true);
   });
 
-  async function selectProject(slug: string) {
-    setActiveSlug(slug);
-    try {
-      const [eps, tix] = await Promise.all([api.listEpics(slug), api.listTickets(slug)]);
-      setEpics(eps);
-      setTickets(tix);
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
+  return (
+    <>
+      <Show when={ready()} fallback={<div class="splash" aria-busy="true" />}>
+        <Show when={me()?.authenticated} fallback={<SignIn />}>
+          <Shell />
+        </Show>
+      </Show>
+      <Toaster />
+      <ConfirmHost />
+      <PromptHost />
+    </>
+  );
+}
 
-  const caps = () => me()?.role?.capabilities || [];
+function SignIn() {
+  const returnTo = encodeURIComponent(location.pathname + location.search);
+  return (
+    <div class="signin">
+      <div class="signin-card">
+        <div class="logo">☘</div>
+        <h1>Shamrock Projects</h1>
+        <p class="muted">Boards, agent runs and schedules for the Shamrock estate.</p>
+        <a class="btn primary" href={`/auth/login?return_to=${returnTo}`}>
+          Sign in with Keycloak
+        </a>
+      </div>
+    </div>
+  );
+}
+
+// route works out which page the URL is.
+const route = () => {
+  const p = path();
+  let m: Record<string, string> | null;
+  if ((m = match('/p/:slug/t/:key', p))) return { page: 'board' as const, slug: m.slug, ticket: m.key };
+  if ((m = match('/p/:slug/runs/:id', p))) return { page: 'runs' as const, slug: m.slug, run: m.id };
+  if ((m = match('/p/:slug/runs', p))) return { page: 'runs' as const, slug: m.slug };
+  if ((m = match('/p/:slug/schedules', p))) return { page: 'schedules' as const, slug: m.slug };
+  if ((m = match('/p/:slug/settings', p))) return { page: 'settings' as const, slug: m.slug };
+  if ((m = match('/p/:slug', p))) return { page: 'board' as const, slug: m.slug };
+  if (match('/admin', p)) return { page: 'admin' as const, slug: '' };
+  if ((m = match('/t/:key', p))) return { page: 'ticket-redirect' as const, slug: '', ticket: m.key };
+  return { page: 'home' as const, slug: '' };
+};
+
+function Shell() {
+  const [navOpen, setNavOpen] = createSignal(false);
+  const slug = () => route().slug;
+
+  // Redirects: home to the last project; /t/KEY to its project.
+  createEffect(() => {
+    const r = route();
+    const ps = projects();
+    if (r.page === 'home' && ps.length) {
+      const s = projectBySlug(lastProject()) ? lastProject() : ps[0].slug;
+      navigate(`/p/${s}`, { replace: true });
+    } else if (r.page === 'ticket-redirect' && ps.length) {
+      const p = projectForKey(r.ticket!);
+      navigate(p ? `/p/${p.slug}/t/${r.ticket}` : '/', { replace: true });
+    }
+  });
+
+  // The open project's board data follows the URL.
+  createEffect(() => {
+    const s = slug();
+    if (s && s !== boardSlug()) {
+      rememberProject(s);
+      void loadBoard(s);
+    }
+  });
+  createEffect(() => {
+    path();
+    setNavOpen(false);
+  });
+
+  const project = () => projectBySlug(slug());
+
+  // Keyboard: c new ticket, / filter the board.
+  const onKey = (e: KeyboardEvent) => {
+    const el = e.target as HTMLElement;
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || el.closest('input, textarea, select, [contenteditable]') || document.querySelector('[role=dialog]')) return;
+    if (e.key === 'c' && slug() && can('ticket:create')) {
+      e.preventDefault();
+      openCreate('ticket', { slug: slug() });
+    } else if (e.key === '/' && route().page === 'board') {
+      e.preventDefault();
+      document.getElementById('board-search')?.focus();
+    }
+  };
+  onMount(() => document.addEventListener('keydown', onKey));
+  onCleanup(() => document.removeEventListener('keydown', onKey));
 
   return (
-    <div>
-      <header class="topbar">
-        <div class="brand">
-          <span>Shamrock Projects</span>
-          <span class={`pill ${me()?.discord_enabled ? 'ok' : ''}`}>
-            Discord: {me()?.discord_enabled ? 'connected' : 'standby'}
-          </span>
-        </div>
-
-        <Show when={me()?.authenticated}>
-          <nav class="nav">
-            <button class={tab() === 'board' ? 'active' : ''} onClick={() => setTab('board')}>Board</button>
-            <button class={tab() === 'runs' ? 'active' : ''} onClick={() => setTab('runs')}>herdr Runs</button>
-            <button class={tab() === 'schedules' ? 'active' : ''} onClick={() => setTab('schedules')}>Schedules</button>
-            <button class={tab() === 'rbac' ? 'active' : ''} onClick={() => setTab('rbac')}>RBAC & Swarms</button>
+    <div class={`app ${navOpen() ? 'nav-open' : ''}`}>
+      <Sidebar slug={slug()} />
+      <div class="nav-scrim" onClick={() => setNavOpen(false)} />
+      <div class="main">
+        <header class="topbar">
+          <button class="icon-btn nav-toggle" aria-label="Menu" onClick={() => setNavOpen(!navOpen())}>
+            ☰
+          </button>
+          <nav class="crumbs" aria-label="Breadcrumb">
+            <Show when={project()} fallback={<span>{route().page === 'admin' ? 'Access' : ''}</span>}>
+              {(p) => (
+                <>
+                  <A href={`/p/${p().slug}`} class="crumb-project">
+                    {p().name}
+                  </A>
+                  <span class="crumb-sep">/</span>
+                  <span>{{ board: 'Board', runs: 'Runs', schedules: 'Schedules', settings: 'Settings' }[route().page as string] || ''}</span>
+                </>
+              )}
+            </Show>
           </nav>
-
-          <div class="row">
-            <span class="pill ok">{me()?.principal?.display_name} ({me()?.role?.name})</span>
-            <button class="btn" onClick={async () => { await api.logout(); await loadAll(); }}>Log out</button>
+          <div class="topbar-right">
+            <CapacityWidget />
+            <Show when={can('ticket:create') || can('project:manage')}>
+              <Menu
+                label="New"
+                variant="primary"
+                items={[
+                  !!slug() && can('ticket:create') && { label: 'Ticket', hint: 'c', onSelect: () => openCreate('ticket', { slug: slug() }) },
+                  !!slug() && can('epic:manage') && { label: 'Epic', onSelect: () => openCreate('epic', { slug: slug() }) },
+                  can('project:manage') && { label: 'Project', onSelect: () => openCreate('project') },
+                ]}
+              />
+            </Show>
           </div>
-        </Show>
-      </header>
-
-      <main class="container">
-        <Show when={error()}>
-          <div class="error-banner" onClick={() => setError('')}>{error()}</div>
-        </Show>
-
-        <Show
-          when={me()?.authenticated}
-          fallback={
-            <div class="panel" style={{ 'max-width': '480px', margin: '60px auto', 'text-align': 'center' }}>
-              <h2>Shamrock Projects</h2>
-              <p style={{ color: 'var(--muted)' }}>
-                Sign in with your Keycloak passkey account to manage projects, Kanban boards, scheduled agent tasks, and herdr sessions.
-              </p>
-              <a class="btn primary" href="/auth/login?return_to=/" style={{ display: 'inline-block', 'margin-top': '10px' }}>
-                Sign in with Keycloak
-              </a>
-            </div>
-          }
-        >
-          <Show when={tab() === 'board'}>
-            <Board
-              projects={projects()}
-              activeSlug={activeSlug()}
-              onSelectProject={selectProject}
-              epics={epics()}
-              tickets={tickets()}
-              onRefresh={loadAll}
-              onOpenTicket={(k) => setOpenTicketKey(k)}
-              onError={setError}
-              canManageProject={caps().includes('project:manage')}
-              canDispatch={caps().includes('run:dispatch')}
-              canCreateChannel={caps().includes('discord:create_channel')}
-              discordEnabled={Boolean(me()?.discord_enabled)}
-              defaultOrchBackend={me()?.default_orchestrator_backend || ''}
-              defaultOrchPrompt={me()?.default_orchestrator_prompt || ''}
-            />
-          </Show>
-          <Show when={tab() === 'runs'}>
-            <RunsPanel projectSlug={activeSlug()} onError={setError} />
-          </Show>
-          <Show when={tab() === 'schedules'}>
-            <SchedulesPanel projectSlug={activeSlug()} onError={setError} />
-          </Show>
-          <Show when={tab() === 'rbac'}>
-            <AdminPanel onError={setError} />
-          </Show>
-        </Show>
-      </main>
-
-      <Show when={openTicketKey()}>
-        <TicketModal
-          ticketKey={openTicketKey()}
-          onClose={() => setOpenTicketKey('')}
-          onUpdated={loadAll}
-          onError={setError}
-          discordEnabled={Boolean(me()?.discord_enabled)}
-        />
+        </header>
+        <main class="content">
+          <Switch fallback={<Show when={!projects().length}><NoProjects /></Show>}>
+            <Match when={route().slug && !project() && projects().length}>
+              <div class="page">
+                <h1 class="page-title">No project “{route().slug}”</h1>
+                <p class="muted">It may have been archived or renamed.</p>
+              </div>
+            </Match>
+            <Match when={route().page === 'board' && route().slug}>
+              <BoardPage slug={route().slug} />
+            </Match>
+            <Match when={route().page === 'runs' && route().slug}>
+              <RunsPage slug={route().slug} runId={route().run} />
+            </Match>
+            <Match when={route().page === 'schedules' && route().slug}>
+              <SchedulesPage slug={route().slug} />
+            </Match>
+            <Match when={route().page === 'settings' && route().slug}>
+              <SettingsPage slug={route().slug} />
+            </Match>
+            <Match when={route().page === 'admin'}>
+              <AdminPage />
+            </Match>
+          </Switch>
+        </main>
+      </div>
+      <Show when={route().page === 'board' && route().slug ? route().ticket : undefined} keyed>
+        {(key) => <TicketPanel ticketKey={key} slug={route().slug} onClose={() => navigate(withQuery(`/p/${route().slug}`))} />}
       </Show>
+      <CreateDialogs />
     </div>
+  );
+}
+
+function NoProjects() {
+  return (
+    <div class="page">
+      <div class="empty">
+        <strong>No projects yet</strong>
+        <Show when={can('project:manage')} fallback={<p class="muted">Ask the operator to create one.</p>}>
+          <button class="btn primary" onClick={() => openCreate('project')}>
+            Create the first project
+          </button>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
+function NavItem(props: { href: string; active: boolean; children: JSX.Element; badge?: JSX.Element }) {
+  return (
+    <A href={props.href} class={`nav-item ${props.active ? 'active' : ''}`} aria-current={props.active ? 'page' : undefined}>
+      <span>{props.children}</span>
+      {props.badge}
+    </A>
+  );
+}
+
+function Sidebar(props: { slug: string }) {
+  const page = () => route().page;
+  const running = () => activeRuns().filter((r) => r.project_slug === props.slug && r.status !== 'queued').length;
+  const queued = () => activeRuns().filter((r) => r.project_slug === props.slug && r.status === 'queued').length;
+  const openCount = (epicId: string) => tickets().filter((t) => t.epic_id === epicId && !['done', 'wontfix'].includes(t.status)).length;
+  const epicParam = () => query().get('epic');
+  const logout = async () => {
+    try {
+      await api.logout();
+    } finally {
+      location.href = '/';
+    }
+  };
+
+  return (
+    <aside class="sidebar" aria-label="Projects">
+      <A href="/" class="brand">
+        <span class="logo">☘</span> Projects
+      </A>
+      <nav class="side-nav">
+        <For each={projects()}>
+          {(p) => (
+            <div class={`side-project ${p.slug === props.slug ? 'open' : ''}`}>
+              <A href={`/p/${p.slug}`} class="side-project-name">
+                <span>{p.name}</span>
+                <span class="muted mono small">{p.key_prefix}</span>
+              </A>
+              <Show when={p.slug === props.slug}>
+                <div class="side-sub">
+                  <NavItem href={`/p/${p.slug}`} active={page() === 'board'}>
+                    Board
+                  </NavItem>
+                  <NavItem
+                    href={`/p/${p.slug}/runs`}
+                    active={page() === 'runs'}
+                    badge={
+                      <Show when={running() || queued()}>
+                        <span class="nav-badge" title={`${running()} running, ${queued()} queued`}>
+                          <Show when={running()}>
+                            <span class="dot accent pulse" />
+                          </Show>
+                          {running() + queued()}
+                        </span>
+                      </Show>
+                    }
+                  >
+                    Runs
+                  </NavItem>
+                  <NavItem href={`/p/${p.slug}/schedules`} active={page() === 'schedules'}>
+                    Schedules
+                  </NavItem>
+                  <NavItem href={`/p/${p.slug}/settings`} active={page() === 'settings'}>
+                    Settings
+                  </NavItem>
+                  <Show when={epics().some((e) => e.status === 'open')}>
+                    <div class="side-heading">Epics</div>
+                    <For each={epics().filter((e) => e.status === 'open')}>
+                      {(ep) => (
+                        <NavItem href={`/p/${p.slug}?epic=${ep.id}`} active={page() === 'board' && epicParam() === ep.id} badge={<span class="muted small">{openCount(ep.id)}</span>}>
+                          {ep.title}
+                        </NavItem>
+                      )}
+                    </For>
+                  </Show>
+                </div>
+              </Show>
+            </div>
+          )}
+        </For>
+        <Show when={can('project:manage')}>
+          <button class="nav-item add" onClick={() => openCreate('project')}>
+            + New project
+          </button>
+        </Show>
+      </nav>
+      <div class="side-foot">
+        <Show when={can('project:manage')}>
+          <NavItem href="/admin" active={page() === 'admin'}>
+            Access
+          </NavItem>
+        </Show>
+        <div class="me">
+          <div>
+            <div class="me-name">{me()?.principal?.display_name}</div>
+            <div class="muted small">
+              {me()?.role?.name}
+              <Show when={me()?.discord_enabled}> · Discord on</Show>
+            </div>
+          </div>
+          <button class="link small" onClick={() => void logout()}>
+            Sign out
+          </button>
+        </div>
+      </div>
+    </aside>
   );
 }

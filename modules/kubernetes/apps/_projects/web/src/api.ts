@@ -9,15 +9,21 @@ export type TicketStatus =
   | 'done'
   | 'wontfix';
 
-export const BOARD_COLUMNS: { id: TicketStatus; label: string }[] = [
-  { id: 'triage', label: 'Triage' },
-  { id: 'backlog', label: 'Backlog' },
-  { id: 'ready', label: 'Ready' },
-  { id: 'in_progress', label: 'In Progress' },
-  { id: 'in_review', label: 'In Review' },
-  { id: 'blocked', label: 'Blocked' },
-  { id: 'done', label: 'Done' },
+export const STATUSES: { id: TicketStatus; label: string; hint: string }[] = [
+  { id: 'triage', label: 'Triage', hint: 'New: the orchestrator sharpens it or asks you about it' },
+  { id: 'backlog', label: 'Backlog', hint: 'Accepted, not for now' },
+  { id: 'ready', label: 'Ready', hint: 'Clear enough for an agent to pick up' },
+  { id: 'in_progress', label: 'In Progress', hint: 'Someone is on it' },
+  { id: 'in_review', label: 'In Review', hint: 'A PR is waiting for review' },
+  { id: 'blocked', label: 'Blocked', hint: 'Waiting on something outside the ticket' },
+  { id: 'done', label: 'Done', hint: 'Merged or otherwise finished' },
+  { id: 'wontfix', label: "Won't fix", hint: 'Closed without doing it' },
 ];
+
+export const statusLabel = (s: string) => STATUSES.find((x) => x.id === s)?.label || s;
+
+export type Priority = 'low' | 'medium' | 'high' | 'urgent';
+export const PRIORITIES: Priority[] = ['urgent', 'high', 'medium', 'low'];
 
 export interface Principal {
   id: string;
@@ -45,6 +51,7 @@ export interface RoleBinding {
   principal_id: string;
   role_name: string;
   project_id?: string;
+  created_at?: string;
 }
 
 export interface MeResponse {
@@ -98,13 +105,14 @@ export interface Ticket {
   title: string;
   body_md: string;
   status: TicketStatus;
-  priority: 'low' | 'medium' | 'high' | 'urgent';
+  priority: Priority;
   labels: string[];
   assignee_role?: string;
   pr_url?: string;
   source_trust: TrustTier;
   created_at: string;
   updated_at: string;
+  closed_at?: string;
   lease?: TicketLease;
   active_run_count: number;
   discord_channel_id?: string;
@@ -115,7 +123,7 @@ export interface TicketEvent {
   actor_display?: string;
   assumed_role?: string;
   kind: string;
-  payload: Record<string, unknown>;
+  payload: Record<string, any>;
   created_at: string;
 }
 
@@ -138,7 +146,7 @@ export interface AgentRun {
   prompt: string;
   hc_addr?: string;
   hc_name?: string;
-  status: string;
+  status: RunStatus;
   model_note?: string;
   turn_count: number;
   last_error?: string;
@@ -146,7 +154,29 @@ export interface AgentRun {
   outcome_summary?: string;
   nudge_count: number;
   created_at: string;
+  started_at?: string;
   finished_at?: string;
+  reported_at?: string;
+  runner_seen_at?: string;
+  last_mcp_at?: string;
+  parent_run_id?: string;
+  schedule_id?: string;
+  ticket_pr_url?: string;
+}
+
+export type RunStatus = 'queued' | 'booting' | 'working' | 'idle' | 'blocked' | 'finished' | 'lost' | 'failed' | 'abandoned';
+export const ACTIVE_RUN_STATUSES: RunStatus[] = ['queued', 'booting', 'working', 'idle', 'blocked'];
+export const isActiveRun = (r: AgentRun) => ACTIVE_RUN_STATUSES.includes(r.status);
+
+export interface SteeringMessage {
+  id: string;
+  run_id: string;
+  mode: 'queue' | 'interrupt' | 'immediate';
+  message: string;
+  status: 'pending' | 'delivered' | 'failed';
+  error?: string;
+  created_at: string;
+  delivered_at?: string;
 }
 
 export interface Schedule {
@@ -198,6 +228,12 @@ export interface Capacity {
 }
 
 let csrfToken = '';
+let onUnauthorized: (() => void) | null = null;
+// Called when a request finds the session gone (expired, logged out
+// elsewhere), so the app can show the sign-in screen.
+export function setUnauthorizedHandler(fn: () => void) {
+  onUnauthorized = fn;
+}
 export function setCSRF(token: string) {
   csrfToken = token;
 }
@@ -211,6 +247,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
   const res = await fetch(path, { ...init, headers });
+  if (res.status === 401 && onUnauthorized) onUnauthorized();
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -240,6 +277,7 @@ export const api = {
   closeEpic: (id: string) => req<Epic>(`/api/v1/epics/${id}/close`, { method: 'POST' }),
   createEpicChannel: (id: string) => req(`/api/v1/epics/${id}/channel`, { method: 'POST' }),
   listTickets: (slug: string) => req<Ticket[]>(`/api/v1/projects/${slug}/tickets?include_closed=1`),
+  ticketBrief: (key: string, role: string) => req<{ prompt: string }>(`/api/v1/tickets/${key}/brief?role=${encodeURIComponent(role)}`),
   createTicket: (slug: string, body: Record<string, unknown>) =>
     req<Ticket>(`/api/v1/projects/${slug}/tickets`, { method: 'POST', body: JSON.stringify(body) }),
   getTicket: (key: string) => req<{ ticket: Ticket; events: TicketEvent[]; messages: ChannelMessage[] }>(`/api/v1/tickets/${key}`),
@@ -253,8 +291,21 @@ export const api = {
   postMessage: (owner_type: string, owner_id: string, content: string) =>
     req<ChannelMessage>('/api/v1/messages', { method: 'POST', body: JSON.stringify({ owner_type, owner_id, content }) }),
   capacity: () => req<Capacity>('/api/v1/capacity'),
-  listRuns: (project?: string) => req<AgentRun[]>(`/api/v1/runs${project ? `?project=${encodeURIComponent(project)}` : ''}`),
-  createRun: (body: { project: string; ticket_key?: string; assumed_role: string; backend: string; prompt: string; tier_min?: number; trivial?: boolean }) =>
+  listRuns: (f: { project?: string; ticket?: string; parent?: string; active?: boolean; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (f.project) q.set('project', f.project);
+    if (f.ticket) q.set('ticket', f.ticket);
+    if (f.parent) q.set('parent', f.parent);
+    if (f.active) q.set('active', '1');
+    if (f.limit) q.set('limit', String(f.limit));
+    return req<AgentRun[]>(`/api/v1/runs?${q}`);
+  },
+  getRun: (id: string) => req<{ run: AgentRun; steering: SteeringMessage[]; children: AgentRun[] }>(`/api/v1/runs/${id}`),
+  stopRun: (id: string, kill: boolean) =>
+    req<{ action: string }>(`/api/v1/runs/${id}/stop`, { method: 'POST', body: JSON.stringify({ kill }) }),
+  steerRun: (id: string, message: string, mode: SteeringMessage['mode']) =>
+    req<SteeringMessage>(`/api/v1/runs/${id}/steer`, { method: 'POST', body: JSON.stringify({ message, mode }) }),
+  createRun: (body: { project: string; ticket_key?: string; assumed_role: string; backend: string; prompt?: string; tier_min?: number; trivial?: boolean }) =>
     req<AgentRun>('/api/v1/runs', { method: 'POST', body: JSON.stringify(body) }),
   orchestrate: (slug: string, backend?: string, prompt?: string) =>
     req<AgentRun>(`/api/v1/projects/${slug}/orchestrate`, {
@@ -269,9 +320,15 @@ export const api = {
   deleteSchedule: (id: string) => req(`/api/v1/schedules/${id}`, { method: 'DELETE' }),
   toggleSchedule: (id: string) => req<{ enabled: boolean }>(`/api/v1/schedules/${id}/toggle`, { method: 'POST' }),
   runScheduleNow: (id: string) => req<AgentRun>(`/api/v1/schedules/${id}/run-now`, { method: 'POST' }),
+  schedulePreview: (cron: string, tz: string, nth?: { nth: number; weekday: number } | null) => {
+    const q = new URLSearchParams({ cron, tz });
+    if (nth) q.set('nth', `${nth.nth}:${nth.weekday}`);
+    return req<{ next: string[]; error?: string }>(`/api/v1/schedules/preview?${q}`);
+  },
   getRBAC: () => req<{ principals: Principal[]; roles: VirtualRole[]; bindings: RoleBinding[] }>('/api/v1/admin/rbac'),
   createPrincipal: (body: Record<string, unknown>) =>
     req<Principal>('/api/v1/admin/principals', { method: 'POST', body: JSON.stringify(body) }),
-  createBinding: (body: Record<string, unknown>) =>
+  createBinding: (body: { principal_id: string; role_name: string; project_id?: string | null }) =>
     req('/api/v1/admin/bindings', { method: 'POST', body: JSON.stringify(body) }),
+  deleteBinding: (id: string) => req<RoleBinding>(`/api/v1/admin/bindings/${id}`, { method: 'DELETE' }),
 };
