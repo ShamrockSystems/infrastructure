@@ -435,6 +435,163 @@ export function parseCodexUsagePayload(payload: unknown): ProviderQuotaSnapshot 
 	};
 }
 
+const COMMAND_CODE_API_BASE = "https://api.commandcode.ai";
+
+// Literal env-var names hosts can pass as an unresolved credential instead of a key.
+const COMMAND_CODE_PLACEHOLDER_KEYS = new Set([
+	"$COMMAND_CODE_API_KEY",
+	"COMMAND_CODE_API_KEY",
+	"$COMMANDCODE_API_KEY",
+	"COMMANDCODE_API_KEY",
+]);
+
+function usableCommandCodeKey(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (!trimmed || COMMAND_CODE_PLACEHOLDER_KEYS.has(trimmed)) return undefined;
+	return trimmed;
+}
+
+function commandCodeCredentialKey(value: unknown): string | undefined {
+	if (typeof value === "string") return usableCommandCodeKey(value);
+	const entry = asObj(value);
+	if (!entry) return undefined;
+	if (entry.type === "oauth") return usableCommandCodeKey(entry.access);
+	if (entry.type === "api") return usableCommandCodeKey(entry.key);
+	return usableCommandCodeKey(entry.access) ?? usableCommandCodeKey(entry.key);
+}
+
+function readCommandCodeAuthFileToken(filePath: string): string | undefined {
+	const parsed = readJsonFile(filePath);
+	if (!parsed) return undefined;
+	return (
+		usableCommandCodeKey(parsed.apiKey) ??
+		commandCodeCredentialKey(parsed.commandcode) ??
+		commandCodeCredentialKey(parsed["command-code"])
+	);
+}
+
+async function resolveCommandCodeToken(
+	ctx: QuotaProbeContext | undefined,
+	deps: ProbeDeps,
+): Promise<string | undefined> {
+	const fromRegistry = usableCommandCodeKey(
+		await ctx?.modelRegistry?.getApiKeyForProvider?.("commandcode").catch(() => undefined),
+	);
+	if (fromRegistry) return fromRegistry;
+
+	const homeDir = deps.homeDir ?? os.homedir();
+	return (
+		readCommandCodeAuthFileToken(path.join(homeDir, ".commandcode", "auth.json")) ??
+		readCommandCodeAuthFileToken(path.join(homeDir, ".pi", "agent", "auth.json"))
+	);
+}
+
+function parseCommandCodeResetAtMs(raw: unknown): number | undefined {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+		return raw >= 1e11 ? Math.round(raw) : Math.round(raw * 1000);
+	}
+	if (typeof raw === "string" && raw.trim()) {
+		const trimmed = raw.trim();
+		if (/^\d+(?:\.\d+)?$/.test(trimmed)) return parseEpochMs(trimmed);
+		const ms = Date.parse(trimmed);
+		return Number.isFinite(ms) ? ms : undefined;
+	}
+	return undefined;
+}
+
+/** Parse `GET /alpha/billing/credits` windowLimits into 5h/weekly quota windows. */
+export function parseCommandCodeCreditsPayload(
+	payload: unknown,
+	provider = "commandcode",
+): ProviderQuotaSnapshot | undefined {
+	const root = asObj(payload);
+	const limits = asObj(root?.windowLimits);
+	if (!limits) return undefined;
+
+	const windows: QuotaWindow[] = [];
+	for (const [key, id, label] of [
+		["fiveHour", "fiveHour", "5h"],
+		["weekly", "weekly", "Weekly"],
+	] as const) {
+		const w = asObj(limits[key]);
+		if (!w) continue;
+		const used = typeof w.used === "number" && Number.isFinite(w.used) && w.used >= 0 ? w.used : undefined;
+		const cap = typeof w.cap === "number" && Number.isFinite(w.cap) && w.cap > 0 ? w.cap : undefined;
+		if (used === undefined || cap === undefined) continue;
+		windows.push({
+			id,
+			label,
+			usedPercent: (used / cap) * 100,
+			exhausted: used >= cap,
+			resetAtMs: parseCommandCodeResetAtMs(w.resetAt),
+		});
+	}
+
+	if (windows.length === 0) return undefined;
+	const { blocking, resetAtMs } = pickExhaustedWindow(windows);
+	return {
+		provider,
+		status: blocking ? "exhausted" : "available",
+		source: "commandcode-api",
+		resetAtMs,
+		blockingWindow: blocking,
+		windows,
+	};
+}
+
+function unknownCommandCodeSnapshot(provider = "commandcode"): ProviderQuotaSnapshot {
+	return {
+		provider,
+		status: "unknown",
+		source: "commandcode-api",
+		windows: [],
+	};
+}
+
+function parseCommandCodeOrgId(payload: unknown): string | undefined {
+	const root = asObj(payload);
+	const org = asObj(root?.org);
+	return typeof org?.id === "string" && org.id.trim() ? org.id.trim() : undefined;
+}
+
+async function probeCommandCodeQuota(
+	ctx: QuotaProbeContext | undefined,
+	signal: AbortSignal | undefined,
+	deps: ProbeDeps,
+): Promise<ProviderQuotaSnapshot | undefined> {
+	const token = await resolveCommandCodeToken(ctx, deps);
+	if (!token) return undefined;
+	const fetchFn = deps.fetchFn ?? fetch;
+	const headers = {
+		Authorization: `Bearer ${token}`,
+		Accept: "application/json",
+	};
+
+	try {
+		const whoamiRes = await fetchFn(`${COMMAND_CODE_API_BASE}/alpha/whoami`, {
+			method: "GET",
+			headers,
+			signal: combineSignal(signal, HTTP_TIMEOUT_MS),
+		});
+		if (!whoamiRes.ok) return unknownCommandCodeSnapshot();
+		const orgId = parseCommandCodeOrgId(await whoamiRes.json());
+		if (!orgId) return unknownCommandCodeSnapshot();
+
+		const creditsUrl = `${COMMAND_CODE_API_BASE}/alpha/billing/credits?${new URLSearchParams({ orgId }).toString()}`;
+		const creditsRes = await fetchFn(creditsUrl, {
+			method: "GET",
+			headers,
+			signal: combineSignal(signal, HTTP_TIMEOUT_MS),
+		});
+		if (!creditsRes.ok) return unknownCommandCodeSnapshot();
+		const json = await creditsRes.json();
+		return parseCommandCodeCreditsPayload(json) ?? unknownCommandCodeSnapshot();
+	} catch {
+		return signal?.aborted ? undefined : unknownCommandCodeSnapshot();
+	}
+}
+
 function readClaudeCliOAuthToken(homeDir: string, now: number): string | undefined {
 	const creds = readJsonFile(path.join(homeDir, ".claude", ".credentials.json"));
 	const oauth = asObj(creds?.claudeAiOauth);
@@ -650,7 +807,8 @@ export function supportsQuotaProbe(provider: string | undefined): boolean {
 		provider === "anthropic" ||
 		provider === "antigravity" ||
 		provider === "opencode-go" ||
-		provider === "openai-codex"
+		provider === "openai-codex" ||
+		provider === "commandcode"
 	);
 }
 
@@ -672,6 +830,8 @@ export async function probeProviderQuota(
 			return probeOpenCodeGoQuota(provider, ctx, signal, deps);
 		case "openai-codex":
 			return probeCodexQuota(ctx, signal, deps);
+		case "commandcode":
+			return probeCommandCodeQuota(ctx, signal, deps);
 		default:
 			return undefined;
 	}
@@ -700,6 +860,9 @@ export async function probeAllConfiguredQuotas(
 	}
 	if (await ctx.modelRegistry?.getApiKeyForProvider?.("openai-codex").catch(() => undefined)) {
 		checks.push(probeCodexQuota(ctx, signal, deps));
+	}
+	if (await resolveCommandCodeToken(ctx, deps)) {
+		checks.push(probeCommandCodeQuota(ctx, signal, deps));
 	}
 
 	const settled = await Promise.all(checks);

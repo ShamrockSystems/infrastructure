@@ -20,8 +20,11 @@ import {
 	parseAnthropicOAuthUsagePayload,
 	parseClaudeCliUsageText,
 	parseCodexUsagePayload,
+	parseCommandCodeCreditsPayload,
 	parseOpenCodeGoUsagePayload,
+	probeAllConfiguredQuotas,
 	probeProviderQuota,
+	supportsQuotaProbe,
 } from "../lib/usage-probe.ts";
 import { waitWithCountdown } from "../lib/wait.ts";
 
@@ -226,6 +229,200 @@ test("usage-probe parses Anthropic OAuth usage, Claude CLI usage, Agy JSON, Open
 	assert.equal(codexSnap?.resetAtMs, 1796796600 * 1000);
 });
 
+test("usage-probe parses Command Code credits windows and never zero-fills malformed limits", () => {
+	const resetSec = 1796796600;
+	const snap = parseCommandCodeCreditsPayload({
+		windowLimits: {
+			fiveHour: { used: 75, cap: 100, resetAt: "2026-12-09T06:00:00Z" },
+			weekly: { used: 300, cap: 300, resetAt: resetSec },
+		},
+		credits: { monthlyCredits: 10, purchasedCredits: 0, freeCredits: 0 },
+	});
+	assert.equal(snap?.provider, "commandcode");
+	assert.equal(snap?.source, "commandcode-api");
+	assert.equal(snap?.status, "exhausted");
+	assert.equal(snap?.blockingWindow?.id, "weekly");
+	assert.equal(snap?.resetAtMs, resetSec * 1000);
+	assert.equal(snap?.windows.length, 2);
+	const fiveHour = snap?.windows.find((w) => w.id === "fiveHour");
+	assert.equal(fiveHour?.usedPercent, 75);
+	assert.equal(fiveHour?.exhausted, false);
+	assert.equal(fiveHour?.resetAtMs, Date.parse("2026-12-09T06:00:00Z"));
+	const weekly = snap?.windows.find((w) => w.id === "weekly");
+	assert.equal(weekly?.usedPercent, 100);
+	assert.equal(weekly?.exhausted, true);
+	assert.equal(weekly?.isMonthly, undefined);
+
+	const available = parseCommandCodeCreditsPayload({
+		windowLimits: { fiveHour: { used: 0, cap: 100, resetAt: resetSec } },
+	});
+	assert.equal(available?.status, "available");
+	assert.equal(available?.windows.length, 1);
+	assert.equal(available?.windows[0]?.usedPercent, 0);
+
+	// Missing or malformed windows are unknown, never synthesized as 0% used.
+	assert.equal(parseCommandCodeCreditsPayload({}), undefined);
+	assert.equal(parseCommandCodeCreditsPayload({ windowLimits: {} }), undefined);
+	assert.equal(parseCommandCodeCreditsPayload({ windowLimits: { fiveHour: { used: 0, cap: 0 } } }), undefined);
+	assert.equal(parseCommandCodeCreditsPayload({ windowLimits: { weekly: { used: null, cap: 100 } } }), undefined);
+});
+
+test("probeProviderQuota resolves Command Code token and GETs whoami then credits", async () => {
+	const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cont-cc-probe-"));
+	try {
+		fs.mkdirSync(path.join(tmpHome, ".pi", "agent"), { recursive: true });
+		fs.writeFileSync(
+			path.join(tmpHome, ".pi", "agent", "auth.json"),
+			JSON.stringify({ commandcode: { type: "oauth", access: "cc-file-token" } }),
+		);
+		const calls: Array<{ url: string; method: string; auth: string | null }> = [];
+		const fetchFn = (async (input: any, init?: RequestInit) => {
+			const url = String(input);
+			const headers = new Headers(init?.headers);
+			calls.push({ url, method: init?.method ?? "GET", auth: headers.get("authorization") });
+			if (url === "https://api.commandcode.ai/alpha/whoami") {
+				return new Response(JSON.stringify({ org: { id: "org-123" }, user: { userName: "tester" } }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			if (url === "https://api.commandcode.ai/alpha/billing/credits?orgId=org-123") {
+				return new Response(
+					JSON.stringify({
+						windowLimits: {
+							fiveHour: { used: 40, cap: 100, resetAt: 1796796600 },
+							weekly: { used: 20, cap: 100, resetAt: "2026-12-14T00:00:00Z" },
+						},
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			throw new Error(`unexpected URL ${url}`);
+		}) as typeof fetch;
+
+		const snap = await probeProviderQuota(
+			"commandcode",
+			{ id: "deepseek/deepseek-v4.1-flash" },
+			undefined,
+			undefined,
+			{ homeDir: tmpHome, fetchFn },
+		);
+		assert.equal(supportsQuotaProbe("commandcode"), true);
+		assert.deepEqual(calls, [
+			{ url: "https://api.commandcode.ai/alpha/whoami", method: "GET", auth: "Bearer cc-file-token" },
+			{
+				url: "https://api.commandcode.ai/alpha/billing/credits?orgId=org-123",
+				method: "GET",
+				auth: "Bearer cc-file-token",
+			},
+		]);
+		assert.equal(snap?.status, "available");
+		assert.equal(snap?.source, "commandcode-api");
+		assert.equal(snap?.windows.length, 2);
+	} finally {
+		fs.rmSync(tmpHome, { recursive: true, force: true });
+	}
+});
+
+test("Command Code probe prefers registry token, ignores placeholders, and falls back across auth files", async () => {
+	const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cont-cc-auth-"));
+	try {
+		fs.mkdirSync(path.join(tmpHome, ".commandcode"), { recursive: true });
+		fs.mkdirSync(path.join(tmpHome, ".pi", "agent"), { recursive: true });
+		const authHeaders: string[] = [];
+		const fetchFn = (async (input: any, init?: RequestInit) => {
+			authHeaders.push(new Headers(init?.headers).get("authorization") ?? "");
+			if (String(input).endsWith("/alpha/whoami")) {
+				return new Response(JSON.stringify({ org: { id: "org-1" } }), { status: 200 });
+			}
+			return new Response(
+				JSON.stringify({ windowLimits: { fiveHour: { used: 1, cap: 2, resetAt: 1796796600 } } }),
+				{ status: 200 },
+			);
+		}) as typeof fetch;
+		const registryReturning = (key: string) => ({
+			modelRegistry: { getApiKeyForProvider: async (provider: string) => (provider === "commandcode" ? key : undefined) },
+		});
+
+		// .commandcode/auth.json beats .pi/agent/auth.json, and a placeholder registry value is ignored.
+		fs.writeFileSync(
+			path.join(tmpHome, ".commandcode", "auth.json"),
+			JSON.stringify({ commandcode: { type: "oauth", access: "commandcode-token" } }),
+		);
+		fs.writeFileSync(
+			path.join(tmpHome, ".pi", "agent", "auth.json"),
+			JSON.stringify({ commandcode: { type: "oauth", access: "pi-token" } }),
+		);
+		await probeProviderQuota("commandcode", undefined, registryReturning("$COMMAND_CODE_API_KEY"), undefined, {
+			homeDir: tmpHome,
+			fetchFn,
+		});
+		assert.ok(authHeaders.length > 0 && authHeaders.every((h) => h === "Bearer commandcode-token"));
+
+		// Placeholder in .commandcode falls through to .pi/agent's API-key entry.
+		authHeaders.length = 0;
+		fs.writeFileSync(
+			path.join(tmpHome, ".commandcode", "auth.json"),
+			JSON.stringify({ apiKey: "COMMANDCODE_API_KEY" }),
+		);
+		fs.writeFileSync(
+			path.join(tmpHome, ".pi", "agent", "auth.json"),
+			JSON.stringify({ "command-code": { type: "api", key: "pi-key-token" } }),
+		);
+		await probeProviderQuota("commandcode", undefined, undefined, undefined, { homeDir: tmpHome, fetchFn });
+		assert.ok(authHeaders.length > 0 && authHeaders.every((h) => h === "Bearer pi-key-token"));
+
+		// A real registry key takes precedence over every auth file.
+		authHeaders.length = 0;
+		await probeProviderQuota("commandcode", undefined, registryReturning("registry-token"), undefined, {
+			homeDir: tmpHome,
+			fetchFn,
+		});
+		assert.ok(authHeaders.length > 0 && authHeaders.every((h) => h === "Bearer registry-token"));
+	} finally {
+		fs.rmSync(tmpHome, { recursive: true, force: true });
+	}
+});
+
+test("Command Code probe reports unknown for malformed quota and probeAllConfiguredQuotas includes it", async () => {
+	const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cont-cc-unknown-"));
+	try {
+		fs.mkdirSync(path.join(tmpHome, ".pi", "agent"), { recursive: true });
+		fs.writeFileSync(
+			path.join(tmpHome, ".pi", "agent", "auth.json"),
+			JSON.stringify({ commandcode: { type: "oauth", access: "cc-token" } }),
+		);
+		const fetchFn = (async (input: any) => {
+			if (String(input).endsWith("/alpha/whoami")) {
+				return new Response(JSON.stringify({ org: { id: "org-1" } }), { status: 200 });
+			}
+			return new Response(
+				JSON.stringify({ windowLimits: { fiveHour: { used: 0, cap: 0 }, weekly: { used: null } } }),
+				{ status: 200 },
+			);
+		}) as typeof fetch;
+
+		const snap = await probeProviderQuota("commandcode", undefined, undefined, undefined, {
+			homeDir: tmpHome,
+			fetchFn,
+		});
+		assert.equal(snap?.status, "unknown");
+		assert.equal(snap?.source, "commandcode-api");
+		assert.equal(snap?.windows.length, 0);
+
+		const snaps = await probeAllConfiguredQuotas({}, undefined, {
+			homeDir: tmpHome,
+			fetchFn,
+			execFn: async () => {
+				throw new Error("no CLI in test");
+			},
+		});
+		assert.ok(snaps.some((s) => s.provider === "commandcode" && s.status === "unknown"));
+	} finally {
+		fs.rmSync(tmpHome, { recursive: true, force: true });
+	}
+});
+
 test("probeProviderQuota falls back from claude OAuth API 401 to claude CLI", async () => {
 	const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cont-probe-"));
 	try {
@@ -361,6 +558,55 @@ test("classifier handles claude-bridge, antigravity, and native login error taxo
 		now,
 	);
 	assert.equal(overflow.kind, "none");
+});
+
+test("classifier handles Command Code entitlement, auth, quota, and transient errors", () => {
+	const now = Date.parse("2026-12-09T05:00:00.000Z");
+	const classify = (errorMessage: string) =>
+		classifyTurn(
+			makeAssistant({ provider: "commandcode", errorMessage }),
+			200_000,
+			classifierHelpers,
+			undefined,
+			now,
+		);
+
+	const upgrade = classify(
+		"Command Code Provider API access is required (403 upgrade_required). The Go plan does not include API use.",
+	);
+	assert.equal(upgrade.kind, "permanent");
+
+	const modelNotInPlan = classify(
+		"Command Code refused this model for the current plan (403 MODEL_NOT_IN_PLAN).",
+	);
+	assert.equal(modelNotInPlan.kind, "permanent");
+
+	const invalidToken = classify(
+		"Command Code rejected the stored API key (401 invalid_token); run /login again",
+	);
+	assert.equal(invalidToken.kind, "permanent");
+
+	const bareRejectedKey = classify("Command Code rejected stored key");
+	assert.equal(bareRejectedKey.kind, "permanent");
+
+	const subscriptionLimit = classify("Command Code subscription limit reached for this billing period");
+	assert.equal(subscriptionLimit.kind, "usage-limit");
+
+	const creditLimit = classify("Command Code credit limit exceeded");
+	assert.equal(creditLimit.kind, "usage-limit");
+
+	const insufficientCredits = classify("Insufficient credits");
+	assert.equal(insufficientCredits.kind, "usage-limit");
+
+	const creditReset = classify("Command Code credits exhausted; resets in 2h");
+	assert.equal(creditReset.kind, "cooldown");
+	assert.ok(creditReset.kind === "cooldown" && creditReset.delayMs >= 2 * 3600_000);
+
+	const rateLimit = classify("429 Too Many Requests");
+	assert.equal(rateLimit.kind, "rate-limit-transient");
+
+	const wrappedRateLimit = classify("Command Code API error (429 rate_limit_error)");
+	assert.equal(wrappedRateLimit.kind, "rate-limit-transient");
 });
 
 // ============================================================================
@@ -595,6 +841,85 @@ test("e2e: claude-bridge quota exceeded with wall-clock/probe reset recovers aut
 		await ctx.session.prompt("Continue claude work");
 		assert.equal(ctx.getCallCount(), 2);
 		assert.equal(ctx.session.getLastAssistantText(), "Recovered after reset!");
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("e2e: commandcode quota error probes subscription windows and recovers after reset", async () => {
+	const ctx = await createTestSession({
+		providerId: "commandcode",
+		modelId: "deepseek/deepseek-v4.1-flash",
+		retryEnabled: false,
+		safetyBufferMs: 25,
+		probeOverride: async () => ({
+			provider: "commandcode",
+			status: "exhausted",
+			source: "commandcode-api",
+			resetAtMs: Date.now() + 35,
+			blockingWindow: { id: "fiveHour", label: "5h", usedPercent: 100, exhausted: true },
+			windows: [{ id: "fiveHour", label: "5h", usedPercent: 100, exhausted: true }],
+		}),
+		respond: async (idx) => {
+			if (idx === 1) {
+				return {
+					stopReason: "error",
+					errorMessage: "Command Code subscription limit reached; resets in 45s",
+				};
+			}
+			return {
+				stopReason: "stop",
+				content: [{ type: "text", text: "Command Code recovered after reset!" }],
+			};
+		},
+	});
+
+	try {
+		await ctx.session.prompt("Continue Command Code work");
+		assert.equal(ctx.getCallCount(), 2);
+		assert.equal(ctx.session.getLastAssistantText(), "Command Code recovered after reset!");
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("e2e: commandcode 429 stays transient and probes quota before cooldown", async () => {
+	let probes = 0;
+	const ctx = await createTestSession({
+		providerId: "commandcode",
+		modelId: "deepseek/deepseek-v4.1-flash",
+		retryEnabled: false,
+		safetyBufferMs: 25,
+		probeOverride: async () => {
+			probes++;
+			return {
+				provider: "commandcode",
+				status: "exhausted",
+				source: "commandcode-api",
+				resetAtMs: Date.now() + 35,
+				blockingWindow: { id: "fiveHour", label: "5h", usedPercent: 100, exhausted: true },
+				windows: [{ id: "fiveHour", label: "5h", usedPercent: 100, exhausted: true }],
+			};
+		},
+		respond: async (idx) => {
+			if (idx === 1) {
+				return {
+					stopReason: "error",
+					errorMessage: "429 Too Many Requests",
+				};
+			}
+			return {
+				stopReason: "stop",
+				content: [{ type: "text", text: "Recovered after transient 429" }],
+			};
+		},
+	});
+
+	try {
+		await ctx.session.prompt("Do Command Code work");
+		assert.equal(ctx.getCallCount(), 2);
+		assert.ok(probes >= 1, "429 should still trigger the Command Code quota probe");
+		assert.equal(ctx.session.getLastAssistantText(), "Recovered after transient 429");
 	} finally {
 		ctx.cleanup();
 	}
@@ -908,6 +1233,38 @@ test("e2e: thinking-only length truncation omits empty turn and retries cleanly"
 		);
 	} finally {
 		ctx.cleanup();
+	}
+});
+
+test("e2e: /continuity usage text includes Command Code", async () => {
+	const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), "cont-usage-home-"));
+	const prevHome = process.env.HOME;
+	const prevPath = process.env.PATH;
+	process.env.HOME = emptyHome;
+	process.env.PATH = emptyHome;
+	const ctx = await createTestSession({
+		providerId: "antigravity",
+		modelId: "gemini-4-hydrogen",
+		respond: async () => ({
+			stopReason: "stop",
+			content: [{ type: "text", text: "ok" }],
+		}),
+	});
+
+	try {
+		const cmd = ctx.session.extensionRunner.getCommand("continuity");
+		const cmdCtx = ctx.session.extensionRunner.createCommandContext();
+		await cmd.handler("usage", cmdCtx);
+		assert.ok(
+			ctx.notifications.some(
+				(n) => n.msg.includes("no quota-probeable credentials found") && n.msg.includes("Command Code"),
+			),
+		);
+	} finally {
+		ctx.cleanup();
+		process.env.HOME = prevHome;
+		process.env.PATH = prevPath;
+		fs.rmSync(emptyHome, { recursive: true, force: true });
 	}
 });
 
