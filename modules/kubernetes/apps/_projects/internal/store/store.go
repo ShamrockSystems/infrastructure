@@ -1379,7 +1379,7 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
 		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, ''),
-		       r.waited_seconds, r.wait_started_at`
+		       r.purpose, r.waited_seconds, r.wait_started_at`
 
 func runScanTargets(r *model.AgentRun) []any {
 	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.ScheduleID,
@@ -1387,7 +1387,7 @@ func runScanTargets(r *model.AgentRun) []any {
 		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
 		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL,
-		&r.WaitedSeconds, &r.WaitStartedAt}
+		&r.Purpose, &r.WaitedSeconds, &r.WaitStartedAt}
 }
 
 // activeRunStatuses are the statuses of a run that is still alive. Keep in
@@ -1411,20 +1411,32 @@ const laneRunStatusesSQL = `('booting','working','idle','blocked')`
 const loadRunStatusesSQL = `('queued','booting','working','idle','blocked')`
 
 func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun, error) {
-	if r.Status == "" {
-		r.Status = model.RunQueued
-	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.AgentRun{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if r, err = createRunTx(ctx, tx, r); err != nil {
+		return model.AgentRun{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.AgentRun{}, err
+	}
+	s.notifyRunsChanged()
+	return r, nil
+}
 
+// createRunTx inserts a run and emits run.queued in the caller's
+// transaction; the caller commits and calls notifyRunsChanged.
+func createRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun) (model.AgentRun, error) {
+	if r.Status == "" {
+		r.Status = model.RunQueued
+	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id, purpose)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID).Scan(&r.ID, &r.CreatedAt); err != nil {
+	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID, string(r.Purpose)).Scan(&r.ID, &r.CreatedAt); err != nil {
 		return model.AgentRun{}, err
 	}
 
@@ -1446,14 +1458,11 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 			Role:       r.AssumedRole,
 			Backend:    r.Backend,
 			ScheduleID: ptrString(r.ScheduleID),
+			Purpose:    string(r.Purpose),
 		},
 	}); err != nil {
 		return model.AgentRun{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return model.AgentRun{}, err
-	}
-	s.notifyRunsChanged()
 	return r, nil
 }
 

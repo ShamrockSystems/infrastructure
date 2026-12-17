@@ -17,6 +17,13 @@ import (
 // and agents' or the UI's label edits keep it as it was.
 const LabelMergeConflict = "merge-conflict"
 
+// LabelMergeConflictManual marks a ticket whose conflicting PR needs a
+// human: automatic fixes are spent or it is ineligible. Unlike
+// merge-conflict it is an ordinary label (INFRA-70-D sets it; the operator
+// removes it to allow another attempt), and dispatch_conflict_fix refuses a
+// ticket that carries it.
+const LabelMergeConflictManual = "merge-conflict-manual"
+
 // ServerManagedLabels are the labels only the server sets.
 var ServerManagedLabels = []string{LabelMergeConflict}
 

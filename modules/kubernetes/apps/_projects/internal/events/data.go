@@ -74,6 +74,8 @@ type RunQueuedData struct {
 	Role       string `json:"role,omitempty"`
 	Backend    string `json:"backend,omitempty"`
 	ScheduleID string `json:"schedule_id,omitempty"`
+	// Purpose is the run's agent_runs.purpose ("" or conflict_fix).
+	Purpose string `json:"purpose,omitempty"`
 }
 
 // RunStartedData is the payload of run.started.

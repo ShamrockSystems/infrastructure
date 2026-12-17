@@ -132,3 +132,82 @@ func WorkerPrompt(t model.Ticket) string {
 If the requirements are unclear, don't guess: finish_run needs_info with numbered questions.
 If you need to wait for something external (a CI result, another run, an operator reply) without polling or sitting idle, call wait_for_event with a filter and a timeout. When it returns parked: true, end your turn (do NOT call finish_run); your run is marked waiting, frees its model lane and keeps its lease, and you will be woken in this session with the event or a wait.timeout. Use cancel_wait if you no longer need a wait.`, t.Key, t.Title)
 }
+
+// ConflictPrompt is a conflict-fix run's task (dispatch_conflict_fix,
+// INFRA-74): rebase ticket t's PR, as the probe recorded it (pr, which
+// CheckConflictFix allowed), onto its base branch. The server builds it so
+// the orchestrator never writes this brief; the runner adds the workspace
+// (the ticket's own worktree on agent/<key>) and the reporting contract.
+//
+// Decisions (INFRA-70 plan, part 2; operator: "let's follow your
+// suggestions"):
+//   - Rebase and force-push, per AGENTS.md, not a merge commit; the lease
+//     names the exact old head ($OLD), because the bare clone's
+//     origin/agent/<key> is shared and a plain --force-with-lease would
+//     trust whatever the last fetch left there.
+//   - The range-diff uses the three-argument form (base, old tip, new
+//     tip): origin/<base>..$OLD is exactly the PR's old commits, since the
+//     old fork point is an ancestor of the new base, so every commit must
+//     pair up and only conflict hunks may differ.
+//   - flake.lock takes the base branch's copy and `nix flake lock` re-adds
+//     the branch's new inputs; a colliding migration renumbers the PR's
+//     own. Anything needing judgement stops with failed, not a guess.
+func ConflictPrompt(t model.Ticket, pr model.PullRequest) string {
+	var files strings.Builder
+	for _, f := range pr.ConflictFiles {
+		fmt.Fprintf(&files, "\n  - %s", f)
+	}
+	r := strings.NewReplacer(
+		"{{key}}", t.Key,
+		"{{title}}", t.Title,
+		"{{url}}", t.PRURL, // the ticket's spelling, which the merge webhook matches
+		"{{n}}", fmt.Sprint(pr.Number),
+		"{{branch}}", pr.HeadRef,
+		"{{base}}", pr.BaseRef,
+		"{{head_sha}}", pr.HeadSHA,
+		"{{base_sha}}", pr.BaseSHA,
+		"{{attempt}}", fmt.Sprint(pr.Attempts+1),
+		"{{max_attempts}}", fmt.Sprint(MaxConflictFixAttempts),
+		"{{files_count}}", fmt.Sprint(len(pr.ConflictFiles)),
+		"{{files}}", files.String(),
+	)
+	return r.Replace(conflictPromptTemplate)
+}
+
+const conflictPromptTemplate = `Resolve the merge conflicts of pull request #{{n}} for ticket {{key}} ("{{title}}"): {{url}}
+
+You are fixing a conflict, not implementing the ticket. The PR's branch ` + "`{{branch}}`" + ` no longer merges into ` + "`{{base}}`" + `: rebase it onto origin/{{base}}, resolve the conflicts keeping both sides' intent, check that nothing else changed, and update the same PR. Don't add features, don't address review comments, and don't touch anything the conflict doesn't need.
+
+What the PR probe saw (conflict-fix attempt {{attempt}} of {{max_attempts}}):
+- PR head {{head_sha}} on {{branch}}; base {{base_sha}} on {{base}}.
+- Conflicting files ({{files_count}}):{{files}}
+
+## Steps
+1. get_ticket {{key}} and read its thread. Read the PR: gh pr view {{n}} --json body,headRefOid,files. Read the repository's AGENTS.md and the header comment of every conflicting file: they record decisions the resolution must keep.
+2. Sync the branch.
+   - If gh pr view {{n}} --json mergeable already shows MERGEABLE (someone fixed it, or the conflicting change was reverted), finish_run no_change and say so.
+   - git status: if there are uncommitted changes, stop and finish_run blocked, listing them. Never discard them.
+   - git fetch origin, then compare git rev-parse HEAD with git rev-parse origin/{{branch}} (the PR head). Equal: go on. HEAD is behind (git merge-base --is-ancestor HEAD origin/{{branch}}): git merge --ff-only origin/{{branch}}. Otherwise the branches have diverged, or there are local commits the PR doesn't have: stop and finish_run blocked, naming the commits that differ. Never discard them.
+3. Rebase. OLD=$(git rev-parse HEAD), and note $OLD in your summary. Then git rebase origin/{{base}}. For each conflict:
+   - Keep both sides' intent: the base branch's change and the PR's change both land. Additive conflicts (lists, indexes, imports, tables in docs) take both entries, in the file's order.
+   - Migrations: if both sides add a migration with the same number, renumber the PR's own migration to the next free number, and everything that names it (comments, tests). Never renumber the base branch's.
+   - flake.lock: take the base branch's copy (git checkout origin/{{base}} -- flake.lock), then run nix flake lock, which adds the branch's new inputs and updates nothing else.
+   - Never change the base branch's side beyond what the merge needs.
+   git add each resolved file, then git rebase --continue, until the rebase is done.
+4. Stop rather than guess. Run git rebase --abort, push nothing, and finish_run failed, naming the files and hunks that need a human and why, when:
+   - both sides change the same logic in incompatible ways, or you can't tell what one side meant;
+   - a conflict touches secrets/, a sops-encrypted file or .sops.yaml (they are encrypted and can't be merged as text);
+   - the resolution needs changes outside the conflicting files, beyond what it takes to make the build pass.
+5. Verify, scoped to what the rebase touched (the conflicting files and git diff --name-only $OLD HEAD):
+   - Go modules (such as modules/kubernetes/apps/_projects): go build ./... && go test ./... && go vet ./... in each touched module;
+   - Nix: nixfmt --check on the touched .nix files, nix flake check --no-build, and nix eval or just build <host> for the hosts the change affects;
+   - any other check the repository's AGENTS.md names for the touched paths.
+   A check that also fails on origin/{{base}} is noted in the summary, not blocking. One that fails only after your resolution means the resolution is wrong: fix it, or stop as in step 4.
+6. Check that the rebase lost or added nothing: git range-diff origin/{{base}} $OLD HEAD. Every old commit must pair with a new one (= unchanged, or ! changed only in the conflict hunks you resolved). A commit with no partner (< or >), or a ! outside the conflicts, means something of the PR was lost or added: fix it, or stop as in step 4.
+7. Push the same branch, with the lease on the exact old head: git push --force-with-lease={{branch}}:$OLD origin HEAD:{{branch}}. Never --force without a lease, never push {{base}}, never open a new PR or a new branch: this overrides the workspace note about git push -u and gh pr create. If the lease is refused, git fetch origin: if origin/{{branch}} is still $OLD, retry the same push once; if it moved, someone else pushed, so don't overwrite it: finish_run blocked.
+8. Confirm and explain. Poll gh pr view {{n}} --json mergeable,headRefOid every 20 seconds for up to about 2 minutes, until mergeable is MERGEABLE and headRefOid is your new HEAD (UNKNOWN means GitHub is still computing). If it still conflicts, main moved again: say so in the summary. Then comment on the PR: write the comment to a file and run gh pr comment {{n}} --body-file <file>, with the old and new head, each conflicting file and how you resolved it, the range-diff summary, and the checks you ran with their results.
+9. finish_run pr_opened with pr_url {{url}} (the same PR) and a summary: what conflicted, how you resolved it, the checks, and anything a reviewer should look at.
+
+## Rules
+- Follow the repository's AGENTS.md. No deploys, no switch/apply/tofu apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
+- Don't change the ticket's status, labels or body: finish_run does the bookkeeping.`

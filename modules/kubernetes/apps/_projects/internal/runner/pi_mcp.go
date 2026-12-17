@@ -61,6 +61,7 @@ var (
 		"update_ticket",
 		"dispatch_run",
 		"dispatch_review",
+		"dispatch_conflict_fix",
 		"create_ticket",
 		"wait_for_event",
 		"cancel_wait",

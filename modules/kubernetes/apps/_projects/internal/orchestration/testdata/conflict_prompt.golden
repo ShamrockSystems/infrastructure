@@ -1,0 +1,39 @@
+Resolve the merge conflicts of pull request #155 for ticket INFRA-12 ("Add a thing"): https://github.com/ShamrockSystems/infrastructure/pull/155
+
+You are fixing a conflict, not implementing the ticket. The PR's branch `agent/infra-12` no longer merges into `main`: rebase it onto origin/main, resolve the conflicts keeping both sides' intent, check that nothing else changed, and update the same PR. Don't add features, don't address review comments, and don't touch anything the conflict doesn't need.
+
+What the PR probe saw (conflict-fix attempt 2 of 2):
+- PR head 1111111111111111111111111111111111111111 on agent/infra-12; base 2222222222222222222222222222222222222222 on main.
+- Conflicting files (2):
+  - AGENTS.md
+  - modules/kubernetes/apps/_projects/internal/db/migrations/011_x.sql
+
+## Steps
+1. get_ticket INFRA-12 and read its thread. Read the PR: gh pr view 155 --json body,headRefOid,files. Read the repository's AGENTS.md and the header comment of every conflicting file: they record decisions the resolution must keep.
+2. Sync the branch.
+   - If gh pr view 155 --json mergeable already shows MERGEABLE (someone fixed it, or the conflicting change was reverted), finish_run no_change and say so.
+   - git status: if there are uncommitted changes, stop and finish_run blocked, listing them. Never discard them.
+   - git fetch origin, then compare git rev-parse HEAD with git rev-parse origin/agent/infra-12 (the PR head). Equal: go on. HEAD is behind (git merge-base --is-ancestor HEAD origin/agent/infra-12): git merge --ff-only origin/agent/infra-12. Otherwise the branches have diverged, or there are local commits the PR doesn't have: stop and finish_run blocked, naming the commits that differ. Never discard them.
+3. Rebase. OLD=$(git rev-parse HEAD), and note $OLD in your summary. Then git rebase origin/main. For each conflict:
+   - Keep both sides' intent: the base branch's change and the PR's change both land. Additive conflicts (lists, indexes, imports, tables in docs) take both entries, in the file's order.
+   - Migrations: if both sides add a migration with the same number, renumber the PR's own migration to the next free number, and everything that names it (comments, tests). Never renumber the base branch's.
+   - flake.lock: take the base branch's copy (git checkout origin/main -- flake.lock), then run nix flake lock, which adds the branch's new inputs and updates nothing else.
+   - Never change the base branch's side beyond what the merge needs.
+   git add each resolved file, then git rebase --continue, until the rebase is done.
+4. Stop rather than guess. Run git rebase --abort, push nothing, and finish_run failed, naming the files and hunks that need a human and why, when:
+   - both sides change the same logic in incompatible ways, or you can't tell what one side meant;
+   - a conflict touches secrets/, a sops-encrypted file or .sops.yaml (they are encrypted and can't be merged as text);
+   - the resolution needs changes outside the conflicting files, beyond what it takes to make the build pass.
+5. Verify, scoped to what the rebase touched (the conflicting files and git diff --name-only $OLD HEAD):
+   - Go modules (such as modules/kubernetes/apps/_projects): go build ./... && go test ./... && go vet ./... in each touched module;
+   - Nix: nixfmt --check on the touched .nix files, nix flake check --no-build, and nix eval or just build <host> for the hosts the change affects;
+   - any other check the repository's AGENTS.md names for the touched paths.
+   A check that also fails on origin/main is noted in the summary, not blocking. One that fails only after your resolution means the resolution is wrong: fix it, or stop as in step 4.
+6. Check that the rebase lost or added nothing: git range-diff origin/main $OLD HEAD. Every old commit must pair with a new one (= unchanged, or ! changed only in the conflict hunks you resolved). A commit with no partner (< or >), or a ! outside the conflicts, means something of the PR was lost or added: fix it, or stop as in step 4.
+7. Push the same branch, with the lease on the exact old head: git push --force-with-lease=agent/infra-12:$OLD origin HEAD:agent/infra-12. Never --force without a lease, never push main, never open a new PR or a new branch: this overrides the workspace note about git push -u and gh pr create. If the lease is refused, git fetch origin: if origin/agent/infra-12 is still $OLD, retry the same push once; if it moved, someone else pushed, so don't overwrite it: finish_run blocked.
+8. Confirm and explain. Poll gh pr view 155 --json mergeable,headRefOid every 20 seconds for up to about 2 minutes, until mergeable is MERGEABLE and headRefOid is your new HEAD (UNKNOWN means GitHub is still computing). If it still conflicts, main moved again: say so in the summary. Then comment on the PR: write the comment to a file and run gh pr comment 155 --body-file <file>, with the old and new head, each conflicting file and how you resolved it, the range-diff summary, and the checks you ran with their results.
+9. finish_run pr_opened with pr_url https://github.com/ShamrockSystems/infrastructure/pull/155 (the same PR) and a summary: what conflicted, how you resolved it, the checks, and anything a reviewer should look at.
+
+## Rules
+- Follow the repository's AGENTS.md. No deploys, no switch/apply/tofu apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
+- Don't change the ticket's status, labels or body: finish_run does the bookkeeping.
