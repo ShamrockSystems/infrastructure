@@ -64,19 +64,25 @@
   `victoria-metrics` holds VMSingle (`vmsingle-hellebore`, 90d, 50Gi on
   `ceph-block`), VLSingle (`vlsingle-hellebore`, 30d, 50Gi, 45GB disk cap),
   VMAgent (`vmagent-hellebore`, StatefulSet, 10Gi persistent queue,
-  `selectAllByDefault`, external label `cluster=hellebore`), VLAgent
-  (`vlagent-hellebore`, DaemonSet from `spec.k8sCollector.enabled`, one pod
-  per node tailing `/var/log/pods` into VLSingle at `/insert/native`; stream
-  fields `kubernetes.pod_namespace`, `kubernetes.pod_name`,
+  `selectAllByDefault`, external label `cluster=hellebore`, 512Mi request /
+  2Gi limit, 8 remote-write queues), VLAgent (`vlagent-hellebore`, DaemonSet
+  from `spec.k8sCollector.enabled`, one pod per node tailing `/var/log/pods`
+  into VLSingle at `/insert/native`; stream fields
+  `kubernetes.pod_namespace`, `kubernetes.pod_name`,
   `kubernetes.container_name` and `kubernetes.pod_node_name`; queue and
-  checkpoints on a `/var/lib/vlagent-data` hostPath with a 1 GiB cap; no
-  namespace filtered and no Kubernetes Events, which has no VLAgent
-  collector), the pinned
+  checkpoints on a `/var/lib/vlagent-data` hostPath with a 1 GiB cap; 256Mi
+  request / 1Gi limit, 4 remote-write queues of 2MiB blocks; no namespace
+  filtered and no Kubernetes Events, which has no VLAgent collector), the
+  pinned
   kube-state-metrics chart 9.2.0 / v2.21.0 with its VMServiceScrape, and
   the core scrapes: kubelet + cAdvisor VMNodeScrapes over HTTPS verified
   against the service-account CA (`nodes/metrics` RBAC comes from the
   operator's VMAgent ClusterRole; both `job="kubelet"`, told apart by
-  `metrics_path`, as kube-prometheus names them), kube-apiserver
+  `metrics_path`, as kube-prometheus names them; node labels are allowlisted
+  to the generic `kubernetes_io_*`, `beta_kubernetes_io_*`,
+  `node_role_kubernetes_io_*` and `topology_kubernetes_io_*` labels rather
+  than labelmapping the ~427 KubeVirt CPU/model labels, which blew past
+  VMSingle's 40-label limit and VMAgent's old 1Gi memory limit), kube-apiserver
   (`job="apiserver"`) via the default `kubernetes` Service, the VM
   components' own metrics (serviceMonitor and auto-created self-scrapes),
   and one cluster-wide VMPodScrape for
