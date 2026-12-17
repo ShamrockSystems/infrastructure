@@ -46,6 +46,17 @@
 # the nodes turn into Argo's repository Secret from sops, once
 # shamrock.kubernetes.argocd.repoKey is on (../node/bootstrap.nix).
 #
+# Monitoring: Argo's four component metrics listeners are enabled
+# (`controller`, `server`, `repoServer`, `applicationSet`), each behind its
+# own chart metrics Service in `argocd`. The chart's own ServiceMonitors stay
+# off: Argo is bootstrap and applies before the day-2 prometheus-operator
+# CRDs exist (the chart also gates them on `.Capabilities.APIVersions.Has`),
+# so the matching VMServiceScrapes live in ./monitoring-apps.nix instead.
+# Redis metrics are skipped: they require the chart's redis-exporter sidecar
+# (`redis.exporter.enabled`) on the single Redis pod, an extra container,
+# image and probes for a cache whose client-side request metrics already come
+# from the Argo components.
+#
 # Version: chart 10.20.2, Argo CD v3.6.3 (newest on 2026-12-02).
 {
   cloudflare,
@@ -54,6 +65,7 @@
   ...
 }:
 let
+  monitoring = import ./_monitoring.nix;
   version = "10.20.2";
   namespace = "argocd";
   publicName = "argocd.shamrock.systems";
@@ -97,6 +109,26 @@ in
               # is exposed by it here: TLS ends at Cloudflare, and the
               # gateway -> pod hop rides the mesh's HBONE mTLS (./istio.nix).
               configs.params."server.insecure" = "true";
+
+              # The chart's component metrics Services (8082 controller,
+              # 8083 server, 8084 repo-server, 8080 application-set) and their
+              # listeners are always on in Argo itself; these toggles create
+              # the Services. Scraped by the VMServiceScrapes in
+              # ./monitoring-apps.nix. The chart's `serviceMonitor.enabled`
+              # stays off: bootstrap runs before the prometheus-operator CRDs.
+              controller.metrics.enabled = true;
+              server.metrics.enabled = true;
+              repoServer.metrics.enabled = true;
+              applicationSet.metrics.enabled = true;
+
+              # The chart's NetworkPolicies admit metrics from
+              # `global.networkPolicy.metricsNamespaceSelector`, which defaults
+              # to any namespace. Narrow it to the VMAgent's namespace
+              # (`monitoring`, ./_monitoring.nix). `argocd-server`'s chart
+              # policy is allow-all ingress and cannot be narrowed additively;
+              # the explicit `allow-monitoring` policy below is belt-and-braces.
+              global.networkPolicy.metricsNamespaceSelector.matchLabels."kubernetes.io/metadata.name" =
+                monitoring.namespace;
 
               # Health for the official Keycloak operator's kinds, which Argo
               # has no built-in check for (./keycloak.nix). Its sync waves
@@ -222,6 +254,29 @@ in
                   }
                 ];
               }
+            ];
+          };
+
+          # Metrics scrapes from VMAgent in `monitoring` (./_monitoring.nix),
+          # on the four component metrics ports enabled above. Built from the
+          # same helper as every other app's metrics policy so the namespace
+          # and ports cannot drift. In ambient the scrape actually arrives on
+          # HBONE 15008 (allow-hbone above) and the chart's per-port policies
+          # do not bind it; this is the explicit declaration that only the
+          # monitoring namespace may reach these ports. Redis has no metrics
+          # (its exporter sidecar stays off), so no 9121 here. Note that
+          # argocd-server's chart policy allows all ingress and NetworkPolicies
+          # are additive, so this cannot narrow the server's other ports.
+          resources.networkPolicies.allow-monitoring.spec = {
+            podSelector = { };
+            policyTypes = [ "Ingress" ];
+            ingress = [
+              (monitoring.allowMonitoringIngress [
+                8080
+                8082
+                8083
+                8084
+              ])
             ];
           };
 

@@ -1,6 +1,7 @@
 # Day-2 scrape objects for targets whose own apps cannot carry them:
-# CoreDNS and Istio (bootstrap) and metrics-server and cloudflared (day-2,
-# without a scrape object of their own). One Argo app, `monitoring-apps`, in
+# CoreDNS, Istio and Argo CD (bootstrap) and metrics-server and cloudflared
+# (day-2, without a scrape object of their own). One Argo app,
+# `monitoring-apps`, in
 # namespace `monitoring`. VMAgent's `selectAllByDefault: true`
 # (./victoria-metrics.nix) picks these objects up from there.
 #
@@ -25,10 +26,24 @@
 #                    port https (443 -> 10250), scheme https, /metrics.
 #   cloudflared      VMPodScrape      cloudflared, app=cloudflared,
 #                    port metrics 2000, /metrics.
+#   argocd           VMServiceScrape  argocd, one per chart metrics Service:
+#                    argocd-application-controller-metrics 8082,
+#                    argocd-server-metrics 8083,
+#                    argocd-repo-server-metrics 8084,
+#                    argocd-applicationset-controller-metrics 8080,
+#                    all port http-metrics, /metrics. The chart's own
+#                    ServiceMonitors stay off in ./argocd.nix.
 #
-# CoreDNS and Istio are bootstrap (`coredns.nix` and `istio.nix` are applied
-# by every node before the prometheus-operator / VM CRDs exist), so their
-# scrape objects live here instead; neither bootstrap config is touched.
+# CoreDNS, Istio and Argo CD are bootstrap (`coredns.nix`, `istio.nix` and
+# `argocd.nix` are applied by every node before the prometheus-operator / VM
+# CRDs exist), so their scrape objects live here instead; the CoreDNS and
+# Istio bootstrap configs stay untouched, and Argo's only change there is the
+# metrics Services + NetworkPolicies in `argocd.nix` (its chart's
+# ServiceMonitors are gated on `.Capabilities.APIVersions.Has` anyway).
+# Argo's `argocd` namespace is in the ambient mesh with the chart's
+# NetworkPolicies, `allow-hbone` and an explicit helper-generated
+# `allow-monitoring` on the metrics ports (`argocd.nix`); `argocd-server`'s
+# chart policy allows all ingress and cannot be narrowed additively.
 #
 # metrics-server TLS: the chart issues a self-signed CA/certificate through
 # cert-manager into the `kube-system/metrics-server` Secret (`ca.crt`), but
@@ -56,9 +71,10 @@
 # annotation scrape, while this leaves the Deployment untouched and keeps the
 # scrape with the others here.
 #
-# No new NetworkPolicy or AuthorizationPolicy is needed: kube-system and
-# istio-system are unmeshed with no policies, and cloudflared is ambient but
-# has no policies either (no new policies anywhere in this app).
+# No new NetworkPolicy or AuthorizationPolicy is needed for these four:
+# kube-system and istio-system are unmeshed with no policies, and cloudflared
+# is ambient but has no policies either (no new policies in this app; Argo
+# CD's allow-monitoring lives with its app in `argocd.nix`).
 { ... }:
 {
   den.aspects.monitoring-apps.k8s =
@@ -187,6 +203,110 @@
             podMetricsEndpoints = [
               {
                 port = "metrics";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "10s";
+              }
+            ];
+          };
+        }
+
+        # Argo CD's four chart metrics Services (./argocd.nix enables the
+        # component listeners). Each Service carries different labels (the
+        # controller and application-set metrics Services share
+        # `app.kubernetes.io/name: argocd-metrics`, told apart by component),
+        # so select the exact metrics Service per component. One object per
+        # component keeps `up` per component explicit.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMServiceScrape";
+          metadata = {
+            name = "argocd-application-controller-metrics";
+            inherit namespace;
+          };
+          spec = {
+            namespaceSelector.matchNames = [ "argocd" ];
+            selector.matchLabels = {
+              "app.kubernetes.io/instance" = "argocd";
+              "app.kubernetes.io/name" = "argocd-metrics";
+              "app.kubernetes.io/component" = "application-controller";
+            };
+            endpoints = [
+              {
+                port = "http-metrics";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "10s";
+              }
+            ];
+          };
+        }
+
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMServiceScrape";
+          metadata = {
+            name = "argocd-server-metrics";
+            inherit namespace;
+          };
+          spec = {
+            namespaceSelector.matchNames = [ "argocd" ];
+            selector.matchLabels = {
+              "app.kubernetes.io/instance" = "argocd";
+              "app.kubernetes.io/name" = "argocd-server-metrics";
+            };
+            endpoints = [
+              {
+                port = "http-metrics";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "10s";
+              }
+            ];
+          };
+        }
+
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMServiceScrape";
+          metadata = {
+            name = "argocd-repo-server-metrics";
+            inherit namespace;
+          };
+          spec = {
+            namespaceSelector.matchNames = [ "argocd" ];
+            selector.matchLabels = {
+              "app.kubernetes.io/instance" = "argocd";
+              "app.kubernetes.io/name" = "argocd-repo-server-metrics";
+            };
+            endpoints = [
+              {
+                port = "http-metrics";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "10s";
+              }
+            ];
+          };
+        }
+
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMServiceScrape";
+          metadata = {
+            name = "argocd-applicationset-controller-metrics";
+            inherit namespace;
+          };
+          spec = {
+            namespaceSelector.matchNames = [ "argocd" ];
+            selector.matchLabels = {
+              "app.kubernetes.io/instance" = "argocd";
+              "app.kubernetes.io/name" = "argocd-metrics";
+              "app.kubernetes.io/component" = "applicationset-controller";
+            };
+            endpoints = [
+              {
+                port = "http-metrics";
                 path = "/metrics";
                 interval = "30s";
                 scrapeTimeout = "10s";
