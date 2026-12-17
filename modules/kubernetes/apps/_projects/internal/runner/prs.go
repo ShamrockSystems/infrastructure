@@ -260,9 +260,12 @@ func (r *Runner) gh(ctx context.Context, args ...string) ([]byte, error) {
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			return nil, fmt.Errorf("gh %s: %w: %s", strings.Join(args[:2], " "), err, strings.TrimSpace(string(ee.Stderr)))
+			// Keep stdout: `gh api --include` prints the HTTP status line
+			// even when the request fails, which the webhook recovery loop
+			// needs to classify 404/422/429 responses.
+			return out, fmt.Errorf("gh %s: %w: %s", strings.Join(args[:2], " "), err, strings.TrimSpace(string(ee.Stderr)))
 		}
-		return nil, fmt.Errorf("gh %s: %w", strings.Join(args[:2], " "), err)
+		return out, fmt.Errorf("gh %s: %w", strings.Join(args[:2], " "), err)
 	}
 	return out, nil
 }

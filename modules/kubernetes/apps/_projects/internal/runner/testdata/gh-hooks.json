@@ -1,0 +1,44 @@
+[
+  {
+    "type": "Repository",
+    "id": 1111,
+    "name": "web",
+    "active": true,
+    "events": ["push"],
+    "config": {
+      "content_type": "json",
+      "insecure_ssl": "0",
+      "url": "https://project.shamrock.systems/webhooks/github-decoy",
+      "secret": "HOOK_SECRET_SENTINEL_DECOY"
+    },
+    "updated_at": "2026-12-17T10:00:00Z"
+  },
+  {
+    "type": "Repository",
+    "id": 4242,
+    "name": "web",
+    "active": true,
+    "events": ["push", "pull_request", "check_run", "issue_comment"],
+    "config": {
+      "content_type": "json",
+      "insecure_ssl": "0",
+      "url": "https://Project.Shamrock.Systems/webhooks/github/",
+      "secret": "HOOK_SECRET_SENTINEL_REAL"
+    },
+    "updated_at": "2026-12-17T10:05:00Z"
+  },
+  {
+    "type": "Repository",
+    "id": 4243,
+    "name": "web",
+    "active": false,
+    "events": ["push"],
+    "config": {
+      "content_type": "json",
+      "insecure_ssl": "0",
+      "url": "https://project.shamrock.systems/webhooks/github",
+      "secret": "HOOK_SECRET_SENTINEL_INACTIVE"
+    },
+    "updated_at": "2026-12-17T10:10:00Z"
+  }
+]

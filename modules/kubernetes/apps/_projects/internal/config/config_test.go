@@ -81,3 +81,42 @@ func TestLoadServerConflictDefaults(t *testing.T) {
 		t.Errorf("overrides: max=%d settle=%v", cfg.OrchestratorMaxConflictFixes, cfg.ConflictSettleAfter)
 	}
 }
+
+func TestLoadRunnerWebhookRecovery(t *testing.T) {
+	t.Setenv("PROJECTS_WEBHOOK_RECOVERY", "")
+	t.Setenv("PROJECTS_WEBHOOK_RECOVERY_INTERVAL", "")
+	cfg := LoadRunner()
+	if !cfg.WebhookRecovery {
+		t.Error("WebhookRecovery default = false, want true")
+	}
+	if cfg.WebhookRecoveryInterval != 5*time.Minute {
+		t.Errorf("WebhookRecoveryInterval default = %v, want 5m", cfg.WebhookRecoveryInterval)
+	}
+
+	t.Setenv("PROJECTS_WEBHOOK_RECOVERY", "off")
+	t.Setenv("PROJECTS_WEBHOOK_RECOVERY_INTERVAL", "90s")
+	cfg = LoadRunner()
+	if cfg.WebhookRecovery {
+		t.Error("PROJECTS_WEBHOOK_RECOVERY=off: WebhookRecovery = true, want false")
+	}
+	if cfg.WebhookRecoveryInterval != 90*time.Second {
+		t.Errorf("WebhookRecoveryInterval override = %v, want 90s", cfg.WebhookRecoveryInterval)
+	}
+
+	t.Setenv("PROJECTS_WEBHOOK_RECOVERY", "on")
+	t.Setenv("PROJECTS_WEBHOOK_RECOVERY_INTERVAL", "nonsense")
+	cfg = LoadRunner()
+	if !cfg.WebhookRecovery {
+		t.Error("PROJECTS_WEBHOOK_RECOVERY=on: WebhookRecovery = false, want true")
+	}
+	if cfg.WebhookRecoveryInterval != 5*time.Minute {
+		t.Errorf("invalid WebhookRecoveryInterval = %v, want default 5m", cfg.WebhookRecoveryInterval)
+	}
+
+	for _, invalid := range []string{"0", "-3m", "5"} {
+		t.Setenv("PROJECTS_WEBHOOK_RECOVERY_INTERVAL", invalid)
+		if got := LoadRunner().WebhookRecoveryInterval; got != 5*time.Minute {
+			t.Errorf("PROJECTS_WEBHOOK_RECOVERY_INTERVAL=%q: got %v, want 5m", invalid, got)
+		}
+	}
+}

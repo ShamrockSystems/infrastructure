@@ -1,0 +1,118 @@
+[
+  [
+    {
+      "id": 1001,
+      "guid": "guid-recovered",
+      "delivered_at": "2026-12-17T12:05:00Z",
+      "redelivery": false,
+      "duration": 0.1,
+      "status": "Error",
+      "status_code": 500,
+      "event": "push",
+      "action": "",
+      "installation_id": 1,
+      "repository_id": 2,
+      "request": {
+        "headers": {
+          "x-hub-signature-256": "sha256=DELIVERY_SECRET_SENTINEL_SIGNATURE"
+        },
+        "payload": "DELIVERY_SECRET_SENTINEL_PAYLOAD"
+      },
+      "response": {
+        "status": "500",
+        "headers": {
+          "x-sentinel": "DELIVERY_SECRET_SENTINEL_HEADER"
+        },
+        "payload": "DELIVERY_SECRET_SENTINEL_RESPONSE"
+      }
+    },
+    {
+      "id": 1002,
+      "guid": "guid-recovered",
+      "delivered_at": "2026-12-17T12:06:00Z",
+      "redelivery": true,
+      "duration": 0.2,
+      "status": "OK",
+      "status_code": 202,
+      "event": "push",
+      "action": "",
+      "request": {
+        "headers": {
+          "x-hub-signature-256": "sha256=DELIVERY_SECRET_SENTINEL_SIGNATURE2"
+        }
+      }
+    },
+    {
+      "id": 1003,
+      "guid": "guid-duplicate",
+      "delivered_at": "2026-12-17T12:10:00Z",
+      "redelivery": false,
+      "status": "Error",
+      "status_code": 500,
+      "event": "pull_request",
+      "action": "opened"
+    },
+    {
+      "id": 1004,
+      "guid": "guid-duplicate",
+      "delivered_at": "2026-12-17T12:11:00Z",
+      "redelivery": true,
+      "status": "Error",
+      "status_code": 502,
+      "event": "pull_request",
+      "action": "opened"
+    },
+    {
+      "id": 1005,
+      "guid": "guid-timeout",
+      "delivered_at": "2026-12-17T12:12:00Z",
+      "redelivery": false,
+      "status": "Timeout",
+      "status_code": 0,
+      "event": "check_run",
+      "action": "completed"
+    },
+    {
+      "id": 1006,
+      "guid": "guid-old-failed",
+      "delivered_at": "2026-12-17T09:30:00Z",
+      "redelivery": false,
+      "status": "Error",
+      "status_code": 500,
+      "event": "push",
+      "action": ""
+    },
+    {
+      "id": 1010,
+      "guid": "guid-cross-page",
+      "delivered_at": "2026-12-17T12:14:00Z",
+      "redelivery": false,
+      "status": "Error",
+      "status_code": 500,
+      "event": "issue_comment",
+      "action": "created"
+    }
+  ],
+  [
+    {
+      "id": 1011,
+      "guid": "guid-cross-page",
+      "delivered_at": "2026-12-17T12:15:00Z",
+      "redelivery": true,
+      "status": "OK",
+      "status_code": 202,
+      "event": "issue_comment",
+      "action": "created"
+    },
+    {
+      "id": 1012,
+      "guid": "guid-page2-error",
+      "delivered_at": "2026-12-17T12:20:00Z",
+      "redelivery": false,
+      "status": "Error",
+      "status_code": 503,
+      "event": "pull_request",
+      "action": "synchronize"
+    }
+  ]
+]

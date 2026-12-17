@@ -87,6 +87,14 @@ type Config struct {
 	// Off where the runner has no gh login.
 	PRProbeInterval time.Duration
 	PRProbes        bool
+
+	// Failed GitHub webhook delivery recovery (INFRA-93-C): how often the
+	// runner scans the repository hook's deliveries and executes the
+	// server-scheduled redeliveries. It never reads the webhook secret; the
+	// Projects server owns retry state and policy and only tells the runner
+	// what to scan and redeliver.
+	WebhookRecoveryInterval time.Duration
+	WebhookRecovery         bool
 }
 
 func envOr(k, def string) string {
@@ -212,5 +220,8 @@ func LoadRunner() Config {
 
 		PRProbeInterval: envDurationOr("PROJECTS_PR_PROBE_INTERVAL", 10*time.Minute),
 		PRProbes:        envOr("PROJECTS_PR_PROBES", "on") != "off",
+
+		WebhookRecoveryInterval: envDurationOr("PROJECTS_WEBHOOK_RECOVERY_INTERVAL", 5*time.Minute),
+		WebhookRecovery:         envOr("PROJECTS_WEBHOOK_RECOVERY", "on") != "off",
 	}
 }
