@@ -15,6 +15,10 @@
 #                       stack's JSON.
 #   nixfmt              every .nix file formatted (nixfmt, the flake's
 #                       nixpkgs' version).
+#   herdr-continuity-extension-tests
+#                       the pi continuity extension's own node:test suite
+#                       (unit + AgentSession e2e), against nixpkgs-unstable's
+#                       pi-coding-agent, the package herdr runs.
 #
 # aarch64 hosts (the Pis, the a1flex4) are under aarch64-linux, which nixbot
 # evaluates itself and builds on the hellebores under qemu (../hosts/nixbot/).
@@ -102,6 +106,35 @@ in
             cd "$src"
             find . -name '*.nix' -print0 | xargs -0 nixfmt --check
             touch "$out"
+          '';
+
+      # The hand-made pi continuity extension (aspects/services/herdr/
+      # _extensions-continuity): its own node:test suite, unit tests plus
+      # AgentSession e2e tests that load pi's runtime and the extension.
+      # Run with nixpkgs-unstable's pi-coding-agent (the package herdr
+      # installs), passed as PI_MONOREPO so the test never relies on herdr's
+      # store path. Node 24 strips types itself, so no transpiler is needed.
+      # TZ is herdr's local zone (America/New_York), which the test's
+      # wall-clock reset expectations assume; the Nix sandbox defaults to UTC.
+      herdr-continuity-extension-tests =
+        let
+          unstable = inputs.nixpkgs-unstable.legacyPackages.x86_64-linux;
+        in
+        pkgs.runCommand "herdr-continuity-extension-tests"
+          {
+            nativeBuildInputs = [ pkgs.nodejs ];
+          }
+          ''
+            cp -r ${../aspects/services/herdr/_extensions-continuity} extension
+            chmod -R u+w extension
+            cd extension
+            export HOME="$PWD/.home"
+            export TMPDIR="$PWD/.tmp"
+            export TZ=America/New_York
+            mkdir -p "$HOME" "$TMPDIR"
+            export PI_MONOREPO=${unstable.pi-coding-agent}/lib/node_modules/pi-monorepo
+            set -o pipefail
+            node --test --test-reporter=spec tests/continuity.test.ts 2>&1 | tee "$out"
           '';
     };
 }

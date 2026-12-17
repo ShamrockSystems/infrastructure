@@ -1,0 +1,10 @@
+{
+  "name": "pi-local-continuity",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Turn continuity, rate-limit/quota cooldown recovery, and credential-backed usage probing for Pi.",
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
