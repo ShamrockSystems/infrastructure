@@ -66,13 +66,17 @@ func CLIForBackend(backend string) string {
 // ForBackend returns the observer chain for a run's backend spec: the shared
 // hc layer underneath and the top-level CLI's adapter on top. claude-bridge
 // runs map to pi, so only the pi transcript is followed; the bridge's claude
-// process and its ~/.claude files are ignored.
+// process and its ~/.claude files are ignored. Plain claude runs get the
+// Claude Code adapter (transcript, subagent metadata and the live session
+// file), which leaves the hc layer in place as its status fallback.
 func ForBackend(run model.AgentRun, hc HCClient) Observer {
 	cli := CLIForBackend(run.Backend)
 	base := NewHCLayer(cli, hc)
 	switch cli {
 	case "pi":
 		return Compose(base, NewPiLayer(run))
+	case "claude":
+		return Compose(base, NewClaudeLayer(run))
 	default:
 		return base
 	}
