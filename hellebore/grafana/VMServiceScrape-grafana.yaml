@@ -1,0 +1,14 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  endpoints:
+    - interval: 30s
+      path: /metrics
+      port: grafana
+  selector:
+    matchLabels:
+      app.kubernetes.io/managed-by: grafana-operator
+      app.kubernetes.io/name: grafana

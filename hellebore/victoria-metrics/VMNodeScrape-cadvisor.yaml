@@ -15,7 +15,7 @@ spec:
         - __metrics_path__
       targetLabel: metrics_path
     - action: replace
-      replacement: cadvisor
+      replacement: kubelet
       targetLabel: job
   scheme: https
   scrapeTimeout: 10s

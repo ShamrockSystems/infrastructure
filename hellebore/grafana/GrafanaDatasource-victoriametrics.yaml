@@ -1,0 +1,22 @@
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDatasource
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  name: victoriametrics
+  namespace: monitoring
+spec:
+  datasource:
+    access: proxy
+    editable: false
+    isDefault: true
+    jsonData:
+      timeInterval: 30s
+    name: VictoriaMetrics
+    type: victoriametrics-metrics-datasource
+    uid: victoriametrics
+    url: http://vmsingle-hellebore.monitoring.svc:8428
+  instanceSelector:
+    matchLabels:
+      dashboards: grafana
+  uid: victoriametrics

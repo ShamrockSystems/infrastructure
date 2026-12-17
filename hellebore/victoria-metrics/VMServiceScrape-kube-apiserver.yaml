@@ -13,6 +13,7 @@ spec:
       scrapeTimeout: 15s
       tlsConfig:
         caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+  jobLabel: component
   namespaceSelector:
     matchNames:
       - default

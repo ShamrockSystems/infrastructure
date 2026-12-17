@@ -1,0 +1,29 @@
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: grafana-db
+  namespace: monitoring
+spec:
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/monitoring/sa/grafana-sa
+              - cluster.local/ns/monitoring/sa/grafana-db
+      to:
+        - operation:
+            ports:
+              - "5432"
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/cnpg-system/sa/cnpg
+              - cluster.local/ns/monitoring/sa/grafana-db
+      to:
+        - operation:
+            ports:
+              - "8000"
+  selector:
+    matchLabels:
+      cnpg.io/cluster: grafana-db
