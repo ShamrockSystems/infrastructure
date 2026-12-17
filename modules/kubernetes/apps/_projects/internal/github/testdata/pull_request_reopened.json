@@ -1,0 +1,22 @@
+{
+  "action": "reopened",
+  "number": 135,
+  "pull_request": {
+    "number": 135,
+    "html_url": "https://github.com/ShamrockSystems/infrastructure/pull/135",
+    "state": "open",
+    "merged": false,
+    "author_association": "MEMBER",
+    "user": {"login": "org-member", "type": "User"},
+    "head": {"ref": "agent/infra-55", "sha": "abc123headsha456"},
+    "base": {"ref": "main", "sha": "base789"}
+  },
+  "repository": {
+    "name": "infrastructure",
+    "full_name": "ShamrockSystems/infrastructure",
+    "html_url": "https://github.com/ShamrockSystems/infrastructure",
+    "url": "https://api.github.com/repos/ShamrockSystems/infrastructure",
+    "owner": {"login": "ShamrockSystems"}
+  },
+  "sender": {"login": "org-member", "type": "User"}
+}

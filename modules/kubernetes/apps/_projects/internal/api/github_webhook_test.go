@@ -1,0 +1,454 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"shamrock.systems/projects/internal/events"
+	"shamrock.systems/projects/internal/model"
+)
+
+const webhookTestSecret = "test-github-webhook-secret-0123456789abcdef"
+
+type fakeGitHubStore struct {
+	project    model.Project
+	hasProject bool
+	ticket     model.Ticket
+	hasTicket  bool
+
+	events   []events.Event
+	seen     map[string]bool
+	inserted []bool
+	emitErr  error
+
+	findProjectErr error
+	findTicketErr  error
+
+	gotRepo    string
+	gotPRURL   string
+	gotBranch  string
+	lookupHits int
+}
+
+func (f *fakeGitHubStore) FindGitHubProject(_ context.Context, repo string) (model.Project, bool, error) {
+	f.gotRepo = repo
+	if f.findProjectErr != nil {
+		return model.Project{}, false, f.findProjectErr
+	}
+	return f.project, f.hasProject, nil
+}
+
+func (f *fakeGitHubStore) FindGitHubTicket(_ context.Context, projectID, prURL, branch string) (model.Ticket, bool, error) {
+	f.lookupHits++
+	f.gotPRURL, f.gotBranch = prURL, branch
+	if f.findTicketErr != nil {
+		return model.Ticket{}, false, f.findTicketErr
+	}
+	if f.hasTicket && projectID != f.project.ID {
+		return model.Ticket{}, false, nil
+	}
+	return f.ticket, f.hasTicket, nil
+}
+
+func (f *fakeGitHubStore) EmitEventOnce(_ context.Context, ev events.Event) (events.Event, bool, error) {
+	if f.emitErr != nil {
+		return events.Event{}, false, f.emitErr
+	}
+	if f.seen == nil {
+		f.seen = map[string]bool{}
+	}
+	if ev.DedupeKey != "" && f.seen[ev.DedupeKey] {
+		f.inserted = append(f.inserted, false)
+		return events.Event{}, false, nil
+	}
+	if ev.DedupeKey != "" {
+		f.seen[ev.DedupeKey] = true
+	}
+	f.events = append(f.events, ev)
+	f.inserted = append(f.inserted, true)
+	return ev, true, nil
+}
+
+type fakeMerger struct {
+	calls  []string
+	closed bool
+	err    error
+}
+
+func (f *fakeMerger) MarkMerged(_ context.Context, key, prURL string) (bool, error) {
+	f.calls = append(f.calls, key+" "+prURL)
+	if f.err != nil {
+		return false, f.err
+	}
+	return f.closed, nil
+}
+
+func webhookFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "github", "testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func signWebhook(body []byte, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func newWebhookServer(secret string, st githubEventStore, merger githubTicketMerger) *UIServer {
+	s := &UIServer{githubStore: st, githubMerger: merger}
+	if secret != "" {
+		s.ConfigureGitHubWebhook([]byte(secret), "GreenCappuccino")
+	}
+	return s
+}
+
+func postWebhook(t *testing.T, s *UIServer, event, delivery string, body []byte, sig string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if event != "" {
+		req.Header.Set("X-GitHub-Event", event)
+	}
+	if delivery != "" {
+		req.Header.Set("X-GitHub-Delivery", delivery)
+	}
+	if sig != "" {
+		req.Header.Set("X-Hub-Signature-256", sig)
+	}
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestGitHubWebhookUnconfigured(t *testing.T) {
+	s := newWebhookServer("", &fakeGitHubStore{}, nil)
+	body := webhookFixture(t, "ping.json")
+	rec := postWebhook(t, s, "ping", "d-1", body, signWebhook(body, webhookTestSecret))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unconfigured status = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGitHubWebhookSignatures(t *testing.T) {
+	s := newWebhookServer(webhookTestSecret, &fakeGitHubStore{}, nil)
+	body := webhookFixture(t, "ping.json")
+	valid := signWebhook(body, webhookTestSecret)
+
+	cases := []struct {
+		name string
+		sig  string
+		want int
+	}{
+		{"missing", "", http.StatusUnauthorized},
+		{"wrong prefix", "sha1=" + strings.TrimPrefix(valid, "sha256="), http.StatusUnauthorized},
+		{"bad hex", "sha256=zzzz", http.StatusUnauthorized},
+		{"short", "sha256=abcd", http.StatusUnauthorized},
+		{"wrong secret", signWebhook(body, "not-the-secret"), http.StatusUnauthorized},
+		{"valid", valid, http.StatusAccepted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postWebhook(t, s, "ping", "d-sig", body, tc.sig)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d %s, want %d", rec.Code, rec.Body.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestGitHubWebhookBodyCap(t *testing.T) {
+	s := newWebhookServer(webhookTestSecret, &fakeGitHubStore{}, nil)
+	body := bytes.Repeat([]byte("a"), MaxGitHubWebhookBody+1)
+	rec := postWebhook(t, s, "push", "d-big", body, signWebhook(body, webhookTestSecret))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d %s, want 413", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGitHubWebhookPing(t *testing.T) {
+	st := &fakeGitHubStore{hasProject: true}
+	s := newWebhookServer(webhookTestSecret, st, nil)
+	body := webhookFixture(t, "ping.json")
+	rec := postWebhook(t, s, "ping", "d-ping", body, signWebhook(body, webhookTestSecret))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ping status = %d %s, want 202", rec.Code, rec.Body.String())
+	}
+	if len(st.events) != 0 || st.lookupHits != 0 {
+		t.Fatalf("ping touched the store: events=%d lookups=%d", len(st.events), st.lookupHits)
+	}
+}
+
+func TestGitHubWebhookRecordsClosedMergedAndMapsTicket(t *testing.T) {
+	ticket := model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"}
+	st := &fakeGitHubStore{
+		project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject: true,
+		ticket:     ticket,
+		hasTicket:  true,
+	}
+	merger := &fakeMerger{closed: true}
+	s := newWebhookServer(webhookTestSecret, st, merger)
+	body := webhookFixture(t, "pull_request_closed_merged.json")
+	rec := postWebhook(t, s, "pull_request", "delivery-closed-1", body, signWebhook(body, webhookTestSecret))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d %s, want 202", rec.Code, rec.Body.String())
+	}
+	if st.gotRepo != "shamrocksystems/infrastructure" {
+		t.Fatalf("repo lookup = %q", st.gotRepo)
+	}
+	const prURL = "https://github.com/ShamrockSystems/infrastructure/pull/135"
+	if st.gotPRURL != prURL || st.gotBranch != "agent/infra-55" {
+		t.Fatalf("ticket mapping args = pr %q branch %q", st.gotPRURL, st.gotBranch)
+	}
+	if len(st.events) != 1 {
+		t.Fatalf("stored %d events, want 1", len(st.events))
+	}
+	ev := st.events[0]
+	if ev.Type != events.TypeGithubPullRequestClosed || ev.Source != events.SourceGitHub ||
+		ev.ProjectID != "proj-1" || ev.TicketID != "ticket-1" ||
+		ev.Subject != "ShamrockSystems/infrastructure#135" ||
+		ev.TrustTier != model.TrustOperator || ev.DedupeKey != "delivery-closed-1" {
+		t.Fatalf("event envelope: %+v", ev)
+	}
+	data, ok := ev.Data.(events.PullRequestData)
+	if !ok {
+		t.Fatalf("event data type = %T", ev.Data)
+	}
+	if data.Number != 135 || !data.Merged || data.HeadSHA != "abc123headsha456" || data.Branch != "agent/infra-55" || data.Reconciled {
+		t.Fatalf("event data: %+v", data)
+	}
+	encoded, _ := json.Marshal(ev.Data)
+	if strings.Contains(string(encoded), "SECRET_") {
+		t.Fatalf("raw payload marker in event data: %s", encoded)
+	}
+	if len(merger.calls) != 1 || merger.calls[0] != "INFRA-55 "+prURL {
+		t.Fatalf("MarkMerged calls = %v", merger.calls)
+	}
+}
+
+func TestGitHubWebhookReplayDedupes(t *testing.T) {
+	st := &fakeGitHubStore{
+		project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject: true,
+		ticket:     model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+		hasTicket:  true,
+	}
+	merger := &fakeMerger{}
+	s := newWebhookServer(webhookTestSecret, st, merger)
+	body := webhookFixture(t, "pull_request_opened.json")
+	sig := signWebhook(body, webhookTestSecret)
+	for i := 0; i < 2; i++ {
+		rec := postWebhook(t, s, "pull_request", "delivery-replay", body, sig)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("attempt %d status = %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if len(st.events) != 1 {
+		t.Fatalf("replay stored %d events, want 1", len(st.events))
+	}
+	if len(st.inserted) != 2 || !st.inserted[0] || st.inserted[1] {
+		t.Fatalf("inserted flags = %v, want [true false]", st.inserted)
+	}
+	if len(merger.calls) != 0 {
+		t.Fatalf("non-merge event called MarkMerged: %v", merger.calls)
+	}
+}
+
+func TestGitHubWebhookClosesOnlyMergedClosed(t *testing.T) {
+	st := &fakeGitHubStore{
+		project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject: true,
+		ticket:     model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+		hasTicket:  true,
+	}
+	merger := &fakeMerger{}
+	s := newWebhookServer(webhookTestSecret, st, merger)
+	for i, tc := range []struct {
+		fixture  string
+		delivery string
+		merged   bool
+	}{
+		{"pull_request_opened.json", "d-open", false},
+		{"pull_request_closed_unmerged.json", "d-closed-no", false},
+		{"pull_request_closed_merged.json", "d-closed-yes", true},
+	} {
+		body := webhookFixture(t, tc.fixture)
+		rec := postWebhook(t, s, "pull_request", tc.delivery, body, signWebhook(body, webhookTestSecret))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("%s status = %d %s", tc.fixture, rec.Code, rec.Body.String())
+		}
+		data := st.events[len(st.events)-1].Data.(events.PullRequestData)
+		if data.Merged != tc.merged {
+			t.Fatalf("%s merged = %v, want %v", tc.fixture, data.Merged, tc.merged)
+		}
+		wantCalls := 0
+		if tc.merged {
+			wantCalls = 1
+		}
+		if len(merger.calls) != wantCalls {
+			t.Fatalf("after %s (step %d) merger calls = %v, want %d", tc.fixture, i, merger.calls, wantCalls)
+		}
+	}
+}
+
+func TestGitHubWebhookIgnoresUnknownRepositoryAndUnsupported(t *testing.T) {
+	st := &fakeGitHubStore{hasProject: false}
+	s := newWebhookServer(webhookTestSecret, st, nil)
+	body := webhookFixture(t, "pull_request_opened.json")
+	rec := postWebhook(t, s, "pull_request", "d-unknown", body, signWebhook(body, webhookTestSecret))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("unknown repo status = %d %s, want 202", rec.Code, rec.Body.String())
+	}
+	if len(st.events) != 0 {
+		t.Fatalf("unknown repo stored %d events", len(st.events))
+	}
+	payload := []byte(`{"action":"labeled"}`)
+	rec = postWebhook(t, s, "pull_request", "d-labeled", payload, signWebhook(payload, webhookTestSecret))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("unsupported action status = %d %s, want 202", rec.Code, rec.Body.String())
+	}
+	if len(st.events) != 0 {
+		t.Fatalf("unsupported action stored event")
+	}
+}
+
+func TestGitHubWebhookHandlesAllEventTypes(t *testing.T) {
+	prURL := "https://github.com/ShamrockSystems/infrastructure/pull/135"
+	cases := []struct {
+		fixture  string
+		event    string
+		wantType string
+		wantData any
+	}{
+		{"pull_request_opened.json", "pull_request", events.TypeGithubPullRequestOpened, events.PullRequestData{}},
+		{"pull_request_review_submitted.json", "pull_request_review", events.TypeGithubPullRequestReviewSubmitted, events.PullRequestReviewData{}},
+		{"check_run_completed.json", "check_run", events.TypeGithubCheckRunCompleted, events.CheckData{}},
+		{"check_suite_completed.json", "check_suite", events.TypeGithubCheckSuiteCompleted, events.CheckData{}},
+		{"issue_comment_created.json", "issue_comment", events.TypeGithubIssueCommentCreated, events.IssueCommentData{}},
+		{"push.json", "push", events.TypeGithubPush, events.PushData{}},
+	}
+	for i, tc := range cases {
+		st := &fakeGitHubStore{
+			project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+			hasProject: true,
+			ticket:     model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+			hasTicket:  true,
+		}
+		s := newWebhookServer(webhookTestSecret, st, &fakeMerger{})
+		body := webhookFixture(t, tc.fixture)
+		rec := postWebhook(t, s, tc.event, "delivery-all-"+tc.event, body, signWebhook(body, webhookTestSecret))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("%s status = %d %s", tc.fixture, rec.Code, rec.Body.String())
+		}
+		if len(st.events) != 1 || st.events[0].Type != tc.wantType {
+			t.Fatalf("%s events = %+v", tc.fixture, st.events)
+		}
+		if got := st.events[0].Data; got == nil || reflect.TypeOf(got) != reflect.TypeOf(tc.wantData) {
+			t.Fatalf("%s data type = %T, want %T", tc.fixture, got, tc.wantData)
+		}
+		if _, ok := st.events[0].Data.(events.PushData); ok {
+			if st.gotPRURL != "" {
+				t.Fatalf("%s push mapped by pr_url %q", tc.fixture, st.gotPRURL)
+			}
+		} else if st.gotPRURL != prURL {
+			t.Fatalf("%s ticket mapping pr_url = %q, want %q", tc.fixture, st.gotPRURL, prURL)
+		}
+		_ = i
+	}
+}
+
+func TestGitHubWebhookInvalidJSONAndUnknownEvent(t *testing.T) {
+	st := &fakeGitHubStore{}
+	s := newWebhookServer(webhookTestSecret, st, nil)
+	bad := []byte(`{"action":`)
+	rec := postWebhook(t, s, "pull_request", "d-bad", bad, signWebhook(bad, webhookTestSecret))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed JSON status = %d %s, want 400", rec.Code, rec.Body.String())
+	}
+	unknown := []byte(`{"whatever":true}`)
+	rec = postWebhook(t, s, "installation", "d-unknown-event", unknown, signWebhook(unknown, webhookTestSecret))
+	if rec.Code != http.StatusAccepted || len(st.events) != 0 {
+		t.Fatalf("unknown event status = %d events=%d", rec.Code, len(st.events))
+	}
+}
+
+func TestGitHubWebhookNeverLogsSecretOrPayload(t *testing.T) {
+	old := slog.Default()
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	st := &fakeGitHubStore{
+		project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject: true,
+		ticket:     model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+		hasTicket:  true,
+	}
+	s := newWebhookServer(webhookTestSecret, st, &fakeMerger{})
+	body := webhookFixture(t, "issue_comment_created.json")
+	rec := postWebhook(t, s, "issue_comment", "d-log", body, signWebhook(body, webhookTestSecret))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("valid status = %d %s", rec.Code, rec.Body.String())
+	}
+	// A bad signature path logs too, and must not echo the header or body.
+	badRec := postWebhook(t, s, "issue_comment", "d-log-bad", body, "sha256="+strings.Repeat("0", 64))
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad signature status = %d", badRec.Code)
+	}
+	// Malformed body containing the secret itself must not be logged.
+	secretBody := []byte(`{"action":"created","secret":"` + webhookTestSecret + `"`)
+	rec = postWebhook(t, s, "issue_comment", "d-log-malformed", secretBody, signWebhook(secretBody, webhookTestSecret))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed status = %d", rec.Code)
+	}
+
+	logs := buf.String()
+	if strings.Contains(logs, webhookTestSecret) {
+		t.Fatalf("webhook secret appeared in logs: %s", logs)
+	}
+	if strings.Contains(logs, "SECRET_COMMENT_MARKER") || strings.Contains(logs, "SECRET_TITLE_MARKER") {
+		t.Fatalf("raw payload text appeared in logs: %s", logs)
+	}
+}
+
+func TestLoadWebhookSecret(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secret")
+	if err := os.WriteFile(path, []byte("abc123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadWebhookSecret(path)
+	if err != nil || string(got) != "abc123" {
+		t.Fatalf("LoadWebhookSecret = %q err=%v", got, err)
+	}
+	empty := filepath.Join(dir, "empty")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LoadWebhookSecret(empty); err != nil || len(got) != 0 {
+		t.Fatalf("empty secret = %q err=%v", got, err)
+	}
+	if _, err := LoadWebhookSecret(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing secret err = %v", err)
+	}
+	if got, err := LoadWebhookSecret(""); err != nil || got != nil {
+		t.Fatalf("empty path = %q err=%v", got, err)
+	}
+}

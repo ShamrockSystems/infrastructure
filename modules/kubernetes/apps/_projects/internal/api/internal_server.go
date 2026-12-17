@@ -557,6 +557,11 @@ func (s *InternalServer) handleRunnerTicketState(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, out)
 }
 
+// handleRunnerTicketMerged is the runner sweep's reconciler path: the sweep
+// saw a merged PR with gh pr view and reports it here. We record the same
+// normalized github.pull_request.closed event the webhook would have (marked
+// data.reconciled=true and deduped per PR URL), then drive MarkMerged from
+// it just as the webhook handler does.
 func (s *InternalServer) handleRunnerTicketMerged(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PRURL string `json:"pr_url"`
@@ -565,7 +570,16 @@ func (s *InternalServer) handleRunnerTicketMerged(w http.ResponseWriter, r *http
 		apiErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	closed, err := s.lifecycle.MarkMerged(r.Context(), r.PathValue("key"), req.PRURL)
+	key := r.PathValue("key")
+	if t, err := s.store.GetTicketByKey(r.Context(), key); err == nil {
+		if proj, err := s.store.GetProjectByID(r.Context(), t.ProjectID); err == nil {
+			if _, _, err := s.store.EmitEventOnce(r.Context(), reconcileMergedGitHubEvent(proj, t, req.PRURL)); err != nil {
+				apiErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	}
+	closed, err := s.lifecycle.MarkMerged(r.Context(), key, req.PRURL)
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return

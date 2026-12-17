@@ -308,9 +308,11 @@ func relabel(labels, add, remove []string) ([]string, bool) {
 	return out, changed
 }
 
-// MarkMerged closes a ticket in review whose PR merged (the runner checks
-// with gh when it sweeps worktrees). It does nothing if the ticket moved on
-// or carries another PR.
+// MarkMerged closes a ticket in review whose PR merged. It is driven by a
+// github.pull_request.closed {merged:true} event: the webhook handler records
+// the signed delivery or the runner sweep records a synthetic event with
+// data.reconciled=true, then calls this. It does nothing if the ticket moved
+// on or carries another PR.
 func (s *Service) MarkMerged(ctx context.Context, key, prURL string) (bool, error) {
 	t, err := s.store.GetTicketByKey(ctx, key)
 	if err != nil {

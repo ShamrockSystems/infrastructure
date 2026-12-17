@@ -112,12 +112,15 @@ type MessagePostedData struct {
 	MessageID string          `json:"message_id"`
 }
 
-// PullRequestData is the payload of github.pull_request.*.
+// PullRequestData is the payload of github.pull_request.*. Reconciled marks
+// a synthetic event emitted by the runner's gh pr view sweep when it observed
+// a state a missed webhook delivery never logged.
 type PullRequestData struct {
-	Number  int    `json:"number,omitempty"`
-	Merged  bool   `json:"merged,omitempty"`
-	HeadSHA string `json:"head_sha,omitempty"`
-	Branch  string `json:"branch,omitempty"`
+	Number     int    `json:"number,omitempty"`
+	Merged     bool   `json:"merged,omitempty"`
+	HeadSHA    string `json:"head_sha,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	Reconciled bool   `json:"reconciled,omitempty"`
 }
 
 // PullRequestReviewData is the payload of github.pull_request_review.submitted.
