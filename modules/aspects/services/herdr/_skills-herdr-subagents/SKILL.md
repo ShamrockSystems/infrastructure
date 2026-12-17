@@ -1,6 +1,6 @@
 ---
 name: herdr-subagents
-description: Spawn and coordinate other coding agents (pi on dandelion0's local Qwen3.8 Flash Next on Strata or Qwen4 35B-A3B on the P4000, Claude via claude-bridge, or OpenCode Go's Muse Ember free model and DeepSeek V4.1 Flash; Claude Code; Antigravity/agy) in persistent herdr `hc` terminals inside the herdr VM. Use when splitting work into parallel or delegated tasks, running independent tests or reviews, or offloading bulk work to the local Qwen models or OpenCode Go.
+description: Spawn and coordinate coding agents (local Qwen, Claude via claude-bridge, OpenCode Go, Claude Code, Antigravity) in persistent herdr `hc` terminals. Use for parallel or delegated tasks, tests, and reviews.
 ---
 
 # Herdr subagents
@@ -23,25 +23,10 @@ Launch children with `scripts/spawn.sh`, not `hc run pi ...`.
 | Antigravity CLI | `agy:gemini-4-hydrogen-high` | Google subscription | Gemini second opinion (prompts for approvals) |
 | hc templates | `hc run --bg --name X --cwd D pi\|claude\|agy "task"` | | `pi` = Strata Qwen `low`; takes no extra CLI flags |
 
-- **OpenCode Go policy:** use **only** `muse-ember-1.1-free` (free,
-  non-training) and `deepseek-v4.1-flash` (Go quota); they are the
-  workspace's enabled models (`spawn.sh` enforces this). Don't use OpenCode
-  Zen's `opencode/*-free` models. Keep Go's "allow endpoints that train on
-  request data" setting off (it blocks `iceman-contributor-free`).
-- **`pi --list-models` lies about `opencode-go`:** it is pi's bundled catalog
-  plus a pi.dev overlay frozen since 2026-12-01, never Go's answer for this
-  workspace. Its dropped `*-free` entries (`beam-free`, `hy4-flash-free`,
-  `longcat-2.5-free`) answer 400 "isn't included in OpenCode Go"; its paid
-  ones 403 "Model access is disabled". `muse-ember-1.1-free` is missing from
-  it and pinned in `~/.pi/agent/models.json`. Go's real list:
-  `curl -H "Authorization: Bearer $(jq -r '."opencode-go".key' ~/.pi/agent/auth.json)" https://opencode.ai/inference/go/v1/models`
-  (direct API calls also need an `x-opencode-session: <any id>` header).
-- **Claude (claude-bridge):** `claude-haiku-5-5`, `claude-sonnet-5-5`,
-  `claude-opus-5-5` and `claude-fable-5-2` are current; older ids still work.
-- **Templates & models:** templates live in `~/.config/herdr-core/templates/*.md`
-  (seeded from `_agents.nix`). Antigravity offers only
-  `gemini-4-hydrogen-{low,medium,high,xhigh}` (`agy models`; 3.8 Flash is
-  gone) until the bundled Google AI Pro trial ends (~late May 2027).
+- **Model policy, providers and templates:** `docs/herdr/models.md` in the
+  infrastructure repo, seeded as `~/.config/herdr/docs/models.md` (OpenCode Go
+  allowlist, the `pi --list-models` caveat, Claude ids, Antigravity limits,
+  template defaults). `spawn.sh` enforces the Go allowlist.
 
 ## Workflow
 

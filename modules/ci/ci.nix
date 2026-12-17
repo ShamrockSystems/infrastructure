@@ -19,6 +19,11 @@
 #                       the pi continuity extension's own node:test suite
 #                       (unit + AgentSession e2e), against nixpkgs-unstable's
 #                       pi-coding-agent, the package herdr runs.
+#   agent-context-budget
+#                       the herdr global agent guide (seeded as every CLI's
+#                       rules file) is <= 3 KB, and every
+#                       ~/.config/herdr/docs/* link in it exists in the
+#                       docs directory seeded beside it.
 #
 # aarch64 hosts (the Pis, the a1flex4) are under aarch64-linux, which nixbot
 # evaluates itself and builds on the hellebores under qemu (../hosts/nixbot/).
@@ -60,6 +65,8 @@ let
 
   pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
   packages = config.flake.packages.x86_64-linux;
+  # herdr's flake-managed home files, for agent-context-budget.
+  herdrHomeFiles = config.flake.nixosConfigurations.herdr.config.shamrock.herdr.home.files;
 
   # The effects as nixbot sees them after a push to main, and the
   # derivation nixbot's effect checks built for each
@@ -136,5 +143,58 @@ in
             set -o pipefail
             node --test --test-reporter=spec tests/continuity.test.ts 2>&1 | tee "$out"
           '';
+
+      # Holds herdr's global agent guide to its 3 KB budget (it targets
+      # <= 2.5 KB) and requires every ~/.config/herdr/docs/* link in it to
+      # exist in the docs directory seeded beside it.
+      agent-context-budget =
+        let
+          guide = herdrHomeFiles.".pi/agent/AGENTS.md".source;
+          docs = herdrHomeFiles.".config/herdr/docs".source;
+          rules = map (path: herdrHomeFiles.${path}.source) [
+            ".pi/agent/AGENTS.md"
+            ".claude/CLAUDE.md"
+            ".gemini/config/GEMINI.md"
+            ".config/opencode/AGENTS.md"
+          ];
+        in
+        pkgs.runCommand "agent-context-budget" { } ''
+          set -eu
+          guide=${guide}
+          docs=${docs}
+
+          size=$(stat -c %s "$guide")
+          if [ "$size" -gt 3072 ]; then
+            echo "herdr agent guide is $size bytes; budget is 3072" >&2
+            exit 1
+          fi
+
+          for f in ${lib.concatStringsSep " " rules}; do
+            if [ "$(stat -c %s "$f")" -gt 3072 ]; then
+              echo "$f is over the 3072-byte budget" >&2
+              exit 1
+            fi
+          done
+
+          refs=$(grep -oE '~/\.config/herdr/docs/[A-Za-z0-9._-]+' "$guide" | sort -u || true)
+          if [ -z "$refs" ]; then
+            echo "herdr agent guide has no ~/.config/herdr/docs/ links" >&2
+            exit 1
+          fi
+          for ref in $refs; do
+            name="''${ref##*/}"
+            if [ ! -f "$docs/$name" ]; then
+              echo "guide links $ref, but $name is not in the seeded docs directory" >&2
+              exit 1
+            fi
+          done
+          for name in access.md kubernetes.md nanokvm.md models.md; do
+            if [ ! -f "$docs/$name" ]; then
+              echo "seeded docs directory lacks $name" >&2
+              exit 1
+            fi
+          done
+          touch "$out"
+        '';
     };
 }

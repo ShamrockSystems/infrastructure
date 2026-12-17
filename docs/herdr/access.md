@@ -1,0 +1,69 @@
+# Fleet access
+
+The managed SSH aliases live in `~/.ssh/config.d/herdr-agents.conf` and ride
+`@wgInterface@` to `greennet` (`@wgGreennet@`).
+
+## Tier 0 — Always-On Read-Only Fleet SSH (`agent-ro`, POSIX `bash`)
+
+Use plain hostnames for unattended read-only inspection (authenticates
+as `agent-ro` with `/run/secrets/ssh-agent-key`; rack hosts
+automatically `ProxyJump` through `agent-jump@@wgGreennet@`):
+
+| Command | Target | Allowed `sudo agent-diag <subcommand>` |
+|---|---|---|
+| `ssh greennet` | Border router (`@wgGreennet@`) | `network`, `sockets`, `failed`, `nft`, `bgp`, `wg`, `leases`, `incus` |
+| `ssh dandelion0` | Rack GPU node (`10.30.0.10`) | `network`, `sockets`, `failed`, `nft`, `smart`, `gpus`, `disks` |
+| `ssh hellebore0` | Rack compute node 0 (`10.30.0.20`) | `network`, `sockets`, `failed`, `disks` |
+| `ssh hellebore1` | Rack compute node 1 (`10.30.0.21`) | `network`, `sockets`, `failed`, `disks` |
+| `ssh hellebore2` | Rack compute node 2 (`10.30.0.22`) | `network`, `sockets`, `failed`, `disks` |
+| `ssh nut-office` | Office UPS Pi (`10.62.0.10`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+| `ssh nut-rack-2200` | Rack 2200VA UPS Pi (`10.62.0.11`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+| `ssh nut-rack-1500` | Rack 1500VA UPS Pi (`10.62.0.12`) | `network`, `sockets`, `failed`, `ups`, `usb` |
+@cloudRows@
+
+- `agent-ro`'s login shell is **POSIX `bash`**.
+- `agent-ro` is in `systemd-journal`, so `journalctl -u <unit> -n 100 --no-pager`
+  and `systemctl status <unit>` work directly without `sudo`.
+- `sudo agent-diag <subcommand>` is an immutable Nix-store wrapper and
+  the only passwordless `sudo` command available to `agent-ro`.
+- KubeVirt VMs with `agent-ro` (nixbot, vm-canary) have no alias: reach
+  them through the API server, e.g. `ssh -o ProxyCommand="$(nix build
+  --no-link --print-out-paths .#virtctl)/bin/virtctl port-forward -n ci
+  --stdio=true vmi/nixbot 22" -o HostKeyAlias=nixbot -i
+  /run/secrets/ssh-agent-key agent-ro@nixbot`. On nixbot, `sudo agent-diag
+  effects` prints the newest effect runs' logs (`effects <run>`: one
+  run's whole log), `builds` the newest build's attribute logs (`builds
+  <build>`: that build's), and `logs` lists every log file with its size
+  and time (all under its 0700 state directory otherwise).
+
+## Tier 2 — Time-Bounded Elevated SSH (`<host>-ops`, `shamrock` / `wheel`, `nushell`)
+
+- Aliases: `ssh greennet-ops`, `ssh dandelion0-ops`,
+  `ssh hellebore0-ops`, `ssh hellebore1-ops`, `ssh hellebore2-ops`,
+  `ssh nut-office-ops`, `ssh nut-rack-2200-ops`, `ssh nut-rack-1500-ops`,
+  and `ssh <cloud VM>-ops` for each cloud VM above.
+- These use short-lived, single-host SSH certificates at
+  `~/.ssh/certs/<host>-cert.pub`. They fail with `Permission denied`
+  until you hold a grant. **Ask for one yourself:**
+  `herdr-grant ssh <host> --ttl 30m --reason "<what and why>"`. It
+  prints an `approve at: https://grants.shamrock.systems/r/<id>`
+  link; give the operator that link (and what you'll do), and it
+  waits up to 30 minutes and installs the certificate once they
+  approve. With `--no-wait` it returns at once; `herdr-grant wait
+  <id>` collects it later. Ask for the shortest TTL that fits
+  (1m..12h; the operator may shorten it), one host per request, and
+  say exactly what you'll run. A denied or expired request fails.
+  (The operator can also push one from `hawthorn`: `just agent-grant
+  <host> [ttl=30m]`.)
+- `<host>-ops` logs in as `shamrock` (`wheel`, passwordless `sudo`).
+  **Important:** `shamrock`'s login shell is **nushell** (`ls` prints
+  a table, not paths; wrap POSIX shell pipelines in `bash -c '...'`).
+
+## GitHub identity
+
+`herdr-gh-token` gets a one-hour installation token for the
+`@githubAppSlug@[bot]` GitHub App from OpenBao (logging in with herdr's Keycloak
+workload identity; the app's key lives in OpenBao) and caches it. The app is
+installed on `ShamrockSystems/infrastructure` only, with contents, pull requests
+and issues; it cannot touch workflows, checks or settings, and `gh` commands
+that need a user (`gh api user`, `gh auth status` details) do not apply.
