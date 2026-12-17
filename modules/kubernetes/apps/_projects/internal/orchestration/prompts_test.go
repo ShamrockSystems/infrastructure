@@ -43,19 +43,27 @@ func TestOrchestratorPromptCanCreateSubTickets(t *testing.T) {
 
 func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3)
-	iBacklog := strings.Index(p, "G. backlog maintenance (only when idle)")
+	if strings.Contains(p, "only when idle") {
+		t.Fatal("backlog step must not be restricted to fully idle passes")
+	}
+	iBacklog := strings.Index(p, "G. backlog (when the brief leaves spare capacity)")
 	iFinish := strings.Index(p, "## 3. Finish")
 	if iBacklog < 0 || iFinish < 0 || iBacklog > iFinish {
 		t.Fatal("backlog step must sit after the brief steps and before Finish")
 	}
 	for _, earlier := range []string{"## 2. Work the brief", "A. answered:", "E. ready:", "F. unreported:"} {
 		if i := strings.Index(p, earlier); i < 0 || i > iBacklog {
-			t.Fatalf("%q must precede backlog maintenance", earlier)
+			t.Fatalf("%q must precede the backlog step", earlier)
 		}
 	}
 	section := p[iBacklog:iFinish]
 	for _, want := range []string{
-		"no budget count as nothing dispatchable",
+		"spare capacity",
+		"Never skip A-F to get here",
+		"reported no budget at the tier they need",
+		"fits a tier that has budget",
+		"dispatch it now as step E would",
+		"never lower tier_min to force it to fit",
 		"get_board infrastructure",
 		"columns.backlog",
 		"at most 3 backlog tickets",
@@ -64,12 +72,13 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 		"Prune candidate",
 		"post_message to the project",
 		"Never close or wontfix it yourself",
+		"nothing in the backlog fits the available capacity, say so in your summary and move on",
 	} {
 		if !strings.Contains(section, want) {
 			t.Fatalf("backlog step lacks %q", want)
 		}
 	}
-	for _, want := range []string{"Backlog promoted", "Prune candidates", "If you skipped backlog maintenance"} {
+	for _, want := range []string{"Backlog promoted", "whether it was dispatched now or left ready", "Prune candidates", "If you skipped the backlog step"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("finish summary lacks %q", want)
 		}
