@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +23,9 @@ var (
 
 type Store struct {
 	pool *pgxpool.Pool
+
+	runsChangedMu sync.RWMutex
+	runsChanged   func()
 }
 
 func New(pool *pgxpool.Pool) *Store {
@@ -29,6 +33,25 @@ func New(pool *pgxpool.Pool) *Store {
 }
 
 func (s *Store) Pool() *pgxpool.Pool { return s.pool }
+
+// SetRunsChangedHook installs a callback run after any run is created or
+// changes status (the Discord bot uses it to refresh its presence from live
+// state). It must return quickly: it is called on the database call path.
+// Pass nil to clear it.
+func (s *Store) SetRunsChangedHook(fn func()) {
+	s.runsChangedMu.Lock()
+	s.runsChanged = fn
+	s.runsChangedMu.Unlock()
+}
+
+func (s *Store) notifyRunsChanged() {
+	s.runsChangedMu.RLock()
+	fn := s.runsChanged
+	s.runsChangedMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
 
 // ── Principals & Roles ───────────────────────────────────────────────────────
 
@@ -1112,6 +1135,9 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		RETURNING id, created_at
 	`, r.ProjectID, r.TicketID, r.BindingID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID).Scan(&r.ID, &r.CreatedAt)
+	if err == nil {
+		s.notifyRunsChanged()
+	}
 	return r, err
 }
 
@@ -1287,6 +1313,7 @@ func (s *Store) ClaimNextQueuedRun(ctx context.Context, allow func(backend strin
 	if err := tx.Commit(ctx); err != nil {
 		return model.AgentRun{}, err
 	}
+	s.notifyRunsChanged()
 	return s.GetRun(ctx, chosenID)
 }
 
@@ -1308,6 +1335,9 @@ func (s *Store) UpdateRunStatus(ctx context.Context, runID string, status model.
 		    finished_at = %s
 		WHERE id = $1 AND status IN `+activeRunStatusesSQL+`
 	`, finishedSQL), runID, string(status), hcAddr, hcName, turnCount, lastErr)
+	if err == nil {
+		s.notifyRunsChanged()
+	}
 	return err
 }
 
@@ -1617,6 +1647,7 @@ func (s *Store) CloseRun(ctx context.Context, runID string, status model.RunStat
 	if tag.RowsAffected() == 0 {
 		return model.AgentRun{}, ErrConflict
 	}
+	s.notifyRunsChanged()
 	return s.GetRun(ctx, runID)
 }
 
@@ -1634,6 +1665,7 @@ func (s *Store) CancelQueuedRun(ctx context.Context, runID, why string) (model.A
 	if tag.RowsAffected() == 0 {
 		return model.AgentRun{}, ErrConflict
 	}
+	s.notifyRunsChanged()
 	return s.GetRun(ctx, runID)
 }
 
