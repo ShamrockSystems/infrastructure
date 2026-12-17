@@ -7,7 +7,7 @@ data:
   ROOK_DELETE_UNUSED_CRUSH_RULES: "true"
   ROOK_ENABLE_DISCOVERY_DAEMON: "false"
   ROOK_LOG_LEVEL: INFO
-  ROOK_OBC_ALLOW_ADDITIONAL_CONFIG_FIELDS: maxObjects,maxSize
+  ROOK_OBC_ALLOW_ADDITIONAL_CONFIG_FIELDS: maxObjects,maxSize,bucketPolicy,bucketLifecycle
   ROOK_OBC_WATCH_OPERATOR_NAMESPACE: "true"
 kind: ConfigMap
 metadata:

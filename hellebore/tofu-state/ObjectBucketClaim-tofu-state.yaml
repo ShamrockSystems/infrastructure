@@ -7,6 +7,8 @@ metadata:
   namespace: tofu-state
 spec:
   additionalConfig:
+    bucketLifecycle: '{"Rules":[{"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":7},"Filter":{"Prefix":""},"ID":"old-versions","NoncurrentVersionExpiration":{"NoncurrentDays":180},"Status":"Enabled"}]}'
+    bucketPolicy: '{"Statement":[{"Action":["s3:GetObject","s3:ListBucket","s3:GetBucketLocation"],"Effect":"Allow","Principal":{"AWS":["arn:aws:iam:::user/tofu-state-ro"]},"Resource":["arn:aws:s3:::tofu-state","arn:aws:s3:::tofu-state/*"],"Sid":"TofuStateReadOnly"},{"Action":["s3:ListBucket","s3:GetBucketLocation"],"Effect":"Allow","Principal":{"AWS":["arn:aws:iam:::user/tofu-state-rw"]},"Resource":["arn:aws:s3:::tofu-state"],"Sid":"TofuStateCloudflareList"},{"Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Effect":"Allow","Principal":{"AWS":["arn:aws:iam:::user/tofu-state-rw"]},"Resource":["arn:aws:s3:::tofu-state/cloudflare/*"],"Sid":"TofuStateCloudflareRW"}],"Version":"2012-10-17"}'
     maxSize: 2G
   bucketName: tofu-state
   storageClassName: shamrock-bucket
