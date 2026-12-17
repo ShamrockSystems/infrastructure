@@ -38,6 +38,15 @@ type UIServer struct {
 
 	// MaxDispatchesPerPass fills {{max_dispatches}} in orchestrator prompts.
 	MaxDispatchesPerPass int
+
+	// GitHub webhook state (INFRA-37-E). The secret lives only in memory,
+	// loaded from PROJECTS_GITHUB_WEBHOOK_SECRET_FILE; empty means the
+	// endpoint answers 404.
+	githubWebhookSecret []byte
+	githubOperatorLogin string
+	// Test overrides for the store/lifecycle dependencies.
+	githubStore  githubEventStore
+	githubMerger githubTicketMerger
 }
 
 func NewUIServer(st *store.Store, oidcWeb *auth.OIDCWeb, dc discord.ChannelManager, sched *scheduler.Scheduler, dp *dispatch.Dispatcher, issuer, publicURL string) *UIServer {
@@ -61,6 +70,8 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("GET /auth/login", s.oidc.StartLogin)
 	mux.HandleFunc("GET /auth/callback", s.handleCallback)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
+	// GitHub signs deliveries instead of a session; see github_webhook.go.
+	mux.HandleFunc("POST /webhooks/github", s.handleGitHubWebhook)
 
 	mux.HandleFunc("GET /api/v1/me", s.handleMe)
 	mux.HandleFunc("GET /api/v1/projects", s.requireSession(false, s.handleListProjects))
@@ -114,7 +125,7 @@ func (s *UIServer) Handler() http.Handler {
 	if err == nil {
 		fileSrv := http.FileServer(http.FS(distFS))
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/auth/") {
+			if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/auth/") || strings.HasPrefix(r.URL.Path, "/webhooks/") {
 				http.NotFound(w, r)
 				return
 			}

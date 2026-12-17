@@ -15,9 +15,34 @@
 #                    projects/, HTTPRoute, and isolated cve-scanner CronJob.
 #   projects-node    (nixos, every node) optional Discord bot token from sops
 #                    (`projects/discord-bot-token` -> projects/projects-discord)
-#                    behind shamrock.kubernetes.projects.discordBot.
+#                    behind shamrock.kubernetes.projects.discordBot; optional
+#                    GitHub webhook secret (`projects/github-webhook-secret` ->
+#                    projects/projects-github-webhook) behind
+#                    shamrock.kubernetes.projects.githubWebhook.
 #   projects-public  (greennet, cloudflare) proxied CNAME on the hellebore
 #                    tunnel (./cloudflared.nix).
+#
+# GitHub webhook (INFRA-37-E): POST https://project.shamrock.systems/webhooks/github
+# on the UI listener accepts pull_request, pull_request_review, check_run,
+# check_suite, issue_comment and push deliveries, verifies X-Hub-Signature-256
+# against the secret and records normalized github.* events. It is off until
+# the operator, in this order:
+#   1. Generates a secret (e.g. `openssl rand -hex 32`, no trailing newline)
+#      and writes it to secrets/clusters/hellebore.yaml as
+#      `projects/github-webhook-secret` (a plain YAML string, not a `|` block,
+#      so GitHub and the mounted file sign/verify the same bytes).
+#   2. Turns on shamrock.kubernetes.projects.githubWebhook = true on the
+#      hellebore nodes (../../aspects/hellebore-node.nix).
+#   3. Creates the repository webhook on ShamrockSystems/infrastructure:
+#      Payload URL https://project.shamrock.systems/webhooks/github,
+#      Content type application/json, Secret = the same value, and events
+#      pull_request, pull_request_review, check_run, check_suite,
+#      issue_comment, push.
+#   4. After the deploy, confirms the webhook's ping delivery returned 202 and
+#      a test event appears in GET /api/v1/events or list_events.
+# The secret is never in env, logs or events: the pod mounts it read-only at
+# /run/projects-github/webhook-secret and only its path is in
+# PROJECTS_GITHUB_WEBHOOK_SECRET_FILE. While it is absent the endpoint is 404.
 {
   cloudflare,
   keys,
@@ -38,6 +63,8 @@ let
   oidcDir = "/run/oidc";
   discordSecret = "projects-discord";
   discordDir = "/run/projects-discord";
+  githubSecret = "projects-github-webhook";
+  githubDir = "/run/projects-github";
 
   postgresImage = "ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f";
 
@@ -324,6 +351,8 @@ in
                       PROJECTS_DISCORD_ACTIVE_CATEGORY_ID = discordConfig.activeCategoryId;
                       PROJECTS_DISCORD_OPERATOR_ROLE_ID = discordConfig.operatorRoleId;
                       PROJECTS_DISCORD_OPERATOR_IDS = keys.operatorDiscordId or "";
+                      PROJECTS_GITHUB_WEBHOOK_SECRET_FILE = "${githubDir}/webhook-secret";
+                      PROJECTS_GITHUB_OPERATOR_LOGIN = keys.operatorGithubLogin or "";
                       PROJECTS_MODEL_CATALOG = builtins.toJSON modelCatalog;
                     };
                     ports = [
@@ -369,6 +398,11 @@ in
                         mountPath = discordDir;
                         readOnly = true;
                       }
+                      {
+                        name = "github-webhook";
+                        mountPath = githubDir;
+                        readOnly = true;
+                      }
                     ];
                   }
                 ];
@@ -384,6 +418,13 @@ in
                     name = "discord";
                     secret = {
                       secretName = discordSecret;
+                      optional = true;
+                    };
+                  }
+                  {
+                    name = "github-webhook";
+                    secret = {
+                      secretName = githubSecret;
                       optional = true;
                     };
                   }
@@ -676,7 +717,8 @@ in
       };
     };
 
-  # ── Nodes: optional Discord bot token from sops -> Secret projects/projects-discord
+  # ── Nodes: optional sops secrets -> Secrets projects/projects-discord and
+  # projects/projects-github-webhook
   den.aspects.projects-node.nixos =
     { config, lib, ... }:
     let
@@ -688,14 +730,28 @@ in
         default = false;
         description = "Give the projects service its Discord bot token from sops (`projects/discord-bot-token` in the cluster's secrets file). Turn on once it is there.";
       };
-
-      config = lib.mkIf cfg.projects.discordBot {
-        sops.secrets."projects/discord-bot-token" = {
-          sopsFile = secrets + "/clusters/${cfg.cluster.name}.yaml";
-        };
-        shamrock.kubernetes.bootstrapSecrets."${namespace}/${discordSecret}".files.bot-token =
-          config.sops.secrets."projects/discord-bot-token".path;
+      options.shamrock.kubernetes.projects.githubWebhook = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Give the projects service its GitHub webhook secret from sops (`projects/github-webhook-secret` in the cluster's secrets file). Turn on once it is there.";
       };
+
+      config = lib.mkMerge [
+        (lib.mkIf cfg.projects.discordBot {
+          sops.secrets."projects/discord-bot-token" = {
+            sopsFile = secrets + "/clusters/${cfg.cluster.name}.yaml";
+          };
+          shamrock.kubernetes.bootstrapSecrets."${namespace}/${discordSecret}".files.bot-token =
+            config.sops.secrets."projects/discord-bot-token".path;
+        })
+        (lib.mkIf cfg.projects.githubWebhook {
+          sops.secrets."projects/github-webhook-secret" = {
+            sopsFile = secrets + "/clusters/${cfg.cluster.name}.yaml";
+          };
+          shamrock.kubernetes.bootstrapSecrets."${namespace}/${githubSecret}".files.webhook-secret =
+            config.sops.secrets."projects/github-webhook-secret".path;
+        })
+      ];
     };
 
   # ── Cloudflare: public UI hostname on the hellebore tunnel.

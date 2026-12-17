@@ -1,0 +1,26 @@
+{
+  "action": "created",
+  "issue": {
+    "number": 135,
+    "html_url": "https://github.com/ShamrockSystems/infrastructure/pull/135",
+    "title": "SECRET_TITLE_MARKER",
+    "pull_request": {
+      "url": "https://api.github.com/repos/ShamrockSystems/infrastructure/pulls/135",
+      "html_url": "https://github.com/ShamrockSystems/infrastructure/pull/135"
+    },
+    "user": {"login": "GreenCappuccino", "type": "User"}
+  },
+  "comment": {
+    "body": "SECRET_COMMENT_MARKER",
+    "author_association": "CONTRIBUTOR",
+    "user": {"login": "random-contributor", "type": "User"}
+  },
+  "repository": {
+    "name": "infrastructure",
+    "full_name": "ShamrockSystems/infrastructure",
+    "html_url": "https://github.com/ShamrockSystems/infrastructure",
+    "url": "https://api.github.com/repos/ShamrockSystems/infrastructure",
+    "owner": {"login": "ShamrockSystems"}
+  },
+  "sender": {"login": "random-contributor", "type": "User"}
+}

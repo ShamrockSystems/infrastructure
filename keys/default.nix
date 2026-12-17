@@ -63,6 +63,12 @@
   # `operator` login role (modules/kubernetes/apps/openbao.nix) match.
   operatorKeycloakSub = "9e1e8da3-005c-4c65-80ea-19939077e123";
 
+  # The operator's GitHub login (case-insensitive), used by the Projects
+  # GitHub webhook source to give the operator's own pull request, review,
+  # comment and push events operator trust (the GitHub counterpart of
+  # operatorDiscordId for the Discord bot). Public, not a secret.
+  operatorGithubLogin = "GreenCappuccino";
+
   # Who OpenBao's fifth unseal share is encrypted to (age recipients, public):
   # the operator's YubiKey 5C through age-plugin-yubikey (`age1yubikey1...`),
   # and a spare YubiKey if there is one. Every recipient can decrypt it alone.

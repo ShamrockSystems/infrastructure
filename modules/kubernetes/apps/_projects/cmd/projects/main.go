@@ -185,6 +185,17 @@ func runServe(ctx context.Context) {
 	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp, bot)
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)
 	uiSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
+	// The GitHub webhook secret is read from its mounted file; nothing about
+	// it (only the path on error) is logged, and an absent/empty file leaves
+	// POST /webhooks/github answering 404.
+	if secret, err := api.LoadWebhookSecret(cfg.GitHubWebhookSecretFile); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("github webhook disabled: secret file unreadable", "path", cfg.GitHubWebhookSecretFile, "err", err)
+		}
+	} else if len(secret) > 0 {
+		uiSrv.ConfigureGitHubWebhook(secret, cfg.GitHubOperatorLogin)
+		slog.Info("github webhook enabled")
+	}
 
 	errs := make(chan error, 2)
 	uiHTTP := &http.Server{Addr: cfg.UIListen, Handler: uiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}

@@ -27,6 +27,12 @@ type Config struct {
 	DiscordOperatorRoleID string
 	DiscordOperatorIDs    []string
 
+	// GitHub webhook source (INFRA-37-E). SecretFile is the mounted sops
+	// secret path (never its value); OperatorLogin is the operator's GitHub
+	// login from keys/default.nix for operator trust.
+	GitHubWebhookSecretFile string
+	GitHubOperatorLogin     string
+
 	// ModelCatalog is the JSON model catalog (internal/catalog), from Nix.
 	ModelCatalog string
 	// ReviewStaleAfter: a PR in review this long without a review is
@@ -119,22 +125,24 @@ func envList(k string) []string {
 
 func LoadServer() Config {
 	return Config{
-		UIListen:              envOr("PROJECTS_UI_LISTEN", ":8080"),
-		APIListen:             envOr("PROJECTS_API_LISTEN", ":8081"),
-		PublicURL:             strings.TrimRight(envOr("PROJECTS_PUBLIC_URL", "https://project.shamrock.systems"), "/"),
-		DatabaseURL:           os.Getenv("DATABASE_URL"),
-		Issuer:                strings.TrimRight(envOr("PROJECTS_ISSUER", "https://id.shamrock.systems/realms/shamrock"), "/"),
-		KeycloakInternal:      strings.TrimRight(envOr("PROJECTS_KEYCLOAK_INTERNAL", "http://keycloak-service.keycloak.svc.cluster.local:8080"), "/"),
-		ClientID:              envOr("PROJECTS_CLIENT_ID", "projects"),
-		ClientSecretFile:      envOr("PROJECTS_CLIENT_SECRET_FILE", "/run/oidc/clientSecret"),
-		OperatorSub:           os.Getenv("PROJECTS_OPERATOR_SUB"),
-		DiscordBotTokenFile:   os.Getenv("PROJECTS_DISCORD_BOT_TOKEN_FILE"),
-		DiscordAppID:          envOr("PROJECTS_DISCORD_APP_ID", "1582674648691114139"),
-		DiscordGuildID:        envOr("PROJECTS_DISCORD_GUILD_ID", "1090406981153591307"),
-		DiscordActiveCategory: envOr("PROJECTS_DISCORD_ACTIVE_CATEGORY_ID", "1582630696546082856"),
-		DiscordOperatorRoleID: envOr("PROJECTS_DISCORD_OPERATOR_ROLE_ID", "1582681391366152343"),
-		DiscordOperatorIDs:    envList("PROJECTS_DISCORD_OPERATOR_IDS"),
-		ModelCatalog:          os.Getenv("PROJECTS_MODEL_CATALOG"),
+		UIListen:                envOr("PROJECTS_UI_LISTEN", ":8080"),
+		APIListen:               envOr("PROJECTS_API_LISTEN", ":8081"),
+		PublicURL:               strings.TrimRight(envOr("PROJECTS_PUBLIC_URL", "https://project.shamrock.systems"), "/"),
+		DatabaseURL:             os.Getenv("DATABASE_URL"),
+		Issuer:                  strings.TrimRight(envOr("PROJECTS_ISSUER", "https://id.shamrock.systems/realms/shamrock"), "/"),
+		KeycloakInternal:        strings.TrimRight(envOr("PROJECTS_KEYCLOAK_INTERNAL", "http://keycloak-service.keycloak.svc.cluster.local:8080"), "/"),
+		ClientID:                envOr("PROJECTS_CLIENT_ID", "projects"),
+		ClientSecretFile:        envOr("PROJECTS_CLIENT_SECRET_FILE", "/run/oidc/clientSecret"),
+		OperatorSub:             os.Getenv("PROJECTS_OPERATOR_SUB"),
+		DiscordBotTokenFile:     os.Getenv("PROJECTS_DISCORD_BOT_TOKEN_FILE"),
+		DiscordAppID:            envOr("PROJECTS_DISCORD_APP_ID", "1582674648691114139"),
+		DiscordGuildID:          envOr("PROJECTS_DISCORD_GUILD_ID", "1090406981153591307"),
+		DiscordActiveCategory:   envOr("PROJECTS_DISCORD_ACTIVE_CATEGORY_ID", "1582630696546082856"),
+		DiscordOperatorRoleID:   envOr("PROJECTS_DISCORD_OPERATOR_ROLE_ID", "1582681391366152343"),
+		DiscordOperatorIDs:      envList("PROJECTS_DISCORD_OPERATOR_IDS"),
+		GitHubWebhookSecretFile: os.Getenv("PROJECTS_GITHUB_WEBHOOK_SECRET_FILE"),
+		GitHubOperatorLogin:     envOr("PROJECTS_GITHUB_OPERATOR_LOGIN", ""),
+		ModelCatalog:            os.Getenv("PROJECTS_MODEL_CATALOG"),
 
 		ReviewStaleAfter:          envDurationOr("PROJECTS_REVIEW_STALE_AFTER", 24*time.Hour),
 		OrchestratorMaxDispatches: envIntOr("PROJECTS_ORCHESTRATOR_MAX_DISPATCHES", 3),
