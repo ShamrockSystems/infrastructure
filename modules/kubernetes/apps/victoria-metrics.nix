@@ -60,6 +60,12 @@
 # duplicate every sample, and three nodes and a few hundred thousand series
 # do not need sharding. `selectAllByDefault: true` picks up every VM*Scrape
 # in the cluster, and external label `cluster=hellebore` marks every sample.
+# VMAgent requests 200m / 512Mi with a 2Gi memory limit and 8 remote-write
+# queues (INFRA-78): the old 1Gi limit OOMed because the kubelet/cAdvisor
+# node scrapes labelmapped all ~427 KubeVirt CPU/model node labels onto every
+# series, and VMSingle was dropping every one of those ~435-label series at
+# -maxLabelsPerTimeseries=40. The node relabel allowlists generic node labels
+# only; 2Gi leaves headroom for the ~10+ app target groups INFRA-13 adds.
 #
 # Pod logs: one VLAgent (`vlagent-hellebore`) runs on every node as a
 # DaemonSet (the operator switches VLAgent to DaemonSet mode when
@@ -95,8 +101,16 @@
 #     lines per node are collected as well.
 #   - Tolerations: one `operator: Exists` toleration, so the collector also
 #     runs on any node tainted later (there are none today). Requests are
-#     50m / 128Mi and the memory limit 512Mi, on top of each node's 4 GiB /
+#     50m / 256Mi and the memory limit 1Gi, on top of each node's 4 GiB /
 #     2 CPU system reserve and 2 GiB per OSD.
+#   - Remote write is capped at 4 queues and 2MiB blocks (INFRA-78). Without
+#     checkpoints on first start, vlagent reads every node's /var/log/pods
+#     from the beginning; the default 64 queues (2x the 32 host CPUs) with
+#     8MiB buffers and up to 100*queues = 6400 in-memory queue blocks OOMed
+#     the old 512Mi pod in under a second, before the once-a-minute
+#     checkpoint sync, so it replayed from zero on every restart. Four queues
+#     and 2MiB blocks bound replay to ~8MiB of pending rows plus at most 400
+#     compressed queue blocks, well inside the 1Gi limit.
 #   - Kubernetes Events are not collected: VLAgent has no Kubernetes Events
 #     collector. A separate Events watcher (for example kube-eventer) that
 #     posts to VictoriaLogs' HTTP ingestion is a later ticket if wanted.
@@ -287,8 +301,13 @@
 
       kubeletRelabel = job: [
         {
+          # Hellebore nodes carry ~427 KubeVirt CPU-feature/model labels.
+          # Mapping all of them gave kubelet/cAdvisor series ~435 labels,
+          # which VMSingle drops at -maxLabelsPerTimeseries=40 while VMAgent
+          # OOMed building and remote-writing them (INFRA-78). Keep only the
+          # generic Kubernetes identity/role/topology labels.
           action = "labelmap";
-          regex = "__meta_kubernetes_node_label_(.+)";
+          regex = "__meta_kubernetes_node_label_(beta_kubernetes_io_arch|beta_kubernetes_io_os|kubernetes_io_arch|kubernetes_io_hostname|kubernetes_io_os|node_role_kubernetes_io_.+|topology_kubernetes_io_.+)";
         }
         {
           sourceLabels = [ "__metrics_path__" ];
@@ -422,6 +441,10 @@
             remoteWriteSettings = {
               tmpDataPath = "/vlagent-data/remotewrite";
               maxDiskUsagePerURL = "1GiB";
+              # Bounded first-run replay; defaults (64 queues, 8MiB blocks,
+              # 6400 in-memory queue blocks) OOMed the 512Mi pod (header).
+              queues = 4;
+              maxBlockSize = "2MiB";
             };
             remoteWrite = [
               {
@@ -438,9 +461,9 @@
             resources = {
               requests = {
                 cpu = "50m";
-                memory = "128Mi";
+                memory = "256Mi";
               };
-              limits.memory = "512Mi";
+              limits.memory = "1Gi";
             };
           };
         }
@@ -470,10 +493,13 @@
             resources = {
               requests = {
                 cpu = "200m";
-                memory = "256Mi";
+                memory = "512Mi";
               };
-              limits.memory = "1Gi";
+              limits.memory = "2Gi";
             };
+            # Bound remote-write buffers and the in-memory queue cap
+            # (100*queues blocks) instead of the 2x 32-CPU default of 64.
+            remoteWriteSettings.queues = 8;
             remoteWrite = [
               {
                 url = "http://vmsingle-${name}.${namespace}.svc:8428/api/v1/write";
