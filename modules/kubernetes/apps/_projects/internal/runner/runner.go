@@ -461,7 +461,7 @@ func (r *Runner) step(ctx context.Context) {
 		lane:      ClassifyLane(run.Backend),
 		state:     model.RunBooting,
 		tokenFile: r.tokenPath(run.ID),
-		observer:  observe.ForBackend(run.Backend, r.hc),
+		observer:  observe.ForBackend(run, r.hc),
 		activity:  newRunActivity(run.Backend),
 	}
 	r.mu.Lock()
@@ -579,7 +579,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	observer := ar.observer
 	r.mu.Unlock()
 	if observer == nil {
-		observer = observe.ForBackend(run.Backend, r.hc)
+		observer = observe.ForBackend(run, r.hc)
 		r.mu.Lock()
 		ar.observer = observer
 		r.mu.Unlock()
@@ -1021,7 +1021,7 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			// Adoption starts with a fresh observer: session ids pinned at
 			// launch let adapters find files again and rebuild; the hc layer
 			// re-reads the terminal on the next sync tick.
-			observer: observe.ForBackend(run.Backend, r.hc),
+			observer: observe.ForBackend(run, r.hc),
 			activity: newRunActivity(run.Backend),
 		}
 		t, ok := byAddr[run.HCAddr]

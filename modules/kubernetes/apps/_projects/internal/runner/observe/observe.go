@@ -1,5 +1,6 @@
 // Package observe derives a run's activity snapshot (model.RunActivity) from
-// what the agent's CLI and hc expose, without reading transcripts.
+// what the agent's CLI and hc expose: the shared hc/OSC 7501 layer for every
+// backend, plus per-CLI transcript adapters where they add detail.
 //
 // The Observer interface is the per-CLI adapter boundary. Prepare runs before
 // launch and can add argv or env that pin a session (a session id, a statusLine
@@ -62,10 +63,19 @@ func CLIForBackend(backend string) string {
 	}
 }
 
-// ForBackend returns the observer chain for a backend spec. Today that is
-// only the shared hc layer; per-CLI adapters hook in here.
-func ForBackend(backend string, hc HCClient) Observer {
-	return NewHCLayer(CLIForBackend(backend), hc)
+// ForBackend returns the observer chain for a run's backend spec: the shared
+// hc layer underneath and the top-level CLI's adapter on top. claude-bridge
+// runs map to pi, so only the pi transcript is followed; the bridge's claude
+// process and its ~/.claude files are ignored.
+func ForBackend(run model.AgentRun, hc HCClient) Observer {
+	cli := CLIForBackend(run.Backend)
+	base := NewHCLayer(cli, hc)
+	switch cli {
+	case "pi":
+		return Compose(base, NewPiLayer(run))
+	default:
+		return base
+	}
 }
 
 // Compose runs several Observer layers in order: Prepare combines their argv

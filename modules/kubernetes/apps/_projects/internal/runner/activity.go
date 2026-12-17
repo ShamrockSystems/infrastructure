@@ -168,7 +168,7 @@ func validEnvKey(k string) bool {
 // still updates the fields it could read before returning an error.
 func (r *Runner) pollActivity(ctx context.Context, a *activeRun, t observe.Terminal) {
 	if a.observer == nil {
-		a.observer = observe.ForBackend(a.run.Backend, r.hc)
+		a.observer = observe.ForBackend(a.run, r.hc)
 	}
 	snap := a.activity
 	if snap.V == 0 {
