@@ -7,6 +7,35 @@ import (
 	"shamrock.systems/projects/internal/model"
 )
 
+func TestDefaultVirtualRolesBudgeter(t *testing.T) {
+	roles := map[string]model.VirtualRole{}
+	for _, r := range defaultVirtualRoles() {
+		roles[r.Name] = r
+	}
+
+	budgeter, ok := roles["budgeter"]
+	if !ok {
+		t.Fatal("budgeter role missing from seed")
+	}
+	if !budgeter.Special {
+		t.Fatal("budgeter seed must be special")
+	}
+	if !slices.Equal(budgeter.Capabilities, []string{model.CapBudgetManage}) {
+		t.Fatalf("budgeter capabilities = %v, want only %s", budgeter.Capabilities, model.CapBudgetManage)
+	}
+	for name, r := range roles {
+		if name == "budgeter" {
+			continue
+		}
+		if r.Special {
+			t.Fatalf("role %q unexpectedly special", name)
+		}
+		if slices.Contains(r.Capabilities, model.CapBudgetManage) {
+			t.Fatalf("role %q unexpectedly holds %s", name, model.CapBudgetManage)
+		}
+	}
+}
+
 func TestDefaultVirtualRolesTicketCreate(t *testing.T) {
 	roles := map[string]model.VirtualRole{}
 	for _, r := range defaultVirtualRoles() {

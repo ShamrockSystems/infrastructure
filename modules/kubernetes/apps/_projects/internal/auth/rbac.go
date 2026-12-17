@@ -18,6 +18,10 @@ type Caller struct {
 	STSSessionID string
 	ProjectScope []string // empty = all projects allowed by role binding
 	SessionRef   string
+	// ExtraCaps and SpecialRoles carry the additive capabilities of special
+	// roles bound globally to a web human; they never apply to STS callers.
+	ExtraCaps    []string
+	SpecialRoles []string
 }
 
 func WithCaller(ctx context.Context, c Caller) context.Context {
@@ -30,7 +34,44 @@ func CallerFromContext(ctx context.Context) (Caller, bool) {
 }
 
 func (c Caller) HasCap(cap string) bool {
-	return slices.Contains(c.Role.Capabilities, cap)
+	return slices.Contains(c.Role.Capabilities, cap) || slices.Contains(c.ExtraCaps, cap)
+}
+
+// Capabilities returns the effective capabilities: the primary role's, then
+// any additive capabilities from globally bound special roles, without
+// duplicates.
+func (c Caller) Capabilities() []string {
+	out := []string{}
+	for _, cap := range c.Role.Capabilities {
+		if !slices.Contains(out, cap) {
+			out = append(out, cap)
+		}
+	}
+	for _, cap := range c.ExtraCaps {
+		if !slices.Contains(out, cap) {
+			out = append(out, cap)
+		}
+	}
+	return out
+}
+
+// RequireGrantRole authorizes creating or deleting a binding for role.
+// Ordinary roles need project:manage. A special role carries capabilities
+// outside the normal hierarchy, so only a caller holding every capability
+// it grants may hand it out or revoke it.
+func (c Caller) RequireGrantRole(role model.VirtualRole) error {
+	if !role.Special {
+		return c.RequireCap(model.CapProjectManage, "")
+	}
+	if len(role.Capabilities) == 0 {
+		return fmt.Errorf("special role %q has no capabilities to authorize granting", role.Name)
+	}
+	for _, cap := range role.Capabilities {
+		if !c.HasCap(cap) {
+			return fmt.Errorf("special role %q requires capability %q", role.Name, cap)
+		}
+	}
+	return nil
 }
 
 func (c Caller) AllowsProject(projectSlug string) bool {

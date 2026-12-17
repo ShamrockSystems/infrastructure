@@ -125,7 +125,7 @@ func (s *Server) registerTools() {
 			"display_name":  c.Principal.DisplayName,
 			"trust_tier":    c.Principal.TrustTier,
 			"assumed_role":  c.Role.Name,
-			"capabilities":  c.Role.Capabilities,
+			"capabilities":  c.Capabilities(),
 			"project_scope": c.ProjectScope,
 			"session_ref":   c.SessionRef,
 		})
