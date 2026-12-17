@@ -25,6 +25,7 @@ import (
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
 	"shamrock.systems/projects/internal/runner"
+	"shamrock.systems/projects/internal/runner/observe"
 	"shamrock.systems/projects/internal/scheduler"
 	"shamrock.systems/projects/internal/store"
 )
@@ -66,6 +67,8 @@ func main() {
 		os.Exit(mcpCall(ctx, os.Args[2:]))
 	case "finish-run":
 		os.Exit(finishRun(ctx, os.Args[2:]))
+	case "agy-statusline":
+		os.Exit(agyStatusline(os.Args[2:]))
 	default:
 		slog.Error("unknown subcommand", "cmd", subcmd)
 		os.Exit(2)
@@ -222,6 +225,25 @@ func mcpCall(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
+	return 0
+}
+
+// agyStatusline: `projects agy-statusline <run-id>`, the per-session agy
+// statusLine command. It writes the JSON payload from stdin to
+// $XDG_RUNTIME_DIR/projects-runner/<run>.agy.json (throttled, 0600) and
+// prints nothing, so with stack_with_default the default status line stays.
+// It always exits 0 on a runtime error so agy doesn't disable the status line
+// (and never fails a run).
+func agyStatusline(args []string) int {
+	if len(args) != 1 || args[0] == "" {
+		fmt.Fprintln(os.Stderr, "usage: agy-statusline <run-id>")
+		return 2
+	}
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, observe.AgyStatusLineMaxBytes+1))
+	if err != nil || len(raw) > observe.AgyStatusLineMaxBytes {
+		return 0
+	}
+	_, _ = observe.WriteAgyStatusLine(args[0], raw, time.Now())
 	return 0
 }
 
