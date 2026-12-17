@@ -1,7 +1,8 @@
 # What the coding agents in herdr are told and configured with: the global
 # fleet guide (every agent's global rules file), herdr-core's agent
 # templates, the agents' model providers (the LiteLLM gateway), the NanoKVM
-# MCP servers, the subagents skill, the hand-made pi continuity extension
+# MCP servers (kept disabled in pi, removed from Claude Code, agy and
+# opencode), the subagents skill, the hand-made pi continuity extension
 # (./_extensions-continuity), and the settings that were once made by hand in
 # the VM (pi's packages, agy's trusted workspaces, Claude Code's auto-mode
 # environment). All of it lands in the home directory through ./_home.nix. A
@@ -220,9 +221,13 @@ let
   nanokvmHellebore1McpUrl = "${mcpProxyUrl}/hellebore1/mcp";
   nanokvmHellebore2McpUrl = "${mcpProxyUrl}/hellebore2/mcp";
 
-  # MCP servers registered in agy, claude, opencode and pi on every boot,
-  # one per nanokvm-mcp-proxy target: adding a KVM here is the only change
-  # the agents' configs need.
+  # The NanoKVM MCP servers, one per nanokvm-mcp-proxy target. They are
+  # off by default (2026-12-17): pi keeps the four entries with `enabled =
+  # false` (no context cost, `/mcp` turns one on for a session, the next
+  # seed resets it), while Claude Code, agy and opencode have no entry at
+  # all, so their configs `remove` the paths an earlier seed wrote. Adding
+  # a KVM here is still the only change the agents' configs need; turning
+  # one on by hand is in docs/herdr/nanokvm.md.
   nanokvmMcpServers = {
     nanokvm-dandelion0 = nanokvmDandelion0McpUrl;
     nanokvm-hellebore0 = nanokvmHellebore0McpUrl;
@@ -316,32 +321,23 @@ let
 
     - Health & target discovery: `curl -s ${mcpProxyUrl}/healthz`
     - `dandelion0` NanoKVM Full Streamable HTTP MCP endpoint:
-      `${nanokvmDandelion0McpUrl}`
-      - Pre-registered as MCP server `nanokvm-dandelion0` in `agy`
-        (`~/.gemini/config/mcp_config.json`), `claude`
-        (`~/.claude.json`), `opencode`
-        (`~/.config/opencode/opencode.json`), and `pi`
-        (`~/.pi/agent/mcp.json`, `deferred`: find the tools with
-        `tool_search`).
+      `${nanokvmDandelion0McpUrl}` (server name `nanokvm-dandelion0`)
       - `greennet` injects the upstream Bearer API key from `sops` and
         logs every tool call to `journald`.
       - Tools: `cube_screenshot`, `cube_click_mouse`, `cube_move_mouse`,
         `cube_press_keys`, `cube_scroll_mouse`, `cube_type_text`.
     - `hellebore0` NanoKVM PCIe Streamable HTTP MCP endpoint:
-      `${nanokvmHellebore0McpUrl}`
-      - Pre-registered as MCP server `nanokvm-hellebore0` in `agy`,
-        `claude`, `opencode`, and `pi`, with the same tools, key injection and
-        logging.
+      `${nanokvmHellebore0McpUrl}` (server name `nanokvm-hellebore0`)
     - `hellebore1` NanoKVM PCIe Streamable HTTP MCP endpoint:
-      `${nanokvmHellebore1McpUrl}`
-      - Pre-registered as MCP server `nanokvm-hellebore1` in `agy`,
-        `claude`, `opencode`, and `pi`, with the same tools, key injection and
-        logging.
+      `${nanokvmHellebore1McpUrl}` (server name `nanokvm-hellebore1`)
     - `hellebore2` NanoKVM PCIe Streamable HTTP MCP endpoint:
-      `${nanokvmHellebore2McpUrl}`
-      - Pre-registered as MCP server `nanokvm-hellebore2` in `agy`,
-        `claude`, `opencode`, and `pi`, with the same tools, key injection and
-        logging.
+      `${nanokvmHellebore2McpUrl}` (server name `nanokvm-hellebore2`)
+    - All four are the same tools, key injection and logging as `dandelion0`.
+    - They are **off by default** (2026-12-17). pi still lists the four in
+      `~/.pi/agent/mcp.json` with `enabled = false`: `/mcp` turns one on for
+      the session, and the next boot's seed resets it. Claude Code, agy and
+      opencode have no `nanokvm-*` entry; to add one back, see
+      `docs/herdr/nanokvm.md` in the infrastructure repo.
 
     ## 5. Local LLM Gateway (`dandelion0` LiteLLM)
 
@@ -450,7 +446,7 @@ let
       `ssh greennet` | `ssh dandelion0` | `ssh hellebore0` | `ssh hellebore1` | `ssh hellebore2` | `ssh nut-office` | `ssh nut-rack-2200` | `ssh nut-rack-1500`
     - Tier 2 elevated SSH (`shamrock` / nushell): `herdr-grant ssh <host> --ttl 30m --reason "..."`, pass the printed link to the operator, then
       `ssh <host>-ops`
-    - NanoKVM MCP servers (`${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}` | `nanokvm-hellebore2` `${nanokvmHellebore2McpUrl}`
+    - NanoKVM MCP servers (off by default; pi: `/mcp`, others: `docs/herdr/nanokvm.md`; `${mcpProxyUrl}/healthz`): `nanokvm-dandelion0` `${nanokvmDandelion0McpUrl}` | `nanokvm-hellebore0` `${nanokvmHellebore0McpUrl}` | `nanokvm-hellebore1` `${nanokvmHellebore1McpUrl}` | `nanokvm-hellebore2` `${nanokvmHellebore2McpUrl}`
     - Local LiteLLM gateway: `${cfg.llmBaseUrl}` (key at `/run/secrets/llm-api-key`)
     - Kubernetes: `kubectl` reads with no setup (`KUBECONFIG` is set; the `k8s-api-forward` user unit holds the API forward); admin after `herdr-grant k8s --ttl 30m --reason "..."` is approved: `kubectl --context shamrock-agents-admin@<cluster>`
   '';
@@ -633,8 +629,15 @@ in
       # pi's user-level MCP config. Without it, pi agents fell back to
       # hand-rolled curl JSON-RPC against the proxy and had to save
       # screenshots to disk to look at them; native, they get the images
-      # inline. `deferred` keeps the 6 tools per KVM out of every prompt
-      # until tool_search loads one.
+      # inline. `deferred` keeps a server's tools out of every prompt until
+      # tool_search loads one.
+      #
+      # The four nanokvm-* servers stay listed with `enabled = false`
+      # (operator's call, 2026-12-17): no context cost while disabled,
+      # `/mcp` turns one on for a session, and the next boot's seed resets
+      # it. Claude Code, agy and opencode have no nanokvm-* entries at all
+      # (`remove` on their files below); how to add one back for a session:
+      # docs/herdr/nanokvm.md. shamrock-projects stays enabled.
       #
       # shamrock-projects' reporting tools are `direct`: a dispatched run
       # must be able to call them without a search. On 2026-12-16 a worker
@@ -646,6 +649,7 @@ in
       ".pi/agent/mcp.json".force.mcpServers =
         (lib.mapAttrs (name: url: {
           inherit url;
+          enabled = false;
           exposure = "deferred";
           description = "NanoKVM console (screenshot, keyboard, mouse) of ${lib.removePrefix "nanokvm-" name}";
         }) nanokvmMcpServers)
@@ -677,32 +681,38 @@ in
             description = "Shamrock Projects Kanban boards, tickets, leases, orchestration, and Discord chat";
           };
         };
+
+      # A deep merge never drops a key an older seed wrote, so the
+      # nanokvm-* entries are deleted by path before `force` (pi keeps them
+      # disabled instead; see .pi/agent/mcp.json above).
       ".config/opencode/opencode.json" = {
         defaults = {
           inherit (opencode) "$schema" model;
         };
+        remove = map (name: [
+          "mcp"
+          "servers"
+          name
+        ]) (builtins.attrNames nanokvmMcpServers);
         force = {
           providers.dandelion0 = opencode.providers.dandelion0;
-          mcp.servers =
-            (lib.mapAttrs (_: url: {
-              type = "remote";
-              inherit url;
-            }) nanokvmMcpServers)
-            // lib.optionalAttrs hasProjects {
-              shamrock-projects = {
-                type = "local";
-                command = [ "project-mcp" ];
-              };
+          mcp.servers = lib.optionalAttrs hasProjects {
+            shamrock-projects = {
+              type = "local";
+              command = [ "project-mcp" ];
             };
+          };
         };
       };
-      ".gemini/config/mcp_config.json".force.mcpServers =
-        (lib.mapAttrs (_: url: {
-          inherit url;
-        }) nanokvmMcpServers)
-        // lib.optionalAttrs hasProjects {
+      ".gemini/config/mcp_config.json" = {
+        remove = map (name: [
+          "mcpServers"
+          name
+        ]) (builtins.attrNames nanokvmMcpServers);
+        force.mcpServers = lib.optionalAttrs hasProjects {
           shamrock-projects.command = "project-mcp";
         };
+      };
       ".gemini/antigravity-cli/settings.json" = {
         mode = "0600";
         unions = [
@@ -720,17 +730,18 @@ in
       ".claude.json" = {
         onlyIfExists = true;
         mode = "0600";
-        force.mcpServers =
-          (lib.mapAttrs (_: url: {
-            type = "http";
-            inherit url;
-          }) nanokvmMcpServers)
-          // lib.optionalAttrs hasProjects {
-            shamrock-projects = {
-              type = "stdio";
-              command = "project-mcp";
-            };
+        # A running Claude Code session can rewrite this file and add the
+        # old servers back; restart sessions after the seed has run.
+        remove = map (name: [
+          "mcpServers"
+          name
+        ]) (builtins.attrNames nanokvmMcpServers);
+        force.mcpServers = lib.optionalAttrs hasProjects {
+          shamrock-projects = {
+            type = "stdio";
+            command = "project-mcp";
           };
+        };
       };
       ".claude/settings.json".force.autoMode = claudeAutoMode;
     };
