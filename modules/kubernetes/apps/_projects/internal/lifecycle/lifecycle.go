@@ -136,9 +136,10 @@ func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, o
 }
 
 // Abandon closes a run whose agent never reported: status is RunAbandoned,
-// RunFailed or RunLost; tail is the end of its terminal (already redacted
-// by the runner), possibly empty.
-func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.RunStatus, reason, tail string) (model.AgentRun, error) {
+// RunFailed or RunLost; tail is the end of its terminal (cleaned and redacted
+// by the runner), possibly empty; activity is the run's final snapshot, if
+// the runner had one.
+func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.RunStatus, reason, tail string, activity *model.RunActivity) (model.AgentRun, error) {
 	if status != model.RunAbandoned && status != model.RunFailed && status != model.RunLost {
 		return model.AgentRun{}, fmt.Errorf("invalid abandon status %q", status)
 	}
@@ -150,24 +151,39 @@ func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.
 		return model.AgentRun{}, err
 	}
 	ticketNote := s.applyTicket(ctx, closed, systemActor, model.OutcomeUnreported, "", "")
+	s.post(ctx, closed, systemActor, abandonMessage(closed, status, reason, ticketNote, tail, activity), false)
+	return closed, nil
+}
 
+// abandonMessage renders the thread message for a run the watchdog closed:
+// what happened, the ticket consequences, and the "Last activity" block from
+// the final snapshot. The cleaned screen tail is only a fallback, shown when
+// there is no snapshot or its confidence is "screen" (and no block otherwise).
+func abandonMessage(run model.AgentRun, status model.RunStatus, reason, ticketNote, tail string, activity *model.RunActivity) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "**Run %s without reporting:** %s (`%s`, run `%s`", status, reason, closed.Backend, short(closed.ID))
-	if closed.NudgeCount > 0 {
-		fmt.Fprintf(&b, ", nudged %d×", closed.NudgeCount)
+	fmt.Fprintf(&b, "**Run %s without reporting:** %s (`%s`, run `%s`", status, reason, run.Backend, short(run.ID))
+	if run.NudgeCount > 0 {
+		fmt.Fprintf(&b, ", nudged %d×", run.NudgeCount)
 	}
 	b.WriteString(")")
 	if ticketNote != "" {
 		fmt.Fprintf(&b, "\n%s", ticketNote)
 	}
-	if tail = strings.TrimSpace(tail); tail != "" {
-		if len(tail) > 1500 {
-			tail = "…" + tail[len(tail)-1500:]
+	tail = strings.TrimSpace(tail)
+	showActivity := activity != nil && (activity.Source.Confidence != model.ConfidenceScreen || tail == "")
+	if showActivity {
+		if block := activityBlock(activity); block != "" {
+			fmt.Fprintf(&b, "\nLast activity:\n```\n%s\n```", strings.ReplaceAll(block, "```", "'''"))
+		}
+		return b.String()
+	}
+	if tail != "" {
+		if len(tail) > abandonBlockMax {
+			tail = "…" + tail[len(tail)-abandonBlockMax:]
 		}
 		fmt.Fprintf(&b, "\nLast terminal output:\n```\n%s\n```", strings.ReplaceAll(tail, "```", "'''"))
 	}
-	s.post(ctx, closed, systemActor, b.String(), false)
-	return closed, nil
+	return b.String()
 }
 
 // applyTicket moves a worker run's ticket and labels it, and releases the
@@ -360,7 +376,7 @@ func (s *Service) Sweep(ctx context.Context) {
 			continue
 		}
 		for _, r := range runs {
-			if _, err := s.Abandon(ctx, r, model.RunLost, fmt.Sprintf("the herdr runner stopped reporting on it for %s", StaleAfter), ""); err != nil && !errors.Is(err, ErrAlreadyClosed) {
+			if _, err := s.Abandon(ctx, r, model.RunLost, fmt.Sprintf("the herdr runner stopped reporting on it for %s", StaleAfter), "", nil); err != nil && !errors.Is(err, ErrAlreadyClosed) {
 				slog.Warn("lifecycle: mark lost failed", "run", r.ID, "err", err)
 			}
 		}

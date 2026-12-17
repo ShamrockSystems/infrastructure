@@ -1,0 +1,5 @@
+────────────────────────────────────────────────────────────────────────────────
+~/work/infrastructure (main)
+0.0%/524k (auto)                                       (dandelion0) Qwen3.8-Flash-Next-UD-IQ4_XS-Strata •
+medium
+⚡ TPS: --

@@ -1,0 +1,13 @@
+ I'll check the runner's watchdog first.
+
+ $ go test ./internal/runner
+ ok  	shamrock.systems/projects/internal/runner	0.24s
+
+ Edited internal/runner/runner.go
+────────────────────────────────────────────────────────────────────────────────
+── ⠙ Working ───────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+~/work/.projects/infrastructure/wt/INFRA-28 (agent/infra-28)
+↑140k ↓18k R2.4M CH98.8% $0.039 14.3%/1.0M (auto)                    (opencode-go) deepseek-v4.1-flash • high
+⚡ TPS: 23.1 tok/s (5014 tok in 205.7s · TTFT: 2956 ms)

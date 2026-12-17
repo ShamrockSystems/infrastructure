@@ -1,0 +1,13 @@
+ ⚠ Your login expires in 3 days · run /login to renew
+
+ > fix the failing test
+ ⏺ I will run the test first.
+
+ ⏺ Bash(go test ./...)
+   ⎿  ok  shamrock.systems/projects/internal/runner
+
+● high · /effort
+───────────────────────────────────────────────────────────────────────────
+❯ Try "fix lint errors"
+───────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents

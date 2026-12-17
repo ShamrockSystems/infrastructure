@@ -299,3 +299,115 @@ func TestAdoptionStartsObserverAndPosts(t *testing.T) {
 		t.Fatal("adopted flag should clear after first evaluation")
 	}
 }
+
+// TestWatchdogRecordsNudgeAndOvertimeInRecent drives the real sync loop
+// through an idle nudge and an overtime reminder, then asserts both landed in
+// recent[] as kind nudge and that the abandon payload carries the final
+// activity snapshot (with a cleaned, footer-only pi screen leaving no tail).
+func TestWatchdogRecordsNudgeAndOvertimeInRecent(t *testing.T) {
+	clock := time.Date(2026, 12, 17, 1, 20, 0, 0, time.UTC)
+	hc := &fakeRunnerHC{
+		get:  observe.Terminal{Address: "t1", Name: "proj-run1", State: "live", Cwd: "/w", Turn: 2, Status: observe.Status{App: "pi", State: "idle"}},
+		read: "────────────────────────────────────────\n── ⠏ Working ──────────────────────────\n~/work/infrastructure (main)\n↑101k ↓9.8k R818k CH90.5% $0.024 11.6%/1.0M (auto) model • high\n⚡ TPS: 26.3 tok/s\n",
+	}
+	r := &Runner{
+		cfg:    testActivityConfig(),
+		hc:     hc,
+		ws:     workspace.NewManager(t.TempDir()),
+		now:    func() time.Time { return clock },
+		active: map[string]*activeRun{},
+	}
+	started := clock.Add(-time.Minute)
+	ar := &activeRun{
+		run:          model.AgentRun{ID: "run1", Backend: "qwen:high", AssumedRole: "worker", StartedAt: &started, Status: model.RunWorking},
+		lane:         LaneStrata,
+		hcAddr:       "t1",
+		launched:     true,
+		state:        model.RunIdle,
+		app:          "pi",
+		observer:     observe.ForBackend(model.AgentRun{ID: "run1", Backend: "qwen:high"}, hc),
+		activity:     newRunActivity("qwen:high"),
+		activityGate: activityGate{},
+	}
+	r.active["run1"] = ar
+
+	var posts []model.RunActivity
+	var abandonPayload map[string]any
+	r.apiPostFn = func(_ context.Context, path string, payload any, _ any) (int, error) {
+		switch path {
+		case "/v1/runner/runs/run1/activity":
+			if a, ok := payload.(model.RunActivity); ok {
+				posts = append(posts, a)
+			}
+		case "/v1/runner/runs/run1/abandon":
+			if m, ok := payload.(map[string]any); ok {
+				abandonPayload = m
+			}
+		}
+		return 200, nil
+	}
+	ctx := context.Background()
+
+	// First idle tick only records idleSince; past IdleNudgeAfter it nudges.
+	r.syncActiveRuns(ctx)
+	clock = clock.Add(91 * time.Second)
+	r.syncActiveRuns(ctx)
+	if ar.nudges != 1 {
+		t.Fatalf("nudges = %d, want 1", ar.nudges)
+	}
+	if len(posts) == 0 {
+		t.Fatal("no activity posted on nudge")
+	}
+	var foundNudge bool
+	for _, rec := range posts[len(posts)-1].Recent {
+		if rec.Kind == model.RecentNudge && strings.Contains(rec.Summary, "nudge 1/2: idle without finish_run") {
+			foundNudge = true
+		}
+	}
+	if !foundNudge {
+		t.Fatalf("nudge entry missing from recent[]: %+v", posts[len(posts)-1].Recent)
+	}
+
+	// Overtime: a run past its max runtime gets a reminder entry too.
+	hc.get.Status = observe.Status{App: "pi", State: "working"}
+	clock = clock.Add(time.Second)
+	r.syncActiveRuns(ctx) // clears idleSince (working)
+	if ar.idleSince.IsZero() == false {
+		t.Fatalf("idleSince not cleared while working")
+	}
+	oldStart := clock.Add(-3 * time.Hour)
+	ar.run.StartedAt = &oldStart
+	clock = clock.Add(time.Second)
+	r.syncActiveRuns(ctx)
+	if ar.overtimeAt.IsZero() {
+		t.Fatal("overtime reminder not recorded")
+	}
+	if len(posts) == 0 {
+		t.Fatal("no activity posted on overtime")
+	}
+	var foundOvertime bool
+	for _, rec := range posts[len(posts)-1].Recent {
+		if rec.Kind == model.RecentNudge && strings.Contains(rec.Summary, "overtime: past its 2h0m0s limit") {
+			foundOvertime = true
+		}
+	}
+	if !foundOvertime {
+		t.Fatalf("overtime entry missing from recent[]: %+v", posts[len(posts)-1].Recent)
+	}
+
+	// Abandon carries the final snapshot and the cleaned screen tail.
+	r.abandon(ctx, ar, model.RunAbandoned, "stopped")
+	if abandonPayload == nil {
+		t.Fatal("no abandon payload")
+	}
+	act, ok := abandonPayload["activity"].(model.RunActivity)
+	if !ok {
+		t.Fatalf("abandon activity type = %T, want model.RunActivity", abandonPayload["activity"])
+	}
+	if act.V != model.RunActivityVersion || len(act.Recent) == 0 {
+		t.Fatalf("abandon activity snapshot: %+v", act)
+	}
+	if got := abandonPayload["transcript_tail"]; got != "" {
+		t.Fatalf("footer-only pi screen left a tail: %q", got)
+	}
+}
