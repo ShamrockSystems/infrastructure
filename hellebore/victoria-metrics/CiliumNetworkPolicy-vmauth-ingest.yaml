@@ -1,0 +1,66 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: vmauth-ingest
+  namespace: monitoring
+spec:
+  description: Who may write to the telemetry ingest VMAuth (modules/kubernetes/apps/victoria-metrics.nix)
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/component: monitoring
+      app.kubernetes.io/instance: ingest
+      app.kubernetes.io/name: vmauth
+      managed-by: vm-operator
+  ingress:
+    - fromCIDR:
+        - 10.20.0.0/32
+        - fd91:c924:a9ee:20::1/128
+      toPorts:
+        - ports:
+            - port: "8427"
+              protocol: TCP
+    - fromCIDR:
+        - 10.30.0.10/32
+      toPorts:
+        - ports:
+            - port: "8427"
+              protocol: TCP
+    - fromEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "8427"
+              protocol: TCP
+    - fromEndpoints:
+        - matchExpressions:
+            - key: kubevirt.io/vm
+              operator: Exists
+          matchLabels:
+            k8s:io.kubernetes.pod.namespace: agents
+        - matchExpressions:
+            - key: kubevirt.io/vm
+              operator: Exists
+          matchLabels:
+            k8s:io.kubernetes.pod.namespace: ci
+      toPorts:
+        - ports:
+            - port: "8427"
+              protocol: TCP
+    - fromCIDR:
+        - 169.254.7.127/32
+      toPorts:
+        - ports:
+            - port: "8427"
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/instance: hellebore
+            app.kubernetes.io/name: vmagent
+            k8s:io.kubernetes.pod.namespace: monitoring
+      toPorts:
+        - ports:
+            - port: "15008"
+              protocol: TCP
+            - port: "8427"
+              protocol: TCP

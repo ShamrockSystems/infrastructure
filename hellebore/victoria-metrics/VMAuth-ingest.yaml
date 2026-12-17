@@ -1,0 +1,54 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAuth
+metadata:
+  name: ingest
+  namespace: monitoring
+spec:
+  disableSelfServiceScrape: true
+  podDisruptionBudget:
+    minAvailable: 1
+  port: "8427"
+  replicaCount: 2
+  resources:
+    limits:
+      memory: 256Mi
+    requests:
+      cpu: 50m
+      memory: 64Mi
+  serviceSpec:
+    metadata:
+      annotations:
+        lbipam.cilium.io/ips: 10.246.0.15,fd91:c924:a9ee:246::15
+    spec:
+      externalTrafficPolicy: Local
+      ipFamilies:
+        - IPv4
+        - IPv6
+      ipFamilyPolicy: RequireDualStack
+      ports:
+        - name: http
+          port: 80
+          protocol: TCP
+          targetPort: http
+      type: LoadBalancer
+    useAsDefault: true
+  topologySpreadConstraints:
+    - labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: monitoring
+          app.kubernetes.io/instance: ingest
+          app.kubernetes.io/name: vmauth
+          managed-by: vm-operator
+      maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+  unauthorizedUserAccessSpec:
+    url_map:
+      - src_paths:
+          - ^/api/v1/write$
+          - ^/api/v1/import/prometheus$
+        url_prefix: http://vmsingle-hellebore.monitoring.svc:8428
+      - src_paths:
+          - ^/insert/journald/.*$
+        url_prefix: http://vlsingle-hellebore.monitoring.svc:9428
+  useDefaultResources: false
