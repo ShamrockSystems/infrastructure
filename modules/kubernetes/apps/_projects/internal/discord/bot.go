@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -331,6 +332,30 @@ func (b *Bot) ensureWebhook(s *discordgo.Session, channelID string) (*discordgo.
 	return wh, nil
 }
 
+// sessionAvatarBase is DiceBear's Landscape style (CC0), served by its
+// public HTTP API. The major version is pinned because a new DiceBear major
+// may draw a different picture for the same seed. PNG, not SVG: Discord does
+// not render SVG avatars. (The style is "landscape", singular; the
+// "landscapes" path 404s on every API version, checked 2026-12-16.)
+const sessionAvatarBase = "https://api.dicebear.com/11.x/landscape/png"
+
+// SessionAvatarURL returns the webhook avatar for posts made by one agent
+// session: a DiceBear Landscape picture seeded by the session id (for runs,
+// the run id), so a session always shows the same picture and different runs
+// are told apart at a glance. The URL is a pure function of the id, with no
+// state to keep. An empty session (a human posting through MCP or the UI)
+// returns "", which leaves the webhook's default icon.
+func SessionAvatarURL(sessionID string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ""
+	}
+	q := url.Values{}
+	q.Set("seed", sessionID)
+	q.Set("size", "128")
+	return sessionAvatarBase + "?" + q.Encode()
+}
+
 func (b *Bot) PostToChannel(
 	ctx context.Context,
 	binding model.ChannelBinding,
@@ -386,6 +411,7 @@ func (b *Bot) PostToChannel(
 		if wh, whErr := b.ensureWebhook(s, binding.DiscordChannelID); whErr == nil {
 			msg, err := s.WebhookExecute(wh.ID, wh.Token, true, &discordgo.WebhookParams{
 				Username:        clipStr(authorDisplay, 80),
+				AvatarURL:       SessionAvatarURL(sessionID),
 				Content:         clipStr(fullContent, 1950),
 				Embeds:          embeds,
 				AllowedMentions: allowed,
