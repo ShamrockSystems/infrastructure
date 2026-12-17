@@ -341,9 +341,11 @@ in
     # Once, by the operator, after the tofu-state bucket exists: its owner's
     # keys (from the claim's Secret, with the operator's cluster-admin
     # kubeconfig) and a new state passphrase into secrets/tofu.yaml, then
-    # versioning and a lifecycle on the bucket. Re-runnable: it updates the
-    # keys and never replaces an existing passphrase, which would make every
-    # stack's state unreadable.
+    # versioning on the bucket (the bucket policy and lifecycle are declared
+    # on the claim itself, ../kubernetes/apps/tofu-state.nix, so Rook keeps
+    # them across its reconciles). Re-runnable: it updates the keys and never
+    # replaces an existing passphrase, which would make every stack's state
+    # unreadable.
     flake.packages.${system} = {
       tofu-state-setup = pkgs.writeShellApplication {
         name = "tofu-state-setup";
@@ -388,20 +390,17 @@ in
           s3=(aws --endpoint-url ${state.endpoint} s3api)
           "''${s3[@]}" put-bucket-versioning --bucket ${state.bucket} \
             --versioning-configuration Status=Enabled
-          "''${s3[@]}" put-bucket-lifecycle-configuration --bucket ${state.bucket} \
-            --lifecycle-configuration '{"Rules":[{"ID":"old-versions","Status":"Enabled","Filter":{"Prefix":""},
-              "NoncurrentVersionExpiration":{"NoncurrentDays":180},
-              "AbortIncompleteMultipartUpload":{"DaysAfterInitiation":7}}]}'
           echo "bucket: versioning $("''${s3[@]}" get-bucket-versioning --bucket ${state.bucket} --query Status --output text)"
           echo "next: just tofu migrate <stack>, for each stack; then commit $file"
         '';
       };
 
-      # Populate OpenBao kv and the RGW bucket policy for CI's PR plans and
-      # Cloudflare applies (phases 2 and 4 of ~/plans/iac-deploys.md): grants
-      # `tofu-state-ro` read-only access to the bucket, `tofu-state-rw`
-      # read/write/delete on `cloudflare/*`, and copies both S3 keys plus the
-      # state passphrase into kv/tofu/{state-ro,state-rw,state-passphrase}. Re-runnable.
+      # Populate OpenBao kv for CI's PR plans and Cloudflare applies (phases
+      # 2 and 4 of ~/plans/iac-deploys.md): copies `tofu-state-ro`'s and
+      # `tofu-state-rw`'s S3 keys plus the state passphrase into
+      # kv/tofu/{state-ro,state-rw,state-passphrase}, and verifies that the
+      # bucket policy declared on tofu-state's ObjectBucketClaim
+      # (../kubernetes/apps/tofu-state.nix) lets them read/list. Re-runnable.
       tofu-ci-setup = pkgs.writeShellApplication {
         name = "tofu-ci-setup";
         runtimeInputs = with pkgs; [
@@ -439,8 +438,6 @@ in
             echo "no state credentials in ${state.secretsFile}: just tofu state-setup" >&2
             exit 1
           }
-          owner_key="$(jq -r '."access-key-id"' <<<"$state")"
-          owner_secret="$(jq -r '."secret-access-key"' <<<"$state")"
           passphrase="$(jq -r .passphrase <<<"$state")"
           unset state
 
@@ -464,41 +461,13 @@ in
           rw_secret_key="$(jq -r '.data.SecretKey | @base64d' <<<"$rw_secret" | tr -d '\n')"
           unset rw_secret
 
-          policy="$(jq -cn '{
-            Version: "2012-10-17",
-            Statement: [
-              {
-                Sid: "TofuStateReadOnly",
-                Effect: "Allow",
-                Principal: { AWS: ["arn:aws:iam:::user/tofu-state-ro"] },
-                Action: ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
-                Resource: ["arn:aws:s3:::${state.bucket}", "arn:aws:s3:::${state.bucket}/*"]
-              },
-              {
-                Sid: "TofuStateCloudflareList",
-                Effect: "Allow",
-                Principal: { AWS: ["arn:aws:iam:::user/tofu-state-rw"] },
-                Action: ["s3:ListBucket", "s3:GetBucketLocation"],
-                Resource: ["arn:aws:s3:::${state.bucket}"]
-              },
-              {
-                Sid: "TofuStateCloudflareRW",
-                Effect: "Allow",
-                Principal: { AWS: ["arn:aws:iam:::user/tofu-state-rw"] },
-                Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-                Resource: ["arn:aws:s3:::${state.bucket}/cloudflare/*"]
-              }
-            ]
-          }')"
-          AWS_ACCESS_KEY_ID="$owner_key" AWS_SECRET_ACCESS_KEY="$owner_secret" AWS_DEFAULT_REGION=us-east-1 \
-            aws --endpoint-url ${state.endpoint} s3api put-bucket-policy --bucket ${state.bucket} --policy "$policy"
-          unset owner_key owner_secret
-
+          # The policy lives on the ObjectBucketClaim
+          # (../kubernetes/apps/tofu-state.nix); check the keys can use it.
           AWS_ACCESS_KEY_ID="$ro_key" AWS_SECRET_ACCESS_KEY="$ro_secret_key" AWS_DEFAULT_REGION=us-east-1 \
             aws --endpoint-url ${state.endpoint} s3api list-objects-v2 --bucket ${state.bucket} --max-keys 1 >/dev/null
           AWS_ACCESS_KEY_ID="$rw_key" AWS_SECRET_ACCESS_KEY="$rw_secret_key" AWS_DEFAULT_REGION=us-east-1 \
             aws --endpoint-url ${state.endpoint} s3api list-objects-v2 --bucket ${state.bucket} --prefix cloudflare/ --max-keys 1 >/dev/null
-          echo "bucket policy: tofu-state-ro (read) and tofu-state-rw (cloudflare/* rw) verified"
+          echo "bucket policy (from the ObjectBucketClaim): tofu-state-ro (read) and tofu-state-rw (cloudflare/* rw) verified"
 
           export ro_key ro_secret_key rw_key rw_secret_key passphrase
           jq -n '{data: {"access-key-id": env.ro_key, "secret-access-key": env.ro_secret_key}}' \

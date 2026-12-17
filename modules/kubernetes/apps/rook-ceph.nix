@@ -877,6 +877,14 @@ in
             # Left false: no csi-metrics Service exists in this ceph-csi-operator
             # setup (see the header).
             csi.serviceMonitor.enabled = false;
+            # Rook's OBC provisioner deletes any policy and lifecycle a
+            # bound claim does not declare when it re-provisions the claim
+            # (2026-12-17: after a CephCluster reconcile, it deleted
+            # tofu-state's policy and lifecycle, so CI's tofu plans got
+            # 403s). tofu-state declares both on its ObjectBucketClaim
+            # (./tofu-state.nix); only maxObjects,maxSize are allowed by
+            # default, so allow the two keys here.
+            obcAllowAdditionalConfigFields = "maxObjects,maxSize,bucketPolicy,bucketLifecycle";
           };
         };
 
