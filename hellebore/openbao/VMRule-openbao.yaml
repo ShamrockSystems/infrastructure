@@ -1,0 +1,25 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: openbao
+  namespace: monitoring
+spec:
+  groups:
+    - name: openbao
+      rules:
+        - alert: OpenBaoSealed
+          annotations:
+            description: 'It has been sealed for 5 minutes; with two of three sealed OpenBao serves nothing (SSH certificates, GitHub tokens, deploys, grants). Check first: `kubectl -n openbao get pods` and that pod''s log, then `systemctl status openbao-unseal` and its journal on the hellebore nodes (a node whose TPM share stops decrypting needs `just bao rekey`, docs/kubernetes/identity-and-secrets.md).'
+            summary: OpenBao server {{ $labels.pod }} is sealed
+          expr: vault_core_unsealed{job="openbao"} == 0
+          for: 5m
+          labels:
+            severity: critical
+        - alert: OpenBaoUnreachable
+          annotations:
+            description: 'Its metrics listener (8203) has not answered for 10 minutes: the pod is down, crash-looping or not yet serving TLS. Check first: `kubectl -n openbao get pods` and that pod''s log, then `systemctl status openbao-unseal` and its journal on the hellebore nodes (a node whose TPM share stops decrypting needs `just bao rekey`, docs/kubernetes/identity-and-secrets.md).'
+            summary: VMAgent cannot scrape OpenBao server {{ $labels.pod }}
+          expr: up{job="openbao"} == 0
+          for: 10m
+          labels:
+            severity: warning

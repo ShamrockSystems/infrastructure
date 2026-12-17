@@ -1,0 +1,49 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: gpu-and-disks
+  namespace: monitoring
+spec:
+  groups:
+    - name: gpu
+      rules:
+        - alert: GPUPowerBrake
+          annotations:
+            description: 'clocks_event_reasons has bit 0x80 (HW power brake slowdown) set on GPU {{ $labels.uuid }}: the board is asserting PWRBRK# (PCIe pin B30) and the card runs at about a quarter of its speed. Check first: the Kapton tape over pin B30 on that card (docs/estate/dandelion0.md), then `nvidia-smi -q -d PERFORMANCE` on {{ $labels.host }}.'
+            summary: '{{ $labels.name }} on {{ $labels.host }} is held by the PCIe power brake (0x80)'
+          expr: |
+            max by (host, uuid) (
+              (bitmap_and({__name__=~"nvidia_smi_clocks_(event|throttle)_reasons_active"}, 128) > 0)
+              or ({__name__=~"nvidia_smi_clocks_(event|throttle)_reasons_hw_power_brake_slowdown"} == 1)
+            )
+            * on (host, uuid) group_left (name) nvidia_smi_gpu_info
+          for: 2m
+          labels:
+            severity: warning
+    - name: smart
+      rules:
+        - alert: SmartDeviceFailing
+          annotations:
+            description: 'The drive reports that its overall SMART self-assessment failed: it predicts its own failure. Check first: `sudo smartctl -a {{ $labels.device }}` on {{ $labels.host }}, and whether what is on it is backed up, then plan the replacement.'
+            summary: SMART health check failed for {{ $labels.device }} on {{ $labels.host }}
+          expr: smartctl_device_smart_status != 1
+          for: 10m
+          labels:
+            severity: critical
+        - alert: SmartNvmeCriticalWarning
+          annotations:
+            description: 'The NVMe critical-warning bitmap is {{ $value }} (spare below threshold, temperature, reliability degraded, read-only or volatile memory backup failed). Check first: `sudo smartctl -a {{ $labels.device }}` on {{ $labels.host }} (Critical Warning, Available Spare, Percentage Used, Temperature).'
+            summary: NVMe {{ $labels.device }} on {{ $labels.host }} reports a critical warning
+          expr: smartctl_device_critical_warning > 0
+          for: 10m
+          labels:
+            severity: warning
+        - alert: SmartDeviceErrorsGrowing
+          annotations:
+            description: 'A media-error or bad-sector counter ({{ $labels.attribute_name }}) grew in the last hour; one bad block is wear, a growing count is a failing drive. Check first: `sudo smartctl -a {{ $labels.device }}` on {{ $labels.host }} and the SMART dashboard (Grafana > Hosts) for the trend.'
+            summary: '{{ $labels.device }} on {{ $labels.host }} is accumulating bad sectors or media errors'
+          expr: |
+            increase(smartctl_device_media_errors[1h]) > 0
+            or increase(smartctl_device_attribute{attribute_value_type="raw",attribute_name=~"Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|Reported_Uncorrect"}[1h]) > 0
+          labels:
+            severity: warning

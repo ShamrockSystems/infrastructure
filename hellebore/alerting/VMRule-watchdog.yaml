@@ -1,0 +1,16 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: watchdog
+  namespace: monitoring
+spec:
+  groups:
+    - name: watchdog
+      rules:
+        - alert: Watchdog
+          annotations:
+            description: 'VMAlert -> Alertmanager -> the heartbeat on helianthus-oci-e2-1micro-000, every minute. When the beats stop for 10 minutes the heartbeat posts to Discord itself. Check first: only if this reaches Discord as an alert, Alertmanager''s Watchdog route (modules/kubernetes/apps/alerting.nix).'
+            summary: 'Always firing: the alerting pipeline''s heartbeat'
+          expr: vector(1)
+          labels:
+            severity: none

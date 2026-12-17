@@ -11,7 +11,9 @@ spec:
       rules:
         - alert: CephHealthError
           annotations:
-            description: The cluster state has been HEALTH_ERROR for more than 5 minutes on cluster {{ $labels.cluster }}. Please check 'ceph health detail' for more information.
+            description: |-
+              The cluster state has been HEALTH_ERROR for more than 5 minutes on cluster {{ $labels.cluster }}. Please check 'ceph health detail' for more information.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Ceph is in the ERROR state on cluster {{ $labels.cluster }}
           expr: ceph_health_status == 2
           for: 5m
@@ -21,7 +23,9 @@ spec:
             type: ceph_default
         - alert: CephHealthWarning
           annotations:
-            description: The cluster state has been HEALTH_WARN for more than 15 minutes on cluster {{ $labels.cluster }}. Please check 'ceph health detail' for more information.
+            description: |-
+              The cluster state has been HEALTH_WARN for more than 15 minutes on cluster {{ $labels.cluster }}. Please check 'ceph health detail' for more information.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Ceph is in the WARNING state on cluster {{ $labels.cluster }}
           expr: ceph_health_status == 1
           for: 15m
@@ -32,7 +36,9 @@ spec:
       rules:
         - alert: CephMonDownQuorumAtRisk
           annotations:
-            description: '{{ $min := printf "floor(count(ceph_mon_metadata{cluster=''%s''}) / 2) + 1" .Labels.cluster | query | first | value }}Quorum requires a majority of monitors (x {{ $min }}) to be active. Without quorum the cluster will become inoperable, affecting all services and connected clients. The following monitors are down: {{- range printf "(ceph_mon_quorum_status{cluster=''%s''} == 0) + on(cluster,ceph_daemon) group_left(hostname) (ceph_mon_metadata * 0)" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}'
+            description: |-
+              {{ $min := printf "floor(count(ceph_mon_metadata{cluster='%s'}) / 2) + 1" .Labels.cluster | query | first | value }}Quorum requires a majority of monitors (x {{ $min }}) to be active. Without quorum the cluster will become inoperable, affecting all services and connected clients. The following monitors are down: {{- range printf "(ceph_mon_quorum_status{cluster='%s'} == 0) + on(cluster,ceph_daemon) group_left(hostname) (ceph_mon_metadata * 0)" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#mon-down
             summary: Monitor quorum is at risk on cluster {{ $labels.cluster }}
           expr: |
@@ -48,7 +54,9 @@ spec:
             type: ceph_default
         - alert: CephMonDown
           annotations:
-            description: '{{ $down := printf "count(ceph_mon_quorum_status{cluster=''%s''} == 0)" .Labels.cluster | query | first | value }}{{ $s := "" }}{{ if gt $down 1.0 }}{{ $s = "s" }}{{ end }}You have {{ $down }} monitor{{ $s }} down. Quorum is still intact, but the loss of an additional monitor will make your cluster inoperable. The following monitors are down: {{- range printf "(ceph_mon_quorum_status{cluster=''%s''} == 0) + on(cluster,ceph_daemon) group_left(hostname) (ceph_mon_metadata * 0)" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}'
+            description: |-
+              {{ $down := printf "count(ceph_mon_quorum_status{cluster='%s'} == 0)" .Labels.cluster | query | first | value }}{{ $s := "" }}{{ if gt $down 1.0 }}{{ $s = "s" }}{{ end }}You have {{ $down }} monitor{{ $s }} down. Quorum is still intact, but the loss of an additional monitor will make your cluster inoperable. The following monitors are down: {{- range printf "(ceph_mon_quorum_status{cluster='%s'} == 0) + on(cluster,ceph_daemon) group_left(hostname) (ceph_mon_metadata * 0)" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#mon-down
             summary: One or more monitors down on cluster {{ $labels.cluster }}
           expr: |
@@ -59,7 +67,9 @@ spec:
             type: ceph_default
         - alert: CephMonDiskspaceCritical
           annotations:
-            description: The free space available to a monitor's store is critically low. You should increase the space available to the monitor(s). The default directory is /var/lib/ceph/mon-*/data/store.db on traditional deployments, and /var/lib/rook/mon-*/data/store.db on the mon pod's worker node for Rook. Look for old, rotated versions of *.log and MANIFEST*. Do NOT touch any *.sst files. Also check any other directories under /var/lib/rook and other directories on the same filesystem, often /var/log and /var/tmp are culprits. Your monitor hosts are; {{- range query "ceph_mon_metadata"}} - {{ .Labels.hostname }} {{- end }}
+            description: |-
+              The free space available to a monitor's store is critically low. You should increase the space available to the monitor(s). The default directory is /var/lib/ceph/mon-*/data/store.db on traditional deployments, and /var/lib/rook/mon-*/data/store.db on the mon pod's worker node for Rook. Look for old, rotated versions of *.log and MANIFEST*. Do NOT touch any *.sst files. Also check any other directories under /var/lib/rook and other directories on the same filesystem, often /var/log and /var/tmp are culprits. Your monitor hosts are; {{- range query "ceph_mon_metadata"}} - {{ .Labels.hostname }} {{- end }}
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#mon-disk-crit
             summary: Filesystem space on at least one monitor is critically low on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="MON_DISK_CRIT"} == 1
@@ -70,7 +80,9 @@ spec:
             type: ceph_default
         - alert: CephMonDiskspaceLow
           annotations:
-            description: The space available to a monitor's store is approaching full (>70% is the default). You should increase the space available to the monitor(s). The default directory is /var/lib/ceph/mon-*/data/store.db on traditional deployments, and /var/lib/rook/mon-*/data/store.db on the mon pod's worker node for Rook. Look for old, rotated versions of *.log and MANIFEST*.  Do NOT touch any *.sst files. Also check any other directories under /var/lib/rook and other directories on the same filesystem, often /var/log and /var/tmp are culprits. Your monitor hosts are; {{- range query "ceph_mon_metadata"}} - {{ .Labels.hostname }} {{- end }}
+            description: |-
+              The space available to a monitor's store is approaching full (>70% is the default). You should increase the space available to the monitor(s). The default directory is /var/lib/ceph/mon-*/data/store.db on traditional deployments, and /var/lib/rook/mon-*/data/store.db on the mon pod's worker node for Rook. Look for old, rotated versions of *.log and MANIFEST*.  Do NOT touch any *.sst files. Also check any other directories under /var/lib/rook and other directories on the same filesystem, often /var/log and /var/tmp are culprits. Your monitor hosts are; {{- range query "ceph_mon_metadata"}} - {{ .Labels.hostname }} {{- end }}
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#mon-disk-low
             summary: Drive space on at least one monitor is approaching full on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="MON_DISK_LOW"} == 1
@@ -80,7 +92,9 @@ spec:
             type: ceph_default
         - alert: CephMonClockSkew
           annotations:
-            description: Ceph monitors rely on closely synchronized time to maintain quorum and cluster consistency. This event indicates that the time on at least one mon has drifted too far from the lead mon. Review cluster status with ceph -s. This will show which monitors are affected. Check the time sync status on each monitor host with 'ceph time-sync-status' and the state and peers of your ntpd or chrony daemon.
+            description: |-
+              Ceph monitors rely on closely synchronized time to maintain quorum and cluster consistency. This event indicates that the time on at least one mon has drifted too far from the lead mon. Review cluster status with ceph -s. This will show which monitors are affected. Check the time sync status on each monitor host with 'ceph time-sync-status' and the state and peers of your ntpd or chrony daemon.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#mon-clock-skew
             summary: Clock skew detected among monitors on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="MON_CLOCK_SKEW"} == 1
@@ -92,7 +106,9 @@ spec:
       rules:
         - alert: CephOSDDownHigh
           annotations:
-            description: '{{ $value | humanize }}% or {{ with printf "count (ceph_osd_up{cluster=''%s''} == 0)" .Labels.cluster | query }}{{ . | first | value }}{{ end }} of {{ with printf "count (ceph_osd_up{cluster=''%s''})" .Labels.cluster | query }}{{ . | first | value }}{{ end }} OSDs are down (>= 10%). The following OSDs are down: {{- range printf "(ceph_osd_up{cluster=''%s''} * on(cluster, ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}'
+            description: |-
+              {{ $value | humanize }}% or {{ with printf "count (ceph_osd_up{cluster='%s'} == 0)" .Labels.cluster | query }}{{ . | first | value }}{{ end }} of {{ with printf "count (ceph_osd_up{cluster='%s'})" .Labels.cluster | query }}{{ . | first | value }}{{ end }} OSDs are down (>= 10%). The following OSDs are down: {{- range printf "(ceph_osd_up{cluster='%s'} * on(cluster, ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: More than 10% of OSDs are down on cluster {{ $labels.cluster }}
           expr: count by (cluster) (ceph_osd_up == 0) / count by (cluster) (ceph_osd_up) * 100 >= 10
           labels:
@@ -101,7 +117,9 @@ spec:
             type: ceph_default
         - alert: CephOSDHostDown
           annotations:
-            description: 'The following OSDs are down: {{- range printf "(ceph_osd_up{cluster=''%s''} * on(cluster,ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.hostname }} : {{ .Labels.ceph_daemon }} {{- end }}'
+            description: |-
+              The following OSDs are down: {{- range printf "(ceph_osd_up{cluster='%s'} * on(cluster,ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.hostname }} : {{ .Labels.ceph_daemon }} {{- end }}
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: An OSD host is offline on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="OSD_HOST_DOWN"} == 1
           for: 5m
@@ -111,7 +129,9 @@ spec:
             type: ceph_default
         - alert: CephOSDDown
           annotations:
-            description: '{{ $num := printf "count(ceph_osd_up{cluster=''%s''} == 0) " .Labels.cluster | query | first | value }}{{ $s := "" }}{{ if gt $num 1.0 }}{{ $s = "s" }}{{ end }}{{ $num }} OSD{{ $s }} down for over 5mins. The following OSD{{ $s }} {{ if eq $s "" }}is{{ else }}are{{ end }} down: {{- range printf "(ceph_osd_up{cluster=''%s''} * on(cluster,ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}'
+            description: |-
+              {{ $num := printf "count(ceph_osd_up{cluster='%s'} == 0) " .Labels.cluster | query | first | value }}{{ $s := "" }}{{ if gt $num 1.0 }}{{ $s = "s" }}{{ end }}{{ $num }} OSD{{ $s }} down for over 5mins. The following OSD{{ $s }} {{ if eq $s "" }}is{{ else }}are{{ end }} down: {{- range printf "(ceph_osd_up{cluster='%s'} * on(cluster,ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-down
             summary: An OSD has been marked down on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="OSD_DOWN"} == 1
@@ -122,7 +142,9 @@ spec:
             type: ceph_default
         - alert: CephOSDNearFull
           annotations:
-            description: One or more OSDs have reached the NEARFULL threshold. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.
+            description: |-
+              One or more OSDs have reached the NEARFULL threshold. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-nearfull
             summary: OSD(s) running low on free space (NEARFULL) on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="OSD_NEARFULL"} == 1
@@ -133,7 +155,9 @@ spec:
             type: ceph_default
         - alert: CephOSDFull
           annotations:
-            description: An OSD has reached the FULL threshold. Writes to pools that share the affected OSD will be blocked. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.
+            description: |-
+              An OSD has reached the FULL threshold. Writes to pools that share the affected OSD will be blocked. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-full
             summary: OSD full, writes blocked on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="OSD_FULL"} > 0
@@ -144,7 +168,9 @@ spec:
             type: ceph_default
         - alert: CephOSDBackfillFull
           annotations:
-            description: An OSD has reached the BACKFILL FULL threshold. This will prevent rebalance operations from completing. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.
+            description: |-
+              An OSD has reached the BACKFILL FULL threshold. This will prevent rebalance operations from completing. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-backfillfull
             summary: OSD(s) too full for backfill operations on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="OSD_BACKFILLFULL"} > 0
@@ -154,7 +180,9 @@ spec:
             type: ceph_default
         - alert: CephOSDTooManyRepairs
           annotations:
-            description: Reads from an OSD have used a secondary PG to return data to the client, indicating a potential failing drive.
+            description: |-
+              Reads from an OSD have used a secondary PG to return data to the client, indicating a potential failing drive.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-too-many-repairs
             summary: OSD reports a high number of read errors on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="OSD_TOO_MANY_REPAIRS"} == 1
@@ -164,7 +192,9 @@ spec:
             type: ceph_default
         - alert: CephOSDTimeoutsPublicNetwork
           annotations:
-            description: OSD heartbeats on the cluster's 'public' network (frontend) are running slow. Investigate the network for latency or loss issues. Use 'ceph health detail' to show the affected OSDs.
+            description: |-
+              OSD heartbeats on the cluster's 'public' network (frontend) are running slow. Investigate the network for latency or loss issues. Use 'ceph health detail' to show the affected OSDs.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Network issues delaying OSD heartbeats (public network) on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="OSD_SLOW_PING_TIME_FRONT"} == 1
           for: 1m
@@ -173,7 +203,9 @@ spec:
             type: ceph_default
         - alert: CephOSDTimeoutsClusterNetwork
           annotations:
-            description: OSD heartbeats on the cluster's 'cluster' network (backend) are slow. Investigate the network for latency issues on this subnet. Use 'ceph health detail' to show the affected OSDs.
+            description: |-
+              OSD heartbeats on the cluster's 'cluster' network (backend) are slow. Investigate the network for latency issues on this subnet. Use 'ceph health detail' to show the affected OSDs.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Network issues delaying OSD heartbeats (cluster network) on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="OSD_SLOW_PING_TIME_BACK"} == 1
           for: 1m
@@ -182,7 +214,9 @@ spec:
             type: ceph_default
         - alert: CephOSDInternalDiskSizeMismatch
           annotations:
-            description: One or more OSDs have an internal inconsistency between metadata and the size of the device. This could lead to the OSD(s) crashing in future. You should redeploy the affected OSDs.
+            description: |-
+              One or more OSDs have an internal inconsistency between metadata and the size of the device. This could lead to the OSD(s) crashing in future. You should redeploy the affected OSDs.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#bluestore-disk-size-mismatch
             summary: OSD size inconsistency error on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="BLUESTORE_DISK_SIZE_MISMATCH"} == 1
@@ -192,7 +226,9 @@ spec:
             type: ceph_default
         - alert: CephDeviceFailurePredicted
           annotations:
-            description: The device health module has determined that one or more devices will fail soon. To review device status use 'ceph device ls'. To show a specific device use 'ceph device info <dev id>'. Mark the OSD out so that data may migrate to other OSDs. Once the OSD has drained, destroy the OSD, replace the device, and redeploy the OSD.
+            description: |-
+              The device health module has determined that one or more devices will fail soon. To review device status use 'ceph device ls'. To show a specific device use 'ceph device info <dev id>'. Mark the OSD out so that data may migrate to other OSDs. Once the OSD has drained, destroy the OSD, replace the device, and redeploy the OSD.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#id2
             summary: Device(s) predicted to fail soon on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="DEVICE_HEALTH"} == 1
@@ -202,7 +238,9 @@ spec:
             type: ceph_default
         - alert: CephDeviceFailurePredictionTooHigh
           annotations:
-            description: The device health module has determined that devices predicted to fail can not be remediated automatically, since too many OSDs would be removed from the cluster to ensure performance and availability. Prevent data integrity issues by adding new OSDs so that data may be relocated.
+            description: |-
+              The device health module has determined that devices predicted to fail can not be remediated automatically, since too many OSDs would be removed from the cluster to ensure performance and availability. Prevent data integrity issues by adding new OSDs so that data may be relocated.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#device-health-toomany
             summary: Too many devices are predicted to fail on cluster {{ $labels.cluster }}, unable to resolve
           expr: ceph_health_detail{name="DEVICE_HEALTH_TOOMANY"} == 1
@@ -213,7 +251,7 @@ spec:
             type: ceph_default
         - alert: CephDeviceFailureRelocationIncomplete
           annotations:
-            description: "The device health module has determined that one or more devices will fail soon, but the normal process of relocating the data on the device to other OSDs in the cluster is blocked. \nEnsure that the cluster has available free space. It may be necessary to add capacity to the cluster to allow data from the failing device to successfully migrate, or to enable the balancer."
+            description: "The device health module has determined that one or more devices will fail soon, but the normal process of relocating the data on the device to other OSDs in the cluster is blocked. \nEnsure that the cluster has available free space. It may be necessary to add capacity to the cluster to allow data from the failing device to successfully migrate, or to enable the balancer.\nCheck first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph."
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#device-health-in-use
             summary: Device failure is predicted, but unable to relocate data on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="DEVICE_HEALTH_IN_USE"} == 1
@@ -223,7 +261,9 @@ spec:
             type: ceph_default
         - alert: CephOSDFlapping
           annotations:
-            description: OSD {{ $labels.ceph_daemon }} on {{ $labels.hostname }} was marked down and back up {{ $value | humanize }} times once a minute for 5 minutes. This may indicate a network issue (latency, packet loss, MTU mismatch) on the cluster network, or the public network if no cluster network is deployed. Check the network stats on the listed host(s).
+            description: |-
+              OSD {{ $labels.ceph_daemon }} on {{ $labels.hostname }} was marked down and back up {{ $value | humanize }} times once a minute for 5 minutes. This may indicate a network issue (latency, packet loss, MTU mismatch) on the cluster network, or the public network if no cluster network is deployed. Check the network stats on the listed host(s).
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/troubleshooting/troubleshooting-osd#flapping-osds
             summary: Network issues are causing OSDs to flap (mark each other down) on cluster {{ $labels.cluster }}
           expr: (rate(ceph_osd_up[5m]) * on(cluster,ceph_daemon) group_left(hostname) ceph_osd_metadata) * 60 > 1
@@ -233,7 +273,9 @@ spec:
             type: ceph_default
         - alert: CephOSDReadErrors
           annotations:
-            description: An OSD has encountered read errors, but the OSD has recovered by retrying the reads. This may indicate an issue with hardware or the kernel.
+            description: |-
+              An OSD has encountered read errors, but the OSD has recovered by retrying the reads. This may indicate an issue with hardware or the kernel.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#bluestore-spurious-read-errors
             summary: Device read errors detected on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="BLUESTORE_SPURIOUS_READ_ERRORS"} == 1
@@ -243,7 +285,9 @@ spec:
             type: ceph_default
         - alert: CephPGImbalance
           annotations:
-            description: OSD {{ $labels.ceph_daemon }} on {{ $labels.hostname }} deviates by more than 30% from average PG count in the device class {{ $labels.device_class }}.
+            description: |-
+              OSD {{ $labels.ceph_daemon }} on {{ $labels.hostname }} deviates by more than 30% from average PG count in the device class {{ $labels.device_class }}.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: PGs are not balanced across OSDs on cluster {{ $labels.cluster }}
           expr: |
             abs(
@@ -271,7 +315,9 @@ spec:
       rules:
         - alert: CephFilesystemDamaged
           annotations:
-            description: Filesystem metadata has been corrupted. Data may be inaccessible. Analyze metrics from the MDS daemon admin socket, or escalate to support.
+            description: |-
+              Filesystem metadata has been corrupted. Data may be inaccessible. Analyze metrics from the MDS daemon admin socket, or escalate to support.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/cephfs/health-messages#cephfs-health-messages
             summary: CephFS filesystem is damaged on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="MDS_DAMAGE"} > 0
@@ -282,7 +328,9 @@ spec:
             type: ceph_default
         - alert: CephFilesystemOffline
           annotations:
-            description: All MDS ranks are unavailable. The MDS daemons managing metadata are down, rendering the filesystem offline.
+            description: |-
+              All MDS ranks are unavailable. The MDS daemons managing metadata are down, rendering the filesystem offline.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/cephfs/health-messages/#mds-all-down
             summary: CephFS filesystem is offline on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="MDS_ALL_DOWN"} > 0
@@ -293,7 +341,9 @@ spec:
             type: ceph_default
         - alert: CephFilesystemDegraded
           annotations:
-            description: One or more metadata daemons (MDS ranks) are failed or in a damaged state. At best the filesystem is partially available, at worst the filesystem is completely unusable.
+            description: |-
+              One or more metadata daemons (MDS ranks) are failed or in a damaged state. At best the filesystem is partially available, at worst the filesystem is completely unusable.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/cephfs/health-messages/#fs-degraded
             summary: CephFS filesystem is degraded on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="FS_DEGRADED"} > 0
@@ -304,7 +354,9 @@ spec:
             type: ceph_default
         - alert: CephFilesystemMDSRanksLow
           annotations:
-            description: The filesystem's 'max_mds' setting defines the number of MDS ranks in the filesystem. The current number of active MDS daemons is less than this value.
+            description: |-
+              The filesystem's 'max_mds' setting defines the number of MDS ranks in the filesystem. The current number of active MDS daemons is less than this value.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/cephfs/health-messages/#mds-up-less-than-max
             summary: Ceph MDS daemon count is lower than configured on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="MDS_UP_LESS_THAN_MAX"} > 0
@@ -314,7 +366,9 @@ spec:
             type: ceph_default
         - alert: CephFilesystemInsufficientStandby
           annotations:
-            description: The minimum number of standby daemons required by standby_count_wanted is less than the current number of standby daemons. Adjust the standby count or increase the number of MDS daemons.
+            description: |-
+              The minimum number of standby daemons required by standby_count_wanted is less than the current number of standby daemons. Adjust the standby count or increase the number of MDS daemons.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/cephfs/health-messages/#mds-insufficient-standby
             summary: Ceph filesystem standby daemons too few on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="MDS_INSUFFICIENT_STANDBY"} > 0
@@ -324,7 +378,9 @@ spec:
             type: ceph_default
         - alert: CephFilesystemFailureNoStandby
           annotations:
-            description: An MDS daemon has failed, leaving only one active rank and no available standby. Investigate the cause of the failure or add a standby MDS.
+            description: |-
+              An MDS daemon has failed, leaving only one active rank and no available standby. Investigate the cause of the failure or add a standby MDS.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/cephfs/health-messages/#fs-with-failed-mds
             summary: MDS daemon failed, no further standby available on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="FS_WITH_FAILED_MDS"} > 0
@@ -335,7 +391,9 @@ spec:
             type: ceph_default
         - alert: CephFilesystemReadOnly
           annotations:
-            description: The filesystem has switched to READ ONLY due to an unexpected error when writing to the metadata pool. Either analyze the output from the MDS daemon admin socket, or escalate to support.
+            description: |-
+              The filesystem has switched to READ ONLY due to an unexpected error when writing to the metadata pool. Either analyze the output from the MDS daemon admin socket, or escalate to support.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/cephfs/health-messages#cephfs-health-messages
             summary: CephFS filesystem in read only mode due to write error(s) on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="MDS_HEALTH_READ_ONLY"} > 0
@@ -348,7 +406,9 @@ spec:
       rules:
         - alert: CephMgrModuleCrash
           annotations:
-            description: One or more mgr modules have crashed and have yet to be acknowledged by an administrator. A crashed module may impact functionality within the cluster. Use the 'ceph crash' command to determine which module has failed, and archive it to acknowledge the failure.
+            description: |-
+              One or more mgr modules have crashed and have yet to be acknowledged by an administrator. A crashed module may impact functionality within the cluster. Use the 'ceph crash' command to determine which module has failed, and archive it to acknowledge the failure.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#recent-mgr-module-crash
             summary: A manager module has recently crashed on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="RECENT_MGR_MODULE_CRASH"} == 1
@@ -359,7 +419,9 @@ spec:
             type: ceph_default
         - alert: CephMgrPrometheusModuleInactive
           annotations:
-            description: The mgr/prometheus module at {{ $labels.instance }} is unreachable. This could mean that the module has been disabled or the mgr daemon itself is down. Without the mgr/prometheus module metrics and alerts will no longer function. Open a shell to an admin node or toolbox pod and use 'ceph -s' to to determine whether the mgr is active. If the mgr is not active, restart it, otherwise you can determine module status with 'ceph mgr module ls'. If it is not listed as enabled, enable it with 'ceph mgr module enable prometheus'.
+            description: |-
+              The mgr/prometheus module at {{ $labels.instance }} is unreachable. This could mean that the module has been disabled or the mgr daemon itself is down. Without the mgr/prometheus module metrics and alerts will no longer function. Open a shell to an admin node or toolbox pod and use 'ceph -s' to to determine whether the mgr is active. If the mgr is not active, restart it, otherwise you can determine module status with 'ceph mgr module ls'. If it is not listed as enabled, enable it with 'ceph mgr module enable prometheus'.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The mgr/prometheus module is not available
           expr: up{job="ceph"} == 0
           for: 1m
@@ -371,7 +433,9 @@ spec:
       rules:
         - alert: CephPGsInactive
           annotations:
-            description: '{{ $value }} PGs have been inactive for more than 5 minutes in pool {{ $labels.name }}. Inactive placement groups are not able to serve read/write requests.'
+            description: |-
+              {{ $value }} PGs have been inactive for more than 5 minutes in pool {{ $labels.name }}. Inactive placement groups are not able to serve read/write requests.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: One or more placement groups are inactive on cluster {{ $labels.cluster }}
           expr: ceph_pool_metadata * on(cluster,pool_id,instance) group_left() (ceph_pg_total - ceph_pg_active) > 0
           for: 5m
@@ -381,7 +445,9 @@ spec:
             type: ceph_default
         - alert: CephPGsUnclean
           annotations:
-            description: '{{ $value }} PGs have been unclean for more than 15 minutes in pool {{ $labels.name }}. Unclean PGs have not recovered from a previous failure.'
+            description: |-
+              {{ $value }} PGs have been unclean for more than 15 minutes in pool {{ $labels.name }}. Unclean PGs have not recovered from a previous failure.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: One or more placement groups are marked unclean on cluster {{ $labels.cluster }}
           expr: ceph_pool_metadata * on(cluster,pool_id,instance) group_left() (ceph_pg_total - ceph_pg_clean) > 0
           for: 15m
@@ -391,7 +457,9 @@ spec:
             type: ceph_default
         - alert: CephPGsDamaged
           annotations:
-            description: During data consistency checks (scrub), at least one PG has been flagged as being damaged or inconsistent. Check to see which PG is affected, and attempt a manual repair if necessary. To list problematic placement groups, use 'rados list-inconsistent-pg <pool>'. To repair PGs use the 'ceph pg repair <pg_num>' command.
+            description: |-
+              During data consistency checks (scrub), at least one PG has been flagged as being damaged or inconsistent. Check to see which PG is affected, and attempt a manual repair if necessary. To list problematic placement groups, use 'rados list-inconsistent-pg <pool>'. To repair PGs use the 'ceph pg repair <pg_num>' command.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-damaged
             summary: Placement group damaged, manual intervention needed on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name=~"PG_DAMAGED|OSD_SCRUB_ERRORS"} == 1
@@ -402,7 +470,9 @@ spec:
             type: ceph_default
         - alert: CephPGRecoveryAtRisk
           annotations:
-            description: Data redundancy is at risk since one or more OSDs are at or above the 'full' threshold. Add more capacity to the cluster, restore down/out OSDs, or delete unwanted data.
+            description: |-
+              Data redundancy is at risk since one or more OSDs are at or above the 'full' threshold. Add more capacity to the cluster, restore down/out OSDs, or delete unwanted data.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-recovery-full
             summary: OSDs are too full for recovery on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="PG_RECOVERY_FULL"} == 1
@@ -413,7 +483,9 @@ spec:
             type: ceph_default
         - alert: CephPGUnavailableBlockingIO
           annotations:
-            description: Data availability is reduced, impacting the cluster's ability to service I/O. One or more placement groups (PGs) are in a state that blocks I/O.
+            description: |-
+              Data availability is reduced, impacting the cluster's ability to service I/O. One or more placement groups (PGs) are in a state that blocks I/O.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-availability
             summary: PG is unavailable on cluster {{ $labels.cluster }}, blocking I/O
           expr: ((ceph_health_detail{name="PG_AVAILABILITY"} == 1) - scalar(ceph_health_detail{name="OSD_DOWN"})) == 1
@@ -424,7 +496,9 @@ spec:
             type: ceph_default
         - alert: CephPGBackfillAtRisk
           annotations:
-            description: Data redundancy may be at risk due to lack of free space within the cluster. One or more OSDs have reached the 'backfillfull' threshold. Add more capacity, or delete unwanted data.
+            description: |-
+              Data redundancy may be at risk due to lack of free space within the cluster. One or more OSDs have reached the 'backfillfull' threshold. Add more capacity, or delete unwanted data.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-backfill-full
             summary: Backfill operations are blocked due to lack of free space on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="PG_BACKFILL_FULL"} == 1
@@ -435,7 +509,9 @@ spec:
             type: ceph_default
         - alert: CephPGNotScrubbed
           annotations:
-            description: 'One or more PGs have not been scrubbed recently. Scrubs check metadata integrity, protecting against bit-rot. They check that metadata is consistent across data replicas. When PGs miss their scrub interval, it may indicate that the scrub window is too small, or PGs were not in a ''clean'' state during the scrub window. You can manually initiate a scrub with: ceph pg scrub <pgid>'
+            description: |-
+              One or more PGs have not been scrubbed recently. Scrubs check metadata integrity, protecting against bit-rot. They check that metadata is consistent across data replicas. When PGs miss their scrub interval, it may indicate that the scrub window is too small, or PGs were not in a 'clean' state during the scrub window. You can manually initiate a scrub with: ceph pg scrub <pgid>
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-not-scrubbed
             summary: Placement group(s) have not been scrubbed on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="PG_NOT_SCRUBBED"} == 1
@@ -448,6 +524,7 @@ spec:
             description: |-
               The number of placement groups per OSD is too high (exceeds the mon_max_pg_per_osd setting).
                Check that the pg_autoscaler has not been disabled for any pools with 'ceph osd pool autoscale-status', and that the profile selected is appropriate. You may also adjust the target_size_ratio of a pool to guide the autoscaler based on the expected relative size of the pool ('ceph osd pool set cephfs.cephfs.meta target_size_ratio .1') or set the pg_autoscaler mode to 'warn' and adjust pg_num appropriately for one or more pools.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks/#too-many-pgs
             summary: Placement groups per OSD is too high on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="TOO_MANY_PGS"} == 1
@@ -457,7 +534,9 @@ spec:
             type: ceph_default
         - alert: CephPGNotDeepScrubbed
           annotations:
-            description: One or more PGs have not been deep scrubbed recently. Deep scrubs protect against bit-rot. They compare data replicas to ensure consistency. When PGs miss their deep scrub interval, it may indicate that the window is too small or PGs were not in a 'clean' state during the deep-scrub window.
+            description: |-
+              One or more PGs have not been deep scrubbed recently. Deep scrubs protect against bit-rot. They compare data replicas to ensure consistency. When PGs miss their deep scrub interval, it may indicate that the window is too small or PGs were not in a 'clean' state during the deep-scrub window.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-not-deep-scrubbed
             summary: Placement group(s) have not been deep scrubbed on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="PG_NOT_DEEP_SCRUBBED"} == 1
@@ -469,7 +548,9 @@ spec:
       rules:
         - alert: CephNodeRootFilesystemFull
           annotations:
-            description: 'Root volume is dangerously full: {{ $value | humanize }}% free.'
+            description: |-
+              Root volume is dangerously full: {{ $value | humanize }}% free.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Root filesystem is dangerously full
           expr: node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"} * 100 < 5
           for: 5m
@@ -479,7 +560,9 @@ spec:
             type: ceph_default
         - alert: CephNodeNetworkPacketDrops
           annotations:
-            description: Node {{ $labels.instance }} experiences packet drop > 0.5% or > 10 packets/s on interface {{ $labels.device }}.
+            description: |-
+              Node {{ $labels.instance }} experiences packet drop > 0.5% or > 10 packets/s on interface {{ $labels.device }}.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: One or more NICs reports packet drops
           expr: |
             (
@@ -498,7 +581,9 @@ spec:
             type: ceph_default
         - alert: CephNodeNetworkPacketErrors
           annotations:
-            description: Node {{ $labels.instance }} experiences packet errors > 0.01% or > 10 packets/s on interface {{ $labels.device }}.
+            description: |-
+              Node {{ $labels.instance }} experiences packet errors > 0.01% or > 10 packets/s on interface {{ $labels.device }}.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: One or more NICs reports packet errors on cluster {{ $labels.cluster }}
           expr: |
             (
@@ -517,7 +602,9 @@ spec:
             type: ceph_default
         - alert: CephNodeNetworkBondDegraded
           annotations:
-            description: Bond {{ $labels.master }} is degraded on Node {{ $labels.instance }}.
+            description: |-
+              Bond {{ $labels.master }} is degraded on Node {{ $labels.instance }}.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Degraded Bond on Node {{ $labels.instance }} on cluster {{ $labels.cluster }}
           expr: |
             node_bonding_slaves - node_bonding_active != 0
@@ -526,7 +613,9 @@ spec:
             type: ceph_default
         - alert: CephNodeDiskspaceWarning
           annotations:
-            description: Mountpoint {{ $labels.mountpoint }} on {{ $labels.nodename }} will be full in less than 5 days based on the 48 hour trailing fill rate.
+            description: |-
+              Mountpoint {{ $labels.mountpoint }} on {{ $labels.nodename }} will be full in less than 5 days based on the 48 hour trailing fill rate.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Host filesystem free space is getting low on cluster {{ $labels.cluster }}
           expr: predict_linear(node_filesystem_free_bytes{device=~"/.*"}[2d], 3600 * 24 * 5) * on(cluster, instance) group_left(nodename) node_uname_info < 0
           labels:
@@ -535,7 +624,9 @@ spec:
             type: ceph_default
         - alert: CephNodeInconsistentMTU
           annotations:
-            description: Network interface {{ $labels.device }} on node {{ $labels.instance }} has MTU {{ $value }} which differs from the cluster median.
+            description: |-
+              Network interface {{ $labels.device }} on node {{ $labels.instance }} has MTU {{ $value }} which differs from the cluster median.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             fix: |
               - Check the MTU of interface `{{ $labels.device }}` on node `{{ $labels.instance }}`:
                 ip link show {{ $labels.device }}
@@ -569,7 +660,9 @@ spec:
       rules:
         - alert: CephPoolGrowthWarning
           annotations:
-            description: Pool '{{ $labels.name }}' will be full in less than 5 days assuming the average fill-up rate of the past 48 hours.
+            description: |-
+              Pool '{{ $labels.name }}' will be full in less than 5 days assuming the average fill-up rate of the past 48 hours.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Pool growth rate may soon exceed capacity on cluster {{ $labels.cluster }}
           expr: (predict_linear(avg by (cluster,pool_id) (ceph_pool_percent_used)[2d:], 3600 * 24 * 5) * on(cluster,pool_id) group_right() avg by (cluster,pool_id, name) (ceph_pool_metadata)) >= 0.95
           for: 1h
@@ -579,7 +672,9 @@ spec:
             type: ceph_default
         - alert: CephPoolBackfillFull
           annotations:
-            description: A pool is approaching the near full threshold, which will prevent recovery/backfill operations from completing. Consider adding more capacity.
+            description: |-
+              A pool is approaching the near full threshold, which will prevent recovery/backfill operations from completing. Consider adding more capacity.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Free space in a pool is too low for recovery/backfill on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="POOL_BACKFILLFULL"} > 0
           labels:
@@ -587,7 +682,9 @@ spec:
             type: ceph_default
         - alert: CephPoolFull
           annotations:
-            description: A pool has reached its MAX quota, or OSDs supporting the pool have reached the FULL threshold. Until this is resolved, writes to the pool will be blocked. Pool Breakdown (top 5) {{- range printf "topk(5, sort_desc(ceph_pool_percent_used{cluster='%s'} * on(cluster,pool_id) group_right ceph_pool_metadata))" .Labels.cluster | query }} - {{ .Labels.name }} at {{ .Value }}% {{- end }} Increase the pool's quota, or add capacity to the cluster first then increase the pool's quota (e.g. ceph osd pool set quota <pool_name> max_bytes <bytes>)
+            description: |-
+              A pool has reached its MAX quota, or OSDs supporting the pool have reached the FULL threshold. Until this is resolved, writes to the pool will be blocked. Pool Breakdown (top 5) {{- range printf "topk(5, sort_desc(ceph_pool_percent_used{cluster='%s'} * on(cluster,pool_id) group_right ceph_pool_metadata))" .Labels.cluster | query }} - {{ .Labels.name }} at {{ .Value }}% {{- end }} Increase the pool's quota, or add capacity to the cluster first then increase the pool's quota (e.g. ceph osd pool set quota <pool_name> max_bytes <bytes>)
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#pool-full
             summary: Pool is full - writes are blocked on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="POOL_FULL"} > 0
@@ -598,7 +695,9 @@ spec:
             type: ceph_default
         - alert: CephPoolNearFull
           annotations:
-            description: A pool has exceeded the warning (percent full) threshold, or OSDs supporting the pool have reached the NEARFULL threshold. Writes may continue, but you are at risk of the pool going read-only if more capacity isn't made available. Determine the affected pool with 'ceph df detail', looking at QUOTA BYTES and STORED. Increase the pool's quota, or add capacity to the cluster first then increase the pool's quota (e.g. ceph osd pool set quota <pool_name> max_bytes <bytes>). Also ensure that the balancer is active.
+            description: |-
+              A pool has exceeded the warning (percent full) threshold, or OSDs supporting the pool have reached the NEARFULL threshold. Writes may continue, but you are at risk of the pool going read-only if more capacity isn't made available. Determine the affected pool with 'ceph df detail', looking at QUOTA BYTES and STORED. Increase the pool's quota, or add capacity to the cluster first then increase the pool's quota (e.g. ceph osd pool set quota <pool_name> max_bytes <bytes>). Also ensure that the balancer is active.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: One or more Ceph pools are nearly full on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="POOL_NEAR_FULL"} > 0
           for: 5m
@@ -609,7 +708,9 @@ spec:
       rules:
         - alert: CephSlowOps
           annotations:
-            description: '{{ $value }} OSD requests are taking too long to process (osd_op_complaint_time exceeded)'
+            description: |-
+              {{ $value }} OSD requests are taking too long to process (osd_op_complaint_time exceeded)
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#slow-ops
             summary: OSD operations are slow to complete on cluster {{ $labels.cluster }}
           expr: ceph_healthcheck_slow_ops > 0
@@ -619,7 +720,9 @@ spec:
             type: ceph_default
         - alert: CephDaemonSlowOps
           annotations:
-            description: '{{ $labels.ceph_daemon }} operations are taking too long to process (complaint time exceeded)'
+            description: |-
+              {{ $labels.ceph_daemon }} operations are taking too long to process (complaint time exceeded)
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#slow-ops
             summary: '{{ $labels.ceph_daemon }} operations are slow to complete on cluster {{ $labels.cluster }}'
           expr: ceph_daemon_health_metrics{type="SLOW_OPS"} > 0
@@ -631,7 +734,9 @@ spec:
       rules:
         - alert: HardwareStorageError
           annotations:
-            description: Some storage devices are in error. Check `ceph health detail`.
+            description: |-
+              Some storage devices are in error. Check `ceph health detail`.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Storage devices error(s) detected on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="HARDWARE_STORAGE"} > 0
           for: 30s
@@ -641,7 +746,9 @@ spec:
             type: ceph_default
         - alert: HardwareMemoryError
           annotations:
-            description: DIMM error(s) detected. Check `ceph health detail`.
+            description: |-
+              DIMM error(s) detected. Check `ceph health detail`.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: DIMM error(s) detected on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="HARDWARE_MEMORY"} > 0
           for: 30s
@@ -651,7 +758,9 @@ spec:
             type: ceph_default
         - alert: HardwareProcessorError
           annotations:
-            description: Processor error(s) detected. Check `ceph health detail`.
+            description: |-
+              Processor error(s) detected. Check `ceph health detail`.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Processor error(s) detected on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="HARDWARE_PROCESSOR"} > 0
           for: 30s
@@ -661,7 +770,9 @@ spec:
             type: ceph_default
         - alert: HardwareNetworkError
           annotations:
-            description: Network error(s) detected. Check `ceph health detail`.
+            description: |-
+              Network error(s) detected. Check `ceph health detail`.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Network error(s) detected on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="HARDWARE_NETWORK"} > 0
           for: 30s
@@ -671,7 +782,9 @@ spec:
             type: ceph_default
         - alert: HardwarePowerError
           annotations:
-            description: Power supply error(s) detected. Check `ceph health detail`.
+            description: |-
+              Power supply error(s) detected. Check `ceph health detail`.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Power supply error(s) detected on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="HARDWARE_POWER"} > 0
           for: 30s
@@ -681,7 +794,9 @@ spec:
             type: ceph_default
         - alert: HardwareFanError
           annotations:
-            description: Fan error(s) detected. Check `ceph health detail`.
+            description: |-
+              Fan error(s) detected. Check `ceph health detail`.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Fan error(s) detected on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="HARDWARE_FANS"} > 0
           for: 30s
@@ -693,7 +808,9 @@ spec:
       rules:
         - alert: PrometheusJobMissing
           annotations:
-            description: The prometheus job that scrapes from Ceph MGR is no longer defined, this will effectively mean you'll have no metrics or alerts for the cluster.  Please review the job definitions in the prometheus.yml file of the prometheus instance.
+            description: |-
+              The prometheus job that scrapes from Ceph MGR is no longer defined, this will effectively mean you'll have no metrics or alerts for the cluster.  Please review the job definitions in the prometheus.yml file of the prometheus instance.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The scrape job for Ceph MGR is missing from Prometheus
           expr: absent(up{job="rook-ceph-mgr"})
           for: 30s
@@ -703,7 +820,9 @@ spec:
             type: ceph_default
         - alert: PrometheusJobExporterMissing
           annotations:
-            description: The prometheus job that scrapes from Ceph Exporter is no longer defined, this will effectively mean you'll have no metrics or alerts for the cluster.  Please review the job definitions in the prometheus.yml file of the prometheus instance.
+            description: |-
+              The prometheus job that scrapes from Ceph Exporter is no longer defined, this will effectively mean you'll have no metrics or alerts for the cluster.  Please review the job definitions in the prometheus.yml file of the prometheus instance.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The scrape job for Ceph Exporter is missing from Prometheus
           expr: sum(absent(up{job="rook-ceph-exporter"}))
           for: 30s
@@ -715,7 +834,9 @@ spec:
       rules:
         - alert: CephObjectMissing
           annotations:
-            description: The latest version of a RADOS object can not be found, even though all OSDs are up. I/O requests for this object from clients will block (hang). Resolving this issue may require the object to be rolled back to a prior version manually, and manually verified.
+            description: |-
+              The latest version of a RADOS object can not be found, even though all OSDs are up. I/O requests for this object from clients will block (hang). Resolving this issue may require the object to be rolled back to a prior version manually, and manually verified.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#object-unfound
             summary: Object(s) marked UNFOUND on cluster {{ $labels.cluster }}
           expr: (ceph_health_detail{name="OBJECT_UNFOUND"} == 1) * on() group_right(cluster) (count(ceph_osd_up == 1) by (cluster) == bool count(ceph_osd_metadata) by(cluster)) == 1
@@ -728,7 +849,9 @@ spec:
       rules:
         - alert: CephDaemonCrash
           annotations:
-            description: One or more daemons have crashed recently, and need to be acknowledged. This notification ensures that software crashes do not go unseen. To acknowledge a crash, use the 'ceph crash archive <id>' command.
+            description: |-
+              One or more daemons have crashed recently, and need to be acknowledged. This notification ensures that software crashes do not go unseen. To acknowledge a crash, use the 'ceph crash archive <id>' command.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks/#recent-crash
             summary: One or more Ceph daemons have crashed, and are pending acknowledgement on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="RECENT_CRASH"} == 1
@@ -741,7 +864,9 @@ spec:
       rules:
         - alert: CephRBDMirrorImagesPerDaemonHigh
           annotations:
-            description: Number of image replications per daemon is not supposed to go beyond threshold 100
+            description: |-
+              Number of image replications per daemon is not supposed to go beyond threshold 100
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Number of image replications are now above 100 on cluster {{ $labels.cluster }}
           expr: sum by (cluster, ceph_daemon, namespace) (ceph_rbd_mirror_snapshot_image_snapshots) > 100
           for: 1m
@@ -751,7 +876,9 @@ spec:
             type: ceph_default
         - alert: CephRBDMirrorImagesNotInSync
           annotations:
-            description: Both local and remote RBD mirror images should be in sync.
+            description: |-
+              Both local and remote RBD mirror images should be in sync.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Some of the RBD mirror images are not in sync with the remote counter parts on cluster {{ $labels.cluster }}
           expr: sum by (cluster, ceph_daemon, image, namespace, pool) (topk by (cluster, ceph_daemon, image, namespace, pool) (1, ceph_rbd_mirror_snapshot_image_local_timestamp) - topk by (cluster, ceph_daemon, image, namespace, pool) (1, ceph_rbd_mirror_snapshot_image_remote_timestamp)) != 0
           for: 1m
@@ -761,7 +888,9 @@ spec:
             type: ceph_default
         - alert: CephRBDMirrorImagesNotInSyncVeryHigh
           annotations:
-            description: More than 10% of the images have synchronization problems.
+            description: |-
+              More than 10% of the images have synchronization problems.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Number of unsynchronized images are very high on cluster {{ $labels.cluster }}
           expr: count by (ceph_daemon, cluster) ((topk by (cluster, ceph_daemon, image, namespace, pool) (1, ceph_rbd_mirror_snapshot_image_local_timestamp) - topk by (cluster, ceph_daemon, image, namespace, pool) (1, ceph_rbd_mirror_snapshot_image_remote_timestamp)) != 0) > (sum by (ceph_daemon, cluster) (ceph_rbd_mirror_snapshot_snapshots)*.1)
           for: 1m
@@ -771,7 +900,9 @@ spec:
             type: ceph_default
         - alert: CephRBDMirrorImageTransferBandwidthHigh
           annotations:
-            description: Detected a heavy increase in bandwidth for rbd replications (over 80%) in the last 30 min. This might not be a problem, but it is good to review the number of images being replicated simultaneously
+            description: |-
+              Detected a heavy increase in bandwidth for rbd replications (over 80%) in the last 30 min. This might not be a problem, but it is good to review the number of images being replicated simultaneously
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The replication network usage on cluster {{ $labels.cluster }} has been increased over 80% in the last 30 minutes. Review the number of images being replicated. This alert will be cleaned automatically after 30 minutes
           expr: rate(ceph_rbd_mirror_journal_replay_bytes[30m]) > 0.80
           for: 1m
@@ -783,7 +914,9 @@ spec:
       rules:
         - alert: NVMeoFSubsystemNamespaceLimit
           annotations:
-            description: Subsystems have a max namespace limit defined at creation time. This alert means that no more namespaces can be added to {{ $labels.nqn }}
+            description: |-
+              Subsystems have a max namespace limit defined at creation time. This alert means that no more namespaces can be added to {{ $labels.nqn }}
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: '{{ $labels.nqn }} subsystem has reached its maximum number of namespaces on cluster {{ $labels.cluster }}'
           expr: (count by(nqn, cluster, instance) (ceph_nvmeof_subsystem_namespace_metadata)) >= on(nqn, instance) group_right(cluster) ceph_nvmeof_subsystem_namespace_limit
           for: 1m
@@ -792,7 +925,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFMultipleNamespacesOfRBDImage
           annotations:
-            description: Each NVMeoF namespace must have a unique RBD pool and image, across all different gateway groups.
+            description: |-
+              Each NVMeoF namespace must have a unique RBD pool and image, across all different gateway groups.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: 'RBD image {{ $labels.pool_name }}/{{ $labels.rbd_name }} cannot be reused for multiple NVMeoF namespace '
           expr: count by(pool_name, rbd_name) (count by(bdev_name, pool_name, rbd_name) (ceph_nvmeof_bdev_metadata and on (bdev_name) ceph_nvmeof_subsystem_namespace_metadata)) > 1
           for: 1m
@@ -801,7 +936,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFTooManyGateways
           annotations:
-            description: You may create many gateways, but 32 is the tested limit
+            description: |-
+              You may create many gateways, but 32 is the tested limit
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Max supported gateways exceeded on cluster {{ $labels.cluster }}
           expr: count(ceph_nvmeof_gateway_info) by (cluster) > 32.00
           for: 1m
@@ -810,7 +947,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFMaxGatewayGroupSize
           annotations:
-            description: You may create many gateways in a gateway group, but 8 is the tested limit
+            description: |-
+              You may create many gateways in a gateway group, but 8 is the tested limit
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Max gateways within a gateway group ({{ $labels.group }}) exceeded on cluster {{ $labels.cluster }}
           expr: count(ceph_nvmeof_gateway_info) by (cluster,group) > 8.00
           for: 1m
@@ -819,7 +958,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFMaxGatewayGroups
           annotations:
-            description: You may create many gateway groups, but 4 is the tested limit
+            description: |-
+              You may create many gateway groups, but 4 is the tested limit
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Max gateway groups exceeded on cluster {{ $labels.cluster }}
           expr: count(count by (group, cluster) (ceph_nvmeof_gateway_info)) by (cluster) > 4.00
           for: 1m
@@ -828,7 +969,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFSingleGateway
           annotations:
-            description: Although a single member gateway group is valid, it should only be used for test purposes
+            description: |-
+              Although a single member gateway group is valid, it should only be used for test purposes
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The gateway group {{ $labels.group }} consists of a single gateway - HA is not possible on cluster {{ $labels.cluster }}
           expr: count(ceph_nvmeof_gateway_info) by(cluster,group) == 1
           for: 5m
@@ -837,7 +980,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFHighGatewayCPU
           annotations:
-            description: Typically, high CPU may indicate degraded performance. Consider increasing the number of reactor cores
+            description: |-
+              Typically, high CPU may indicate degraded performance. Consider increasing the number of reactor cores
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: CPU used by {{ $labels.instance }} NVMe-oF Gateway is high on cluster {{ $labels.cluster }}
           expr: 100 * label_replace(avg by(instance, cluster) (rate(ceph_nvmeof_reactor_seconds_total{mode="busy"}[1m])),"instance","$1","instance","(.*):.*") > 80.00
           for: 10m
@@ -846,7 +991,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFGatewayOpenSecurity
           annotations:
-            description: It is good practice to ensure subsystems use host security to reduce the risk of unexpected data loss
+            description: |-
+              It is good practice to ensure subsystems use host security to reduce the risk of unexpected data loss
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Subsystem {{ $labels.nqn }} has been defined without host level security on cluster {{ $labels.cluster }}
           expr: ceph_nvmeof_subsystem_metadata{allow_any_host="yes"}
           for: 5m
@@ -855,7 +1002,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFTooManySubsystems
           annotations:
-            description: 'NVMeoF gateway {{ $labels.gateway_host }} has reached or exceeded the supported maximum of 128 subsystems. Current count: {{ $value }}.'
+            description: |-
+              NVMeoF gateway {{ $labels.gateway_host }} has reached or exceeded the supported maximum of 128 subsystems. Current count: {{ $value }}.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The number of subsystems defined to the NVMeoF gateway reached or exceeded the supported values on cluster {{ $labels.cluster }}
           expr: count by(gateway_host, cluster) (label_replace(ceph_nvmeof_subsystem_metadata,"gateway_host","$1","instance","(.*?)(?::.*)?")) >= 128.00
           for: 1m
@@ -864,7 +1013,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFTooManyNamespaces
           annotations:
-            description: 'NVMeoF gateway {{ $labels.gateway_host }} has reached or exceeded the supported maximum of 4096 namespaces. Current count: {{ $value }}.'
+            description: |-
+              NVMeoF gateway {{ $labels.gateway_host }} has reached or exceeded the supported maximum of 4096 namespaces. Current count: {{ $value }}.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The number of namespaces defined to the NVMeoF gateway reached or exceeded supported values on cluster {{ $labels.cluster }}
           expr: sum by(gateway_host, cluster) (label_replace(ceph_nvmeof_subsystem_namespace_count,"gateway_host","$1","instance","(.*?)(?::.*)?")) >= 4096.00
           for: 1m
@@ -873,7 +1024,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFVersionMismatch
           annotations:
-            description: This may indicate an issue with deployment. Check cephadm logs
+            description: |-
+              This may indicate an issue with deployment. Check cephadm logs
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Too many different NVMe-oF gateway releases active on cluster {{ $labels.cluster }}
           expr: count(count(ceph_nvmeof_gateway_info) by (cluster, version)) by (cluster) > 1
           for: 1h
@@ -882,7 +1035,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFHighClientCount
           annotations:
-            description: The supported limit for clients connecting to a subsystem is 128
+            description: |-
+              The supported limit for clients connecting to a subsystem is 128
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The number of clients connected to {{ $labels.nqn }} is too high on cluster {{ $labels.cluster }}
           expr: ceph_nvmeof_subsystem_host_count > 128.00
           for: 1m
@@ -891,7 +1046,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFMissingListener
           annotations:
-            description: For every subsystem, each gateway should have a listener to balance traffic between gateways.
+            description: |-
+              For every subsystem, each gateway should have a listener to balance traffic between gateways.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: No listener added for {{ $labels.instance }} NVMe-oF Gateway to {{ $labels.nqn }} subsystem
           expr: ceph_nvmeof_subsystem_listener_count == 0 and on(nqn) sum(ceph_nvmeof_subsystem_listener_count) by (nqn) > 0
           for: 10m
@@ -900,7 +1057,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFZeroListenerSubsystem
           annotations:
-            description: NVMeoF gateway configuration incomplete; one of the subsystems have zero listeners.
+            description: |-
+              NVMeoF gateway configuration incomplete; one of the subsystems have zero listeners.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: No listeners added to {{ $labels.nqn }} subsystem
           expr: sum(ceph_nvmeof_subsystem_listener_count) by (nqn) == 0
           for: 10m
@@ -909,7 +1068,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFHighHostCPU
           annotations:
-            description: High CPU on a gateway host can lead to CPU contention and performance degradation
+            description: |-
+              High CPU on a gateway host can lead to CPU contention and performance degradation
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The CPU is high ({{ $value }}%) on NVMeoF Gateway host ({{ $labels.host }}) on cluster {{ $labels.cluster }}
           expr: 100-((100*(avg by(cluster,host) (label_replace(rate(node_cpu_seconds_total{mode="idle"}[5m]),"host","$1","instance","(.*):.*")) * on(cluster, host) group_right label_replace(ceph_nvmeof_gateway_info,"host","$1","instance","(.*):.*")))) >= 80.00
           for: 10m
@@ -918,7 +1079,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFInterfaceDown
           annotations:
-            description: A NIC used by one or more subsystems is in a down state
+            description: |-
+              A NIC used by one or more subsystems is in a down state
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Network interface {{ $labels.device }} is down on cluster {{ $labels.cluster }}
           expr: ceph_nvmeof_subsystem_listener_iface_info{operstate="down"}
           for: 30s
@@ -928,7 +1091,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFInterfaceDuplex
           annotations:
-            description: Until this is resolved, performance from the gateway will be degraded
+            description: |-
+              Until this is resolved, performance from the gateway will be degraded
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Network interface {{ $labels.device }} is not running in full duplex mode on cluster {{ $labels.cluster }}
           expr: ceph_nvmeof_subsystem_listener_iface_info{duplex!="full"}
           for: 30s
@@ -937,7 +1102,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFHighReadLatency
           annotations:
-            description: High latencies may indicate a constraint within the cluster e.g. CPU, network. Please investigate
+            description: |-
+              High latencies may indicate a constraint within the cluster e.g. CPU, network. Please investigate
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The average read latency over the last 5 mins has reached 10 ms or more on {{ $labels.gateway }}
           expr: label_replace((avg by(instance) ((rate(ceph_nvmeof_bdev_read_seconds_total[1m]) / rate(ceph_nvmeof_bdev_reads_completed_total[1m])))),"gateway","$1","instance","(.*):.*") > 0.01
           for: 5m
@@ -946,7 +1113,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFHighWriteLatency
           annotations:
-            description: High latencies may indicate a constraint within the cluster e.g. CPU, network. Please investigate
+            description: |-
+              High latencies may indicate a constraint within the cluster e.g. CPU, network. Please investigate
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: The average write latency over the last 5 mins has reached 20 ms or more on {{ $labels.gateway }}
           expr: label_replace((avg by(instance) ((rate(ceph_nvmeof_bdev_write_seconds_total[5m]) / rate(ceph_nvmeof_bdev_writes_completed_total[5m])))),"gateway","$1","instance","(.*):.*") > 0.02
           for: 5m
@@ -955,7 +1124,9 @@ spec:
             type: ceph_default
         - alert: NVMeoFHostKeepAliveTimeout
           annotations:
-            description: Host was disconnected due to host keep alive timeout
+            description: |-
+              Host was disconnected due to host keep alive timeout
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Host ({{ $labels.host_nqn }}) was disconnected {{ $value }} times from subsystem ({{ $labels.nqn }}) in last 24 hours
           expr: ceil(changes(ceph_nvmeof_host_keepalive_timeout[24h:]) / 2) > 0
           for: 1m
@@ -966,7 +1137,9 @@ spec:
       rules:
         - alert: CephCertificateError
           annotations:
-            description: '{{ $labels.message }}. Please check ''ceph health detail'' for more information and take appropriate action to resolve the certificate issue.'
+            description: |-
+              {{ $labels.message }}. Please check 'ceph health detail' for more information and take appropriate action to resolve the certificate issue.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Ceph certificate error detected on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="CEPHADM_CERT_ERROR"} == 1
           for: 1m
@@ -976,7 +1149,9 @@ spec:
             type: ceph_default
         - alert: CephCertificateWarning
           annotations:
-            description: '{{ $labels.message }}. Please check ''ceph health detail'' for more information and take appropriate action to resolve the certificate issue.'
+            description: |-
+              {{ $labels.message }}. Please check 'ceph health detail' for more information and take appropriate action to resolve the certificate issue.
+              Check first: `ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph.
             summary: Ceph certificate warning detected on cluster {{ $labels.cluster }}
           expr: ceph_health_detail{name="CEPHADM_CERT_WARNING"} == 1
           for: 1m

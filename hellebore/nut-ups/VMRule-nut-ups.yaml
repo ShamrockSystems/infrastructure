@@ -10,7 +10,7 @@ spec:
       rules:
         - alert: UPSOnBattery
           annotations:
-            description: Mains power is out; the UPS is running from its battery. Check the remaining runtime and load.
+            description: 'Mains power is out; the UPS is running from its battery. Check first: the UPS dashboard (Grafana > UPS) for remaining runtime and load, and whether other UPSes are on battery too (mains power).'
             summary: UPS {{ $labels.ups }} on {{ $labels.host }} is on battery
           expr: network_ups_tools_ups_status{job="nut-exporter",flag="OB"} == 1
           for: 1m
@@ -18,7 +18,7 @@ spec:
             severity: warning
         - alert: UPSLowBattery
           annotations:
-            description: The UPS reports its low-battery flag; shutdown is near.
+            description: 'The UPS reports its low-battery flag; shutdown is near. Check first: the UPS dashboard for charge and runtime, whether upsmon has begun shutting hosts down, and mains power.'
             summary: UPS {{ $labels.ups }} on {{ $labels.host }} has a low battery
           expr: network_ups_tools_ups_status{job="nut-exporter",flag="LB"} == 1
           for: 30s
@@ -26,7 +26,7 @@ spec:
             severity: critical
         - alert: UPSLowRuntime
           annotations:
-            description: The UPS's estimated battery runtime is below 300 seconds.
+            description: 'The UPS''s estimated battery runtime is below 300 seconds. Check first: the UPS dashboard for load and battery charge, and whether upsmon is already shutting hosts down; check mains power.'
             summary: UPS {{ $labels.ups }} on {{ $labels.host }} has under 5 minutes of runtime
           expr: network_ups_tools_battery_runtime{job="nut-exporter"} < 300
           for: 1m
@@ -34,7 +34,7 @@ spec:
             severity: critical
         - alert: UPSOverload
           annotations:
-            description: The UPS reports an overload; shed load before it cuts output.
+            description: 'The UPS reports an overload; shed load before it cuts output. Check first: the UPS dashboard for load and input voltage, then shed non-critical load.'
             summary: UPS {{ $labels.ups }} on {{ $labels.host }} is overloaded
           expr: network_ups_tools_ups_status{job="nut-exporter",flag="OVER"} == 1
           for: 1m
@@ -42,7 +42,7 @@ spec:
             severity: critical
         - alert: UPSBatteryNeedsReplacement
           annotations:
-            description: The UPS reports the replace-battery (RB) status flag.
+            description: 'The UPS reports the replace-battery (RB) status flag. Check first: the UPS dashboard (battery voltage and charge) and the battery''s age, then plan the replacement.'
             summary: UPS {{ $labels.ups }} on {{ $labels.host }} needs a battery replacement
           expr: network_ups_tools_ups_status{job="nut-exporter",flag="RB"} == 1
           for: 5m
@@ -50,7 +50,7 @@ spec:
             severity: warning
         - alert: UPSExporterUnreachable
           annotations:
-            description: The exporter's scrape of upsd failed. nut_exporter returns an invalid metric when it cannot connect, so the target is down (up == 0); check the exporter pod, the NUT node, and greennet's firewall path.
+            description: 'The exporter''s scrape of upsd failed. nut_exporter returns an invalid metric when it cannot connect, so the target is down (up == 0). Check first: the exporter pod (`kubectl -n monitoring get pods -l app.kubernetes.io/name=nut-exporter`), `ssh <host> systemctl status nut` on the NUT node, and greennet''s firewall path.'
             summary: nut_exporter cannot scrape UPS {{ $labels.ups }} on {{ $labels.host }}
           expr: up{job="nut-exporter"} == 0
           for: 2m

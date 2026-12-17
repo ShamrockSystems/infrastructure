@@ -1,0 +1,54 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: hosts
+  namespace: monitoring
+spec:
+  groups:
+    - name: hosts
+      rules:
+        - alert: HostStoppedReporting
+          annotations:
+            description: 'No up{job="node"} sample from dandelion0 reached VMSingle in 10 minutes: the host is down or off the network, or its vmagent stopped, or it cannot reach the ingest endpoint (10.246.0.15). If several hosts fire at once, suspect the ingest VMAuth or VMSingle instead. Check first: `ssh dandelion0 systemctl status vmagent` (and its journal), then the vmauth-ingest pods.'
+            summary: dandelion0 has sent no metrics for 10 minutes
+          expr: absent_over_time(up{job="node",host="dandelion0"}[10m])
+          for: 2m
+          labels:
+            host: dandelion0
+            severity: critical
+        - alert: HostStoppedReporting
+          annotations:
+            description: 'No up{job="node"} sample from greennet reached VMSingle in 10 minutes: the host is down or off the network, or its vmagent stopped, or it cannot reach the ingest endpoint (10.246.0.15). If several hosts fire at once, suspect the ingest VMAuth or VMSingle instead. Check first: `ssh greennet systemctl status vmagent` (and its journal), then the vmauth-ingest pods.'
+            summary: greennet has sent no metrics for 10 minutes
+          expr: absent_over_time(up{job="node",host="greennet"}[10m])
+          for: 2m
+          labels:
+            host: greennet
+            severity: critical
+        - alert: HostStoppedReporting
+          annotations:
+            description: 'No up{job="node"} sample from hellebore0 reached VMSingle in 10 minutes: the host is down or off the network, or its vmagent stopped, or it cannot reach the ingest endpoint (10.246.0.15). If several hosts fire at once, suspect the ingest VMAuth or VMSingle instead. Check first: `ssh hellebore0 systemctl status vmagent` (and its journal), then the vmauth-ingest pods.'
+            summary: hellebore0 has sent no metrics for 10 minutes
+          expr: absent_over_time(up{job="node",host="hellebore0"}[10m])
+          for: 2m
+          labels:
+            host: hellebore0
+            severity: critical
+        - alert: HostStoppedReporting
+          annotations:
+            description: 'No up{job="node"} sample from hellebore1 reached VMSingle in 10 minutes: the host is down or off the network, or its vmagent stopped, or it cannot reach the ingest endpoint (10.246.0.15). If several hosts fire at once, suspect the ingest VMAuth or VMSingle instead. Check first: `ssh hellebore1 systemctl status vmagent` (and its journal), then the vmauth-ingest pods.'
+            summary: hellebore1 has sent no metrics for 10 minutes
+          expr: absent_over_time(up{job="node",host="hellebore1"}[10m])
+          for: 2m
+          labels:
+            host: hellebore1
+            severity: critical
+        - alert: HostStoppedReporting
+          annotations:
+            description: 'No up{job="node"} sample from hellebore2 reached VMSingle in 10 minutes: the host is down or off the network, or its vmagent stopped, or it cannot reach the ingest endpoint (10.246.0.15). If several hosts fire at once, suspect the ingest VMAuth or VMSingle instead. Check first: `ssh hellebore2 systemctl status vmagent` (and its journal), then the vmauth-ingest pods.'
+            summary: hellebore2 has sent no metrics for 10 minutes
+          expr: absent_over_time(up{job="node",host="hellebore2"}[10m])
+          for: 2m
+          labels:
+            host: hellebore2
+            severity: critical

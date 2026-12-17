@@ -1,0 +1,33 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: cert-manager
+  namespace: monitoring
+spec:
+  groups:
+    - name: cert-manager
+      rules:
+        - alert: CertificateExpiring
+          annotations:
+            description: 'It expires {{ $value | humanizeDuration }} from now; cert-manager renews at 30 days left, so renewal is failing. Check first: `kubectl -n <namespace> describe certificate <name>` and its newest CertificateRequest, Order and Challenge, then the cert-manager controller''s logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="cert-manager"}).'
+            summary: Certificate {{ or $labels.exported_namespace $labels.namespace }}/{{ $labels.name }} expires in under 14 days
+          expr: certmanager_certificate_expiration_timestamp_seconds - time() < 14 * 86400
+          for: 1h
+          labels:
+            severity: warning
+        - alert: CertificateExpiring
+          annotations:
+            description: 'It expires {{ $value | humanizeDuration }} from now; cert-manager renews at 30 days left, so renewal is failing. Check first: `kubectl -n <namespace> describe certificate <name>` and its newest CertificateRequest, Order and Challenge, then the cert-manager controller''s logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="cert-manager"}).'
+            summary: Certificate {{ or $labels.exported_namespace $labels.namespace }}/{{ $labels.name }} expires in under 3 days
+          expr: certmanager_certificate_expiration_timestamp_seconds - time() < 3 * 86400
+          for: 1h
+          labels:
+            severity: critical
+        - alert: CertificateNotReady
+          annotations:
+            description: 'Its Ready condition has been False or Unknown for 30 minutes, so the Secret it should fill is missing or stale. Check first: `kubectl -n <namespace> describe certificate <name>` and its newest CertificateRequest, Order and Challenge, then the cert-manager controller''s logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="cert-manager"}).'
+            summary: Certificate {{ or $labels.exported_namespace $labels.namespace }}/{{ $labels.name }} is not Ready
+          expr: max by (name, exported_namespace, namespace) (certmanager_certificate_ready_status{condition=~"False|Unknown"}) == 1
+          for: 30m
+          labels:
+            severity: warning

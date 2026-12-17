@@ -1,0 +1,32 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAlert
+metadata:
+  name: hellebore
+  namespace: monitoring
+spec:
+  datasource:
+    url: http://vmauth-vmalert.monitoring.svc:8427
+  evaluationInterval: 30s
+  externalLabels:
+    cluster: hellebore
+  notifiers:
+    - selector:
+        labelSelector:
+          matchLabels:
+            shamrock.systems/alertmanager: hellebore
+        namespaceSelector:
+          matchNames:
+            - monitoring
+  remoteRead:
+    url: http://vmsingle-hellebore.monitoring.svc:8428
+  remoteWrite:
+    url: http://vmsingle-hellebore.monitoring.svc:8428
+  replicaCount: 1
+  resources:
+    limits:
+      memory: 512Mi
+    requests:
+      cpu: 50m
+      memory: 128Mi
+  selectAllByDefault: true
+  useDefaultResources: false

@@ -1,0 +1,46 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAlertmanager
+metadata:
+  labels:
+    shamrock.systems/alertmanager: hellebore
+  name: hellebore
+  namespace: monitoring
+spec:
+  configRawYaml: '{"inhibit_rules":[{"equal":["alertname","namespace","instance","host","name","persistentvolumeclaim","device","mountpoint"],"source_matchers":["severity=\"critical\""],"target_matchers":["severity=\"warning\""]}],"receivers":[{"name":"blackhole"},{"discord_configs":[{"message":"{{ range .Alerts }}{{ if eq .Status \"firing\" }}**{{ .Labels.severity | toUpper }}**{{ else }}**RESOLVED**{{ end }} {{ .Annotations.summary }}\n{{ .Annotations.description }}\n{{ with .Annotations.runbook_url }}Runbook: <{{ . }}>\n{{ end }}{{ range .Labels.SortedPairs }}{{ if or (eq .Name \"namespace\") (eq .Name \"pod\") (eq .Name \"host\") (eq .Name \"node\") (eq .Name \"instance\") (eq .Name \"job\") }}`{{ .Name }}={{ .Value }}` {{ end }}{{ end }}\n\n{{ end }}","send_resolved":true,"title":"[{{ .Status | toUpper }}{{ if eq .Status \"firing\" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }}{{ with .CommonLabels.severity }} ({{ . }}){{ end }}","webhook_url_file":"/etc/alertmanager-secrets/discord/webhook-url"}],"name":"discord"},{"name":"heartbeat","webhook_configs":[{"max_alerts":1,"send_resolved":false,"url_file":"/etc/alertmanager-secrets/heartbeat/url"}]}],"route":{"group_by":["alertname","namespace"],"group_interval":"5m","group_wait":"30s","receiver":"discord","repeat_interval":"12h","routes":[{"group_interval":"1m","group_wait":"0s","matchers":["alertname=\"Watchdog\""],"receiver":"heartbeat","repeat_interval":"1m"},{"matchers":["severity=~\"info|none\""],"receiver":"blackhole"}]}}'
+  podDisruptionBudget:
+    minAvailable: 1
+  replicaCount: 2
+  resources:
+    limits:
+      memory: 256Mi
+    requests:
+      cpu: 10m
+      memory: 64Mi
+  selectAllByDefault: false
+  topologySpreadConstraints:
+    - labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: monitoring
+          app.kubernetes.io/instance: hellebore
+          app.kubernetes.io/name: vmalertmanager
+          managed-by: vm-operator
+      maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+  useDefaultResources: false
+  volumeMounts:
+    - mountPath: /etc/alertmanager-secrets/discord
+      name: discord
+      readOnly: true
+    - mountPath: /etc/alertmanager-secrets/heartbeat
+      name: heartbeat
+      readOnly: true
+  volumes:
+    - name: discord
+      secret:
+        optional: true
+        secretName: alertmanager-discord
+    - name: heartbeat
+      secret:
+        optional: true
+        secretName: alertmanager-heartbeat

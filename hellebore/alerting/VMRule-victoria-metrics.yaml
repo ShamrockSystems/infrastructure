@@ -1,0 +1,341 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: victoria-metrics
+  namespace: monitoring
+spec:
+  groups:
+    - name: vm-health
+      rules:
+        - alert: TooManyRestarts
+          annotations:
+            description: |-
+              Job {{ $labels.job }} (instance {{ $labels.instance }}) has restarted more than twice in the last 15 minutes. It might be crashlooping.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: '{{ $labels.job }} too many restarts (instance {{ $labels.instance }})'
+          expr: changes(process_start_time_seconds{job=~".*(victoriametrics|vmselect|vminsert|vmstorage|vmagent|vmalert|vmsingle|vmalertmanager|vmauth).*"}[15m]) > 2
+          labels:
+            severity: critical
+        - alert: ServiceDown
+          annotations:
+            description: |-
+              {{ $labels.instance }} of job {{ $labels.job }} has been down for more than 2 minutes.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Service {{ $labels.job }} is down on {{ $labels.instance }}
+          expr: up{job=~".*(victoriametrics|vmselect|vminsert|vmstorage|vmagent|vmalert|vmsingle|vmalertmanager|vmauth).*"} == 0
+          for: 2m
+          labels:
+            severity: critical
+        - alert: TooHighMemoryUsage
+          annotations:
+            description: |-
+              Too high memory usage may result into multiple issues such as OOMs or degraded performance.
+              Consider to either increase available memory or decrease the load on the process.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: It is more than 80% of memory used by "{{ $labels.job }}"("{{ $labels.instance }}")
+          expr: (min_over_time(process_resident_memory_anon_bytes[10m]) / vm_available_memory_bytes) > 0.8
+          for: 5m
+          labels:
+            severity: critical
+    - concurrency: 2
+      interval: 30s
+      name: vmsingle
+      rules:
+        - alert: DiskRunsOutOfSpaceIn3Days
+          annotations:
+            dashboard: '{{ $externalURL }}/d/wNf0q_kZk?viewPanel=53&var-instance={{ $labels.instance }}'
+            description: |-
+              Taking into account current ingestion rate, free disk space will be enough only
+              for {{ $value | humanizeDuration }} on instance {{ $labels.instance }}.
+              Consider to limit the ingestion rate, decrease retention or scale the disk space if possible.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Instance {{ $labels.instance }} will run out of disk space soon
+          expr: |
+            sum(vm_free_disk_space_bytes) without(path) /
+            (
+              (rate(vm_rows_added_to_storage_total[1d]) - sum(rate(vm_deduplicated_samples_total[1d])) without(type)) * (
+                sum(vm_data_size_bytes{type!~"indexdb.*"}) without(type) /
+                sum(vm_rows{type!~"indexdb.*"}) without(type)
+              )
+              +
+              rate(vm_new_timeseries_created_total[1d]) * (
+                sum(vm_data_size_bytes{type="indexdb/file"}) without(type)/
+                sum(vm_rows{type="indexdb/file"}) without(type)
+              )
+            ) < 3 * 24 * 3600 > 0
+          for: 30m
+          labels:
+            severity: critical
+        - alert: DiskRunsOutOfSpace
+          annotations:
+            dashboard: '{{ $externalURL }}/d/wNf0q_kZk?viewPanel=53&var-instance={{ $labels.instance }}'
+            description: |-
+              Disk utilisation on instance {{ $labels.instance }} is more than 80%.
+              Having less than 20% of free disk space could cripple merge processes and overall performance.
+              Consider to limit the ingestion rate, decrease retention or scale the disk space if possible.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Instance {{ $labels.instance }} (job={{ $labels.job }}) will run out of disk space soon
+          expr: |
+            sum(vm_data_size_bytes) by(job, instance) /
+            (
+             sum(vm_free_disk_space_bytes) by(job, instance) +
+             sum(vm_data_size_bytes) by(job, instance)
+            ) > 0.8
+          for: 30m
+          labels:
+            severity: critical
+    - concurrency: 2
+      interval: 30s
+      name: vmagent
+      rules:
+        - alert: PersistentQueueIsDroppingData
+          annotations:
+            dashboard: '{{ $externalURL }}/d/G7Z9GzMGz?viewPanel=49&var-instance={{ $labels.instance }}'
+            description: |-
+              Vmagent dropped {{ $value | humanize1024 }} from persistent queue
+              on instance {{ $labels.instance }} for the last 10m.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Instance {{ $labels.instance }} is dropping data from persistent queue
+          expr: sum(increase(vm_persistentqueue_bytes_dropped_total[5m])) without (path,name) > 0
+          for: 10m
+          labels:
+            severity: critical
+        - alert: RejectedRemoteWriteDataBlocksAreDropped
+          annotations:
+            dashboard: '{{ $externalURL }}/d/G7Z9GzMGz?viewPanel=79&var-instance={{ $labels.instance }}'
+            description: |-
+              Job "{{ $labels.job }}" on instance {{ $labels.instance }} drops the rejected by
+              remote-write server data blocks. Check the logs to find the reason for rejects.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Vmagent is dropping data blocks that are rejected by remote storage
+          expr: sum(increase(vmagent_remotewrite_packets_dropped_total[5m])) without (url) > 0
+          for: 15m
+          labels:
+            severity: warning
+        - alert: TooManyRemoteWriteErrors
+          annotations:
+            dashboard: '{{ $externalURL }}/d/G7Z9GzMGz?viewPanel=61&var-instance={{ $labels.instance }}'
+            description: |-
+              Vmagent fails to push data via remote write protocol to destination "{{ $labels.url }}"
+              Ensure that destination is up and reachable.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Job "{{ $labels.job }}" on instance {{ $labels.instance }} fails to push to remote storage
+          expr: rate(vmagent_remotewrite_retries_count_total[5m]) > 0
+          for: 15m
+          labels:
+            severity: warning
+        - alert: RemoteWriteConnectionIsSaturated
+          annotations:
+            dashboard: '{{ $externalURL }}/d/G7Z9GzMGz?viewPanel=84&var-instance={{ $labels.instance }}'
+            description: |-
+              The remote write connection between vmagent "{{ $labels.job }}" (instance {{ $labels.instance }}) and destination "{{ $labels.url }}"
+              is saturated by more than 90% and vmagent won't be able to keep up.
+              There could be the following reasons for this:
+              * vmagent can't send data fast enough through the existing network connections. Increase `-remoteWrite.queues` cmd-line flag value to establish more connections per destination.
+              * remote destination can't accept data fast enough. Check if remote destination has enough resources for processing.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Remote write connection from "{{ $labels.job }}" (instance {{ $labels.instance }}) to {{ $labels.url }} is saturated
+          expr: "(\n rate(vmagent_remotewrite_send_duration_seconds_total[5m])\n / \n vmagent_remotewrite_queues\n) > 0.9\n"
+          for: 15m
+          labels:
+            severity: warning
+        - alert: ConfigurationReloadFailure
+          annotations:
+            description: |-
+              Configuration hot-reload failed for vmagent on instance {{ $labels.instance }}.
+              Check vmagent's logs for detailed error message.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Configuration reload failed for vmagent instance {{ $labels.instance }}
+          expr: |
+            vm_promscrape_config_last_reload_successful != 1
+            or
+            vmagent_relabel_config_last_reload_successful != 1
+          labels:
+            severity: warning
+        - alert: PersistentQueueRunsOutOfSpaceIn12Hours
+          annotations:
+            description: |-
+              RemoteWrite destination ({{ $labels.url }}) is unavailable or unable to receive data in a timely manner, so the persistent queue size is growing.
+              Once the available space is exhausted, some samples will be discarded and cause incident. Please check the health of remoteWrite destination ({{ $labels.url }}).
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Persistent Queue (url {{ $labels.url }}) of {{ $labels.instance }} (job:{{ $labels.job }}) will run out of space in 12 hours.
+          expr: "(\n  (sum(vm_persistentqueue_free_disk_space_bytes) by (job, instance, path)) /\n  (sum(deriv(vm_persistentqueue_bytes_pending[1m])) by (job, instance, path) > 0)\n) * \non(job, instance, path) group_left(url)\n(vmagent_remotewrite_pending_data_bytes * 0 + 1) < 12 * 3600 >0\n"
+          for: 10m
+          labels:
+            severity: warning
+        - alert: PersistentQueueRunsOutOfSpaceIn4Hours
+          annotations:
+            description: |-
+              RemoteWrite destination ({{ $labels.url }}) is unavailable or unable to receive data in a timely manner, so the persistent queue size is growing.
+              Once the available space is exhausted, some samples will be discarded and cause incident. Please check the health of remoteWrite destination ({{ $labels.url }}).
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Persistent Queue (url {{ $labels.url }}) of {{ $labels.instance }} (job:{{ $labels.job }}) will run out of space in 4 hours.
+          expr: "(\n  (sum(vm_persistentqueue_free_disk_space_bytes) by (job, instance, path)) /\n  (sum(deriv(vm_persistentqueue_bytes_pending[1m])) by (job, instance, path) > 0)\n) * \non(job, instance, path) group_left(url)\n(vmagent_remotewrite_pending_data_bytes * 0 + 1) < 4 * 3600 >0\n"
+          for: 10m
+          labels:
+            severity: critical
+    - interval: 30s
+      name: vmalert
+      rules:
+        - alert: ConfigurationReloadFailure
+          annotations:
+            description: |-
+              Configuration hot-reload failed for vmalert on instance {{ $labels.instance }}.
+              Check vmalert's logs for detailed error message.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Configuration reload failed for vmalert instance {{ $labels.instance }}
+          expr: vmalert_config_last_reload_successful != 1
+          labels:
+            severity: warning
+        - alert: AlertingRulesError
+          annotations:
+            dashboard: '{{ $externalURL }}/d/LzldHAVnz?viewPanel=13&var-instance={{ $labels.instance }}&var-file={{ $labels.file }}&var-group={{ $labels.group }}'
+            description: |-
+              Alerting rules execution is failing for "{{ $labels.alertname }}" from group "{{ $labels.group }}" in file "{{ $labels.file }}".
+              Check vmalert's logs for detailed error message.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Alerting rules are failing for vmalert instance {{ $labels.instance }}
+          expr: sum(increase(vmalert_alerting_rules_errors_total[5m])) without(id) > 0
+          for: 5m
+          labels:
+            severity: warning
+        - alert: RecordingRulesError
+          annotations:
+            dashboard: '{{ $externalURL }}/d/LzldHAVnz?viewPanel=30&var-instance={{ $labels.instance }}&var-file={{ $labels.file }}&var-group={{ $labels.group }}'
+            description: |-
+              Recording rules execution is failing for "{{ $labels.recording }}" from group "{{ $labels.group }}" in file "{{ $labels.file }}".
+              Check vmalert's logs for detailed error message.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Recording rules are failing for vmalert instance {{ $labels.instance }}
+          expr: sum(increase(vmalert_recording_rules_errors_total[5m])) without(id) > 0
+          for: 5m
+          labels:
+            severity: warning
+        - alert: RemoteWriteDroppingData
+          annotations:
+            description: |-
+              vmalert instance {{ $labels.instance }} is failing to send results of alerting or recording rules
+              to the configured remote write URL. This may result into gaps in recording rules or alerts state.
+              Check vmalert's logs for detailed error message.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: vmalert instance {{ $labels.instance }} is dropping data sent to remote write URL
+          expr: increase(vmalert_remotewrite_dropped_rows_total[5m]) > 0
+          for: 5m
+          labels:
+            severity: critical
+        - alert: AlertmanagerErrors
+          annotations:
+            description: |-
+              vmalert instance {{ $labels.instance }} is failing to send alert notifications to "{{ $labels.addr }}".
+              Check vmalert's logs for detailed error message.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: vmalert instance {{ $labels.instance }} is failing to send notifications to Alertmanager
+          expr: increase(vmalert_alerts_send_errors_total[5m]) > 0
+          for: 15m
+          labels:
+            severity: warning
+    - name: vl-health
+      rules:
+        - alert: TooManyRestarts
+          annotations:
+            description: |-
+              Job {{ $labels.job }} (instance {{ $labels.instance }}) has restarted more than twice in the last 15 minutes. It might be crashlooping.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: '{{ $labels.job }} too many restarts (instance {{ $labels.instance }})'
+          expr: changes(process_start_time_seconds{job=~".*(victoria-?logs|vlstorage|vlselect|vlinsert|vlagent|vlsingle).*"}[15m]) > 2
+          labels:
+            severity: critical
+        - alert: ServiceDown
+          annotations:
+            description: |-
+              {{ $labels.instance }} of job {{ $labels.job }} has been down for more than 2 minutes.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Service {{ $labels.job }} is down on {{ $labels.instance }}
+          expr: up{job=~".*(victoria-?logs|vlstorage|vlselect|vlinsert|vlagent|vlsingle).*"} == 0
+          for: 2m
+          labels:
+            severity: critical
+    - name: vlagent
+      rules:
+        - alert: RejectedRemoteWriteDataBlocksAreDropped
+          annotations:
+            description: |-
+              Job "{{ $labels.job }}" on instance {{ $labels.instance }} drops the rejected by remote-write server data blocks. Check the logs to find the reason for rejects.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: vlagent is dropping data blocks that are rejected by remote storage
+          expr: sum(increase(vlagent_remotewrite_packets_dropped_total[5m])) without (url) > 0
+          for: 15m
+          labels:
+            severity: warning
+        - alert: TooManyRemoteWriteErrors
+          annotations:
+            description: |-
+              vlagent fails to push data via remote write protocol to destination "{{ $labels.url }}"
+               Ensure that destination is up and reachable.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Job "{{ $labels.job }}" on instance {{ $labels.instance }} fails to push to remote storage
+          expr: rate(vlagent_remotewrite_retries_count_total[5m]) > 0
+          for: 15m
+          labels:
+            severity: warning
+        - alert: RemoteWriteConnectionIsSaturated
+          annotations:
+            description: |-
+              The remote write connection between vlagent "{{ $labels.job }}" (instance {{ $labels.instance }}) and destination "{{ $labels.url }}" is saturated by more than 90% and vlagent won't be able to keep up.
+               There could be the following reasons for this:
+               * vlagent can't send data fast enough through the existing network connections. Increase `-remoteWrite.queues` cmd-line flag value to establish more connections per destination.
+               * remote destination can't accept data fast enough. Check if remote destination has enough resources for processing.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Remote write connection from "{{ $labels.job }}" (instance {{ $labels.instance }}) to {{ $labels.url }} is saturated
+          expr: rate(vlagent_remotewrite_send_duration_seconds_total[5m]) / vlagent_remotewrite_queues > 0.9
+          for: 15m
+          labels:
+            severity: warning
+        - alert: PersistentQueueRunsOutOfSpaceIn12Hours
+          annotations:
+            description: |-
+              RemoteWrite destination ({{ $labels.url }}) is unavailable or unable to receive data in a timely manner, so the persistent queue size is growing. Once the available space is exhausted, some samples will be discarded and cause incident. Please check the health of remoteWrite destination ({{ $labels.url }}).
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Persistent Queue (url {{ $labels.url }}) of {{ $labels.instance }} (job:{{ $labels.job }}) will run out of space in 12 hours.
+          expr: |-
+            (
+              (sum(vm_persistentqueue_free_disk_space_bytes{job=~".*(victoria-?logs|vlstorage|vlselect|vlinsert|vlagent|vlsingle).*"}) by (job, instance, path)) /
+              (sum(deriv(vm_persistentqueue_bytes_pending{job=~".*(victoria-?logs|vlstorage|vlselect|vlinsert|vlagent|vlsingle).*"}[1m])) by (job, instance, path) > 0)
+            ) * on(job, instance, path) group_left(url)
+            (vlagent_remotewrite_pending_data_bytes * 0 + 1) < 12 * 3600 >0
+          for: 10m
+          labels:
+            severity: warning
+        - alert: PersistentQueueRunsOutOfSpaceIn4Hours
+          annotations:
+            description: |-
+              RemoteWrite destination ({{ $labels.url }}) is unavailable or unable to receive data in a timely manner, so the persistent queue size is growing. Once the available space is exhausted, some samples will be discarded and cause incident. Please check the health of remoteWrite destination ({{ $labels.url }}).
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Persistent Queue (url {{ $labels.url }}) of {{ $labels.instance }} (job:{{ $labels.job }}) will run out of space in 4 hours.
+          expr: |-
+            (
+              (sum(vm_persistentqueue_free_disk_space_bytes{job=~".*(victoria-?logs|vlstorage|vlselect|vlinsert|vlagent|vlsingle).*"}) by (job, instance, path)) /
+              (sum(deriv(vm_persistentqueue_bytes_pending{job=~".*(victoria-?logs|vlstorage|vlselect|vlinsert|vlagent|vlsingle).*"}[1m])) by (job, instance, path) > 0)
+            ) * on(job, instance, path) group_left(url)
+            (vlagent_remotewrite_pending_data_bytes * 0 + 1) < 4 * 3600 >0
+          for: 10m
+          labels:
+            severity: critical
+    - name: vlogs
+      rules:
+        - alert: DiskRunsOutOfSpace
+          annotations:
+            description: |-
+              Disk utilisation on instance {{ $labels.instance }} is more than 80%.
+               Having less than 20% of free disk space could cripple merge processes and overall performance. Consider to limit the ingestion rate, decrease retention or scale the disk space if possible.
+              Check first: the component's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="monitoring"}) and its dashboard in Grafana's VictoriaMetrics folder.
+            summary: Instance {{ $labels.instance }} (job={{ $labels.job }}) will run out of disk space soon
+          expr: |-
+            sum(vl_data_size_bytes) by(job, instance) /
+            (
+             sum(vl_free_disk_space_bytes) by(job, instance) +
+             sum(vl_data_size_bytes) by(job, instance)
+            ) > 0.8
+          for: 30m
+          labels:
+            severity: critical

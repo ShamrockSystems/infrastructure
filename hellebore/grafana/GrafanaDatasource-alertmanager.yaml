@@ -1,0 +1,23 @@
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDatasource
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  name: alertmanager
+  namespace: monitoring
+spec:
+  datasource:
+    access: proxy
+    editable: false
+    isDefault: false
+    jsonData:
+      handleGrafanaManagedAlerts: false
+      implementation: prometheus
+    name: Alertmanager
+    type: alertmanager
+    uid: alertmanager
+    url: http://vmalertmanager-hellebore.monitoring.svc:9093
+  instanceSelector:
+    matchLabels:
+      dashboards: grafana
+  uid: alertmanager

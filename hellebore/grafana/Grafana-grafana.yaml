@@ -60,7 +60,8 @@ spec:
     snapshots:
       external_enabled: "false"
     unified_alerting:
-      enabled: "false"
+      enabled: "true"
+      execute_alerts: "false"
     users:
       allow_sign_up: "false"
   deployment:

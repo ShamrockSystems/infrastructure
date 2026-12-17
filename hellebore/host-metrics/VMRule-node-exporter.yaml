@@ -9,7 +9,9 @@ spec:
       rules:
         - alert: NodeFilesystemSpaceFillingUp
           annotations:
-            description: Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available space left and is filling up.
+            description: |-
+              Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available space left and is filling up.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefilesystemspacefillingup
             summary: Filesystem is predicted to run out of space within the next 24 hours.
           expr: |
@@ -25,7 +27,9 @@ spec:
             severity: warning
         - alert: NodeFilesystemSpaceFillingUp
           annotations:
-            description: Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available space left and is filling up fast.
+            description: |-
+              Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available space left and is filling up fast.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefilesystemspacefillingup
             summary: Filesystem is predicted to run out of space within the next 4 hours.
           expr: |
@@ -41,7 +45,9 @@ spec:
             severity: critical
         - alert: NodeFilesystemAlmostOutOfSpace
           annotations:
-            description: Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available space left.
+            description: |-
+              Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available space left.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefilesystemalmostoutofspace
             summary: Filesystem has less than 5% space left.
           expr: |
@@ -55,7 +61,9 @@ spec:
             severity: warning
         - alert: NodeFilesystemAlmostOutOfSpace
           annotations:
-            description: Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available space left.
+            description: |-
+              Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available space left.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefilesystemalmostoutofspace
             summary: Filesystem has less than 3% space left.
           expr: |
@@ -69,7 +77,9 @@ spec:
             severity: critical
         - alert: NodeFilesystemFilesFillingUp
           annotations:
-            description: Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available inodes left and is filling up.
+            description: |-
+              Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available inodes left and is filling up.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefilesystemfilesfillingup
             summary: Filesystem is predicted to run out of inodes within the next 24 hours.
           expr: |
@@ -85,7 +95,9 @@ spec:
             severity: warning
         - alert: NodeFilesystemFilesFillingUp
           annotations:
-            description: Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available inodes left and is filling up fast.
+            description: |-
+              Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available inodes left and is filling up fast.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefilesystemfilesfillingup
             summary: Filesystem is predicted to run out of inodes within the next 4 hours.
           expr: |
@@ -101,7 +113,9 @@ spec:
             severity: critical
         - alert: NodeFilesystemAlmostOutOfFiles
           annotations:
-            description: Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available inodes left.
+            description: |-
+              Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available inodes left.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefilesystemalmostoutoffiles
             summary: Filesystem has less than 5% inodes left.
           expr: |
@@ -115,7 +129,9 @@ spec:
             severity: warning
         - alert: NodeFilesystemAlmostOutOfFiles
           annotations:
-            description: Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available inodes left.
+            description: |-
+              Filesystem on {{ $labels.device }}, mounted on {{ $labels.mountpoint }}, at {{ $labels.instance }} has only {{ printf "%.2f" $value }}% available inodes left.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefilesystemalmostoutoffiles
             summary: Filesystem has less than 3% inodes left.
           expr: |
@@ -129,7 +145,9 @@ spec:
             severity: critical
         - alert: NodeNetworkReceiveErrs
           annotations:
-            description: '{{ $labels.instance }} interface {{ $labels.device }} has encountered {{ printf "%.0f" $value }} receive errors in the last two minutes.'
+            description: |-
+              {{ $labels.instance }} interface {{ $labels.device }} has encountered {{ printf "%.0f" $value }} receive errors in the last two minutes.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodenetworkreceiveerrs
             summary: Network interface is reporting many receive errors.
           expr: |
@@ -139,7 +157,9 @@ spec:
             severity: warning
         - alert: NodeNetworkTransmitErrs
           annotations:
-            description: '{{ $labels.instance }} interface {{ $labels.device }} has encountered {{ printf "%.0f" $value }} transmit errors in the last two minutes.'
+            description: |-
+              {{ $labels.instance }} interface {{ $labels.device }} has encountered {{ printf "%.0f" $value }} transmit errors in the last two minutes.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodenetworktransmiterrs
             summary: Network interface is reporting many transmit errors.
           expr: |
@@ -149,7 +169,9 @@ spec:
             severity: warning
         - alert: NodeHighNumberConntrackEntriesUsed
           annotations:
-            description: '{{ $labels.instance }} {{ $value | humanizePercentage }} of conntrack entries are used.'
+            description: |-
+              {{ $labels.instance }} {{ $value | humanizePercentage }} of conntrack entries are used.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodehighnumberconntrackentriesused
             summary: Number of conntrack are getting close to the limit.
           expr: |
@@ -158,7 +180,9 @@ spec:
             severity: warning
         - alert: NodeTextFileCollectorScrapeError
           annotations:
-            description: Node Exporter text file collector on {{ $labels.instance }} failed to scrape.
+            description: |-
+              Node Exporter text file collector on {{ $labels.instance }} failed to scrape.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodetextfilecollectorscrapeerror
             summary: Node Exporter text file collector failed to scrape.
           expr: |
@@ -167,7 +191,9 @@ spec:
             severity: warning
         - alert: NodeClockSkewDetected
           annotations:
-            description: Clock at {{ $labels.instance }} is out of sync by more than 0.05s. Ensure NTP is configured correctly on this host.
+            description: |-
+              Clock at {{ $labels.instance }} is out of sync by more than 0.05s. Ensure NTP is configured correctly on this host.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodeclockskewdetected
             summary: Clock skew detected.
           expr: |
@@ -187,7 +213,9 @@ spec:
             severity: warning
         - alert: NodeClockNotSynchronising
           annotations:
-            description: Clock at {{ $labels.instance }} is not synchronising. Ensure NTP is configured on this host.
+            description: |-
+              Clock at {{ $labels.instance }} is not synchronising. Ensure NTP is configured on this host.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodeclocknotsynchronising
             summary: Clock not synchronising.
           expr: |
@@ -199,7 +227,9 @@ spec:
             severity: warning
         - alert: NodeRAIDDegraded
           annotations:
-            description: RAID array '{{ $labels.device }}' at {{ $labels.instance }} is in degraded state due to one or more disks failures. Number of spare drives is insufficient to fix issue automatically.
+            description: |-
+              RAID array '{{ $labels.device }}' at {{ $labels.instance }} is in degraded state due to one or more disks failures. Number of spare drives is insufficient to fix issue automatically.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/noderaiddegraded
             summary: RAID Array is degraded.
           expr: |
@@ -209,7 +239,9 @@ spec:
             severity: critical
         - alert: NodeRAIDDiskFailure
           annotations:
-            description: At least one device in RAID array at {{ $labels.instance }} failed. Array '{{ $labels.device }}' needs attention and possibly a disk swap.
+            description: |-
+              At least one device in RAID array at {{ $labels.instance }} failed. Array '{{ $labels.device }}' needs attention and possibly a disk swap.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/noderaiddiskfailure
             summary: Failed device in RAID array.
           expr: |
@@ -218,7 +250,9 @@ spec:
             severity: warning
         - alert: NodeFileDescriptorLimit
           annotations:
-            description: File descriptors limit at {{ $labels.instance }} is currently at {{ printf "%.2f" $value }}%.
+            description: |-
+              File descriptors limit at {{ $labels.instance }} is currently at {{ printf "%.2f" $value }}%.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefiledescriptorlimit
             summary: Kernel is predicted to exhaust file descriptors limit soon.
           expr: |
@@ -230,7 +264,9 @@ spec:
             severity: warning
         - alert: NodeFileDescriptorLimit
           annotations:
-            description: File descriptors limit at {{ $labels.instance }} is currently at {{ printf "%.2f" $value }}%.
+            description: |-
+              File descriptors limit at {{ $labels.instance }} is currently at {{ printf "%.2f" $value }}%.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodefiledescriptorlimit
             summary: Kernel is predicted to exhaust file descriptors limit soon.
           expr: |
@@ -242,8 +278,9 @@ spec:
             severity: critical
         - alert: NodeCPUHighUsage
           annotations:
-            description: |
+            description: |-
               CPU usage at {{ $labels.instance }} has been above 90% for the last 15 minutes, is currently at {{ printf "%.2f" $value }}%.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodecpuhighusage
             summary: High CPU usage.
           expr: |
@@ -253,9 +290,10 @@ spec:
             severity: info
         - alert: NodeSystemSaturation
           annotations:
-            description: |
+            description: |-
               System load per core at {{ $labels.instance }} has been above 2 for the last 15 minutes, is currently at {{ printf "%.2f" $value }}.
               This might indicate this instance resources saturation and can cause it becoming unresponsive.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodesystemsaturation
             summary: System saturated, load per core is very high.
           expr: |
@@ -266,9 +304,10 @@ spec:
             severity: warning
         - alert: NodeMemoryMajorPagesFaults
           annotations:
-            description: |
+            description: |-
               Memory major pages are occurring at very high rate at {{ $labels.instance }}, 500 major page faults per second for the last 15 minutes, is currently at {{ printf "%.2f" $value }}.
               Please check that there is enough memory available at this instance.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodememorymajorpagesfaults
             summary: Memory major page faults are occurring at very high rate.
           expr: |
@@ -278,8 +317,9 @@ spec:
             severity: warning
         - alert: NodeMemoryHighUtilization
           annotations:
-            description: |
+            description: |-
               Memory is filling up at {{ $labels.instance }}, has been above 90% for the last 15 minutes, is currently at {{ printf "%.2f" $value }}%.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodememoryhighutilization
             summary: Host is running out of memory.
           expr: |
@@ -289,9 +329,10 @@ spec:
             severity: warning
         - alert: NodeDiskIOSaturation
           annotations:
-            description: |
+            description: |-
               Disk IO queue (aqu-sq) is high on {{ $labels.device }} at {{ $labels.instance }}, has been above 10 for the last 30 minutes, is currently at {{ printf "%.2f" $value }}.
               This symptom might indicate disk saturation.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodediskiosaturation
             summary: Disk IO queue is high.
           expr: |
@@ -301,7 +342,9 @@ spec:
             severity: warning
         - alert: NodeSystemdServiceFailed
           annotations:
-            description: Systemd service {{ $labels.name }} has entered failed state at {{ $labels.instance }}
+            description: |-
+              Systemd service {{ $labels.name }} has entered failed state at {{ $labels.instance }}
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodesystemdservicefailed
             summary: Systemd service has entered failed state.
           expr: |
@@ -311,7 +354,9 @@ spec:
             severity: warning
         - alert: NodeSystemdServiceCrashlooping
           annotations:
-            description: Systemd service {{ $labels.name }} has being restarted too many times at {{ $labels.instance }} for the last 15 minutes. Please check if service is crash looping.
+            description: |-
+              Systemd service {{ $labels.name }} has being restarted too many times at {{ $labels.instance }} for the last 15 minutes. Please check if service is crash looping.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodesystemdservicecrashlooping
             summary: Systemd service keeps restaring, possibly crash looping.
           expr: |
@@ -321,7 +366,9 @@ spec:
             severity: warning
         - alert: NodeBondingDegraded
           annotations:
-            description: Bonding interface {{ $labels.master }} on {{ $labels.instance }} is in degraded state due to one or more slave failures.
+            description: |-
+              Bonding interface {{ $labels.master }} on {{ $labels.instance }} is in degraded state due to one or more slave failures.
+              Check first: the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder.
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodebondingdegraded
             summary: Bonding interface is degraded.
           expr: |

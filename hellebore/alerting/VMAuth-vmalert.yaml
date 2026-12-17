@@ -1,0 +1,35 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAuth
+metadata:
+  name: vmalert
+  namespace: monitoring
+spec:
+  podDisruptionBudget:
+    minAvailable: 1
+  port: "8427"
+  replicaCount: 2
+  resources:
+    limits:
+      memory: 256Mi
+    requests:
+      cpu: 20m
+      memory: 64Mi
+  topologySpreadConstraints:
+    - labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: monitoring
+          app.kubernetes.io/instance: vmalert
+          app.kubernetes.io/name: vmauth
+          managed-by: vm-operator
+      maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+  unauthorizedUserAccessSpec:
+    url_map:
+      - src_paths:
+          - ^/select/logsql/.*$
+        url_prefix: http://vlsingle-hellebore.monitoring.svc:9428
+      - src_paths:
+          - ^/.*$
+        url_prefix: http://vmsingle-hellebore.monitoring.svc:8428
+  useDefaultResources: false
