@@ -47,6 +47,12 @@
 # the scrape verifies the certificate with `tlsConfig.serverName` and no
 # extra CA mount.
 #
+# Alerts (VMRule `openbao` in `monitoring`, for ./alerting.nix): OpenBaoSealed
+# when a server reports `vault_core_unsealed` 0 (OpenBao keeps Vault's
+# metric names; the gauge is refreshed while sealed, so a sealed server is
+# still scraped), and OpenBaoUnreachable when VMAgent cannot scrape a server
+# at all. Either means the nodes' TPM unseal did not work for it.
+#
 # A second listener, on the pod's loopback only (8202), keeps the legacy
 # unauthenticated rekey and generate-root endpoints, which OpenBao turns
 # off by default since 2.5 because anyone who can reach them can cancel an
@@ -154,6 +160,31 @@ in
     let
       inherit (import ./_nix-image.nix { inherit pkgs nix-snapshotter; }) buildNixImage;
       monitoring = import ./_monitoring.nix;
+      rules = import ./_alert-rules.nix { inherit lib pkgs; };
+      unsealCheck = "`kubectl -n openbao get pods` and that pod's log, then `systemctl status openbao-unseal` and its journal on the hellebore nodes (a node whose TPM share stops decrypting needs `just bao rekey`, docs/kubernetes/identity-and-secrets.md).";
+      vmRule = rules.vmRule "openbao" [
+        {
+          name = "openbao";
+          rules = [
+            (rules.alert {
+              name = "OpenBaoSealed";
+              expr = ''vault_core_unsealed{job="${app}"} == 0'';
+              for = "5m";
+              severity = "critical";
+              summary = "OpenBao server {{ $labels.pod }} is sealed";
+              description = "It has been sealed for 5 minutes; with two of three sealed OpenBao serves nothing (SSH certificates, GitHub tokens, deploys, grants). Check first: ${unsealCheck}";
+            })
+            (rules.alert {
+              name = "OpenBaoUnreachable";
+              expr = ''up{job="${app}"} == 0'';
+              for = "10m";
+              severity = "warning";
+              summary = "VMAgent cannot scrape OpenBao server {{ $labels.pod }}";
+              description = "Its metrics listener (8203) has not answered for 10 minutes: the pod is down, crash-looping or not yet serving TLS. Check first: ${unsealCheck}";
+            })
+          ];
+        }
+      ];
       address = addressOf cluster;
       labels."app.kubernetes.io/name" = app;
       pods = serverNames cluster;
@@ -729,6 +760,7 @@ in
         };
 
         yamls = map builtins.toJSON [
+          vmRule
           {
             apiVersion = "objectbucket.io/v1alpha1";
             kind = "ObjectBucketClaim";

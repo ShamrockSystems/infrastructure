@@ -49,14 +49,49 @@
 # ServiceMonitor needing the day-2 prometheus-operator CRDs
 # (./victoria-metrics.nix) on a fresh cluster.
 #
+# Alerts (VMRule `cert-manager` in `monitoring`, for ./alerting.nix):
+# CertificateExpiring at 14 days left (warning) and 3 days (critical):
+# Let's Encrypt certificates renew at 30 days left, so 14 means renewal has
+# been failing for two weeks; CertificateNotReady after 30 minutes. The
+# ServiceMonitor keeps the target's labels, so a Certificate's own namespace
+# arrives as `exported_namespace`.
+#
 # Version: v1.21.3 (newest stable on 2026-12-02). Its CRDs come with the
 # chart (crds.enabled); crds.keep leaves them in place if the app is ever
 # removed, so Certificates are not deleted with it.
 {
   den.aspects.cert-manager.k8s =
-    { pkgs, ... }:
+    { lib, pkgs, ... }:
     let
       version = "v1.21.3";
+      rules = import ./_alert-rules.nix { inherit lib pkgs; };
+      certificate = "{{ or $labels.exported_namespace $labels.namespace }}/{{ $labels.name }}";
+      checkFirst = "`kubectl -n <namespace> describe certificate <name>` and its newest CertificateRequest, Order and Challenge, then the cert-manager controller's logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace=\"cert-manager\"}).";
+      expiring = severity: days: {
+        name = "CertificateExpiring";
+        expr = "certmanager_certificate_expiration_timestamp_seconds - time() < ${toString days} * 86400";
+        for = "1h";
+        inherit severity;
+        summary = "Certificate ${certificate} expires in under ${toString days} days";
+        description = "It expires {{ $value | humanizeDuration }} from now; cert-manager renews at 30 days left, so renewal is failing. Check first: ${checkFirst}";
+      };
+      vmRule = rules.vmRule "cert-manager" [
+        {
+          name = "cert-manager";
+          rules = [
+            (rules.alert (expiring "warning" 14))
+            (rules.alert (expiring "critical" 3))
+            (rules.alert {
+              name = "CertificateNotReady";
+              expr = ''max by (name, exported_namespace, namespace) (certmanager_certificate_ready_status{condition=~"False|Unknown"}) == 1'';
+              for = "30m";
+              severity = "warning";
+              summary = "Certificate ${certificate} is not Ready";
+              description = "Its Ready condition has been False or Unknown for 30 minutes, so the Secret it should fill is missing or stale. Check first: ${checkFirst}";
+            })
+          ];
+        }
+      ];
     in
     {
       applications.cert-manager = {
@@ -131,6 +166,7 @@
               ];
             };
           })
+          (builtins.toJSON vmRule)
         ];
       };
     };

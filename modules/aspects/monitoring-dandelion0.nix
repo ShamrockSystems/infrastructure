@@ -32,6 +32,21 @@
 # gets it through a systemd credential (not a world-readable path and not in
 # the Nix store), and the scrape configs name the credential file. Strata's
 # unit is unchanged, so deploying this does not restart strata-flash-next.
+#
+# Rules (VMRule `gpu-and-disks`, beside the dashboards, for VMAlert):
+#   - GPUPowerBrake: bit 0x80 (HW power brake slowdown, PCIe PWRBRK#, pin
+#     B30) in `clocks_event_reasons.active`, or the exporter's own
+#     `hw_power_brake_slowdown` flag, on any GPU. The board asserts it and
+#     the P40s have Kapton tape over the pin (docs/estate/dandelion0.md);
+#     when it comes back, P40 throughput falls to about a quarter while
+#     nvidia-smi's clock readings look normal. The metric name prefix is
+#     matched for `clocks_event_reasons` and the older
+#     `clocks_throttle_reasons`, whichever the driver reports.
+#   - SMART, on every host that runs smartctl_exporter (dandelion0's SMR
+#     HDD, NVMe and root SSD; the hellebores' boot NVMe): overall health
+#     failed, an NVMe critical warning, and media errors or reallocated,
+#     pending or uncorrectable sectors growing. The Ceph OSD disks are
+#     Ceph's (devicehealth and Rook's rules), not here.
 { den, ... }:
 {
   den.aspects.monitoring-dandelion0.nixos =
@@ -83,9 +98,65 @@
   # GrafanaDashboard is a cluster (k8s) object, so this is a separate aspect
   # included by the hellebore cluster.
   den.aspects.monitoring-dandelion0-dashboards.k8s =
-    { pkgs, ... }:
+    { lib, pkgs, ... }:
     let
       mkDashboard = import ../kubernetes/apps/_grafana-dashboard.nix { inherit pkgs; };
+      rules = import ../kubernetes/apps/_alert-rules.nix { inherit lib pkgs; };
+      reasons = kind: ''{__name__=~"nvidia_smi_clocks_(event|throttle)_reasons_${kind}"}'';
+
+      vmRule = rules.vmRule "gpu-and-disks" [
+        {
+          name = "gpu";
+          rules = [
+            (rules.alert {
+              name = "GPUPowerBrake";
+              # bitmap_and drops the name; join gpu_info for the card's name.
+              expr = ''
+                max by (host, uuid) (
+                  (bitmap_and(${reasons "active"}, 128) > 0)
+                  or (${reasons "hw_power_brake_slowdown"} == 1)
+                )
+                * on (host, uuid) group_left (name) nvidia_smi_gpu_info
+              '';
+              for = "2m";
+              severity = "warning";
+              summary = "{{ $labels.name }} on {{ $labels.host }} is held by the PCIe power brake (0x80)";
+              description = "clocks_event_reasons has bit 0x80 (HW power brake slowdown) set on GPU {{ $labels.uuid }}: the board is asserting PWRBRK# (PCIe pin B30) and the card runs at about a quarter of its speed. Check first: the Kapton tape over pin B30 on that card (docs/estate/dandelion0.md), then `nvidia-smi -q -d PERFORMANCE` on {{ $labels.host }}.";
+            })
+          ];
+        }
+        {
+          name = "smart";
+          rules = [
+            (rules.alert {
+              name = "SmartDeviceFailing";
+              expr = "smartctl_device_smart_status != 1";
+              for = "10m";
+              severity = "critical";
+              summary = "SMART health check failed for {{ $labels.device }} on {{ $labels.host }}";
+              description = "The drive reports that its overall SMART self-assessment failed: it predicts its own failure. Check first: `sudo smartctl -a {{ $labels.device }}` on {{ $labels.host }}, and whether what is on it is backed up, then plan the replacement.";
+            })
+            (rules.alert {
+              name = "SmartNvmeCriticalWarning";
+              expr = "smartctl_device_critical_warning > 0";
+              for = "10m";
+              severity = "warning";
+              summary = "NVMe {{ $labels.device }} on {{ $labels.host }} reports a critical warning";
+              description = "The NVMe critical-warning bitmap is {{ $value }} (spare below threshold, temperature, reliability degraded, read-only or volatile memory backup failed). Check first: `sudo smartctl -a {{ $labels.device }}` on {{ $labels.host }} (Critical Warning, Available Spare, Percentage Used, Temperature).";
+            })
+            (rules.alert {
+              name = "SmartDeviceErrorsGrowing";
+              expr = ''
+                increase(smartctl_device_media_errors[1h]) > 0
+                or increase(smartctl_device_attribute{attribute_value_type="raw",attribute_name=~"Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|Reported_Uncorrect"}[1h]) > 0
+              '';
+              severity = "warning";
+              summary = "{{ $labels.device }} on {{ $labels.host }} is accumulating bad sectors or media errors";
+              description = "A media-error or bad-sector counter ({{ $labels.attribute_name }}) grew in the last hour; one bad block is wear, a growing count is a failing drive. Check first: `sudo smartctl -a {{ $labels.device }}` on {{ $labels.host }} and the SMART dashboard (Grafana > Hosts) for the trend.";
+            })
+          ];
+        }
+      ];
     in
     {
       applications.host-metrics = {
@@ -116,6 +187,7 @@
             hash = "sha256-E1f+UvVNxg9DsvkLIsUwIqfFm5K+Wd4kKIg+8h1uxpg=";
             inputNames = [ "DS_VICTORIAMETRICS" ];
           }))
+          (builtins.toJSON vmRule)
         ];
       };
     };

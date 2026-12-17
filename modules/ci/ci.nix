@@ -15,6 +15,17 @@
 #                       stack's JSON.
 #   nixfmt              every .nix file formatted (nixfmt, the flake's
 #                       nixpkgs' version).
+#   alert-rules-<env>   every VMRule each day-2 environment renders passes
+#                       `vmalert -dryRun` (nixpkgs' vmalert, the version
+#                       the cluster runs: MetricsQL, LogsQL and annotation
+#                       templates), every alerting rule has a summary, a
+#                       description ending in what to check first ("Check
+#                       first:") and a severity of critical, warning, info
+#                       or none (../kubernetes/apps/_alert-rules.nix), and
+#                       the VMAlertmanager's config passes `amtool
+#                       check-config` (../kubernetes/apps/alerting.nix).
+#   heartbeat           the dead-man's switch receiver's end-to-end test
+#                       (../aspects/services/heartbeat/).
 #   herdr-continuity-extension-tests
 #                       the pi continuity extension's own node:test suite
 #                       (unit + AgentSession e2e), against nixpkgs-unstable's
@@ -83,6 +94,49 @@ let
   effectChecks =
     prefix: effects:
     lib.mapAttrs' (name: e: lib.nameValuePair "effect-${prefix}${name}" (effectDeps e)) effects;
+
+  # See the header. The rules are read from the rendered environment, so
+  # what is checked is what Argo applies.
+  alertRules =
+    name: env:
+    pkgs.runCommand "alert-rules-${name}"
+      {
+        nativeBuildInputs = [
+          pkgs.yq-go
+          pkgs.jq
+          pkgs.victoriametrics
+          pkgs.prometheus-alertmanager
+        ];
+        rendered = env.environmentPackage;
+      }
+      ''
+        set -eu
+        mkdir rules
+        find -L "$rendered" -name 'VMRule-*.yaml' | sort | while read -r f; do
+          app=$(basename "$(dirname "$f")")
+          yq '.spec' "$f" > "rules/$app-$(basename "$f")"
+        done
+        ls rules | grep -q . || { echo "no VMRules rendered" >&2; exit 1; }
+
+        vmalert -dryRun -rule='rules/*.yaml' -loggerLevel=ERROR
+
+        bad=$(yq -o=json -I=0 '[.groups[].rules[] | select(.alert)
+          | select((.annotations.summary // "") == "" or (.annotations.description // "") == ""
+                   or ((.annotations.description // "") | contains("Check first:") | not)
+                   or ((.labels.severity // "") | test("^(critical|warning|info|none)$") | not))
+          | .alert] | .[]' rules/*.yaml)
+        if [ -n "$bad" ]; then
+          echo "alerting rules without summary, a description saying what to check first, or a known severity:" >&2
+          echo "$bad" >&2
+          exit 1
+        fi
+
+        find -L "$rendered" -name 'VMAlertmanager-*.yaml' | while read -r f; do
+          yq '.spec.configRawYaml' "$f" > alertmanager.yaml
+          amtool check-config alertmanager.yaml
+        done
+        touch "$out"
+      '';
 in
 {
   imports = [ inputs.den.flakeOutputs.checks ];
@@ -94,11 +148,15 @@ in
     // lib.mapAttrs' (
       name: env: lib.nameValuePair "k8s-${name}" env.environmentPackage
     ) config.flake.nixidyEnvs.x86_64-linux
+    // lib.mapAttrs' (name: env: lib.nameValuePair "alert-rules-${name}" (alertRules name env)) (
+      lib.filterAttrs (name: _: !lib.hasSuffix "-bootstrap" name) config.flake.nixidyEnvs.x86_64-linux
+    )
     // effectChecks "" hci.onPush.default.outputs.effects
     // effectChecks "manual-" hci.onSchedule.manual.outputs.effects
     // effectChecks "event-" hci.onEvent.pull_request
     // {
       inherit (packages) arista-startup-config easysmart-config;
+      heartbeat = (import ../aspects/services/heartbeat/_package.nix { inherit pkgs; }).test;
       tofu-cloudflare = packages.tofu-cloudflare.config;
       tofu-openbao = packages.tofu-openbao.config;
 

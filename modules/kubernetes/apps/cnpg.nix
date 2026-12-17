@@ -26,12 +26,75 @@
 # Cluster gets its own PodMonitor from ./_monitoring.nix next to its
 # AuthorizationPolicy, which admits VMAgent on 9187.
 #
+# Alerts (VMRule `cnpg` in `monitoring`, for ./alerting.nix):
+#   - the operator release's own sample rules
+#     (docs/src/samples/monitoring/prometheusrule.yaml at v1.30.2, pinned):
+#     long transactions, waiting backends, XID age, replication lag over
+#     5 minutes, WAL archiving failing, deadlocks, and a replica whose WAL
+#     receiver is down (ReplicaFailingReplication);
+#   - CNPGInstanceDown: an instance's exporter reports PostgreSQL down;
+#   - CNPGFailover, a LogsQL rule (VictoriaLogs): the operator logs
+#     "Failing over" with the new primary when it promotes a replica after
+#     the primary failed. A log line is the event itself; from metrics it
+#     would be a guess at which pod stopped being in recovery, which a
+#     planned switchover (a rolling update) does too. vlagent parses the
+#     operator's JSON lines, so `namespace`, `name` and `newPrimary` are
+#     fields.
+#
 # Version: chart 0.29.2, operator 1.30.2 (2026-11-17).
 {
   den.aspects.cnpg.k8s =
-    { cluster, pkgs, ... }:
+    {
+      cluster,
+      lib,
+      pkgs,
+      ...
+    }:
     let
       chartVersion = "0.29.2";
+      operatorVersion = "1.30.2";
+      rules = import ./_alert-rules.nix { inherit lib pkgs; };
+      checkFirst = "`kubectl -n {{ $labels.namespace }} get clusters.postgresql.cnpg.io` and `describe` the Cluster (its status names the primary and each instance's state), then the instance pod's logs and the operator's (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace=\"cnpg-system\"}).";
+      vmRule = rules.vmRule "cnpg" (
+        rules.pinnedGroups {
+          name = "cnpg";
+          src = pkgs.fetchurl {
+            url = "https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v${operatorVersion}/docs/src/samples/monitoring/prometheusrule.yaml";
+            hash = "sha256-iKe3IVLus3VzgowkimaeHwe1iqkqxK5ntdvlKTi2ljA=";
+          };
+          path = ".spec.groups";
+          inherit checkFirst;
+        }
+        ++ [
+          {
+            name = "cnpg-instances";
+            rules = [
+              (rules.alert {
+                name = "CNPGInstanceDown";
+                expr = "cnpg_collector_up == 0";
+                for = "5m";
+                severity = "critical";
+                summary = "PostgreSQL in {{ $labels.namespace }}/{{ $labels.pod }} is down";
+                description = "The instance manager's exporter cannot reach its PostgreSQL. If it is the primary, CNPG fails over; if a replica, the Cluster runs degraded. Check first: ${checkFirst}";
+              })
+            ];
+          }
+          {
+            name = "cnpg-failover";
+            type = "vlogs";
+            interval = "1m";
+            rules = [
+              (rules.alert {
+                name = "CNPGFailover";
+                expr = ''_time:5m {kubernetes.pod_namespace="${namespace}"} "Failing over" | stats by (namespace, name, newPrimary) count() as failovers'';
+                severity = "warning";
+                summary = "CNPG failed {{ $labels.namespace }}/{{ $labels.name }} over to {{ $labels.newPrimary }}";
+                description = "The operator promoted {{ $labels.newPrimary }} because the primary was unhealthy (not a planned switchover). The database is back, but find out why the old primary failed. Check first: ${checkFirst}";
+              })
+            ];
+          }
+        ]
+      );
       namespace = "cnpg-system";
       multiNode = builtins.length cluster.nodes > 1;
       retry = {
@@ -80,6 +143,8 @@
             ];
           };
         };
+
+        yamls = [ (builtins.toJSON vmRule) ];
       };
     };
 }

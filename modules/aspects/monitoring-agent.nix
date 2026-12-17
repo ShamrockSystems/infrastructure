@@ -67,14 +67,26 @@
 # `config.shamrock.monitoring.agent.enable` is exposed per host, and the
 # aspect is visible on
 # the den host entity (`host.hasAspect den.aspects.monitoring-agent`, like
-# deploy-target in ../ci/effects.nix), so INFRA-14 can generate "host stopped
-# reporting" rules from hosts.nix without forcing NixOS evaluation.
+# deploy-target in ../ci/effects.nix), so the "host stopped reporting" rules
+# below are generated from hosts.nix without forcing NixOS evaluation.
 #
 # The Node Exporter Full dashboard and kube-prometheus v0.19.0's
 # node-exporter alert rules are a cluster (k8s) aspect in this file,
 # monitoring-agent-dashboards, included by kubernetes/hellebore.nix. The
 # rules' job="node-exporter" selector is rewritten to this agent's job `node`.
-{ den, ipam, ... }:
+#
+# Beside them, `HostStoppedReporting`: one rule per host that includes this
+# aspect (`hasAspect`, so no NixOS evaluation), firing when none of its
+# `up{job="node"}` samples arrived for 10 minutes. Pushing means the
+# cluster has no `up == 0` of its own for a host that is gone; absence is
+# the only signal, and absent_over_time needs the host named, hence one rule
+# each. A host that includes the aspect is covered with no change here.
+{
+  config,
+  den,
+  ipam,
+  ...
+}:
 let
   ingest = ipam.kubernetes.clusters.hellebore.loadBalancers.addresses.ingest;
   # The VMAuth Service exposes port 80 -> container 8427; journal-upload needs
@@ -299,6 +311,34 @@ in
     { lib, pkgs, ... }:
     let
       mkDashboard = import ../kubernetes/apps/_grafana-dashboard.nix { inherit pkgs; };
+      rules = import ../kubernetes/apps/_alert-rules.nix { inherit lib pkgs; };
+
+      # Every host that pushes (see the header).
+      reportingHosts = lib.attrNames (
+        lib.filterAttrs (_: h: h.hasAspect config.den.aspects.monitoring-agent) (
+          (config.den.hosts.x86_64-linux or { }) // (config.den.hosts.aarch64-linux or { })
+        )
+      );
+      hostsVmRule = rules.vmRule "hosts" [
+        {
+          name = "hosts";
+          rules = map (
+            host:
+            rules.alert {
+              name = "HostStoppedReporting";
+              expr = ''absent_over_time(up{job="node",host="${host}"}[10m])'';
+              for = "2m";
+              severity = "critical";
+              # One rule per host in one group: without the label every
+              # host's alert has the same label set and Alertmanager treats
+              # them as one.
+              labels.host = host;
+              summary = "${host} has sent no metrics for 10 minutes";
+              description = "No up{job=\"node\"} sample from ${host} reached VMSingle in 10 minutes: the host is down or off the network, or its vmagent stopped, or it cannot reach the ingest endpoint (${ingest.ipv4}). If several hosts fire at once, suspect the ingest VMAuth or VMSingle instead. Check first: `ssh ${host} systemctl status vmagent` (and its journal), then the vmauth-ingest pods.";
+            }
+          ) reportingHosts;
+        }
+      ];
 
       # kube-prometheus v0.19.0's node-exporter rules, rewritten from its
       # job="node-exporter" to this agent's job `node`.
@@ -326,7 +366,7 @@ in
           name = "node-exporter";
           namespace = "monitoring";
         };
-        spec.groups = nodeExporterGroups;
+        spec.groups = rules.withCheckFirst "the host in `instance` (`ssh <host>`): `df -h`, `systemctl --failed`, the journal (Grafana > Explore > VictoriaLogs), and Node Exporter Full in Grafana's Hosts folder." nodeExporterGroups;
       };
     in
     {
@@ -351,6 +391,7 @@ in
             hash = "sha256-5Y3cXcU11MkB+U2pZIvD49Wue2946Y4YW86LKJlhzqM=";
           }))
           (builtins.toJSON nodeExporterVmRule)
+          (builtins.toJSON hostsVmRule)
         ];
       };
     };

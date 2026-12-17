@@ -33,6 +33,6 @@ recorded: `nanokvm-dandelion0` at `10.60.0.20`, `nanokvm-hellebore0` at
 | Host | Where | Notes |
 |---|---|---|
 | `helianthus-gcp-e2micro-000` | GCP e2-micro, x86_64 | 1 GB |
-| `helianthus-oci-e2-1micro-000` | OCI E2.1.Micro, x86_64 | 1 GB |
+| `helianthus-oci-e2-1micro-000` | OCI E2.1.Micro, x86_64 | 1 GB; the dead-man's switch for cluster alerting (`services/heartbeat/`, off until its secrets exist) |
 | `helianthus-oci-e2-1micro-001` | OCI E2.1.Micro, x86_64 | 1 GB |
 | `helianthus-oci-a1flex4-24-000` | OCI A1.Flex, 2 OCPU / 12 GB as of 2026-12 (the name is an older shape), aarch64 | The fleet's aarch64 builder (by hand: `just pi-switch`; CI emulates aarch64 on the hellebores) |

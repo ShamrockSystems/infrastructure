@@ -63,6 +63,15 @@
   `deploy-jump`), once `keys.deployCa` is set; break-glass is the
   operator's own `just switch`, which doesn't need OpenBao.
 
+- **Alerting secrets** (`modules/kubernetes/apps/alerting.nix`): the
+  Alertmanager's Discord webhook and dead-man's switch URL,
+  `monitoring/discord-webhook` and `monitoring/heartbeat-url` in
+  `secrets/clusters/hellebore.yaml`, behind
+  `shamrock.kubernetes.alerting.{discordWebhook,heartbeatUrl}`; the
+  heartbeat host's own (`heartbeat/token`, `heartbeat/discord-webhook`,
+  `cloudflared/token`) in `secrets/hosts/helianthus-oci-e2-1micro-000.yaml`
+  behind `shamrock.heartbeat.enable`. The token is in both files.
+
 ## Hazards
 
 - **Kubernetes builds need their secrets.** A hellebore build fails sops

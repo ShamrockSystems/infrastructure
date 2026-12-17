@@ -128,8 +128,34 @@
   push (INFRA-9/10/11), UPS (INFRA-12), the remaining per-app monitors
   (INFRA-13; CNPG operator and databases are in place through
   `_monitoring.nix`, as are cert-manager, Kyverno, KubeVirt, CDI and
-  Rook/Ceph through their own operators/charts), alerting (INFRA-14) and
-  Kubernetes Events are separate tickets.
+  Rook/Ceph through their own operators/charts) and alerting (below) have
+  landed. Kubernetes Events are a separate ticket.
+
+- **Alerting** (`modules/kubernetes/apps/alerting.nix`, INFRA-14): Argo app
+  `alerting` in `monitoring`. VMAlert `hellebore` (1 replica,
+  `selectAllByDefault`: every VMRule in every namespace) queries through
+  VMAuth `vmalert` (`/select/logsql/.*` to VLSingle, everything else to
+  VMSingle), writes recording rules and alert state to VMSingle and sends
+  to VMAlertmanager `hellebore` (2 replicas, gossip, emptyDir). Routes:
+  critical and warning to Discord (`discord_configs`, the alerts channel
+  `1582677013825716356`), `Watchdog` every minute to the dead-man's switch
+  on `helianthus-oci-e2-1micro-000` (`modules/aspects/services/heartbeat/`,
+  which posts to Discord itself after 10 minutes without a beat), info and
+  none dropped; group by alertname and namespace; a critical inhibits the
+  same alert's warning. Both URLs are sops secrets (`monitoring/discord-webhook`,
+  `monitoring/heartbeat-url`) written by the nodes behind
+  `shamrock.kubernetes.alerting.{discordWebhook,heartbeatUrl}`, mounted as
+  optional Secrets and read at send time. Rules: kube-prometheus v0.19.0
+  (trimmed and rewritten in `alerting.nix`), VictoriaMetrics v1.158.0 and
+  VictoriaLogs v1.56.0 (an allowlist), and per-app VMRules beside their
+  metrics: hosts stopped reporting (generated from the hosts with the
+  `monitoring-agent` aspect), SMART and the P40 power brake, etcd and
+  node-exporter (`host-metrics`), Rook/Ceph, NUT, cert-manager, OpenBao,
+  CNPG (with a LogsQL failover rule). `modules/kubernetes/apps/_alert-rules.nix`
+  holds the builders; every alerting rule's description ends with what to
+  check first. Check `alert-rules-hellebore` runs `vmalert -dryRun` and
+  `amtool check-config` on the render. Grafana shows the Alertmanager as a
+  read-only datasource (Alerting > Alert rules / Silences).
 
 - **Host telemetry ingest** (`modules/kubernetes/apps/victoria-metrics.nix`,
   INFRA-9): a write-only VMAuth (`ingest`, 2 replicas spread over nodes) at
@@ -190,6 +216,8 @@
   Datasources `VictoriaMetrics` (VM plugin, default) and `VictoriaLogs`;
   dashboards are GrafanaDashboard CRs with JSON pinned by `fetchurl`
   (VictoriaMetrics' and VictoriaLogs' own, kube-prometheus v0.19.0's
-  Kubernetes ones rewritten to the VM datasource type). Most kube-prometheus
-  Compute Resources panels need the kubernetes-mixin recording rules, which
-  arrive with VMAlert (INFRA-14).
+  Kubernetes ones rewritten to the VM datasource type). The kube-prometheus
+  Compute Resources panels read the kubernetes-mixin recording rules that
+  VMAlert records (`alerting.nix`). Grafana evaluates no alerts; its
+  alerting UI is on (`execute_alerts=false`) only to browse the
+  `Alertmanager` datasource.
