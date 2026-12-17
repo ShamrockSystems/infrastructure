@@ -58,6 +58,41 @@
 # ContainerPathVolumes, which identity below needs; listed explicitly so a
 # change of default cannot drop it.
 #
+# ── Monitoring (INFRA-13) ────────────────────────────────────────────────
+#
+# KubeVirt: the KubeVirt CR names the cluster's VMAgent ServiceAccount as
+# monitorAccount (./_monitoring.nix, never a hard-coded cluster name) in
+# monitorNamespace `monitoring`, and puts its ServiceMonitor there too
+# (serviceMonitorNamespace). At install-strategy time virt-operator checks
+# that the namespace and that ServiceAccount exist, then creates the
+# `kubevirt-monitoring` Role/RoleBinding (discovery access; VMAgent already
+# has cluster-wide equivalents), a ServiceMonitor `prometheus-kubevirt-rules`
+# in `monitoring` selecting `prometheus.kubevirt.io=true` in `kubevirt` on
+# port `metrics` (HTTPS, insecureSkipVerify: true, honorLabels: true), and
+# the `prometheus-kubevirt-rules` PrometheusRule. In v1.10 the
+# PrometheusRule always stays in the KubeVirt namespace ("kubevirt"):
+# serviceMonitorNamespace only moves the ServiceMonitor. The VM operator
+# converts them in place to VMServiceScrape (monitoring) and VMRule
+# (kubevirt), so VMAgent's selectAllByDefault picks up both with no day-2
+# duplicate objects. No NetworkPolicy or AuthorizationPolicy is needed:
+# kubevirt is unmeshed and has none. If virt-operator ever stops creating
+# its ServiceMonitor, the fallback is a day-2 VMPodScrape in `monitoring`
+# on `prometheus.kubevirt.io=true` port `metrics` (remove one or the other to
+# avoid duplicate targets).
+#
+# CDI 1.67 has no monitoring opt-out and its operator auto-creates, in `cdi`:
+# ServiceMonitor `service-monitor-cdi` (HTTPS, insecureSkipVerify: true,
+# authorization.credentials Secret `cdi-metrics-reader-token` key `token`),
+# PrometheusRule `prometheus-cdi-rules`, Role/RoleBinding `cdi-monitoring` and
+# the token Secret (a service-account-token for ServiceAccount
+# `cdi-metrics-reader`, bound to ClusterRole `cdi-metrics-reader` granting
+# GET /metrics). The VM operator converts them to VMServiceScrape
+# `cdi/service-monitor-cdi` and VMRule `cdi/prometheus-cdi-rules`; it resolves
+# the credentials Secret in the VMServiceScrape's namespace (cdi, where the
+# Secret lives) and embeds the token into VMAgent's config. No repo object is
+# added here, so nothing duplicates the operator's scrape; cdi is unmeshed
+# with no policies.
+#
 # ── Workload identity ────────────────────────────────────────────────────
 #
 # A VM gets the same Keycloak token a pod does (./_workload-identity.nix),
@@ -100,6 +135,7 @@
 {
   den.aspects.kubevirt.k8s =
     {
+      cluster,
       lib,
       pkgs,
       ...
@@ -107,6 +143,7 @@
     let
       kubevirtVersion = "v1.10.0";
       cdiVersion = "v1.67.0";
+      monitoring = import ./_monitoring.nix;
       wi = import ./_workload-identity.nix;
       kt = import ./_kubernetes-token.nix;
 
@@ -204,6 +241,11 @@
           imagePullPolicy = "IfNotPresent";
           certificateRotateStrategy = { };
           workloadUpdateStrategy.workloadUpdateMethods = [ "LiveMigrate" ];
+          # Monitoring (see the header): the cluster's VMAgent account and
+          # namespace, derived from the cluster entity via _monitoring.nix.
+          monitorNamespace = monitoring.namespace;
+          monitorAccount = monitoring.vmagentServiceAccount cluster;
+          serviceMonitorNamespace = monitoring.namespace;
           # Any (Linux) node for virt-api, virt-controller and the
           # install-strategy job. With no infra placement, virt-operator
           # gives them the same control-plane requirement as its own
