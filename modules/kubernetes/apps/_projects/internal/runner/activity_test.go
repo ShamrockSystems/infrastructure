@@ -172,7 +172,7 @@ func TestSyncPostsActivityOnChange(t *testing.T) {
 		hcAddr:       "t1",
 		launched:     true,
 		state:        model.RunWorking,
-		observer:     observe.ForBackend("qwen:high", hc),
+		observer:     observe.ForBackend(model.AgentRun{ID: "run1", Backend: "qwen:high"}, hc),
 		activity:     newRunActivity("qwen:high"),
 		activityGate: activityGate{},
 	}
