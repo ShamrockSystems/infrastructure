@@ -122,6 +122,10 @@ in
             # modules/kubernetes/apps/cloudflared.nix.
             shamrock.kubernetes.cloudflared.tunnelToken = true;
 
+            # Alerting secrets
+            shamrock.kubernetes.alerting.discordWebhook = true;
+            shamrock.kubernetes.alerting.heartbeatUrl = true;
+
             # attic's token-signing key is there too
             # (`attic/token-rs256-secret-base64`, 2026-12-03); see
             # modules/kubernetes/apps/nix-cache.nix.

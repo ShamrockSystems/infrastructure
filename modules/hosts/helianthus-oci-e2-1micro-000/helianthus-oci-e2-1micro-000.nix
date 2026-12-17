@@ -13,7 +13,7 @@
       # Off until secrets/hosts/helianthus-oci-e2-1micro-000.yaml holds
       # heartbeat/token, heartbeat/discord-webhook and cloudflared/token
       # (the steps are in heartbeat.nix's header).
-      shamrock.heartbeat.enable = false;
+      shamrock.heartbeat.enable = true;
     };
   };
 }
