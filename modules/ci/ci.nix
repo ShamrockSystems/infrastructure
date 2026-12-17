@@ -23,7 +23,9 @@
 #                       the herdr global agent guide (seeded as every CLI's
 #                       rules file) is <= 3 KB, and every
 #                       ~/.config/herdr/docs/* link in it exists in the
-#                       docs directory seeded beside it.
+#                       docs directory seeded beside it; the repo root
+#                       AGENTS.md is <= 8 KB, and every docs/... path it
+#                       names exists under docs/.
 #
 # aarch64 hosts (the Pis, the a1flex4) are under aarch64-linux, which nixbot
 # evaluates itself and builds on the hellebores under qemu (../hosts/nixbot/).
@@ -146,7 +148,9 @@ in
 
       # Holds herdr's global agent guide to its 3 KB budget (it targets
       # <= 2.5 KB) and requires every ~/.config/herdr/docs/* link in it to
-      # exist in the docs directory seeded beside it.
+      # exist in the docs directory seeded beside it. Also holds the repo's
+      # root AGENTS.md to 8 KB (it targets <= 6 KB) and requires every
+      # docs/... path it names to exist under docs/.
       agent-context-budget =
         let
           guide = herdrHomeFiles.".pi/agent/AGENTS.md".source;
@@ -157,11 +161,15 @@ in
             ".gemini/config/GEMINI.md"
             ".config/opencode/AGENTS.md"
           ];
+          repoAgents = ../../AGENTS.md;
+          repoDocs = ../../docs;
         in
         pkgs.runCommand "agent-context-budget" { } ''
           set -eu
           guide=${guide}
           docs=${docs}
+          repo_agents=${repoAgents}
+          repo_docs=${repoDocs}
 
           size=$(stat -c %s "$guide")
           if [ "$size" -gt 3072 ]; then
@@ -191,6 +199,24 @@ in
           for name in access.md kubernetes.md nanokvm.md models.md; do
             if [ ! -f "$docs/$name" ]; then
               echo "seeded docs directory lacks $name" >&2
+              exit 1
+            fi
+          done
+
+          repo_size=$(stat -c %s "$repo_agents")
+          if [ "$repo_size" -gt 8192 ]; then
+            echo "repository AGENTS.md is $repo_size bytes; budget is 8192" >&2
+            exit 1
+          fi
+
+          repo_refs=$(grep -oE 'docs/[A-Za-z0-9._/-]+' "$repo_agents" | sort -u || true)
+          if [ -z "$repo_refs" ]; then
+            echo "repository AGENTS.md names no docs/ paths" >&2
+            exit 1
+          fi
+          for ref in $repo_refs; do
+            if [ ! -e "$repo_docs/''${ref#docs/}" ]; then
+              echo "repository AGENTS.md names $ref, but it is not under docs/" >&2
               exit 1
             fi
           done

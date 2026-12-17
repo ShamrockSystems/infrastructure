@@ -1,0 +1,98 @@
+# Platform services
+
+- **PostgreSQL** (`modules/kubernetes/apps/cnpg.nix`): the CloudNativePG
+  operator (chart 0.29.2, operator 1.30.2) in `cnpg-system`, two replicas.
+  A database is a CNPG `Cluster` in its app's namespace, on `ceph-block`;
+  its app reads the `<cluster>-app` Secret. The admission webhooks fail
+  closed, so with no operator running, no Cluster can be changed.
+
+- **Nix binary cache** (`modules/kubernetes/apps/nix-cache.nix`): attic in
+  namespace `nix-cache`, so nodes can start day-2 Nix images (bootstrap
+  images are in the node closure; day-2 ones are not). Metadata in a CNPG
+  Cluster `attic-db` (3 instances), NAR chunks in the RGW bucket
+  `nix-cache`; `atticd` (monolithic: migrations, GC) plus `atticd-api` ×2
+  behind the LoadBalancer `http://10.246.0.12/hellebore` (`ipam ...
+  addresses.cache`), which nodes substitute from once
+  `shamrock.kubernetes.nixCache.substitute` is on (public key in
+  `keys/default.nix`), as do KubeVirt VMs with `network.nixCache` (herdr,
+  nixbot; pull only). `just k8s render` pushes the rendered environment
+  before committing it, with a one-hour token minted in the atticd pod,
+  straight to the load balancer (from home, WARP or herdr); `just k8s
+  cache-push` does only the push. nixbot holds the one standing push token
+  (this cache only); agents never get one, since whatever is in the cache
+  is signed by the key every node trusts. An L4 AuthorizationPolicy lets only atticd, the
+  instances and the CNPG operator reach the database. No time-based
+  retention.
+
+- **Virtual machines: KubeVirt v1.10 + CDI v1.67**
+  (`modules/kubernetes/apps/kubevirt.nix`), day-2, each its upstream
+  operator plus the KubeVirt/CDI object Argo keeps (both refuse to
+  uninstall while VMs or DataVolumes exist). Pod network only, masquerade
+  binding, dual-stack (the guest is `10.0.2.2` and `fd10:0:2::2`, NATed
+  to its pod's addresses; NixOS guests set IPv6 statically, as
+  virt-launcher sends no router advertisements) (no Multus, so no secondary or migration networks; migrations
+  run pod to pod over `cluster40`). Disks on `ceph-block` (RBD Block RWX,
+  live-migratable), persistent EFI/TPM state on `hellebore-fs`. Drains and
+  KubeVirt upgrades live-migrate VMs (`evictionStrategy: LiveMigrate`: a VM
+  that cannot migrate blocks the drain). Not in the ambient mesh. A VM
+  gets Keycloak workload identity with `serviceAccountName` plus the label
+  `shamrock.systems/keycloak-token: "true"` on its template and a
+  `containerPath` volume for `/var/run/secrets/keycloak` shared over
+  virtiofs (a MutatingAdmissionPolicy adds the token; root:107 in the
+  guest; the file's header has the details). `virtctl` (1.10, a flake
+  package: herdr and the devshell) reaches VMs through the API server:
+  `virtctl -n <ns> port-forward --stdio=true vmi/<name> 22` as an ssh
+  ProxyCommand; NixOS VMs are hosts in `hosts.nix` (`kubevirt-guest`,
+  checklist below; first one `vm-canary`) (the `vmi/<name>.<ns>` form no longer parses). Raw block
+  volumes need containerd's `device_ownership_from_security_context`
+  (`node/containerd.nix`), which QEMU and CDI's importer (non-root) rely
+  on.
+
+- **Monitoring core** (`modules/kubernetes/apps/victoria-metrics.nix`):
+  namespace `monitoring` (ambient mesh), two Argo apps:
+  `victoria-metrics-operator` owns the namespace, the pinned VictoriaMetrics
+  operator chart 0.69.0 / operator v0.76.0 (cert-manager webhook
+  certificate, `VM_PROMETHEUSCONVERTERADDARGOCDIGNOREANNOTATIONS=true`,
+  `VM_ENABLEDPROMETHEUSCONVERTEROWNERREFERENCES=true`, server-side apply)
+  and the six prometheus-operator CRDs (`monitoring.coreos.com`, v0.96.0);
+  `victoria-metrics` holds VMSingle (`vmsingle-hellebore`, 90d, 50Gi on
+  `ceph-block`), VLSingle (`vlsingle-hellebore`, 30d, 50Gi, 45GB disk cap),
+  VMAgent (`vmagent-hellebore`, StatefulSet, 10Gi persistent queue,
+  `selectAllByDefault`, external label `cluster=hellebore`), VLAgent
+  (`vlagent-hellebore`, DaemonSet from `spec.k8sCollector.enabled`, one pod
+  per node tailing `/var/log/pods` into VLSingle at `/insert/native`; stream
+  fields `kubernetes.pod_namespace`, `kubernetes.pod_name`,
+  `kubernetes.container_name` and `kubernetes.pod_node_name`; queue and
+  checkpoints on a `/var/lib/vlagent-data` hostPath with a 1 GiB cap; no
+  namespace filtered and no Kubernetes Events, which has no VLAgent
+  collector), the pinned
+  kube-state-metrics chart 9.2.0 / v2.21.0 with its VMServiceScrape, and
+  the core scrapes: kubelet + cAdvisor VMNodeScrapes over HTTPS verified
+  against the service-account CA (`nodes/metrics` RBAC comes from the
+  operator's VMAgent ClusterRole), kube-apiserver via the default
+  `kubernetes` Service, the VM components' own metrics (serviceMonitor and
+  auto-created self-scrapes), and one cluster-wide VMPodScrape for
+  `prometheus.io/scrape`, `/port` and `/path` annotations. Kept as two apps
+  so deleting the CRs never strands finalizers without the operator. Argo
+  CD 3.6.3 has a built-in wildcard health check for all
+  `operator.victoriametrics.com` kinds (`status.updateStatus`), so
+  `argocd.nix` needs no custom Lua. Query pod logs after a merge with
+  `{kubernetes.pod_namespace="argocd", kubernetes.pod_node_name="hellebore0"}`
+  (or `* | stats by (kubernetes.pod_namespace) count() rows` for volume). Grafana
+  (INFRA-7), host push (INFRA-9/10/11), UPS (INFRA-12), per-app monitors
+  (INFRA-13), alerting (INFRA-14) and Kubernetes Events are separate tickets.
+
+- **Host telemetry ingest** (`modules/kubernetes/apps/victoria-metrics.nix`,
+  INFRA-9): a write-only VMAuth (`ingest`, 2 replicas spread over nodes) at
+  `ingest.lan.shamrock.systems` (`ipam ... loadBalancers.addresses.ingest`,
+  `10.246.0.15` / `::15`), its Service a LoadBalancer with
+  `externalTrafficPolicy: Local` and `lbipam.cilium.io/ips`, announced over
+  BGP like every load balancer. Its unauthorized-user route map forwards only
+  `/api/v1/write` and `/api/v1/import/prometheus` to VMSingle and
+  `/insert/journald/.*` to VLSingle (no read paths, no `/insert/jsonline`,
+  no admin). A CiliumNetworkPolicy built from IPAM admits writes only from
+  greennet's transit address, dandelion0's VLAN-30 static, the hellebore
+  nodes (entities `host` and `remote-node`), the `agents` and `ci` VM pods
+  and kubelet probes (plus the VMAgent that scrapes its `/metrics`, which
+  arrives on HBONE 15008 in the ambient namespace); greennet serves the name
+  with an A/AAAA record. Hosts use the IP from IPAM, not the name.
