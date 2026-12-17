@@ -137,6 +137,76 @@ export interface ChannelMessage {
   created_at: string;
 }
 
+export type RunActivityConfidence = 'transcript' | 'status' | 'screen';
+export type RunActivityState = 'working' | 'idle' | 'done' | 'blocked' | 'error' | 'exited';
+export type RunActivityBlockedKind = 'permission' | 'question' | 'auth';
+export type RunActivityCurrentKind = 'tool' | 'responding' | 'compacting' | 'waiting_children' | 'idle' | 'blocked';
+export type RunActivityChildKind = 'hc' | 'subagent' | 'background' | 'job';
+export type RunActivityRecentKind = 'tool' | 'text' | 'error' | 'compaction' | 'nudge' | 'steer';
+
+export interface RunActivitySource {
+  cli: string;
+  version?: string;
+  session_id?: string;
+  confidence: RunActivityConfidence;
+}
+
+export interface RunActivityCurrent {
+  kind: RunActivityCurrentKind;
+  tool?: string;
+  summary?: string;
+  started_at?: string;
+}
+
+export interface RunActivityCounters {
+  tool_calls: number;
+  tool_errors: number;
+  assistant_messages: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  context_pct: number;
+  cost_usd: number;
+}
+
+export interface RunActivityChild {
+  kind: RunActivityChildKind;
+  id: string;
+  name?: string;
+  agent?: string;
+  state?: string;
+  summary?: string;
+  started_at?: string;
+}
+
+export interface RunActivityRecent {
+  at: string;
+  kind: RunActivityRecentKind;
+  tool?: string;
+  summary?: string;
+  ok: boolean;
+  ms?: number;
+}
+
+// model.RunActivity v1: the runner's snapshot of what a run's agent is doing.
+export interface RunActivity {
+  v: 1;
+  observed_at: string;
+  source: RunActivitySource;
+  state: RunActivityState;
+  state_since?: string;
+  status_msg?: string;
+  blocked_kind?: RunActivityBlockedKind;
+  turn: number;
+  model?: string;
+  thinking?: string;
+  current: RunActivityCurrent;
+  counters: RunActivityCounters;
+  children: RunActivityChild[];
+  recent: RunActivityRecent[];
+  last_text?: string;
+}
+
 export interface AgentRun {
   id: string;
   project_slug: string;
@@ -162,6 +232,10 @@ export interface AgentRun {
   parent_run_id?: string;
   schedule_id?: string;
   ticket_pr_url?: string;
+  activity?: RunActivity;
+  activity_line?: string;
+  children_active?: number;
+  activity_at?: string;
 }
 
 export type RunStatus = 'queued' | 'booting' | 'working' | 'idle' | 'blocked' | 'finished' | 'lost' | 'failed' | 'abandoned';

@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/redact"
 	"shamrock.systems/projects/internal/runner"
 	"shamrock.systems/projects/internal/store"
 )
@@ -56,6 +58,7 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.Handle("/mcp", s.withSTSCaller(s.mcp.HTTPHandler()))
 	mux.HandleFunc("POST /v1/runner/claim", s.withRunnerAuth(s.handleRunnerClaim))
 	mux.HandleFunc("POST /v1/runner/runs/{id}/status", s.withRunnerAuth(s.handleRunnerStatus))
+	mux.HandleFunc("POST /v1/runner/runs/{id}/activity", s.withRunnerAuth(s.handleRunnerActivity))
 	mux.HandleFunc("POST /v1/runner/runs/{id}/abandon", s.withRunnerAuth(s.handleRunnerAbandon))
 	mux.HandleFunc("POST /v1/runner/heartbeat", s.withRunnerAuth(s.handleRunnerHeartbeat))
 	mux.HandleFunc("POST /v1/runner/usage", s.withRunnerAuth(s.handleRunnerUsage))
@@ -292,6 +295,91 @@ func (s *InternalServer) handleRunnerStatus(w http.ResponseWriter, r *http.Reque
 		_ = s.store.SetRunNudges(r.Context(), id, req.Nudges)
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleRunnerActivity stores a run's activity snapshot (model.RunActivity,
+// v1). Bodies are capped at 32 KiB, a snapshot for an ended run is ignored,
+// and redaction runs again here on ingest (the runner redacts before posting).
+func (s *InternalServer) handleRunnerActivity(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var a model.RunActivity
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, model.MaxRunActivityBytes))
+	if err := dec.Decode(&a); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apiErr(w, http.StatusRequestEntityTooLarge, "activity body exceeds 32 KiB")
+			return
+		}
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if a.V != model.RunActivityVersion {
+		apiErr(w, http.StatusBadRequest, fmt.Sprintf("unsupported activity version %d", a.V))
+		return
+	}
+	prepareActivity(&a)
+	cur, err := s.store.GetRun(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			apiErr(w, http.StatusNotFound, "run not found")
+		} else {
+			apiErr(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	if !cur.Status.IsActive() {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ended", "run_status": string(cur.Status)})
+		return
+	}
+	stored, err := s.store.UpdateRunActivity(r.Context(), id, a)
+	if errors.Is(err, store.ErrActivityTooLarge) {
+		apiErr(w, http.StatusRequestEntityTooLarge, "activity snapshot exceeds 32 KiB")
+		return
+	}
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !stored {
+		// The run ended between the check above and the UPDATE.
+		if cur, err := s.store.GetRun(r.Context(), id); err == nil {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ended", "run_status": string(cur.Status)})
+			return
+		}
+		apiErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// prepareActivity applies the server-side ingest rules to a snapshot:
+// redaction of every free-text field, then the schema's size caps (status_msg
+// 200 chars, last_text 400 chars, recent at most 20 newest-last entries) and
+// non-null arrays.
+func prepareActivity(a *model.RunActivity) {
+	redact.RedactActivity(a)
+	a.StatusMsg = truncateRunes(a.StatusMsg, 200)
+	a.LastText = truncateRunes(a.LastText, 400)
+	if len(a.Recent) > 20 {
+		a.Recent = a.Recent[len(a.Recent)-20:]
+	}
+	if a.Children == nil {
+		a.Children = []model.ActivityChild{}
+	}
+	if a.Recent == nil {
+		a.Recent = []model.ActivityRecent{}
+	}
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 || len(s) <= max { // byte length bounds the rune count
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
 }
 
 // handleRunnerHeartbeat: the runner lists the runs it tracks; the reply is
