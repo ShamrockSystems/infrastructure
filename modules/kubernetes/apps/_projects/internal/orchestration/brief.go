@@ -156,11 +156,19 @@ func BuildBrief(ctx context.Context, st *store.Store, projectSlug string, review
 			it.Why = "in review for " + now.Sub(since).Round(time.Hour).String() + " without a review"
 			b.StaleReviews = append(b.StaleReviews, it)
 		case model.StatusBlocked:
-			for _, l := range []string{LabelNeedsTriage, LabelAgentFailed, LabelAgentBlocked} {
+			for _, l := range []string{LabelAgentFailed, LabelAgentBlocked, LabelNeedsTriage} {
 				if has(t.Labels, l) {
 					msgs, _ := st.ListMessages(ctx, model.OwnerTicket, t.ID, 1)
 					if len(msgs) > 0 {
 						it.LastMessage = clip(msgs[len(msgs)-1].Content, 600)
+					}
+					// An agent-blocked or agent-failed ticket is waiting on
+					// the operator; a reply from the operator is its answer,
+					// just like a needs-info ticket.
+					if l != LabelNeedsTriage && len(msgs) > 0 && msgs[len(msgs)-1].TrustTier == model.TrustOperator {
+						it.Why = "the operator replied last"
+						b.Answered = append(b.Answered, it)
+						break
 					}
 					it.Why = "last run: " + l
 					b.Unreported = append(b.Unreported, it)

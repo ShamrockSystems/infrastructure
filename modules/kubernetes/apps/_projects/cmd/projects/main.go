@@ -166,7 +166,7 @@ func runServe(ctx context.Context) {
 	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
 	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter
 	mcpSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
-	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp)
+	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp, bot)
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)
 	uiSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 

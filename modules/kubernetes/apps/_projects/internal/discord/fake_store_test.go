@@ -24,6 +24,7 @@ type fakeStore struct {
 	messages []model.ChannelMessage
 	runs     []model.AgentRun
 	prins    map[string]model.Principal
+	steering []model.SteeringMessage
 	runsHook func()
 }
 
@@ -228,6 +229,9 @@ func (s *fakeStore) ListArchivedBindings(_ context.Context, categoryID string) (
 func (s *fakeStore) AppendMessage(_ context.Context, m model.ChannelMessage) (model.ChannelMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(m.Attachments) == 0 {
+		m.Attachments = []byte(`[]`)
+	}
 	if m.ID == "" {
 		m.ID = s.nextID("message")
 	}
@@ -236,8 +240,30 @@ func (s *fakeStore) AppendMessage(_ context.Context, m model.ChannelMessage) (mo
 	return m, nil
 }
 
-func (s *fakeStore) UpdateMessageByDiscordID(_ context.Context, _, _ string) error  { return nil }
-func (s *fakeStore) SoftDeleteMessageByDiscordID(_ context.Context, _ string) error { return nil }
+func (s *fakeStore) UpdateMessageByDiscordID(_ context.Context, discordMsgID, content string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		if s.messages[i].DiscordMessageID != nil && *s.messages[i].DiscordMessageID == discordMsgID {
+			s.messages[i].Content = content
+			now := time.Now()
+			s.messages[i].EditedAt = &now
+		}
+	}
+	return nil
+}
+
+func (s *fakeStore) SoftDeleteMessageByDiscordID(_ context.Context, discordMsgID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		if s.messages[i].DiscordMessageID != nil && *s.messages[i].DiscordMessageID == discordMsgID {
+			now := time.Now()
+			s.messages[i].DeletedAt = &now
+		}
+	}
+	return nil
+}
 
 func (s *fakeStore) GetPrincipalByDiscordID(_ context.Context, discordID string) (model.Principal, error) {
 	s.mu.Lock()
@@ -281,7 +307,20 @@ func (s *fakeStore) ListActiveRunsForProject(_ context.Context, projectID string
 func (s *fakeStore) EnqueueSteering(_ context.Context, runID, sender string, mode model.SteeringMode, msg string) (model.SteeringMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return model.SteeringMessage{ID: s.nextID("steer"), RunID: runID, SenderDiscordID: sender, Mode: mode, Message: msg, Status: "pending"}, nil
+	m := model.SteeringMessage{ID: s.nextID("steer"), RunID: runID, SenderDiscordID: sender, Mode: mode, Message: msg, Status: "pending", CreatedAt: time.Now()}
+	s.steering = append(s.steering, m)
+	return m, nil
+}
+
+func (s *fakeStore) UpdateRunStatus(_ context.Context, runID string, status model.RunStatus, _, _ string, _ int, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.runs {
+		if s.runs[i].ID == runID {
+			s.runs[i].Status = status
+		}
+	}
+	return nil
 }
 
 func (s *fakeStore) CreateRun(_ context.Context, r model.AgentRun) (model.AgentRun, error) {
