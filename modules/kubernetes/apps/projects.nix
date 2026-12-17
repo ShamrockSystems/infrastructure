@@ -66,6 +66,10 @@ let
   #   max_concurrent: Hydrogen is held to one at a time: the antigravity
   #          bridge warns that automation beyond one person's normal use
   #          risks the account. Flash Next is Strata's single request lane.
+  #   Tier 3 has two fallbacks after Hydrogen, in the order dispatch tries
+  #   them (2026-12-17): deepseek-max (Go's DeepSeek at max thinking), then
+  #   opus-medium (Opus at medium thinking). The two Opus entries keep
+  #   their own concurrency caps for now; they don't share one.
   modelCatalog = {
     models = [
       {
@@ -85,6 +89,24 @@ let
         quota = "antigravity";
         max_concurrent = 1;
         notes = "Google AI Pro, through agy's login";
+      }
+      {
+        id = "deepseek-max";
+        label = "DeepSeek V4.1 Flash · max";
+        tier = 3;
+        backend = "go:deepseek-v4.1-flash:max";
+        quota = "opencode-go";
+        max_concurrent = 6;
+        notes = "OpenCode Go, max thinking";
+      }
+      {
+        id = "opus-medium";
+        label = "Claude Opus 5.5 · medium";
+        tier = 3;
+        backend = "pi:claude-bridge/claude-opus-5-5:medium";
+        quota = "claude";
+        max_concurrent = 2;
+        notes = "Claude Pro, through Claude Code's login";
       }
       {
         id = "deepseek";
