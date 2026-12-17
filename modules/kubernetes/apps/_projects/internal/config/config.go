@@ -67,6 +67,12 @@ type Config struct {
 	// selection. Off where the runner has no subscription logins.
 	UsageProbeInterval time.Duration
 	UsageProbes        bool
+
+	// PR mergeability probe (INFRA-73): how often the runner asks GitHub
+	// (gh, as shamrock-agents) which ticket PRs conflict with their base.
+	// Off where the runner has no gh login.
+	PRProbeInterval time.Duration
+	PRProbes        bool
 }
 
 func envOr(k, def string) string {
@@ -184,5 +190,8 @@ func LoadRunner() Config {
 
 		UsageProbeInterval: envDurationOr("PROJECTS_USAGE_PROBE_INTERVAL", 5*time.Minute),
 		UsageProbes:        envOr("PROJECTS_USAGE_PROBES", "on") != "off",
+
+		PRProbeInterval: envDurationOr("PROJECTS_PR_PROBE_INTERVAL", 10*time.Minute),
+		PRProbes:        envOr("PROJECTS_PR_PROBES", "on") != "off",
 	}
 }

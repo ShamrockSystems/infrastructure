@@ -1,0 +1,544 @@
+package store
+
+// PR mergeability (INFRA-73, part A of INFRA-70). The herdr runner probes
+// GitHub (it has `gh` as shamrock-agents and the project's bare clone; the
+// server has no GitHub credential) and reports here; the server records the
+// state per PR, keeps the server-managed merge-conflict label in step with
+// it, and emits github.pull_request.mergeability when it changes.
+//
+// Rules:
+//   - A PR is only recorded for the ticket the runner names, and only if that
+//     ticket's pr_url is the same PR (compared canonically). PRs without a
+//     ticket are never stored.
+//   - UNKNOWN (GitHub still computing) keeps the previous state: it creates a
+//     row the first time a PR is seen and otherwise changes nothing.
+//   - The label is reconciled on every report, not only on a change, so an
+//     edit that slipped past keepServerLabels (or a lost report) heals on the
+//     next probe: a ticket carries merge-conflict exactly when it is open and
+//     the row for its current pr_url says CONFLICTING.
+//   - The event fires when a PR starts or stops conflicting, or its
+//     conflicting files change. Going from no row (or UNKNOWN) to MERGEABLE is
+//     not a change: nothing was known to conflict.
+//
+// Each PR is its own transaction, with the ticket row locked first (the order
+// lifecycle's run close uses), so one bad report doesn't lose the others.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"shamrock.systems/projects/internal/events"
+	"shamrock.systems/projects/internal/model"
+)
+
+// ListPRProbeTargets returns every active project with a repo_url and its
+// tickets with a PR that may need a conflict check: in_review, or ready with
+// changes-requested (a review sent it back; its PR is still open). Projects
+// without targets are listed too, so the runner's report still reconciles
+// their labels.
+func (s *Store) ListPRProbeTargets(ctx context.Context) ([]model.PRProbeProject, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT p.id, p.slug, p.repo_url, p.base_branch
+		FROM projects p
+		WHERE p.archived_at IS NULL AND p.repo_url <> ''
+		ORDER BY p.created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	var out []model.PRProbeProject
+	index := map[string]int{}
+	for rows.Next() {
+		var id string
+		var p model.PRProbeProject
+		if err := rows.Scan(&id, &p.Slug, &p.RepoURL, &p.BaseBranch); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		p.Targets = []model.PRProbeTarget{}
+		index[id] = len(out)
+		out = append(out, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return []model.PRProbeProject{}, nil
+	}
+
+	rows, err = s.pool.Query(ctx, `
+		SELECT t.project_id, t.key, t.pr_url, t.status, t.source_trust, t.labels
+		FROM tickets t
+		JOIN projects p ON p.id = t.project_id
+		WHERE p.archived_at IS NULL AND p.repo_url <> '' AND t.pr_url <> ''
+		  AND (t.status = 'in_review' OR (t.status = 'ready' AND t.labels @> '["changes-requested"]'::jsonb))
+		ORDER BY t.number ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var projectID string
+		var tg model.PRProbeTarget
+		var labels []byte
+		if err := rows.Scan(&projectID, &tg.Key, &tg.PRURL, &tg.Status, &tg.SourceTrust, &labels); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(labels, &tg.Labels)
+		if tg.Labels == nil {
+			tg.Labels = []string{}
+		}
+		if i, ok := index[projectID]; ok {
+			out[i].Targets = append(out[i].Targets, tg)
+		}
+	}
+	return out, rows.Err()
+}
+
+// PRChange is what a report changed for one ticket.
+type PRChange struct {
+	TicketKey    string          `json:"ticket_key"`
+	PRURL        string          `json:"pr_url"`
+	From         model.Mergeable `json:"from,omitempty"`
+	To           model.Mergeable `json:"to"`
+	FilesCount   int             `json:"files_count"`
+	Event        bool            `json:"event,omitempty"`
+	LabelAdded   bool            `json:"label_added,omitempty"`
+	LabelRemoved bool            `json:"label_removed,omitempty"`
+}
+
+// PRReportResult summarizes RecordPullRequests.
+type PRReportResult struct {
+	Recorded int        `json:"recorded"`
+	Skipped  []string   `json:"skipped"`
+	Changes  []PRChange `json:"changes"`
+}
+
+// RecordPullRequests applies a runner report for one project: upserts each
+// observed PR, deletes the rows of closed ones, reconciles the
+// merge-conflict label on every ticket involved or carrying it, and emits
+// github.pull_request.mergeability for each change. Observations that don't
+// map to a ticket of the project are skipped with a reason.
+func (s *Store) RecordPullRequests(ctx context.Context, r model.PRReport) (PRReportResult, error) {
+	res := PRReportResult{Skipped: []string{}, Changes: []PRChange{}}
+	project, err := s.GetProjectBySlug(ctx, r.Project)
+	if err != nil {
+		return res, fmt.Errorf("project %q: %w", r.Project, err)
+	}
+	done := map[string]bool{} // ticket ids already reconciled
+	for _, o := range r.PRs {
+		ch, ticketID, skip, err := s.recordPullRequest(ctx, project.ID, o)
+		if err != nil {
+			return res, fmt.Errorf("%s: %w", o.URL, err)
+		}
+		if skip != "" {
+			res.Skipped = append(res.Skipped, fmt.Sprintf("%s (%s): %s", o.URL, o.TicketKey, skip))
+			continue
+		}
+		res.Recorded++
+		done[ticketID] = true
+		if ch.Event || ch.LabelAdded || ch.LabelRemoved {
+			res.Changes = append(res.Changes, ch)
+		}
+	}
+	for _, raw := range r.Closed {
+		ch, ticketID, ok, err := s.closePullRequest(ctx, project.ID, raw)
+		if err != nil {
+			return res, fmt.Errorf("closed %s: %w", raw, err)
+		}
+		if ok {
+			done[ticketID] = true
+			if ch.LabelRemoved {
+				res.Changes = append(res.Changes, ch)
+			}
+		}
+	}
+
+	// Tickets that carry the label but weren't in this report: closed
+	// tickets, tickets whose pr_url changed, or a label that outlived its
+	// row. Reconcile them from the stored state.
+	rows, err := s.pool.Query(ctx, `
+		SELECT id FROM tickets WHERE project_id = $1 AND labels @> $2::jsonb
+	`, project.ID, labelJSON(model.LabelMergeConflict))
+	if err != nil {
+		return res, err
+	}
+	var stale []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return res, err
+		}
+		if !done[id] {
+			stale = append(stale, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+	for _, id := range stale {
+		ch, err := s.reconcileTicketLabel(ctx, id)
+		if err != nil {
+			return res, err
+		}
+		if ch.LabelAdded || ch.LabelRemoved {
+			res.Changes = append(res.Changes, ch)
+		}
+	}
+	return res, nil
+}
+
+func labelJSON(l string) string {
+	b, _ := json.Marshal([]string{l})
+	return string(b)
+}
+
+// lockedTicket is the part of a ticket the PR reconciler needs, read with
+// the row locked.
+type lockedTicket struct {
+	ID, ProjectID, Key, PRURL string
+	Status                    model.TicketStatus
+	Labels                    []string
+}
+
+func lockTicket(ctx context.Context, tx pgx.Tx, where string, args ...any) (lockedTicket, error) {
+	var t lockedTicket
+	var labels []byte
+	err := tx.QueryRow(ctx, `
+		SELECT id, project_id, key, pr_url, status, labels FROM tickets WHERE `+where+` FOR UPDATE
+	`, args...).Scan(&t.ID, &t.ProjectID, &t.Key, &t.PRURL, &t.Status, &labels)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	if err != nil {
+		return t, err
+	}
+	_ = json.Unmarshal(labels, &t.Labels)
+	return t, nil
+}
+
+func (t lockedTicket) open() bool {
+	return t.Status != model.StatusDone && t.Status != model.StatusWontFix
+}
+
+func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model.PRObservation) (PRChange, string, string, error) {
+	url := model.CanonicalPRURL(o.URL)
+	switch {
+	case url == "":
+		return PRChange{}, "", "not a pull request URL", nil
+	case o.Number <= 0:
+		return PRChange{}, "", "no PR number", nil
+	case !o.Mergeable.Valid():
+		return PRChange{}, "", fmt.Sprintf("unknown mergeable %q", o.Mergeable), nil
+	case o.TicketKey == "":
+		return PRChange{}, "", "no ticket", nil
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return PRChange{}, "", "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	t, err := lockTicket(ctx, tx, "upper(key) = upper($1) AND project_id = $2", o.TicketKey, projectID)
+	if errors.Is(err, ErrNotFound) {
+		return PRChange{}, "", "ticket not found in the project", nil
+	}
+	if err != nil {
+		return PRChange{}, "", "", err
+	}
+	if model.CanonicalPRURL(t.PRURL) != url {
+		return PRChange{}, "", "the ticket's pr_url is another PR", nil
+	}
+
+	prev, hadRow, err := getPullRequestTx(ctx, tx, url)
+	if err != nil {
+		return PRChange{}, "", "", err
+	}
+	ch := PRChange{TicketKey: t.Key, PRURL: url, To: o.Mergeable}
+	if hadRow {
+		ch.From = prev.Mergeable
+	}
+
+	if o.Mergeable == model.MergeableUnknown {
+		// Keep the previous state; only make the PR known, or follow it to
+		// the ticket that now names it.
+		if !hadRow {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO pull_requests (pr_url, ticket_id, number, head_ref, head_sha, base_ref, base_sha, cross_repo, author, draft, mergeable)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'UNKNOWN')
+			`, url, t.ID, o.Number, o.HeadRef, o.HeadSHA, o.BaseRef, o.BaseSHA, o.CrossRepo, o.Author, o.Draft); err != nil {
+				return PRChange{}, "", "", err
+			}
+		} else if prev.TicketID != t.ID {
+			if _, err := tx.Exec(ctx, `UPDATE pull_requests SET ticket_id = $2, updated_at = now() WHERE pr_url = $1`, url, t.ID); err != nil {
+				return PRChange{}, "", "", err
+			}
+		}
+		ch.To = model.MergeableUnknown
+		if hadRow {
+			ch.To = prev.Mergeable
+			ch.FilesCount = len(prev.ConflictFiles)
+		}
+	} else {
+		files := []string{}
+		if o.Mergeable == model.MergeableConflicting {
+			files = normalizeFiles(o.ConflictFiles)
+		}
+		ch.FilesCount = len(files)
+		wasConflicting := hadRow && prev.Mergeable == model.MergeableConflicting
+		isConflicting := o.Mergeable == model.MergeableConflicting
+		ch.Event = wasConflicting != isConflicting || (isConflicting && !slices.Equal(prev.ConflictFiles, files))
+
+		// conflict_since: kept while the PR stays conflicting, set when it
+		// starts, cleared when it stops.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO pull_requests (pr_url, ticket_id, number, head_ref, head_sha, base_ref, base_sha, cross_repo, author, draft,
+			                           mergeable, conflict_files, conflict_since, checked_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+			        CASE WHEN $11 = 'CONFLICTING' THEN now() END, now())
+			ON CONFLICT (pr_url) DO UPDATE SET
+			  ticket_id = EXCLUDED.ticket_id, number = EXCLUDED.number,
+			  head_ref = EXCLUDED.head_ref, head_sha = EXCLUDED.head_sha,
+			  base_ref = EXCLUDED.base_ref, base_sha = EXCLUDED.base_sha,
+			  cross_repo = EXCLUDED.cross_repo, author = EXCLUDED.author, draft = EXCLUDED.draft,
+			  mergeable = EXCLUDED.mergeable, conflict_files = EXCLUDED.conflict_files,
+			  conflict_since = CASE
+			    WHEN EXCLUDED.mergeable <> 'CONFLICTING' THEN NULL
+			    WHEN pull_requests.mergeable = 'CONFLICTING' THEN COALESCE(pull_requests.conflict_since, now())
+			    ELSE now() END,
+			  checked_at = now(), updated_at = now()
+		`, url, t.ID, o.Number, o.HeadRef, o.HeadSHA, o.BaseRef, o.BaseSHA, o.CrossRepo, o.Author, o.Draft,
+			string(o.Mergeable), files); err != nil {
+			return PRChange{}, "", "", err
+		}
+
+		if ch.Event {
+			previous := ""
+			if hadRow {
+				previous = string(prev.Mergeable)
+			}
+			if _, err := events.Emit(ctx, tx, events.Event{
+				Type:      events.TypeGithubPullRequestMergeability,
+				Source:    events.SourceGitHub,
+				ProjectID: t.ProjectID,
+				TicketID:  t.ID,
+				Subject:   t.Key,
+				TrustTier: model.TrustInternal,
+				Data: events.PullRequestMergeabilityData{
+					Number:     o.Number,
+					Mergeable:  string(o.Mergeable),
+					Previous:   previous,
+					HeadSHA:    o.HeadSHA,
+					BaseSHA:    o.BaseSHA,
+					FilesCount: len(files),
+					Reconciled: true,
+				},
+			}); err != nil {
+				return PRChange{}, "", "", err
+			}
+		}
+	}
+
+	added, removed, err := reconcileLabelTx(ctx, tx, t)
+	if err != nil {
+		return PRChange{}, "", "", err
+	}
+	ch.LabelAdded, ch.LabelRemoved = added, removed
+	if err := tx.Commit(ctx); err != nil {
+		return PRChange{}, "", "", err
+	}
+	if added || removed {
+		s.notifyTicketsChanged(t.ID)
+	}
+	return ch, t.ID, "", nil
+}
+
+// closePullRequest forgets a PR that is no longer open and reconciles its
+// ticket's label. ok is false when no row of the project had that URL.
+func (s *Store) closePullRequest(ctx context.Context, projectID, raw string) (PRChange, string, bool, error) {
+	url := model.CanonicalPRURL(raw)
+	if url == "" {
+		return PRChange{}, "", false, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return PRChange{}, "", false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var ticketID string
+	err = tx.QueryRow(ctx, `
+		SELECT pr.ticket_id FROM pull_requests pr JOIN tickets t ON t.id = pr.ticket_id
+		WHERE pr.pr_url = $1 AND t.project_id = $2
+	`, url, projectID).Scan(&ticketID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PRChange{}, "", false, nil
+	}
+	if err != nil {
+		return PRChange{}, "", false, err
+	}
+	t, err := lockTicket(ctx, tx, "id = $1", ticketID)
+	if err != nil {
+		return PRChange{}, "", false, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM pull_requests WHERE pr_url = $1`, url); err != nil {
+		return PRChange{}, "", false, err
+	}
+	added, removed, err := reconcileLabelTx(ctx, tx, t)
+	if err != nil {
+		return PRChange{}, "", false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return PRChange{}, "", false, err
+	}
+	if added || removed {
+		s.notifyTicketsChanged(t.ID)
+	}
+	return PRChange{TicketKey: t.Key, PRURL: url, LabelAdded: added, LabelRemoved: removed}, t.ID, true, nil
+}
+
+// reconcileTicketLabel sets a ticket's merge-conflict label from the stored
+// state in a transaction of its own.
+func (s *Store) reconcileTicketLabel(ctx context.Context, ticketID string) (PRChange, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return PRChange{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	t, err := lockTicket(ctx, tx, "id = $1", ticketID)
+	if errors.Is(err, ErrNotFound) {
+		return PRChange{}, nil
+	}
+	if err != nil {
+		return PRChange{}, err
+	}
+	added, removed, err := reconcileLabelTx(ctx, tx, t)
+	if err != nil {
+		return PRChange{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return PRChange{}, err
+	}
+	if added || removed {
+		s.notifyTicketsChanged(t.ID)
+	}
+	return PRChange{TicketKey: t.Key, PRURL: model.CanonicalPRURL(t.PRURL), LabelAdded: added, LabelRemoved: removed}, nil
+}
+
+// reconcileLabelTx gives the locked ticket t the merge-conflict label exactly
+// when it is open and the row for its current pr_url is CONFLICTING.
+func reconcileLabelTx(ctx context.Context, tx pgx.Tx, t lockedTicket) (added, removed bool, err error) {
+	want := false
+	if url := model.CanonicalPRURL(t.PRURL); url != "" && t.open() {
+		pr, ok, err := getPullRequestTx(ctx, tx, url)
+		if err != nil {
+			return false, false, err
+		}
+		want = ok && pr.TicketID == t.ID && pr.Mergeable == model.MergeableConflicting
+	}
+	has := slices.Contains(t.Labels, model.LabelMergeConflict)
+	if want == has {
+		return false, false, nil
+	}
+	labels := []string{}
+	for _, l := range t.Labels {
+		if l != model.LabelMergeConflict {
+			labels = append(labels, l)
+		}
+	}
+	if want {
+		labels = append(labels, model.LabelMergeConflict)
+	}
+	if _, err := updateTicket(ctx, tx, t.ID, UpdateTicketParams{Labels: labels, HasLabels: true, ServerLabels: true}, nil, "system"); err != nil {
+		return false, false, err
+	}
+	return want, !want, nil
+}
+
+// normalizeFiles trims, drops empties and duplicates, and sorts, so equal
+// sets compare equal.
+func normalizeFiles(in []string) []string {
+	out := []string{}
+	for _, f := range in {
+		f = strings.TrimSpace(f)
+		if f != "" && !slices.Contains(out, f) {
+			out = append(out, f)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+const pullRequestColumns = `
+	pr.pr_url, pr.ticket_id, t.key, pr.number, pr.head_ref, pr.head_sha, pr.base_ref, pr.base_sha,
+	pr.cross_repo, pr.author, pr.draft, pr.mergeable, pr.conflict_files, pr.conflict_since, pr.checked_at,
+	pr.attempts, pr.last_attempt_head, pr.last_attempt_base, COALESCE(pr.last_attempt_run_id, ''),
+	pr.manual_reason, pr.updated_at`
+
+func scanPullRequest(row pgx.Row) (model.PullRequest, error) {
+	var pr model.PullRequest
+	err := row.Scan(&pr.PRURL, &pr.TicketID, &pr.TicketKey, &pr.Number, &pr.HeadRef, &pr.HeadSHA, &pr.BaseRef, &pr.BaseSHA,
+		&pr.CrossRepo, &pr.Author, &pr.Draft, &pr.Mergeable, &pr.ConflictFiles, &pr.ConflictSince, &pr.CheckedAt,
+		&pr.Attempts, &pr.LastAttemptHead, &pr.LastAttemptBase, &pr.LastAttemptRunID,
+		&pr.ManualReason, &pr.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pr, ErrNotFound
+	}
+	if pr.ConflictFiles == nil {
+		pr.ConflictFiles = []string{}
+	}
+	return pr, err
+}
+
+func getPullRequestTx(ctx context.Context, q querier, url string) (model.PullRequest, bool, error) {
+	pr, err := scanPullRequest(q.QueryRow(ctx, `
+		SELECT `+pullRequestColumns+`
+		FROM pull_requests pr JOIN tickets t ON t.id = pr.ticket_id
+		WHERE pr.pr_url = $1 FOR UPDATE OF pr
+	`, url))
+	if errors.Is(err, ErrNotFound) {
+		return pr, false, nil
+	}
+	return pr, err == nil, err
+}
+
+// GetPullRequest returns the recorded state of a PR by URL (any spelling).
+func (s *Store) GetPullRequest(ctx context.Context, prURL string) (model.PullRequest, error) {
+	url := model.CanonicalPRURL(prURL)
+	if url == "" {
+		return model.PullRequest{}, ErrNotFound
+	}
+	return scanPullRequest(s.pool.QueryRow(ctx, `
+		SELECT `+pullRequestColumns+`
+		FROM pull_requests pr JOIN tickets t ON t.id = pr.ticket_id
+		WHERE pr.pr_url = $1
+	`, url))
+}
+
+// GetPullRequestForTicket returns the recorded state of the ticket's current
+// PR (its pr_url), or ErrNotFound if it has none or it was never probed.
+func (s *Store) GetPullRequestForTicket(ctx context.Context, ticketID string) (model.PullRequest, error) {
+	var prURL string
+	if err := s.pool.QueryRow(ctx, `SELECT pr_url FROM tickets WHERE id = $1`, ticketID).Scan(&prURL); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.PullRequest{}, ErrNotFound
+		}
+		return model.PullRequest{}, err
+	}
+	pr, err := s.GetPullRequest(ctx, prURL)
+	if err == nil && pr.TicketID != ticketID {
+		return model.PullRequest{}, ErrNotFound
+	}
+	return pr, err
+}

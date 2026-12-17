@@ -274,6 +274,8 @@ type Runner struct {
 
 	// apiPostFn lets tests intercept runner API calls; nil uses the real one.
 	apiPostFn func(ctx context.Context, path string, payload any, dst any) (int, error)
+	// ghFn lets tests replace the gh CLI; nil runs gh.
+	ghFn func(ctx context.Context, args ...string) ([]byte, error)
 	// statusRetryEvery overrides the status retry interval in tests.
 	statusRetryEvery time.Duration
 
@@ -463,6 +465,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	slog.Info("herdr-runner started", "api", r.cfg.ProjectsAPIURL, "workspaces", r.cfg.WorkspaceRoot, "lane_limits", r.laneLimits())
 	if r.cfg.UsageProbes {
 		go r.probeUsage(ctx)
+	}
+	if r.cfg.PRProbes {
+		go r.prProbeLoop(ctx)
 	}
 	for {
 		select {

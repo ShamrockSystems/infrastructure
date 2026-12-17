@@ -35,6 +35,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -455,4 +457,96 @@ func (m *Manager) Remove(ctx context.Context, wt Worktree, merged bool) (string,
 		_, _ = m.Git(ctx, repo, "branch", "-D", branch)
 	}
 	return salvage, nil
+}
+
+// Fetch makes sure the project's bare clone exists and fetches it, for the
+// PR probe (INFRA-73), which reads branches without making a worktree.
+func (m *Manager) Fetch(ctx context.Context, project, repoURL string) error {
+	if !slugRe.MatchString(project) {
+		return fmt.Errorf("invalid project slug %q", project)
+	}
+	if err := ValidRepoURL(repoURL); err != nil && !m.allowFileURLs {
+		return fmt.Errorf("project repo_url: %w", err)
+	}
+	unlock := m.lock(project)
+	defer unlock()
+	return m.ensureClone(ctx, project, repoURL)
+}
+
+// ConflictFiles reports which files conflict when head is merged into base,
+// without a worktree: `git merge-tree --write-tree --name-only origin/<base>
+// origin/<head>` in the project's bare clone (call Fetch first). Pass
+// number > 0 for a PR from a fork: its head is not a branch of origin (a
+// branch of the same name there would be another commit), so it is fetched
+// from refs/pull/<number>/head instead. clean is true when the merge has no
+// conflicts.
+// merge-tree writes the merged tree's objects into the clone; they are
+// unreachable and go with git's gc.
+func (m *Manager) ConflictFiles(ctx context.Context, project, base, head string, number int) (files []string, clean bool, err error) {
+	if !slugRe.MatchString(project) {
+		return nil, false, fmt.Errorf("invalid project slug %q", project)
+	}
+	if !ValidBranch(base) || (number <= 0 && !ValidBranch(head)) {
+		return nil, false, fmt.Errorf("invalid branch %q or %q", base, head)
+	}
+	unlock := m.lock(project)
+	defer unlock()
+	repo := m.repoDir(project)
+	if _, err := os.Stat(filepath.Join(repo, "HEAD")); err != nil {
+		return nil, false, fmt.Errorf("no clone of %s: %w", project, err)
+	}
+	headRef := "refs/remotes/origin/" + head
+	if number > 0 {
+		n := fmt.Sprint(number)
+		headRef = "refs/pr/" + n
+		if _, err := m.Git(ctx, repo, "fetch", "origin", "+refs/pull/"+n+"/head:"+headRef); err != nil {
+			return nil, false, err
+		}
+	} else if !m.refExists(ctx, repo, headRef) {
+		return nil, false, fmt.Errorf("origin/%s not found", head)
+	}
+	if !m.refExists(ctx, repo, "refs/remotes/origin/"+base) {
+		return nil, false, fmt.Errorf("origin/%s not found", base)
+	}
+	out, gitErr := m.Git(ctx, repo, "-c", "core.quotePath=false", "merge-tree", "--write-tree", "--name-only", "refs/remotes/origin/"+base, headRef)
+	// Exit status 1 means "conflicts" and still prints the tree and the
+	// files; any real failure prints no tree.
+	files, ok := ParseMergeTree(out)
+	if !ok {
+		if gitErr == nil {
+			gitErr = errors.New("git merge-tree: unexpected output")
+		}
+		return nil, false, gitErr
+	}
+	return files, gitErr == nil && len(files) == 0, nil
+}
+
+var oidRe = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// ParseMergeTree reads the output of `git merge-tree --write-tree
+// --name-only`: the merged tree's OID, then one conflicted file per line,
+// then (after a blank line) informational messages. ok is false when the
+// output doesn't start with a tree OID (git failed). Quoted names (git's
+// C-style quoting of unusual characters) are unquoted; files are listed
+// once each.
+func ParseMergeTree(out string) (files []string, ok bool) {
+	lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
+	if len(lines) == 0 || !oidRe.MatchString(strings.TrimSpace(lines[0])) {
+		return nil, false
+	}
+	files = []string{}
+	for _, l := range lines[1:] {
+		if l == "" {
+			break
+		}
+		if len(l) >= 2 && l[0] == '"' && l[len(l)-1] == '"' {
+			if u, err := strconv.Unquote(l); err == nil {
+				l = u
+			}
+		}
+		if !slices.Contains(files, l) {
+			files = append(files, l)
+		}
+	}
+	return files, true
 }
