@@ -6,6 +6,9 @@
 // is a backend spec with a strength tier (4 strong ... 1 low-mid), the quota
 // it draws on, and how many may run at once. Prompts and agents speak in
 // tiers ("tier_min 3"); the catalog decides which model that is today.
+// The Nix catalog holds the defaults: the operator's overrides from the
+// database (policy knobs, each model's tier and max_concurrent) are laid
+// over it on every call (overrides.go).
 //
 // The rule, as the operator set it (2026-12-16): prefer the strongest model
 // that has budget, but keep trivial work on the cheap, plentiful tiers.
@@ -59,6 +62,7 @@ type Catalog struct {
 	Policy Policy         `json:"policy"`
 	byID   map[string]int // index into Models
 	byBack map[string]int // backend spec -> index
+	nixPos map[string]int // model id -> position in the catalog as written (ties keep it)
 }
 
 // Parse reads and checks a catalog.
@@ -72,6 +76,7 @@ func Parse(raw []byte) (*Catalog, error) {
 	}
 	c.byID = map[string]int{}
 	c.byBack = map[string]int{}
+	c.nixPos = map[string]int{}
 	for i, m := range c.Models {
 		if m.ID == "" || m.Backend == "" || m.Tier < 1 {
 			return nil, fmt.Errorf("model catalog entry %d needs id, backend and tier >= 1", i)
@@ -84,6 +89,7 @@ func Parse(raw []byte) (*Catalog, error) {
 		}
 		c.byID[m.ID] = i
 		c.byBack[m.Backend] = i
+		c.nixPos[m.ID] = i
 	}
 	if c.Policy.Orchestrator != "" {
 		if _, ok := c.byID[c.Policy.Orchestrator]; !ok {
@@ -96,13 +102,25 @@ func Parse(raw []byte) (*Catalog, error) {
 	if c.Policy.Reserve5hPct == 0 {
 		c.Policy.Reserve5hPct = 80
 	}
-	// Strongest first, then catalog order.
-	sort.SliceStable(c.Models, func(i, j int) bool { return c.Models[i].Tier > c.Models[j].Tier })
+	c.order()
+	return &c, nil
+}
+
+// order sorts the models strongest first, then in catalog order, and
+// rebuilds the indexes.
+func (c *Catalog) order() {
+	sort.SliceStable(c.Models, func(i, j int) bool {
+		if c.Models[i].Tier != c.Models[j].Tier {
+			return c.Models[i].Tier > c.Models[j].Tier
+		}
+		return c.nixPos[c.Models[i].ID] < c.nixPos[c.Models[j].ID]
+	})
+	c.byID = make(map[string]int, len(c.Models))
+	c.byBack = make(map[string]int, len(c.Models))
 	for i, m := range c.Models {
 		c.byID[m.ID] = i
 		c.byBack[m.Backend] = i
 	}
-	return &c, nil
 }
 
 func (c *Catalog) ByID(id string) (Model, bool) {

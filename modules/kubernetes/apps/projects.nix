@@ -54,6 +54,9 @@ let
   # The models dispatched runs may use, strongest first, and how to choose
   # among them (internal/catalog). Prompts and agents ask for a tier, never
   # a model, so this is the one place to change when a model is replaced.
+  # These are defaults: the policy knobs and each model's tier and
+  # max_concurrent can be overridden live from the database (catalog
+  # overrides, migration 009), and an override wins over the value here.
   # Ranking and preferences are the operator's (2026-12-16): use the
   # strongest model with budget, keep trivial work on DeepSeek (plenty of
   # OpenCode Go quota, as long as Go's other models aren't used) or the
