@@ -10,8 +10,9 @@
 # through ./_home.nix. A plain NixOS module, imported by ./_guest.nix.
 #
 # Logins are not here and can't be: Claude Code's, agy's and the pi bridges'
-# OAuth tokens, and OpenCode Go's key, are made interactively once and live
-# on herdr's persistent home.
+# OAuth tokens, OpenCode Go's key, and Command Code's login (persistent
+# ~/.pi/agent/auth.json under `commandcode`) are made interactively once and
+# live on herdr's persistent home, never in Nix or sops.
 { ipam }:
 {
   config,
@@ -35,13 +36,13 @@ let
   # number: the dandelion0 model declaration, opencode's limit, and pi's
   # compaction trigger below all read it.
   strataContextWindow = 524288;
-  # The 1M window pi's bridges declare for the two hosted models the
-  # operator compacts at 400k: pi-claude-bridge's ONE_M_CONTEXT
-  # (claude-opus-5-5 is in its measured-1M set) and
-  # pi-antigravity-bridge's contextWindow for every Antigravity model
-  # (gemini-4-hydrogen).
+  # The 1M window shared by the hosted models the operator compacts at
+  # 400k: pi-claude-bridge's ONE_M_CONTEXT (claude-opus-5-5 is in its
+  # measured-1M set), pi-antigravity-bridge's contextWindow for every
+  # Antigravity model (gemini-4-hydrogen), and Command Code's
+  # deepseek/deepseek-v4.1-flash (1M in its catalog).
   hostedOneMContextWindow = 1000000;
-  # Where pi should start auto-compacting on those three models
+  # Where pi should start auto-compacting on those three hosted models
   # (2026-12-17). pi triggers when contextTokens > contextWindow -
   # reserveTokens (docs/compaction.md), so each model override asks for
   # contextWindow - autoCompactAt. There is deliberately no global
@@ -51,6 +52,7 @@ let
   piCompactionModelOverrides = {
     "claude-bridge/claude-opus-5-5".reserveTokens = hostedOneMContextWindow - autoCompactAt;
     "antigravity/gemini-4-hydrogen".reserveTokens = hostedOneMContextWindow - autoCompactAt;
+    "commandcode/deepseek/deepseek-v4.1-flash".reserveTokens = hostedOneMContextWindow - autoCompactAt;
     "dandelion0/${strataModelId}".reserveTokens = strataContextWindow - autoCompactAt;
   };
   # The P4000's model since 2026-12-16: llama-qwen4-35b-p4000 at boot with
@@ -379,16 +381,25 @@ let
   '';
 
   # pi packages, which `pi install` added to settings.json by hand
-  # (2026-11-20 to 2026-11-24, and pi-vcc 2026-12-10). pi installs whatever
-  # settings.json lists into ~/.pi/agent/npm, so listing them here is
-  # enough on a fresh home. A union: packages added later with `pi install`
-  # stay.
+  # (2026-11-20 to 2026-11-24, pi-vcc 2026-12-10, pi-commandcode-provider
+  # 2026-12-17). pi installs whatever settings.json lists into
+  # ~/.pi/agent/npm, so listing them here is enough on a fresh home. A
+  # union: packages added later with `pi install` stay.
+  #
+  # Pin/update policy: unpinned like the other bridges — a fresh home
+  # installs the latest npm release (0.8.10 when added, 2026-12-17), and
+  # `pi update --extensions` tracks upstream. Because
+  # pi-commandcode-provider is unofficial community code, review its
+  # releases before updating and pin an exact `@version` here if a release
+  # breaks the catalog or auth. Its login lives in the persistent home's
+  # ~/.pi/agent/auth.json under `commandcode`, never in Nix or sops.
   piPackages = [
     "npm:pi-token-speed"
     "npm:pi-web-access"
     "npm:pi-claude-bridge"
     "npm:@estebanforge/pi-antigravity-bridge"
     "npm:@sting8k/pi-vcc"
+    "npm:pi-commandcode-provider"
   ];
 
   # pi-vcc handles /compact and auto-threshold compaction itself once pi
@@ -501,6 +512,17 @@ in
           defaultProvider = "dandelion0";
           defaultModel = strataModelId;
           compaction.modelOverrides = piCompactionModelOverrides;
+          # Fresh homes get the operator's curated model picker list
+          # (2026-12-17) instead of every catalog model, including all ~60
+          # Command Code ones. Existing homes keep their own list: defaults
+          # never replace an array an older seed or the operator wrote.
+          enabledModels = [
+            "dandelion0/${strataModelId}"
+            "claude-bridge/claude-opus-5-5"
+            "antigravity/gemini-4-hydrogen"
+            "opencode-go/deepseek-v4.1-flash"
+            "commandcode/deepseek/deepseek-v4.1-flash"
+          ];
         };
         unions = [
           {
