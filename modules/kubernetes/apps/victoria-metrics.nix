@@ -106,6 +106,9 @@
 #     10250, verified against the ServiceAccount CA (no insecureSkipVerify),
 #     authenticating with the ServiceAccount token; the operator's
 #     VMAgent ClusterRole grants nodes/metrics and nodes (plus discovery).
+#     Both are job `kubelet`, told apart by `metrics_path`, and the API
+#     server is job `apiserver`: kube-prometheus' names, which its
+#     dashboards (./grafana.nix) and the kubernetes-mixin rules query.
 #   - kube-apiserver: VMServiceScrape over the default/kubernetes Service's
 #     `https` port, verified against the ServiceAccount CA and bearer token;
 #     the same ClusterRole grants the /metrics nonResourceURL.
@@ -298,11 +301,12 @@
         }
       ];
 
-      nodeScrape = job: path: {
+      # Both node scrapes are job `kubelet` (see the header).
+      nodeScrape = name: path: {
         apiVersion = "operator.victoriametrics.com/v1beta1";
         kind = "VMNodeScrape";
         metadata = {
-          name = job;
+          inherit name;
           inherit namespace;
         };
         spec = {
@@ -315,7 +319,7 @@
           # node's InternalIP as a SAN); no insecureSkipVerify.
           tlsConfig.caFile = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
           bearerTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token";
-          relabelConfigs = kubeletRelabel job;
+          relabelConfigs = kubeletRelabel "kubelet";
         };
       };
 
@@ -493,6 +497,8 @@
             inherit namespace;
           };
           spec = {
+            # job=apiserver, from the Service's `component` label.
+            jobLabel = "component";
             namespaceSelector.matchNames = [ "default" ];
             selector.matchLabels = {
               component = "apiserver";

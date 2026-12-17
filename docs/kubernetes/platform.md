@@ -69,18 +69,20 @@
   kube-state-metrics chart 9.2.0 / v2.21.0 with its VMServiceScrape, and
   the core scrapes: kubelet + cAdvisor VMNodeScrapes over HTTPS verified
   against the service-account CA (`nodes/metrics` RBAC comes from the
-  operator's VMAgent ClusterRole), kube-apiserver via the default
-  `kubernetes` Service, the VM components' own metrics (serviceMonitor and
-  auto-created self-scrapes), and one cluster-wide VMPodScrape for
+  operator's VMAgent ClusterRole; both `job="kubelet"`, told apart by
+  `metrics_path`, as kube-prometheus names them), kube-apiserver
+  (`job="apiserver"`) via the default `kubernetes` Service, the VM
+  components' own metrics (serviceMonitor and auto-created self-scrapes),
+  and one cluster-wide VMPodScrape for
   `prometheus.io/scrape`, `/port` and `/path` annotations. Kept as two apps
   so deleting the CRs never strands finalizers without the operator. Argo
   CD 3.6.3 has a built-in wildcard health check for all
   `operator.victoriametrics.com` kinds (`status.updateStatus`), so
   `argocd.nix` needs no custom Lua. Query pod logs after a merge with
   `{kubernetes.pod_namespace="argocd", kubernetes.pod_node_name="hellebore0"}`
-  (or `* | stats by (kubernetes.pod_namespace) count() rows` for volume). Grafana
-  (INFRA-7), host push (INFRA-9/10/11), UPS (INFRA-12), per-app monitors
-  (INFRA-13), alerting (INFRA-14) and Kubernetes Events are separate tickets.
+  (or `* | stats by (kubernetes.pod_namespace) count() rows` for volume). Host
+  push (INFRA-9/10/11), UPS (INFRA-12), per-app monitors (INFRA-13),
+  alerting (INFRA-14) and Kubernetes Events are separate tickets.
 
 - **Host telemetry ingest** (`modules/kubernetes/apps/victoria-metrics.nix`,
   INFRA-9): a write-only VMAuth (`ingest`, 2 replicas spread over nodes) at
@@ -96,3 +98,26 @@
   and kubelet probes (plus the VMAgent that scrapes its `/metrics`, which
   arrives on HBONE 15008 in the ambient namespace); greennet serves the name
   with an A/AAAA record. Hosts use the IP from IPAM, not the name.
+
+- **Grafana** (`modules/kubernetes/apps/grafana.nix`) at
+  `https://grafana.shamrock.systems` (`hellebore` tunnel, Access with the
+  operator policy, then Keycloak). grafana-operator v5.26.0 (release
+  manifest, image by digest) in its own Argo app and namespace
+  `grafana-operator`; the `grafana` app in `monitoring` holds the Grafana CR
+  (2 replicas, CNPG `grafana-db` with an L4 AuthorizationPolicy, alerting
+  off: VMAlert alerts), datasources and dashboards. The image is a Nix image
+  of nixpkgs' Grafana with both VictoriaMetrics plugins baked in
+  (`GF_PATHS_PLUGINS`), so nothing is fetched from grafana.com at start;
+  the CR is in nixidy's `objects`, not `yamls`, so its store path stays in
+  the render's closure. SSO: the confidential Keycloak client `grafana`
+  (PKCE), its secret cloned into `monitoring` by Kyverno, generic_oauth
+  with only `keys.operatorKeycloakSub` mapped to GrafanaAdmin
+  (`role_attribute_strict`), the login form off and `auto_login`.
+  Break-glass: `grafana-admin-credentials` on the API over
+  `kubectl -n monitoring port-forward svc/grafana-service 3000`.
+  Datasources `VictoriaMetrics` (VM plugin, default) and `VictoriaLogs`;
+  dashboards are GrafanaDashboard CRs with JSON pinned by `fetchurl`
+  (VictoriaMetrics' and VictoriaLogs' own, kube-prometheus v0.19.0's
+  Kubernetes ones rewritten to the VM datasource type). Most kube-prometheus
+  Compute Resources panels need the kubernetes-mixin recording rules, which
+  arrive with VMAlert (INFRA-14).

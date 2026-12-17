@@ -35,6 +35,7 @@
       den.aspects.grants-public
       den.aspects.projects-public
       den.aspects.transit-tracker-public
+      den.aspects.grafana-public
       den.aspects.slzb-mr3u
       den.aspects.shamrock-power
       den.aspects.wg-herdr

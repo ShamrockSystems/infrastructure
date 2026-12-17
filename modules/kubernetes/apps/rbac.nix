@@ -39,7 +39,8 @@
 #     new CRD group is unreadable until it is added here.
 #   - CRDs whose fields could hold secrets inline (KeycloakRealmImport,
 #     KeycloakRealmUser passwords, KeycloakClient secrets, VM cloud-init
-#     user data) held none on 2026-12-16; keep secrets in Secrets.
+#     user data, GrafanaDatasource secureJsonData) held none on
+#     2026-12-16; keep secrets in Secrets.
 # pods/log stays: logs are most of what agents debug with.
 #
 # The bootstrap unit itself uses super-admin.conf (system:masters), since it
@@ -115,6 +116,8 @@ let
     # VictoriaMetrics monitoring (operator CRDs and prometheus-operator CRDs)
     "operator.victoriametrics.com"
     "monitoring.coreos.com"
+    # grafana-operator
+    "grafana.integreatly.org"
     # Rook/Ceph
     "ceph.rook.io"
     "csi.ceph.io"
