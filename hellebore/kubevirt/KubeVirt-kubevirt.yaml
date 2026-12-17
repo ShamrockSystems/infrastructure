@@ -22,6 +22,9 @@ spec:
     nodePlacement:
       nodeSelector:
         kubernetes.io/os: linux
+  monitorAccount: vmagent-hellebore
+  monitorNamespace: monitoring
+  serviceMonitorNamespace: monitoring
   uninstallStrategy: BlockUninstallIfWorkloadsExist
   workloadUpdateStrategy:
     workloadUpdateMethods:
