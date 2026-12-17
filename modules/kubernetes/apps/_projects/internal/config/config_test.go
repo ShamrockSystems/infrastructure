@@ -44,6 +44,26 @@ func TestLoadServerWebhookRecoveryMaxAttempts(t *testing.T) {
 	}
 }
 
+func TestLoadServerOrchestratorMaxDispatches(t *testing.T) {
+	cases := []struct {
+		env  string
+		want int
+	}{
+		{"", 6},
+		{"3", 3},
+		{"8", 8},
+		{"0", 6},
+		{"-1", 6},
+		{"not-a-number", 6},
+	}
+	for _, tc := range cases {
+		t.Setenv("PROJECTS_ORCHESTRATOR_MAX_DISPATCHES", tc.env)
+		if got := LoadServer().OrchestratorMaxDispatches; got != tc.want {
+			t.Errorf("PROJECTS_ORCHESTRATOR_MAX_DISPATCHES=%q: got %d, want %d", tc.env, got, tc.want)
+		}
+	}
+}
+
 func TestLoadServerConflictDefaults(t *testing.T) {
 	t.Setenv("PROJECTS_ORCHESTRATOR_MAX_CONFLICT_FIXES", "")
 	t.Setenv("PROJECTS_CONFLICT_SETTLE_AFTER", "")
