@@ -7,7 +7,18 @@
 #     -> HTTPRoute (project.shamrock.systems) -> projects:8080 (Go + SolidJS)
 #   herdr / pods -> projects.projects.svc:8081 (/v1/sts/assume, /mcp, /v1/runner/*)
 #
-# Four parts:
+# Discord model (INFRA-22): one board channel per project, a text channel
+# named after the project slug in the active category, carries project-level
+# posts (orchestrator summaries, epic posts prefixed [epic <slug>], runs with
+# no ticket). Each ticket gets one bare public thread in its project's board
+# channel (no starter message; 7-day auto-archive), and a ticket's posts go
+# only to that thread. There is no fallback between destinations. Closed
+# tickets (done/wontfix) archive and lock their thread; reopening unarchives
+# and unlocks it. Legacy per-ticket and per-epic channels are left unmanaged
+# in state 'legacy' for the operator to delete by hand; the bot never moves
+# or deletes channels, and the old graveyard config is gone.
+#
+# Three parts:
 #   projects         (k8s, Argo CD) Go + embedded SolidJS deployment, CNPG
 #                    projects-db (3 instances, ceph-block), AuthorizationPolicy,
 #                    Keycloak confidential webClient + Kyverno GeneratingPolicy
@@ -42,6 +53,13 @@ let
   postgresImage = "ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f";
 
   # Non-secret Discord identifiers provided by the operator (2026-12-16).
+  # The bot's Discord role needs these permissions (INFRA-22): Create Public
+  # Threads and Send Messages in Threads (bare ticket threads), Manage Threads
+  # (archive/lock closed tickets and reopen them, rename on title edits),
+  # Manage Webhooks (one shamrock-projects webhook per board channel, used
+  # for both board posts and thread posts) and Manage Channels (create the
+  # board channel in activeCategoryId and make an archived project's board
+  # read-only).
   discordConfig = {
     appId = "1582674648691114139";
     publicKey = "161fa32ea87e709a6fbd9a94a16b2bc6d35d2aea5c851e93ea7dbfe69ae60d96";

@@ -1,8 +1,9 @@
 // A ticket, in a drawer over the board. Title, status, priority, epic,
 // labels and PR save as you change them; the description has an explicit
-// edit mode with a preview. One timeline holds the Discord thread and the
-// audit trail, saying what changed. Runs on the ticket are listed with a
-// way to start one.
+// edit mode with a preview. One timeline holds the ticket's messages from
+// its Discord thread (a bare public thread in the project's board channel)
+// and the audit trail, saying what changed. Runs on the ticket are listed
+// with a way to start one.
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { AgentRun, ChannelMessage, PRIORITIES, Priority, STATUSES, Ticket, TicketEvent, TicketStatus, api, isActiveRun, statusLabel } from '../api';
 import { LabelsInput, OutcomeBadge, PriorityIcon, RoleBadge, RunStatusBadge, TicketFlags, runModel } from '../components/bits';

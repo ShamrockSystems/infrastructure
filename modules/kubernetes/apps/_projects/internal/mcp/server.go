@@ -253,7 +253,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_ticket",
-		Description: "Get full ticket details, lease status, audit events, and recent channel messages.",
+		Description: "Get full ticket details, lease status, audit events, and recent messages from its ticket thread.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args keyArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -462,7 +462,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "post_message",
-		Description: "Post a message to a project, epic, or ticket timeline and mirror it to its Discord channel if present.",
+		Description: "Post a message to a project, epic, or ticket timeline and mirror it to Discord: a ticket goes to its ticket thread in the project's board channel, a project or epic to the board channel (epics prefixed [epic <slug>]).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args postMsgArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -510,7 +510,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "read_messages",
-		Description: "Read durable channel history from Postgres (including trust_tier annotations for foreign swarm messages).",
+		Description: "Read durable message history from Postgres for a ticket thread, project board channel, or epic (including trust_tier annotations for foreign swarm messages).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args readMsgsArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -534,7 +534,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "page_operator",
-		Description: "Ping the operator in the ticket's Discord channel (e.g. with a grants.shamrock.systems link), subject to role cooldown.",
+		Description: "Ping the operator in the ticket's Discord thread (e.g. with a grants.shamrock.systems link), subject to role cooldown.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args pageArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
