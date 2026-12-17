@@ -53,9 +53,55 @@ func DeadChannelName(channelID, slug string) string {
 
 type ChannelManager interface {
 	Enabled() bool
-	EnsureChannel(ctx context.Context, ownerType model.ChannelOwnerType, ownerID, slug, topic string) (model.ChannelBinding, error)
-	ArchiveChannel(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string) error
-	PostToChannel(ctx context.Context, binding model.ChannelBinding, ownerType model.ChannelOwnerType, ownerID string, actorID *string, assumedRole, sessionID, authorDisplay string, trust model.TrustTier, content string, pingOperator bool, embed *MessageEmbed) (model.ChannelMessage, error)
+	// EnsureBoardChannel returns the project's active board channel,
+	// creating it in the active category when missing.
+	EnsureBoardChannel(ctx context.Context, project model.Project) (model.ChannelBinding, error)
+	// EnsureTicketThread returns the ticket's active thread in its
+	// project's board channel, creating and joining a bare thread when missing.
+	EnsureTicketThread(ctx context.Context, ticket model.Ticket) (model.ChannelBinding, error)
+	// SetTicketThreadState archives and locks the ticket's thread when the
+	// ticket is done or wontfix, and unarchives and unlocks it otherwise.
+	SetTicketThreadState(ctx context.Context, ticket model.Ticket) error
+	// Post records a message and mirrors it to Discord: a ticket's thread,
+	// a project's board channel, or an epic's project board channel with
+	// an [epic <slug>] prefix. There is no fallback between destinations.
+	Post(ctx context.Context, target PostTarget, actorID *string, assumedRole, sessionID, authorDisplay string, trust model.TrustTier, content string, pingOperator bool, embed *MessageEmbed) (model.ChannelMessage, error)
+}
+
+// PostTarget says where a post belongs. OwnerID is the ticket ID, project
+// ID, or epic ID, depending on OwnerType.
+type PostTarget struct {
+	OwnerType model.ChannelOwnerType
+	OwnerID   string
+}
+
+// botStore is the subset of *store.Store the bot uses. Tests substitute an
+// in-memory implementation so the Discord behaviour can be exercised with
+// the recording fake API and no database.
+type botStore interface {
+	SetRunsChangedHook(func())
+	ListRunsFiltered(ctx context.Context, f store.RunFilter) ([]model.AgentRun, error)
+	ListProjects(ctx context.Context, includeArchived bool) ([]model.Project, error)
+	GetProjectByID(ctx context.Context, id string) (model.Project, error)
+	GetTicketByKey(ctx context.Context, key string) (model.Ticket, error)
+	GetTicketByID(ctx context.Context, id string) (model.Ticket, error)
+	GetEpic(ctx context.Context, id string) (model.Epic, error)
+	GetBoardChannel(ctx context.Context, projectID string) (model.ChannelBinding, error)
+	GetTicketThread(ctx context.Context, ticketID string) (model.ChannelBinding, error)
+	GetActiveBinding(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string) (model.ChannelBinding, error)
+	GetBindingByChannelID(ctx context.Context, discordChannelID string) (model.ChannelBinding, error)
+	CreateChannelBinding(ctx context.Context, b model.ChannelBinding) (model.ChannelBinding, error)
+	MarkBindingArchived(ctx context.Context, bindingID, graveyardCategoryID, deadSlug string) error
+	MarkBindingDetachedByChannelID(ctx context.Context, discordChannelID, state string) error
+	ListArchivedBindings(ctx context.Context, graveyardCategoryID string) ([]model.ChannelBinding, error)
+	AppendMessage(ctx context.Context, m model.ChannelMessage) (model.ChannelMessage, error)
+	UpdateMessageByDiscordID(ctx context.Context, discordMsgID, content string) error
+	SoftDeleteMessageByDiscordID(ctx context.Context, discordMsgID string) error
+	GetPrincipalByDiscordID(ctx context.Context, discordID string) (model.Principal, error)
+	ListActiveRunsForTicket(ctx context.Context, ticketID string) ([]model.AgentRun, error)
+	ListActiveRunsForProject(ctx context.Context, projectID string, noTicket bool) ([]model.AgentRun, error)
+	EnqueueSteering(ctx context.Context, runID, senderDiscordID string, mode model.SteeringMode, message string) (model.SteeringMessage, error)
+	CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun, error)
 }
 
 type MessageEmbed struct {
@@ -67,13 +113,17 @@ type MessageEmbed struct {
 
 type Bot struct {
 	cfg   config.Config
-	store *store.Store
+	store botStore
 	// Dispatch resolves /run's backend; set before Start.
 	Dispatch *dispatch.Dispatcher
 
 	mu        sync.RWMutex
 	session   *discordgo.Session
 	botUserID string
+
+	// ensureMu serialises board-channel and ticket-thread creation so a
+	// burst of posts cannot create duplicates.
+	ensureMu sync.Mutex
 
 	// api is the transport for channel, thread, webhook and message calls;
 	// it is set to session on connect so tests can substitute a fake.
@@ -89,13 +139,16 @@ type Bot struct {
 }
 
 func New(cfg config.Config, st *store.Store) *Bot {
-	return &Bot{
+	b := &Bot{
 		cfg:          cfg,
-		store:        st,
 		webhooks:     make(map[string]*discordgo.Webhook),
 		webhookIDs:   make(map[string]bool),
 		presenceWake: make(chan struct{}, 1),
 	}
+	if st != nil {
+		b.store = st
+	}
+	return b
 }
 
 // PresenceStatus maps the current runs to the bot's Discord presence text:
@@ -148,7 +201,7 @@ func (b *Bot) backendHelp() string {
 func (b *Bot) Enabled() bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.session != nil
+	return b.session != nil || b.api != nil
 }
 
 func (b *Bot) Start(ctx context.Context) {
@@ -291,27 +344,21 @@ func (b *Bot) runPresenceLoop(ctx context.Context) {
 	}
 }
 
-// ensureProjectChannels reconciles Discord channels for active projects whose
-// auto_create_channel is enabled (such as the seeded infrastructure project,
-// which is created during startup migration before the Discord gateway connects).
+// ensureProjectChannels reconciles the board channel for every non-archived
+// project at connect (including the seeded infrastructure project, created
+// before the Discord gateway connects, and projects that predate board
+// channels).
 func (b *Bot) ensureProjectChannels(ctx context.Context) {
 	projects, err := b.store.ListProjects(ctx, false)
 	if err != nil {
-		slog.Warn("discord: failed to list projects for channel reconciliation", "err", err)
+		slog.Warn("discord: failed to list projects for board channel reconciliation", "err", err)
 		return
 	}
 	for _, p := range projects {
-		if !p.AutoCreateChannel || p.DiscordChannelID != "" {
-			continue
-		}
-		topic := p.Name
-		if b.cfg.PublicURL != "" {
-			topic = b.cfg.PublicURL + "/projects/" + p.Slug
-		}
-		if ch, err := b.EnsureChannel(ctx, model.OwnerProject, p.ID, p.Slug, topic); err != nil {
-			slog.Warn("discord: failed to ensure project channel", "project", p.Slug, "err", err)
+		if ch, err := b.EnsureBoardChannel(ctx, p); err != nil {
+			slog.Warn("discord: failed to ensure board channel", "project", p.Slug, "err", err)
 		} else {
-			slog.Info("discord: ensured project channel", "project", p.Slug, "channel_id", ch.DiscordChannelID, "name", ch.Slug)
+			slog.Info("discord: ensured board channel", "project", p.Slug, "channel_id", ch.DiscordChannelID, "name", ch.Slug)
 		}
 	}
 }
@@ -389,32 +436,132 @@ func (b *Bot) transport() (discordAPI, error) {
 	return s, nil
 }
 
-func (b *Bot) EnsureChannel(ctx context.Context, ownerType model.ChannelOwnerType, ownerID, slug, topic string) (model.ChannelBinding, error) {
-	if existing, err := b.store.GetActiveBinding(ctx, ownerType, ownerID); err == nil {
+const (
+	// threadAutoArchiveMinutes is Discord's 7-day thread auto-archive.
+	threadAutoArchiveMinutes = 7 * 24 * 60
+	// maxPostRunes leaves headroom under Discord's 2000-character limit.
+	maxPostRunes = 1950
+)
+
+// EnsureBoardChannel returns the project's board channel binding, creating
+// the text channel in the active category named after the project slug with
+// the board URL as its topic when missing.
+func (b *Bot) EnsureBoardChannel(ctx context.Context, project model.Project) (model.ChannelBinding, error) {
+	b.ensureMu.Lock()
+	defer b.ensureMu.Unlock()
+	return b.ensureBoardChannel(ctx, project)
+}
+
+func (b *Bot) ensureBoardChannel(ctx context.Context, project model.Project) (model.ChannelBinding, error) {
+	existing, err := b.store.GetBoardChannel(ctx, project.ID)
+	if err == nil {
 		return existing, nil
 	}
-	s, err := b.transport()
+	if !errors.Is(err, store.ErrNotFound) {
+		return model.ChannelBinding{}, err
+	}
+	api, err := b.transport()
 	if err != nil {
 		return model.ChannelBinding{}, err
 	}
-	name := SanitizeChannelName(slug)
-	ch, err := s.GuildChannelCreateComplex(b.cfg.DiscordGuildID, discordgo.GuildChannelCreateData{
+	name := SanitizeChannelName(project.Slug)
+	topic := project.Name
+	if b.cfg.PublicURL != "" {
+		topic = strings.TrimRight(b.cfg.PublicURL, "/") + "/projects/" + project.Slug
+	}
+	ch, err := api.GuildChannelCreateComplex(b.cfg.DiscordGuildID, discordgo.GuildChannelCreateData{
 		Name:     name,
 		Type:     discordgo.ChannelTypeGuildText,
 		Topic:    topic,
 		ParentID: b.cfg.DiscordActiveCategory,
 	})
 	if err != nil {
-		return model.ChannelBinding{}, fmt.Errorf("discord create channel: %w", err)
+		return model.ChannelBinding{}, fmt.Errorf("discord create board channel: %w", err)
 	}
 	return b.store.CreateChannelBinding(ctx, model.ChannelBinding{
-		OwnerType:         ownerType,
-		OwnerID:           ownerID,
+		OwnerType:         model.OwnerProject,
+		OwnerID:           project.ID,
 		DiscordGuildID:    b.cfg.DiscordGuildID,
 		DiscordChannelID:  ch.ID,
 		DiscordCategoryID: b.cfg.DiscordActiveCategory,
+		Kind:              model.ChannelKindChannel,
 		Slug:              name,
 	})
+}
+
+// EnsureTicketThread returns the ticket's active thread binding, creating a
+// bare public thread directly in the project's board channel when missing
+// (no starter card: the operator chose bare threads). The bot joins it, and
+// it auto-archives after 7 days.
+func (b *Bot) EnsureTicketThread(ctx context.Context, ticket model.Ticket) (model.ChannelBinding, error) {
+	b.ensureMu.Lock()
+	defer b.ensureMu.Unlock()
+	return b.ensureTicketThread(ctx, ticket)
+}
+
+func (b *Bot) ensureTicketThread(ctx context.Context, ticket model.Ticket) (model.ChannelBinding, error) {
+	existing, err := b.store.GetTicketThread(ctx, ticket.ID)
+	if err == nil {
+		return existing, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return model.ChannelBinding{}, err
+	}
+	project, err := b.store.GetProjectByID(ctx, ticket.ProjectID)
+	if err != nil {
+		return model.ChannelBinding{}, fmt.Errorf("project for ticket %s: %w", ticket.Key, err)
+	}
+	board, err := b.ensureBoardChannel(ctx, project)
+	if err != nil {
+		return model.ChannelBinding{}, err
+	}
+	api, err := b.transport()
+	if err != nil {
+		return model.ChannelBinding{}, err
+	}
+	thread, err := api.ThreadStart(board.DiscordChannelID, ThreadName(ticket.Key, ticket.Title), discordgo.ChannelTypeGuildPublicThread, threadAutoArchiveMinutes)
+	if err != nil {
+		return model.ChannelBinding{}, fmt.Errorf("discord start thread for %s: %w", ticket.Key, err)
+	}
+	if err := api.ThreadJoin(thread.ID); err != nil {
+		slog.Warn("discord: failed to join ticket thread", "ticket", ticket.Key, "thread", thread.ID, "err", err)
+	}
+	return b.store.CreateChannelBinding(ctx, model.ChannelBinding{
+		OwnerType:         model.OwnerTicket,
+		OwnerID:           ticket.ID,
+		DiscordGuildID:    b.cfg.DiscordGuildID,
+		DiscordChannelID:  thread.ID,
+		DiscordCategoryID: board.DiscordCategoryID,
+		Kind:              model.ChannelKindThread,
+		ParentChannelID:   board.DiscordChannelID,
+		Slug:              SanitizeChannelName(ticket.Key),
+	})
+}
+
+// SetTicketThreadState archives and locks the ticket's thread when the ticket
+// is done or wontfix, and unarchives and unlocks it otherwise. A ticket with
+// no thread is left alone (done/wontfix tickets get no thread).
+func (b *Bot) SetTicketThreadState(ctx context.Context, ticket model.Ticket) error {
+	binding, err := b.store.GetTicketThread(ctx, ticket.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	api, err := b.transport()
+	if err != nil {
+		return nil
+	}
+	state := ThreadStateFor(ticket.Status)
+	archived, locked := state.Archived, state.Locked
+	if _, err := api.ChannelEdit(binding.DiscordChannelID, &discordgo.ChannelEdit{
+		Archived: &archived,
+		Locked:   &locked,
+	}); err != nil {
+		return fmt.Errorf("discord edit thread state for %s: %w", ticket.Key, err)
+	}
+	return nil
 }
 
 func (b *Bot) ArchiveChannel(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string) error {
@@ -518,11 +665,9 @@ func SessionAvatarURL(sessionID string) string {
 	return sessionAvatarBase + "?" + q.Encode()
 }
 
-func (b *Bot) PostToChannel(
+func (b *Bot) Post(
 	ctx context.Context,
-	binding model.ChannelBinding,
-	ownerType model.ChannelOwnerType,
-	ownerID string,
+	target PostTarget,
 	actorID *string,
 	assumedRole, sessionID, authorDisplay string,
 	trust model.TrustTier,
@@ -530,19 +675,72 @@ func (b *Bot) PostToChannel(
 	pingOperator bool,
 	embed *MessageEmbed,
 ) (model.ChannelMessage, error) {
-	var sidPtr *string
-	if sessionID != "" {
-		sidPtr = &sessionID
-	}
-	var bindPtr *string
-	if binding.ID != "" {
-		bindPtr = &binding.ID
+	var (
+		binding        model.ChannelBinding
+		threadID       string
+		boardID        string
+		displayContent = content
+	)
+	api, apiErr := b.transport()
+	switch target.OwnerType {
+	case model.OwnerTicket:
+		ticket, err := b.store.GetTicketByID(ctx, target.OwnerID)
+		if err != nil {
+			return model.ChannelMessage{}, fmt.Errorf("ticket %s: %w", target.OwnerID, err)
+		}
+		if apiErr == nil {
+			binding, err = b.EnsureTicketThread(ctx, ticket)
+			if err != nil {
+				return model.ChannelMessage{}, err
+			}
+			threadID = binding.DiscordChannelID
+			boardID = binding.ParentChannelID
+			if boardID == "" {
+				if board, err := b.store.GetBoardChannel(ctx, ticket.ProjectID); err == nil {
+					boardID = board.DiscordChannelID
+				}
+			}
+			if boardID == "" {
+				return model.ChannelMessage{}, fmt.Errorf("ticket %s has no board channel", ticket.Key)
+			}
+		}
+	case model.OwnerProject:
+		project, err := b.store.GetProjectByID(ctx, target.OwnerID)
+		if err != nil {
+			return model.ChannelMessage{}, fmt.Errorf("project %s: %w", target.OwnerID, err)
+		}
+		if apiErr == nil {
+			binding, err = b.EnsureBoardChannel(ctx, project)
+			if err != nil {
+				return model.ChannelMessage{}, err
+			}
+			boardID = binding.DiscordChannelID
+		}
+	case model.OwnerEpic:
+		epic, err := b.store.GetEpic(ctx, target.OwnerID)
+		if err != nil {
+			return model.ChannelMessage{}, fmt.Errorf("epic %s: %w", target.OwnerID, err)
+		}
+		project, err := b.store.GetProjectByID(ctx, epic.ProjectID)
+		if err != nil {
+			return model.ChannelMessage{}, fmt.Errorf("project %s: %w", epic.ProjectID, err)
+		}
+		displayContent = fmt.Sprintf("[epic %s] %s", epic.Slug, content)
+		if apiErr == nil {
+			binding, err = b.EnsureBoardChannel(ctx, project)
+			if err != nil {
+				return model.ChannelMessage{}, err
+			}
+			boardID = binding.DiscordChannelID
+		}
+	default:
+		return model.ChannelMessage{}, fmt.Errorf("invalid post target %q", target.OwnerType)
 	}
 
 	var discordMsgID *string
-	if s, err := b.transport(); err == nil && binding.DiscordChannelID != "" && binding.Managed {
+	if apiErr == nil {
 		allowed := &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}
-		fullContent := content
+		fullContent := displayContent
 		if pingOperator {
 			var pings []string
 			if b.cfg.DiscordOperatorRoleID != "" {
@@ -570,35 +768,64 @@ func (b *Bot) PostToChannel(
 			})
 		}
 
-		if wh, whErr := b.ensureWebhook(s, binding.DiscordChannelID); whErr == nil {
-			msg, err := s.WebhookExecute(wh.ID, wh.Token, true, &discordgo.WebhookParams{
+		parts := SplitMessage(fullContent, maxPostRunes)
+		wh, whErr := b.ensureWebhook(api, boardID)
+		for i, part := range parts {
+			params := &discordgo.WebhookParams{
 				Username:        clipStr(authorDisplay, 80),
 				AvatarURL:       SessionAvatarURL(sessionID),
-				Content:         clipStr(fullContent, 1950),
-				Embeds:          embeds,
+				Content:         part,
 				AllowedMentions: allowed,
-			})
-			if err == nil && msg != nil {
-				discordMsgID = &msg.ID
-			} else if err != nil {
-				slog.Warn("discord: webhook post failed", "channel", binding.DiscordChannelID, "err", err)
 			}
-		} else {
-			msg, err := s.ChannelMessageSendComplex(binding.DiscordChannelID, &discordgo.MessageSend{
-				Content:         clipStr(fmt.Sprintf("**%s**: %s", authorDisplay, fullContent), 1950),
-				Embeds:          embeds,
-				AllowedMentions: allowed,
-			})
-			if err == nil && msg != nil {
-				discordMsgID = &msg.ID
+			if i == 0 && len(embeds) > 0 {
+				params.Embeds = embeds
+			}
+			var (
+				msg *discordgo.Message
+				err error
+			)
+			if whErr == nil {
+				if threadID != "" {
+					msg, err = api.WebhookThreadExecute(wh.ID, wh.Token, true, threadID, params)
+				} else {
+					msg, err = api.WebhookExecute(wh.ID, wh.Token, true, params)
+				}
+				if err != nil {
+					slog.Warn("discord: webhook post failed", "channel", boardID, "thread", threadID, "err", err)
+				}
+			} else {
+				targetChannel := boardID
+				if threadID != "" {
+					targetChannel = threadID
+				}
+				send := &discordgo.MessageSend{
+					Content:         clipStr(fmt.Sprintf("**%s**: %s", authorDisplay, part), maxPostRunes),
+					AllowedMentions: allowed,
+				}
+				if i == 0 && len(embeds) > 0 {
+					send.Embeds = embeds
+				}
+				msg, err = api.ChannelMessageSendComplex(targetChannel, send)
+			}
+			if err == nil && msg != nil && discordMsgID == nil {
+				id := msg.ID
+				discordMsgID = &id
 			}
 		}
 	}
 
+	var sidPtr *string
+	if sessionID != "" {
+		sidPtr = &sessionID
+	}
+	var bindPtr *string
+	if binding.ID != "" {
+		bindPtr = &binding.ID
+	}
 	return b.store.AppendMessage(ctx, model.ChannelMessage{
 		BindingID:        bindPtr,
-		OwnerType:        ownerType,
-		OwnerID:          ownerID,
+		OwnerType:        target.OwnerType,
+		OwnerID:          target.OwnerID,
 		Source:           "mcp",
 		DiscordMessageID: discordMsgID,
 		ActorPrincipalID: actorID,
@@ -800,7 +1027,7 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 
 	binding, err := b.store.GetBindingByChannelID(ctx, i.ChannelID)
 	if err != nil || !binding.Managed {
-		respondEphemeral(s, i, "This channel is not an active managed project/epic/ticket channel.")
+		respondEphemeral(s, i, "This thread or board channel is not managed by Projects.")
 		return
 	}
 
@@ -819,12 +1046,28 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 	}
 }
 
+// activeRunsForBinding lists the active runs attached to a thread (its
+// ticket's runs) or to a board channel (the project's runs without a ticket).
+func (b *Bot) activeRunsForBinding(ctx context.Context, binding model.ChannelBinding) ([]model.AgentRun, error) {
+	if binding.Kind == model.ChannelKindThread || binding.OwnerType == model.OwnerTicket {
+		return b.store.ListActiveRunsForTicket(ctx, binding.OwnerID)
+	}
+	if binding.OwnerType == model.OwnerEpic {
+		ep, err := b.store.GetEpic(ctx, binding.OwnerID)
+		if err != nil {
+			return nil, err
+		}
+		return b.store.ListActiveRunsForProject(ctx, ep.ProjectID, true)
+	}
+	return b.store.ListActiveRunsForProject(ctx, binding.OwnerID, true)
+}
+
 func (b *Bot) handleAutocomplete(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate) {
 	binding, err := b.store.GetBindingByChannelID(ctx, i.ChannelID)
 	if err != nil {
 		return
 	}
-	runs, _ := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	runs, _ := b.activeRunsForBinding(ctx, binding)
 	var choices []*discordgo.ApplicationCommandOptionChoice
 	for _, r := range runs {
 		addr := r.HCAddr
@@ -891,7 +1134,7 @@ func ResolveTargetRun(runs []model.AgentRun, selector string) (model.AgentRun, e
 }
 
 func (b *Bot) cmdSessions(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding) {
-	runs, err := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	runs, err := b.activeRunsForBinding(ctx, binding)
 	if err != nil {
 		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
 		return
@@ -933,25 +1176,24 @@ func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 
 	var projectID string
 	var ticketID *string
-	switch binding.OwnerType {
-	case model.OwnerProject:
-		projectID = binding.OwnerID
-	case model.OwnerEpic:
-		ep, err := b.store.GetEpic(ctx, binding.OwnerID)
-		if err != nil {
-			respondEphemeral(s, i, "Failed to resolve epic project.")
-			return
-		}
-		projectID = ep.ProjectID
-	case model.OwnerTicket:
-		var t model.Ticket
-		err := b.store.Pool().QueryRow(ctx, `SELECT id, project_id, key FROM tickets WHERE id = $1`, binding.OwnerID).Scan(&t.ID, &t.ProjectID, &t.Key)
+	switch {
+	case binding.Kind == model.ChannelKindThread || binding.OwnerType == model.OwnerTicket:
+		t, err := b.store.GetTicketByID(ctx, binding.OwnerID)
 		if err != nil {
 			respondEphemeral(s, i, "Failed to resolve ticket.")
 			return
 		}
 		projectID = t.ProjectID
 		ticketID = &t.ID
+	case binding.OwnerType == model.OwnerEpic:
+		ep, err := b.store.GetEpic(ctx, binding.OwnerID)
+		if err != nil {
+			respondEphemeral(s, i, "Failed to resolve epic project.")
+			return
+		}
+		projectID = ep.ProjectID
+	default:
+		projectID = binding.OwnerID
 	}
 	if ticketKey != "" {
 		t, err := b.store.GetTicketByKey(ctx, ticketKey)
@@ -970,7 +1212,6 @@ func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	run, err := b.store.CreateRun(ctx, model.AgentRun{
 		ProjectID:              projectID,
 		TicketID:               ticketID,
-		BindingID:              &binding.ID,
 		RequestedByPrincipalID: reqPrincipal,
 		AssumedRole:            role,
 		Backend:                backend,
@@ -993,7 +1234,7 @@ func (b *Bot) cmdSteer(ctx context.Context, s *discordgo.Session, i *discordgo.I
 	if mode == "" {
 		mode = model.SteerQueue
 	}
-	runs, err := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	runs, err := b.activeRunsForBinding(ctx, binding)
 	if err != nil {
 		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
 		return
@@ -1027,7 +1268,7 @@ func (b *Bot) cmdBroadcast(ctx context.Context, s *discordgo.Session, i *discord
 	if mode == "" {
 		mode = model.SteerQueue
 	}
-	runs, err := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	runs, err := b.activeRunsForBinding(ctx, binding)
 	if err != nil {
 		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
 		return
@@ -1047,7 +1288,7 @@ func (b *Bot) cmdStop(ctx context.Context, s *discordgo.Session, i *discordgo.In
 	selector := optString(opts, "session")
 	kill := optBool(opts, "kill")
 
-	runs, err := b.store.ListActiveRunsForBinding(ctx, binding.ID)
+	runs, err := b.activeRunsForBinding(ctx, binding)
 	if err != nil {
 		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
 		return

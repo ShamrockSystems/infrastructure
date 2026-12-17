@@ -70,7 +70,6 @@ export interface Project {
   key_prefix: string;
   name: string;
   description: string;
-  auto_create_channel: boolean;
   orchestrator_backend: string;
   orchestrator_prompt: string;
   repo_url: string;
@@ -86,7 +85,6 @@ export interface Epic {
   title: string;
   description: string;
   status: 'open' | 'closed';
-  discord_channel_id?: string;
 }
 
 export interface TicketLease {
@@ -115,7 +113,8 @@ export interface Ticket {
   closed_at?: string;
   lease?: TicketLease;
   active_run_count: number;
-  discord_channel_id?: string;
+  discord_thread_id?: string;
+  discord_url?: string;
 }
 
 export interface TicketEvent {
@@ -339,17 +338,16 @@ export const api = {
   me: () => req<MeResponse>('/api/v1/me'),
   logout: () => req('/auth/logout', { method: 'POST' }),
   listProjects: () => req<Project[]>('/api/v1/projects'),
-  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; auto_create_channel: boolean; orchestrator_backend?: string; orchestrator_prompt?: string }) =>
+  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; orchestrator_backend?: string; orchestrator_prompt?: string }) =>
     req<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
   updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string; repo_url?: string; base_branch?: string }) =>
     req<Project>(`/api/v1/projects/${slug}`, { method: 'PATCH', body: JSON.stringify(body) }),
   archiveProject: (slug: string) => req<Project>(`/api/v1/projects/${slug}/archive`, { method: 'POST' }),
   createProjectChannel: (slug: string) => req(`/api/v1/projects/${slug}/channel`, { method: 'POST' }),
   listEpics: (slug: string) => req<Epic[]>(`/api/v1/projects/${slug}/epics`),
-  createEpic: (slug: string, body: { slug: string; title: string; description: string; create_channel: boolean }) =>
+  createEpic: (slug: string, body: { slug: string; title: string; description: string }) =>
     req<Epic>(`/api/v1/projects/${slug}/epics`, { method: 'POST', body: JSON.stringify(body) }),
   closeEpic: (id: string) => req<Epic>(`/api/v1/epics/${id}/close`, { method: 'POST' }),
-  createEpicChannel: (id: string) => req(`/api/v1/epics/${id}/channel`, { method: 'POST' }),
   listTickets: (slug: string) => req<Ticket[]>(`/api/v1/projects/${slug}/tickets?include_closed=1`),
   ticketBrief: (key: string, role: string) => req<{ prompt: string }>(`/api/v1/tickets/${key}/brief?role=${encodeURIComponent(role)}`),
   createTicket: (slug: string, body: Record<string, unknown>) =>
@@ -359,7 +357,6 @@ export const api = {
     req<Ticket>(`/api/v1/tickets/${key}`, { method: 'PATCH', body: JSON.stringify(body) }),
   transitionTicket: (key: string, to_status: TicketStatus, pr_url = '') =>
     req<Ticket>(`/api/v1/tickets/${key}/transition`, { method: 'POST', body: JSON.stringify({ to_status, pr_url }) }),
-  createTicketChannel: (key: string) => req(`/api/v1/tickets/${key}/channel`, { method: 'POST' }),
   listMessages: (owner_type: string, owner_id: string) =>
     req<ChannelMessage[]>(`/api/v1/messages?owner_type=${encodeURIComponent(owner_type)}&owner_id=${encodeURIComponent(owner_id)}`),
   postMessage: (owner_type: string, owner_id: string, content: string) =>

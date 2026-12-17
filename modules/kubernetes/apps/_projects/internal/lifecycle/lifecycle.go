@@ -299,12 +299,13 @@ func (s *Service) MarkMerged(ctx context.Context, key, prURL string) (bool, erro
 	if t.Status != model.StatusInReview || t.PRURL == "" || t.PRURL != prURL {
 		return false, nil
 	}
-	if _, err := s.store.TransitionTicket(ctx, t.ID, t.Status, model.StatusDone, "", nil, "system"); err != nil {
+	updated, err := s.store.TransitionTicket(ctx, t.ID, t.Status, model.StatusDone, "", nil, "system")
+	if err != nil {
 		return false, err
 	}
 	s.Note(ctx, t, fmt.Sprintf("**PR merged:** %s. %s: in_review → done; its worktree is removed.", prURL, t.Key))
 	if s.discord != nil && s.discord.Enabled() {
-		_ = s.discord.ArchiveChannel(ctx, model.OwnerTicket, t.ID)
+		_ = s.discord.SetTicketThreadState(ctx, updated)
 	}
 	return true, nil
 }
@@ -319,18 +320,18 @@ func (s *Service) post(ctx context.Context, run model.AgentRun, actor Actor, con
 	var (
 		ownerType = model.OwnerProject
 		ownerID   = run.ProjectID
-		binding   model.ChannelBinding
 	)
 	if run.TicketKey != "" {
-		if t, err := s.store.GetTicketByKey(ctx, run.TicketKey); err == nil {
-			ownerType, ownerID = model.OwnerTicket, t.ID
-			binding, _, _, _ = s.store.ResolveChannelForTicket(ctx, t)
+		t, err := s.store.GetTicketByKey(ctx, run.TicketKey)
+		if err != nil {
+			slog.Warn("lifecycle: ticket lookup for post failed", "run", run.ID, "ticket", run.TicketKey, "err", err)
+			return
 		}
-	} else {
-		binding, _ = s.store.GetActiveBinding(ctx, model.OwnerProject, run.ProjectID)
+		ownerType, ownerID = model.OwnerTicket, t.ID
 	}
 	if s.discord != nil {
-		if _, err := s.discord.PostToChannel(ctx, binding, ownerType, ownerID, actor.PrincipalID, actor.Role, run.ID, actor.Display, actor.Trust, content, ping, nil); err != nil {
+		target := discord.PostTarget{OwnerType: ownerType, OwnerID: ownerID}
+		if _, err := s.discord.Post(ctx, target, actor.PrincipalID, actor.Role, run.ID, actor.Display, actor.Trust, content, ping, nil); err != nil {
 			slog.Warn("lifecycle: post failed", "run", run.ID, "err", err)
 		}
 		return

@@ -290,12 +290,12 @@ func (s *Store) GetActiveSTSSession(ctx context.Context, id string) (model.STSSe
 
 func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model.Project, error) {
 	q := `
-		SELECT p.id, p.slug, p.key_prefix, p.name, p.description, p.auto_create_channel,
+		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
 		       p.orchestrator_backend, p.orchestrator_prompt, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
-		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active'
+		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active' AND cb.kind='channel'
 	`
 	if !includeArchived {
 		q += ` WHERE p.archived_at IS NULL `
@@ -309,7 +309,7 @@ func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model
 	var out []model.Project
 	for rows.Next() {
 		var p model.Project
-		if err := rows.Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+		if err := rows.Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
 			&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
 			&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID); err != nil {
 			return nil, err
@@ -322,14 +322,14 @@ func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model
 func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (model.Project, error) {
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
-		SELECT p.id, p.slug, p.key_prefix, p.name, p.description, p.auto_create_channel,
+		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
 		       p.orchestrator_backend, p.orchestrator_prompt, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
-		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active'
+		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active' AND cb.kind='channel'
 		WHERE p.slug = $1
-	`, slug).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+	`, slug).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
 		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -338,14 +338,33 @@ func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (model.Projec
 	return p, err
 }
 
-func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc string, autoChan bool, createdBy *string, orchBackend, orchPrompt string) (model.Project, error) {
+func (s *Store) GetProjectByID(ctx context.Context, id string) (model.Project, error) {
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO projects (slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING id, slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
-	`, strings.ToLower(slug), strings.ToUpper(keyPrefix), name, desc, autoChan, orchBackend, orchPrompt, createdBy).Scan(
-		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.repo_url, p.base_branch,
+		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
+		       COALESCE(cb.discord_channel_id, '')
+		FROM projects p
+		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active' AND cb.kind='channel'
+		WHERE p.id = $1
+	`, id).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
+		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Project{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc string, createdBy *string, orchBackend, orchPrompt string) (model.Project, error) {
+	var p model.Project
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO projects (slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
+	`, strings.ToLower(slug), strings.ToUpper(keyPrefix), name, desc, orchBackend, orchPrompt, createdBy).Scan(
+		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
 		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
@@ -384,9 +403,9 @@ func (s *Store) ArchiveProject(ctx context.Context, slug string) (model.Project,
 	err := s.pool.QueryRow(ctx, `
 		UPDATE projects SET archived_at = COALESCE(archived_at, now())
 		WHERE slug = $1
-		RETURNING id, slug, key_prefix, name, description, auto_create_channel, orchestrator_backend, orchestrator_prompt, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
+		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
 	`, slug).Scan(
-		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description, &p.AutoCreateChannel,
+		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
 		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
@@ -398,10 +417,8 @@ func (s *Store) ArchiveProject(ctx context.Context, slug string) (model.Project,
 
 func (s *Store) ListEpics(ctx context.Context, projectID string) ([]model.Epic, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT e.id, e.project_id, e.slug, e.title, e.description, e.status, e.created_by, e.closed_at, e.created_at,
-		       COALESCE(cb.discord_channel_id, '')
+		SELECT e.id, e.project_id, e.slug, e.title, e.description, e.status, e.created_by, e.closed_at, e.created_at
 		FROM epics e
-		LEFT JOIN channel_bindings cb ON cb.owner_type='epic' AND cb.owner_id=e.id AND cb.state='active'
 		WHERE e.project_id = $1
 		ORDER BY e.created_at DESC
 	`, projectID)
@@ -412,7 +429,7 @@ func (s *Store) ListEpics(ctx context.Context, projectID string) ([]model.Epic, 
 	var out []model.Epic
 	for rows.Next() {
 		var e model.Epic
-		if err := rows.Scan(&e.ID, &e.ProjectID, &e.Slug, &e.Title, &e.Description, &e.Status, &e.CreatedBy, &e.ClosedAt, &e.CreatedAt, &e.DiscordChannelID); err != nil {
+		if err := rows.Scan(&e.ID, &e.ProjectID, &e.Slug, &e.Title, &e.Description, &e.Status, &e.CreatedBy, &e.ClosedAt, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -423,12 +440,10 @@ func (s *Store) ListEpics(ctx context.Context, projectID string) ([]model.Epic, 
 func (s *Store) GetEpic(ctx context.Context, id string) (model.Epic, error) {
 	var e model.Epic
 	err := s.pool.QueryRow(ctx, `
-		SELECT e.id, e.project_id, e.slug, e.title, e.description, e.status, e.created_by, e.closed_at, e.created_at,
-		       COALESCE(cb.discord_channel_id, '')
+		SELECT e.id, e.project_id, e.slug, e.title, e.description, e.status, e.created_by, e.closed_at, e.created_at
 		FROM epics e
-		LEFT JOIN channel_bindings cb ON cb.owner_type='epic' AND cb.owner_id=e.id AND cb.state='active'
 		WHERE e.id = $1
-	`, id).Scan(&e.ID, &e.ProjectID, &e.Slug, &e.Title, &e.Description, &e.Status, &e.CreatedBy, &e.ClosedAt, &e.CreatedAt, &e.DiscordChannelID)
+	`, id).Scan(&e.ID, &e.ProjectID, &e.Slug, &e.Title, &e.Description, &e.Status, &e.CreatedBy, &e.ClosedAt, &e.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Epic{}, ErrNotFound
 	}
@@ -541,22 +556,22 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 	return t, nil
 }
 
-func (s *Store) GetTicketByKey(ctx context.Context, key string) (model.Ticket, error) {
+func (s *Store) getTicketBy(ctx context.Context, where string, arg any) (model.Ticket, error) {
 	var t model.Ticket
 	var labels []byte
+	var guildID string
 	err := s.pool.QueryRow(ctx, `
 		SELECT t.id, t.project_id, p.slug, t.epic_id, t.number, t.key, t.title, t.body_md, t.status, t.priority, t.labels,
 		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at,
-		       COALESCE(cb.discord_channel_id, ''),
+		       COALESCE(cb.discord_channel_id, ''), COALESCE(cb.discord_guild_id, ''),
 		       (SELECT count(*) FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN ('queued','booting','working','idle','blocked'))
 		FROM tickets t
 		JOIN projects p ON p.id = t.project_id
-		LEFT JOIN channel_bindings cb ON cb.owner_type='ticket' AND cb.owner_id=t.id AND cb.state='active'
-		WHERE upper(t.key) = upper($1)
-	`, key).Scan(
+		LEFT JOIN channel_bindings cb ON cb.owner_type='ticket' AND cb.owner_id=t.id AND cb.state='active' AND cb.kind='thread'
+		WHERE `+where, arg).Scan(
 		&t.ID, &t.ProjectID, &t.ProjectSlug, &t.EpicID, &t.Number, &t.Key, &t.Title, &t.BodyMD, &t.Status, &t.Priority, &labels,
 		&t.AssigneePrincipalID, &t.AssigneeRole, &t.PRURL, &t.CommitSHA, &t.SourceTrust, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
-		&t.DiscordChannelID, &t.ActiveRunCount,
+		&t.DiscordThreadID, &guildID, &t.ActiveRunCount,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Ticket{}, ErrNotFound
@@ -565,11 +580,19 @@ func (s *Store) GetTicketByKey(ctx context.Context, key string) (model.Ticket, e
 		return model.Ticket{}, err
 	}
 	_ = json.Unmarshal(labels, &t.Labels)
-	lease, err := s.GetActiveLease(ctx, t.ID)
-	if err == nil {
+	t.DiscordURL = model.DiscordChannelURL(guildID, t.DiscordThreadID)
+	if lease, err := s.GetActiveLease(ctx, t.ID); err == nil {
 		t.Lease = &lease
 	}
 	return t, nil
+}
+
+func (s *Store) GetTicketByKey(ctx context.Context, key string) (model.Ticket, error) {
+	return s.getTicketBy(ctx, "upper(t.key) = upper($1)", key)
+}
+
+func (s *Store) GetTicketByID(ctx context.Context, id string) (model.Ticket, error) {
+	return s.getTicketBy(ctx, "t.id = $1", id)
 }
 
 func (s *Store) ListTickets(ctx context.Context, projectSlug, status, label, query string, includeClosed bool) ([]model.Ticket, error) {
@@ -606,12 +629,12 @@ func (s *Store) ListTickets(ctx context.Context, projectSlug, status, label, que
 	sql := fmt.Sprintf(`
 		SELECT t.id, t.project_id, p.slug, t.epic_id, t.number, t.key, t.title, t.body_md, t.status, t.priority, t.labels,
 		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at,
-		       COALESCE(cb.discord_channel_id, ''),
+		       COALESCE(cb.discord_channel_id, ''), COALESCE(cb.discord_guild_id, ''),
 		       (SELECT count(*) FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN ('queued','booting','working','idle','blocked')),
 		       COALESCE(l.holder_label, '')
 		FROM tickets t
 		JOIN projects p ON p.id = t.project_id
-		LEFT JOIN channel_bindings cb ON cb.owner_type='ticket' AND cb.owner_id=t.id AND cb.state='active'
+		LEFT JOIN channel_bindings cb ON cb.owner_type='ticket' AND cb.owner_id=t.id AND cb.state='active' AND cb.kind='thread'
 		LEFT JOIN ticket_leases l ON l.ticket_id = t.id AND l.expires_at > now()
 		%s
 		ORDER BY CASE t.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, t.created_at DESC
@@ -626,15 +649,16 @@ func (s *Store) ListTickets(ctx context.Context, projectSlug, status, label, que
 	for rows.Next() {
 		var t model.Ticket
 		var labels []byte
-		var leaseHolder string
+		var guildID, leaseHolder string
 		if err := rows.Scan(
 			&t.ID, &t.ProjectID, &t.ProjectSlug, &t.EpicID, &t.Number, &t.Key, &t.Title, &t.BodyMD, &t.Status, &t.Priority, &labels,
 			&t.AssigneePrincipalID, &t.AssigneeRole, &t.PRURL, &t.CommitSHA, &t.SourceTrust, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
-			&t.DiscordChannelID, &t.ActiveRunCount, &leaseHolder,
+			&t.DiscordThreadID, &guildID, &t.ActiveRunCount, &leaseHolder,
 		); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal(labels, &t.Labels)
+		t.DiscordURL = model.DiscordChannelURL(guildID, t.DiscordThreadID)
 		if leaseHolder != "" {
 			t.Lease = &model.TicketLease{TicketID: t.ID, HolderLabel: leaseHolder}
 		}
@@ -916,38 +940,49 @@ func (s *Store) ListTicketEvents(ctx context.Context, ticketID string) ([]model.
 
 // ── Channel Bindings & Durable History ───────────────────────────────────────
 
-func (s *Store) GetActiveBinding(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string) (model.ChannelBinding, error) {
+const bindingColumns = `id, owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, kind, parent_channel_id, state, managed, slug, created_at, archived_at`
+
+func scanBinding(row interface{ Scan(dest ...any) error }, b *model.ChannelBinding) error {
+	return row.Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.DiscordGuildID, &b.DiscordChannelID, &b.DiscordCategoryID,
+		&b.Kind, &b.ParentChannelID, &b.State, &b.Managed, &b.Slug, &b.CreatedAt, &b.ArchivedAt)
+}
+
+func (s *Store) queryBinding(ctx context.Context, where string, args ...any) (model.ChannelBinding, error) {
 	var b model.ChannelBinding
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, state, managed, slug, created_at, archived_at
-		FROM channel_bindings
-		WHERE owner_type = $1 AND owner_id = $2 AND state = 'active'
-	`, string(ownerType), ownerID).Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.DiscordGuildID, &b.DiscordChannelID, &b.DiscordCategoryID, &b.State, &b.Managed, &b.Slug, &b.CreatedAt, &b.ArchivedAt)
+	err := scanBinding(s.pool.QueryRow(ctx, `SELECT `+bindingColumns+` FROM channel_bindings WHERE `+where, args...), &b)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.ChannelBinding{}, ErrNotFound
 	}
 	return b, err
+}
+
+func (s *Store) GetActiveBinding(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string) (model.ChannelBinding, error) {
+	return s.queryBinding(ctx, `owner_type = $1 AND owner_id = $2 AND state = 'active'`, string(ownerType), ownerID)
+}
+
+// GetBoardChannel returns a project's active board channel binding.
+func (s *Store) GetBoardChannel(ctx context.Context, projectID string) (model.ChannelBinding, error) {
+	return s.queryBinding(ctx, `owner_type = 'project' AND owner_id = $1 AND state = 'active' AND kind = 'channel'`, projectID)
+}
+
+// GetTicketThread returns a ticket's active Discord thread binding.
+func (s *Store) GetTicketThread(ctx context.Context, ticketID string) (model.ChannelBinding, error) {
+	return s.queryBinding(ctx, `owner_type = 'ticket' AND owner_id = $1 AND state = 'active' AND kind = 'thread'`, ticketID)
 }
 
 func (s *Store) GetBindingByChannelID(ctx context.Context, discordChannelID string) (model.ChannelBinding, error) {
-	var b model.ChannelBinding
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, state, managed, slug, created_at, archived_at
-		FROM channel_bindings
-		WHERE discord_channel_id = $1
-	`, discordChannelID).Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.DiscordGuildID, &b.DiscordChannelID, &b.DiscordCategoryID, &b.State, &b.Managed, &b.Slug, &b.CreatedAt, &b.ArchivedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return model.ChannelBinding{}, ErrNotFound
-	}
-	return b, err
+	return s.queryBinding(ctx, `discord_channel_id = $1`, discordChannelID)
 }
 
 func (s *Store) CreateChannelBinding(ctx context.Context, b model.ChannelBinding) (model.ChannelBinding, error) {
+	if b.Kind == "" {
+		b.Kind = model.ChannelKindChannel
+	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO channel_bindings (owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, state, managed, slug)
-		VALUES ($1, $2, $3, $4, $5, 'active', true, $6)
+		INSERT INTO channel_bindings (owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, kind, parent_channel_id, state, managed, slug)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', true, $8)
 		RETURNING id, state, managed, created_at
-	`, string(b.OwnerType), b.OwnerID, b.DiscordGuildID, b.DiscordChannelID, b.DiscordCategoryID, b.Slug).Scan(&b.ID, &b.State, &b.Managed, &b.CreatedAt)
+	`, string(b.OwnerType), b.OwnerID, b.DiscordGuildID, b.DiscordChannelID, b.DiscordCategoryID, b.Kind, b.ParentChannelID, b.Slug).Scan(&b.ID, &b.State, &b.Managed, &b.CreatedAt)
 	return b, err
 }
 
@@ -961,16 +996,19 @@ func (s *Store) MarkBindingArchived(ctx context.Context, bindingID, graveyardCat
 }
 
 func (s *Store) MarkBindingDetachedByChannelID(ctx context.Context, discordChannelID, state string) error {
+	// Only active bindings track deletes; legacy and archived rows keep their
+	// state (an operator deleting an old per-ticket/epic channel leaves its
+	// binding legacy).
 	_, err := s.pool.Exec(ctx, `
 		UPDATE channel_bindings SET state = $2, managed = false, archived_at = COALESCE(archived_at, now())
-		WHERE discord_channel_id = $1
+		WHERE discord_channel_id = $1 AND state = 'active'
 	`, discordChannelID, state)
 	return err
 }
 
 func (s *Store) ListArchivedBindings(ctx context.Context, graveyardCategoryID string) ([]model.ChannelBinding, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, owner_type, owner_id, discord_guild_id, discord_channel_id, discord_category_id, state, managed, slug, created_at, archived_at
+		SELECT `+bindingColumns+`
 		FROM channel_bindings
 		WHERE state = 'archived' AND discord_category_id = $1
 		ORDER BY archived_at ASC NULLS FIRST, created_at ASC
@@ -982,28 +1020,12 @@ func (s *Store) ListArchivedBindings(ctx context.Context, graveyardCategoryID st
 	var out []model.ChannelBinding
 	for rows.Next() {
 		var b model.ChannelBinding
-		if err := rows.Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.DiscordGuildID, &b.DiscordChannelID, &b.DiscordCategoryID, &b.State, &b.Managed, &b.Slug, &b.CreatedAt, &b.ArchivedAt); err != nil {
+		if err := scanBinding(rows, &b); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
 	}
 	return out, rows.Err()
-}
-
-// ResolveChannelForTicket walks ticket -> epic -> project to find an active Discord channel binding.
-func (s *Store) ResolveChannelForTicket(ctx context.Context, ticket model.Ticket) (model.ChannelBinding, model.ChannelOwnerType, string, error) {
-	if b, err := s.GetActiveBinding(ctx, model.OwnerTicket, ticket.ID); err == nil {
-		return b, model.OwnerTicket, ticket.ID, nil
-	}
-	if ticket.EpicID != nil {
-		if b, err := s.GetActiveBinding(ctx, model.OwnerEpic, *ticket.EpicID); err == nil {
-			return b, model.OwnerEpic, *ticket.EpicID, nil
-		}
-	}
-	if b, err := s.GetActiveBinding(ctx, model.OwnerProject, ticket.ProjectID); err == nil {
-		return b, model.OwnerProject, ticket.ProjectID, nil
-	}
-	return model.ChannelBinding{}, model.OwnerTicket, ticket.ID, ErrNotFound
 }
 
 func (s *Store) AppendMessage(ctx context.Context, m model.ChannelMessage) (model.ChannelMessage, error) {
@@ -1104,14 +1126,14 @@ func (s *Store) CheckAndTouchPingCooldown(ctx context.Context, ticketID, roleNam
 // runColumns and runScanTargets keep every agent_runs query reading the same
 // columns in the same order. Queries alias agent_runs as r, projects as p and
 // tickets as t (LEFT JOIN).
-const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.binding_id, r.schedule_id,
+const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, ''), r.schedule_id,
 		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
 		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, '')`
 
 func runScanTargets(r *model.AgentRun) []any {
-	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.BindingID, &r.ScheduleID,
+	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.ScheduleID,
 		&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
 		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
@@ -1131,10 +1153,10 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 		r.Status = model.RunQueued
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO agent_runs (project_id, ticket_id, binding_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.BindingID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID).Scan(&r.ID, &r.CreatedAt)
+	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID).Scan(&r.ID, &r.CreatedAt)
 	if err == nil {
 		s.notifyRunsChanged()
 	}
@@ -1245,15 +1267,15 @@ func (s *Store) ListRunsFiltered(ctx context.Context, f RunFilter) ([]model.Agen
 	return out, rows.Err()
 }
 
-func (s *Store) ListActiveRunsForBinding(ctx context.Context, bindingID string) ([]model.AgentRun, error) {
+func (s *Store) listActiveRuns(ctx context.Context, where string, args ...any) ([]model.AgentRun, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+runColumns+`
 		FROM agent_runs r
 		JOIN projects p ON p.id = r.project_id
 		LEFT JOIN tickets t ON t.id = r.ticket_id
-		WHERE r.binding_id = $1 AND r.status IN ('queued','booting','working','idle','blocked')
+		WHERE r.status IN `+activeRunStatusesSQL+` AND `+where+`
 		ORDER BY r.created_at ASC
-	`, bindingID)
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1267,6 +1289,21 @@ func (s *Store) ListActiveRunsForBinding(ctx context.Context, bindingID string) 
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// ListActiveRunsForTicket lists the active runs attached to a ticket (the
+// runs of its Discord thread).
+func (s *Store) ListActiveRunsForTicket(ctx context.Context, ticketID string) ([]model.AgentRun, error) {
+	return s.listActiveRuns(ctx, `r.ticket_id = $1`, ticketID)
+}
+
+// ListActiveRunsForProject lists a project's active runs. With noTicket
+// true, only the runs that have no ticket (the project board channel's runs).
+func (s *Store) ListActiveRunsForProject(ctx context.Context, projectID string, noTicket bool) ([]model.AgentRun, error) {
+	if noTicket {
+		return s.listActiveRuns(ctx, `r.project_id = $1 AND r.ticket_id IS NULL`, projectID)
+	}
+	return s.listActiveRuns(ctx, `r.project_id = $1`, projectID)
 }
 
 // ClaimNextQueuedRun atomically claims the oldest queued run whose backend

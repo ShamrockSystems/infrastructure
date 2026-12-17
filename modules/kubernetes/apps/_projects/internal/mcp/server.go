@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -81,6 +82,24 @@ func errResult(msg string) (*sdkmcp.CallToolResult, any, error) {
 			&sdkmcp.TextContent{Text: msg},
 		},
 	}, nil, nil
+}
+
+// ensureTicketThread lazily creates a ticket's Discord thread when Discord
+// is connected, updating the ticket's thread id and link.
+func (s *Server) ensureTicketThread(ctx context.Context, t *model.Ticket, allowTerminal bool) {
+	if s.discord == nil || !s.discord.Enabled() || t.DiscordThreadID != "" {
+		return
+	}
+	if !allowTerminal && (t.Status == model.StatusDone || t.Status == model.StatusWontFix) {
+		return
+	}
+	b, err := s.discord.EnsureTicketThread(ctx, *t)
+	if err != nil {
+		slog.Warn("discord: failed to ensure ticket thread", "ticket", t.Key, "err", err)
+		return
+	}
+	t.DiscordThreadID = b.DiscordChannelID
+	t.DiscordURL = model.DiscordChannelURL(b.DiscordGuildID, b.DiscordChannelID)
 }
 
 func requireCaller(ctx context.Context) (auth.Caller, error) {
@@ -211,6 +230,7 @@ func (s *Server) registerTools() {
 		if err != nil {
 			return errResult("ticket not found: " + args.Key)
 		}
+		s.ensureTicketThread(ctx, &t, false)
 		events, _ := s.store.ListTicketEvents(ctx, t.ID)
 		msgs, _ := s.store.ListMessages(ctx, model.OwnerTicket, t.ID, 30)
 		return jsonResult(map[string]any{
@@ -268,6 +288,7 @@ func (s *Server) registerTools() {
 		if err != nil {
 			return errResult(err.Error())
 		}
+		s.ensureTicketThread(ctx, &t, true)
 		return jsonResult(t)
 	})
 
@@ -340,11 +361,9 @@ func (s *Server) registerTools() {
 		if err != nil {
 			return errResult(err.Error())
 		}
-		if (to == model.StatusDone || to == model.StatusWontFix) && s.discord != nil && s.discord.Enabled() {
-			if err := s.discord.ArchiveChannel(ctx, model.OwnerTicket, t.ID); err != nil {
-				// Non-fatal; ticket already closed cleanly in Postgres.
-				_ = err
-			}
+		if s.discord != nil && s.discord.Enabled() {
+			// Non-fatal; the ticket already moved cleanly in Postgres.
+			_ = s.discord.SetTicketThreadState(ctx, updated)
 		}
 		return jsonResult(updated)
 	})
@@ -419,7 +438,7 @@ func (s *Server) registerTools() {
 		if err != nil {
 			return errResult(err.Error())
 		}
-		ownerType, ownerID, projSlug, binding, err := s.resolveMessageTarget(ctx, args.TargetType, args.TargetID)
+		ownerType, ownerID, projSlug, err := s.resolveMessageTarget(ctx, args.TargetType, args.TargetID)
 		if err != nil {
 			return errResult(err.Error())
 		}
@@ -432,7 +451,7 @@ func (s *Server) registerTools() {
 			display = fmt.Sprintf("%s [%s · %s]", c.Principal.DisplayName, c.Role.Name, c.SessionRef)
 		}
 		if s.discord != nil {
-			msg, err := s.discord.PostToChannel(ctx, binding, ownerType, ownerID, &pid, c.Role.Name, "", display, c.Principal.TrustTier, args.Content, false, nil)
+			msg, err := s.discord.Post(ctx, discord.PostTarget{OwnerType: ownerType, OwnerID: ownerID}, &pid, c.Role.Name, "", display, c.Principal.TrustTier, args.Content, false, nil)
 			if err != nil {
 				return errResult(err.Error())
 			}
@@ -466,7 +485,7 @@ func (s *Server) registerTools() {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
 		}
-		ownerType, ownerID, _, _, err := s.resolveMessageTarget(ctx, args.TargetType, args.TargetID)
+		ownerType, ownerID, _, err := s.resolveMessageTarget(ctx, args.TargetType, args.TargetID)
 		if err != nil {
 			return errResult(err.Error())
 		}
@@ -475,40 +494,6 @@ func (s *Server) registerTools() {
 			return errResult(err.Error())
 		}
 		return jsonResult(msgs)
-	})
-
-	type createChanArgs struct {
-		OwnerType string `json:"owner_type" jsonschema:"epic | ticket | project"`
-		OwnerID   string `json:"owner_id" jsonschema:"Project slug, Epic ID, or Ticket key"`
-		Slug      string `json:"slug,omitempty" jsonschema:"Optional Discord channel slug"`
-	}
-	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
-		Name:        "create_channel",
-		Description: "Explicitly create a dedicated Discord channel for a project, epic, or ticket.",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args createChanArgs) (*sdkmcp.CallToolResult, any, error) {
-		c, err := requireCaller(ctx)
-		if err != nil {
-			return errResult(err.Error())
-		}
-		ownerType, ownerID, projSlug, _, err := s.resolveMessageTarget(ctx, args.OwnerType, args.OwnerID)
-		if err != nil {
-			return errResult(err.Error())
-		}
-		if err := c.RequireCap(model.CapDiscordCreateChan, projSlug); err != nil {
-			return errResult(err.Error())
-		}
-		if s.discord == nil || !s.discord.Enabled() {
-			return errResult("Discord bot is not connected")
-		}
-		slug := args.Slug
-		if slug == "" {
-			slug = args.OwnerID
-		}
-		b, err := s.discord.EnsureChannel(ctx, ownerType, ownerID, slug, s.publicURL)
-		if err != nil {
-			return errResult(err.Error())
-		}
-		return jsonResult(b)
 	})
 
 	type pageArgs struct {
@@ -539,7 +524,6 @@ func (s *Server) registerTools() {
 		if !ok {
 			return errResult(fmt.Sprintf("ping cooldown active (%ds) for %s on %s", c.Role.PingCooldownSeconds, c.Role.Name, t.Key))
 		}
-		binding, _, _, _ := s.store.ResolveChannelForTicket(ctx, t)
 		pid := c.Principal.ID
 		display := fmt.Sprintf("%s [%s]", c.Principal.DisplayName, c.Role.Name)
 		body := fmt.Sprintf("[%s · %s] %s", t.Key, args.Kind, args.Summary)
@@ -553,7 +537,7 @@ func (s *Server) registerTools() {
 			}
 		}
 		if s.discord != nil {
-			msg, err := s.discord.PostToChannel(ctx, binding, model.OwnerTicket, t.ID, &pid, c.Role.Name, "", display, c.Principal.TrustTier, body, true, emb)
+			msg, err := s.discord.Post(ctx, discord.PostTarget{OwnerType: model.OwnerTicket, OwnerID: t.ID}, &pid, c.Role.Name, "", display, c.Principal.TrustTier, body, true, emb)
 			if err != nil {
 				return errResult(err.Error())
 			}
@@ -606,7 +590,7 @@ func (s *Server) registerTools() {
 		if role == "" {
 			role = "worker"
 		}
-		var ticketID, bindingID *string
+		var ticketID *string
 		if args.TicketKey != "" {
 			t, err := s.store.GetTicketByKey(ctx, args.TicketKey)
 			if err != nil {
@@ -616,11 +600,6 @@ func (s *Server) registerTools() {
 				return errResult(fmt.Sprintf("%s already has %d active run(s); wait for it to finish", t.Key, t.ActiveRunCount))
 			}
 			ticketID = &t.ID
-			if b, _, _, err := s.store.ResolveChannelForTicket(ctx, t); err == nil {
-				bindingID = &b.ID
-			}
-		} else if b, err := s.store.GetActiveBinding(ctx, model.OwnerProject, proj.ID); err == nil {
-			bindingID = &b.ID
 		}
 		parent, err := s.checkPassBudget(ctx, c)
 		if err != nil {
@@ -637,7 +616,6 @@ func (s *Server) registerTools() {
 		run, err := s.store.CreateRun(ctx, model.AgentRun{
 			ProjectID:              proj.ID,
 			TicketID:               ticketID,
-			BindingID:              bindingID,
 			RequestedByPrincipalID: &pid,
 			AssumedRole:            role,
 			Backend:                choice.Backend,
@@ -830,10 +808,9 @@ func (s *Server) registerOrchestrationTools() {
 			return errResult(err.Error())
 		}
 		ping, _ := s.store.CheckAndTouchPingCooldown(ctx, t.ID, c.Role.Name, time.Duration(c.Role.PingCooldownSeconds)*time.Second)
-		binding, _, _, _ := s.store.ResolveChannelForTicket(ctx, t)
 		display := fmt.Sprintf("%s [%s]", c.Principal.DisplayName, c.Role.Name)
 		if s.discord != nil {
-			if _, err := s.discord.PostToChannel(ctx, binding, model.OwnerTicket, t.ID, &pid, c.Role.Name, model.RunIDFromSessionRef(c.SessionRef), display, c.Principal.TrustTier, body.String(), ping, nil); err != nil {
+			if _, err := s.discord.Post(ctx, discord.PostTarget{OwnerType: model.OwnerTicket, OwnerID: t.ID}, &pid, c.Role.Name, model.RunIDFromSessionRef(c.SessionRef), display, c.Principal.TrustTier, body.String(), ping, nil); err != nil {
 				return errResult(err.Error())
 			}
 		} else if _, err := s.store.AppendMessage(ctx, model.ChannelMessage{
@@ -884,15 +861,10 @@ func (s *Server) registerOrchestrationTools() {
 		if err != nil {
 			return errResult(err.Error())
 		}
-		var bindingID *string
-		if b, _, _, err := s.store.ResolveChannelForTicket(ctx, t); err == nil {
-			bindingID = &b.ID
-		}
 		pid := c.Principal.ID
 		run, err := s.store.CreateRun(ctx, model.AgentRun{
 			ProjectID:              proj.ID,
 			TicketID:               &t.ID,
-			BindingID:              bindingID,
 			RequestedByPrincipalID: &pid,
 			AssumedRole:            "reviewer",
 			Backend:                choice.Backend,
@@ -924,35 +896,31 @@ func shortID(id string) string {
 	return id
 }
 
-func (s *Server) resolveMessageTarget(ctx context.Context, rawType, rawID string) (model.ChannelOwnerType, string, string, model.ChannelBinding, error) {
+func (s *Server) resolveMessageTarget(ctx context.Context, rawType, rawID string) (model.ChannelOwnerType, string, string, error) {
 	switch model.ChannelOwnerType(rawType) {
 	case model.OwnerProject:
 		proj, err := s.store.GetProjectBySlug(ctx, rawID)
 		if err != nil {
-			return "", "", "", model.ChannelBinding{}, fmt.Errorf("project %q not found", rawID)
+			return "", "", "", fmt.Errorf("project %q not found", rawID)
 		}
-		b, _ := s.store.GetActiveBinding(ctx, model.OwnerProject, proj.ID)
-		return model.OwnerProject, proj.ID, proj.Slug, b, nil
+		return model.OwnerProject, proj.ID, proj.Slug, nil
 	case model.OwnerEpic:
 		ep, err := s.store.GetEpic(ctx, rawID)
 		if err != nil {
-			return "", "", "", model.ChannelBinding{}, fmt.Errorf("epic %q not found", rawID)
+			return "", "", "", fmt.Errorf("epic %q not found", rawID)
 		}
-		var slug string
-		_ = s.store.Pool().QueryRow(ctx, `SELECT slug FROM projects WHERE id = $1`, ep.ProjectID).Scan(&slug)
-		b, err := s.store.GetActiveBinding(ctx, model.OwnerEpic, ep.ID)
+		proj, err := s.store.GetProjectByID(ctx, ep.ProjectID)
 		if err != nil {
-			b, _ = s.store.GetActiveBinding(ctx, model.OwnerProject, ep.ProjectID)
+			return "", "", "", fmt.Errorf("project for epic %q not found", rawID)
 		}
-		return model.OwnerEpic, ep.ID, slug, b, nil
+		return model.OwnerEpic, ep.ID, proj.Slug, nil
 	case model.OwnerTicket:
 		t, err := s.store.GetTicketByKey(ctx, rawID)
 		if err != nil {
-			return "", "", "", model.ChannelBinding{}, fmt.Errorf("ticket %q not found", rawID)
+			return "", "", "", fmt.Errorf("ticket %q not found", rawID)
 		}
-		b, _, _, _ := s.store.ResolveChannelForTicket(ctx, t)
-		return model.OwnerTicket, t.ID, t.ProjectSlug, b, nil
+		return model.OwnerTicket, t.ID, t.ProjectSlug, nil
 	default:
-		return "", "", "", model.ChannelBinding{}, fmt.Errorf("invalid target_type %q (expected project, epic, or ticket)", rawType)
+		return "", "", "", fmt.Errorf("invalid target_type %q (expected project, epic, or ticket)", rawType)
 	}
 }

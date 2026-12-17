@@ -1,5 +1,5 @@
 // A project's settings: what it is, its repository, how its orchestrator
-// runs, its epics, its Discord channel, and archiving it.
+// runs, its epics, its Discord board channel, and archiving it.
 import { For, Show, createMemo, createSignal } from 'solid-js';
 import { Project, api } from '../api';
 import { openCreate } from '../components/CreateDialogs';
@@ -92,12 +92,6 @@ function SettingsForm(props: { project: Project }) {
     if (!ok) return;
     await api.closeEpic(id);
     toast(`Closed ${title}`);
-    await loadBoard(p.slug, true);
-  });
-
-  const [, epicChannel] = action(async (id: string) => {
-    await api.createEpicChannel(id);
-    toast('Discord channel created');
     await loadBoard(p.slug, true);
   });
 
@@ -216,16 +210,8 @@ function SettingsForm(props: { project: Project }) {
                     </td>
                     <td>
                       <Badge tone={ep.status === 'open' ? 'ok' : 'muted'}>{ep.status}</Badge>
-                      <Show when={ep.discord_channel_id}>
-                        <Badge tone="info">own channel</Badge>
-                      </Show>
                     </td>
                     <td class="row end">
-                      <Show when={me()?.discord_enabled && !ep.discord_channel_id && ep.status === 'open' && can('discord:create_channel')}>
-                        <Button size="sm" variant="ghost" onClick={() => void epicChannel(ep.id)}>
-                          Give it a channel
-                        </Button>
-                      </Show>
                       <Show when={ep.status === 'open' && can('epic:manage')}>
                         <Button size="sm" variant="ghost" onClick={() => void closeEpic(ep.id, ep.title)}>
                           Close
@@ -247,15 +233,15 @@ function SettingsForm(props: { project: Project }) {
             when={projectBySlug(p.slug)?.discord_channel_id}
             fallback={
               <div class="row spread">
-                <span class="muted">No channel yet. Tickets and runs post to it, and you can talk to agents from it.</span>
-                <Show when={can('discord:create_channel')}>
-                  <Button onClick={() => void createChannel()}>Create its channel</Button>
+                <span class="muted">No board channel yet. Every project gets one; tickets get their own threads inside it.</span>
+                <Show when={manage()}>
+                  <Button onClick={() => void createChannel()}>Create its board channel</Button>
                 </Show>
               </div>
             }
           >
             <p>
-              Posts to <span class="mono">#{p.slug}</span>. Tickets and epics with their own channel post there instead.
+              Board channel <span class="mono">#{p.slug}</span>. Each ticket posts to its own thread there; epics post in the board channel with a label.
             </p>
           </Show>
         </section>
