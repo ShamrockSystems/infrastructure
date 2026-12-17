@@ -118,8 +118,14 @@ def run_cmd(
         parts = [res.stdout, res.stderr] if include_stdout else [res.stderr]
         detail = "\n".join(part.strip() for part in parts if part and part.strip())
         tail = "\n".join(detail.splitlines()[-40:])
+        # Tofu prints `Error: ...` for most failures but `Error refreshing
+        # state: ...` during init; either one is the line to surface.
         err_line = next(
-            (ln.strip() for ln in tail.splitlines() if ln.strip().startswith("Error:")),
+            (
+                ln.strip()
+                for ln in tail.splitlines()
+                if ln.strip().startswith(("Error:", "Error "))
+            ),
             "",
         )
         header = f"{label} failed (exit {res.returncode})"

@@ -34,8 +34,10 @@ state-setup:
 migrate stack:
     nix run .#tofu-{{stack}}.migrate
 
-# Configure the RGW bucket policy for `tofu-state-ro` and copy the read-only
-# S3 keys + state passphrase into OpenBao kv for CI's PR plans. Needs a
-# cluster-admin kubeconfig and `bao login -method=oidc`.
+# Copy the `tofu-state-ro`/`tofu-state-rw` S3 keys and the state passphrase
+# into OpenBao kv for CI's PR plans and Cloudflare applies, and verify their
+# access (the RGW bucket policy itself is on the ObjectBucketClaim in
+# ../kubernetes/apps/tofu-state.nix). Needs a cluster-admin kubeconfig and
+# `bao login -method=oidc`.
 ci-setup:
     nix run .#tofu-ci-setup
