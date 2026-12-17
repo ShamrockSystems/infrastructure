@@ -34,7 +34,7 @@ what it acts on, with its helpers and its just recipes beside it.
 | `modules/aspects/` | den aspects. `base`, `sops`, `dns` apply to every host; `cloud-vm`, `bare-metal`, `kubevirt-guest` are per-host platforms; `nut-node` is a role; `hellebore-node` is what every hellebore shares (disk, network), fed by per-host `hellebore` attrs in `hosts.nix`; `shamrock/` is the user and its nushell. |
 | `modules/aspects/router/` | greennet's router: networkd, Kea DHCP, nftables firewall, FRR BGP, bind DNS, chrony NTP, Arista ZTP. |
 | `modules/aspects/services/` | One file (or directory) per service, holding its NixOS config, DNS records and Cloudflare resources together. `home-assistant/` also holds the one-shot HAOS VM provisioner. |
-| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, Rook/Ceph, the CSI snapshot controller, KubeVirt and CDI, OpenBao); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`, `openbao-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
+| `modules/kubernetes/` | `node/`: Kubernetes nodes (containerd + nix-snapshotter, the node's PKI, etcd and the control plane as systemd units, the kubelet, the bootstrap applier, the source-build overlay, per-node facts). `clusters.nix`: clusters as den entities and their nixidy environments. `hellebore.nix`: the cluster's aspect (which apps). `apps/`: one aspect per app (RBAC, Cilium + BGP, CoreDNS, Istio ambient + Gateway API, Argo CD, cert-manager, metrics-server, VictoriaMetrics monitoring core, Rook/Ceph, the CSI snapshot controller, KubeVirt and CDI, OpenBao); an app that also needs host config (`rook-ceph-node`, `cert-manager-node`, `openbao-node`) or greennet DNS (`rook-ceph-dns`) carries those as extra aspects in the same file. `_pki-tool.nix`: the operator PKI tool. `k8s.just`. |
 | `modules/network/` | Network gear that isn't NixOS. `arista/`: the 7050TX startup-config generator (from IPAM) and its diff/apply deploy tool. `easysmart/`: the TL-SG1024DE VLAN/PVID generator and its deploy tool (Node, over an ssh forward through greennet). Each has its `.just` module. |
 | `modules/devshell.nix` | The operator toolchain: sops, age, ssh-to-age, just. |
 | `modules/ci/` + `nixbot.toml` | What CI builds: the flake's `checks` (every host's system, the nixidy environments, the Arista config, the Cloudflare stack, nixfmt). nixbot (below) builds them on every PR and push to main. |
@@ -688,6 +688,30 @@ control plane and workloads.
   volumes need containerd's `device_ownership_from_security_context`
   (`node/containerd.nix`), which QEMU and CDI's importer (non-root) rely
   on.
+- **Monitoring core** (`modules/kubernetes/apps/victoria-metrics.nix`):
+  namespace `monitoring` (ambient mesh), two Argo apps:
+  `victoria-metrics-operator` owns the namespace, the pinned VictoriaMetrics
+  operator chart 0.69.0 / operator v0.76.0 (cert-manager webhook
+  certificate, `VM_PROMETHEUSCONVERTERADDARGOCDIGNOREANNOTATIONS=true`,
+  `VM_ENABLEDPROMETHEUSCONVERTEROWNERREFERENCES=true`, server-side apply)
+  and the six prometheus-operator CRDs (`monitoring.coreos.com`, v0.96.0);
+  `victoria-metrics` holds VMSingle (`vmsingle-hellebore`, 90d, 50Gi on
+  `ceph-block`), VLSingle (`vlsingle-hellebore`, 30d, 50Gi, 45GB disk cap),
+  VMAgent (`vmagent-hellebore`, StatefulSet, 10Gi persistent queue,
+  `selectAllByDefault`, external label `cluster=hellebore`), the pinned
+  kube-state-metrics chart 9.2.0 / v2.21.0 with its VMServiceScrape, and
+  the core scrapes: kubelet + cAdvisor VMNodeScrapes over HTTPS verified
+  against the service-account CA (`nodes/metrics` RBAC comes from the
+  operator's VMAgent ClusterRole), kube-apiserver via the default
+  `kubernetes` Service, the VM components' own metrics (serviceMonitor and
+  auto-created self-scrapes), and one cluster-wide VMPodScrape for
+  `prometheus.io/scrape`, `/port` and `/path` annotations. Kept as two apps
+  so deleting the CRs never strands finalizers without the operator. Argo
+  CD 3.6.3 has a built-in wildcard health check for all
+  `operator.victoriametrics.com` kinds (`status.updateStatus`), so
+  `argocd.nix` needs no custom Lua. Grafana (INFRA-7), pod logs (INFRA-8),
+  host push (INFRA-9/10/11), UPS (INFRA-12), per-app monitors (INFRA-13) and
+  alerting (INFRA-14) are separate tickets.
 - **Adding a node**: IPAM statics on 30/40/50 and a `serverPorts` trunk +
   storage port, append it to `nodes`, add its age key to the
   `secrets/clusters/hellebore.yaml` rule and rekey. etcd membership is
@@ -722,6 +746,7 @@ control plane and workloads.
 | KubeVirt + CDI (VMs, their disks; Keycloak identity for VMs) | hellebore cluster, namespaces `kubevirt`, `cdi`, VMs in their own | `virtctl` through the API server; VMs exposed by Services | `modules/kubernetes/apps/kubevirt.nix`, `virtctl.nix` |
 | nixbot (CI: builds `checks` on every PR and push to main, reports GitHub check runs as the Shamrock CI app, pushes to attic; on main, effects: the day-2 render into `manifests`, and `deploy-<host>` for hosts with the `deploy-target` aspect (vm-canary, the cloud VMs, dandelion0, the hellebores, the NUT Pis, herdr; nixbot itself by a switch it schedules for once CI is idle; `tofu-apply-cloudflare`, `deploy-easysmart`, `deploy-arista` and `deploy-greennet`, which ask grants for approval where a change needs one; greennet's deploy user accepts only `greennet-approved`, a certificate only that approval can get), logging in with 10-minute OpenBao deploy certificates (`keys.deployCa`; the static `keys.nixbotDeploy` was retired on 2026-12-10, so deploys need OpenBao up)) | hellebore cluster, KubeVirt VM in namespace `ci`; builds offload to hellebore0-2 as `nix-builder` | `nixbot.shamrock.systems` via the `hellebore` tunnel, behind Access (operator), except `/webhooks/github`; login with Keycloak | `modules/hosts/nixbot/`, `modules/kubernetes/apps/nixbot.nix`, `modules/aspects/nix-builder.nix`, `modules/ci/` |
 | metrics-server (`metrics.k8s.io`, TLS verified both ways: kubelets against the cluster CA, the APIService through cert-manager's cainjector) | hellebore cluster, namespace `kube-system` | `kubectl top`, HPAs (istiod's) | `modules/kubernetes/apps/metrics-server.nix` |
+| VictoriaMetrics monitoring core (operator v0.76.0 with prometheus-operator CRDs, VMSingle metrics 90d/50Gi, VLSingle logs 30d/50Gi, VMAgent in-cluster scraping, kube-state-metrics v2.21.0) | hellebore cluster, namespace `monitoring` | in-cluster scrapes (kubelet/cAdvisor, kube-apiserver, kube-state-metrics, VM components) and `prometheus.io/*` annotated pods; vmui and API by `kubectl -n monitoring port-forward svc/vmsingle-hellebore 8428` (and `svc/vlsingle-hellebore 9428` for VictoriaLogs); remote write `http://vmsingle-hellebore.monitoring.svc:8428/api/v1/write` | `modules/kubernetes/apps/victoria-metrics.nix` |
 | Agent internal access (`wg-herdr`, `agent-ro`, `agent-jump`, Tier 2 SSH CA) | greennet (hub/bastion), dandelion0, NUT Pis | `herdr` (`172.27.67.2`) ↔ `greennet` (`172.27.67.1`) WireGuard overlay; zero L3 forwarding off `wg-herdr`; `agent-ro` read-only + `just agent-grant` short-lived CA certs | `services/wg-herdr.nix`, `agent-access.nix`, `services/herdr/` |
 | NanoKVM MCP reverse proxy | greennet (`172.27.67.1:8090`, `wg-herdr` only) | `http://172.27.67.1:8090/<target>/mcp` from `herdr`; injects sops Bearer key upstream to `shamrock-mgmt`, filters tools, logs calls | `services/nanokvm-mcp-proxy.nix` |
 | greennet Cloudflare tunnel + WARP routing (`ipam.warp`) | greennet | WARP client enrolled through the `warp` Access app; split tunnel includes only the WARP targets, `lan.*` names resolved by greennet | `services/greennet-tunnel.nix`, `router/firewall.nix` |

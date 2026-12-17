@@ -112,6 +112,9 @@ let
     "postgresql.cnpg.io"
     "k8s.keycloak.org"
     "v1.edp.epam.com"
+    # VictoriaMetrics monitoring (operator CRDs and prometheus-operator CRDs)
+    "operator.victoriametrics.com"
+    "monitoring.coreos.com"
     # Rook/Ceph
     "ceph.rook.io"
     "csi.ceph.io"

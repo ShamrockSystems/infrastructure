@@ -1,0 +1,494 @@
+# The cluster's monitoring core: VictoriaMetrics operator, VMSingle (metrics),
+# VLSingle (logs), VMAgent (in-cluster scraping), kube-state-metrics and the
+# core scrape objects. Everything sits in namespace `monitoring`, which is in
+# the Istio ambient mesh (./istio.nix), like the rest of the day-2 apps.
+#
+# Two Argo CD applications, both in the app-of-apps (../../hellebore.nix):
+#
+#   victoria-metrics-operator  the operator chart (CRDs included), its
+#                              webhook certificate (cert-manager mode) and
+#                              the six prometheus-operator CRDs the converter
+#                              uses. Owns the namespace.
+#   victoria-metrics           VMSingle, VLSingle, VMAgent, kube-state-metrics
+#                              and every scrape object. Retries until the
+#                              operator's CRDs are served.
+#
+# Kept apart so deleting the CRs (the stack app) never leaves finalizers
+# stranded with no operator to process them; the operator app is the last to
+# go, and the two are independent once CRDs exist. The stack app retries
+# (like ./rook-ceph.nix's second app) because the first sync can land before
+# the CRDs are established.
+#
+# Why the operator chart and not victoria-metrics-k8s-stack: the stack chart
+# installs dashboards and rules with a Helm hook that downloads them from
+# GitHub at deploy time, which Argo cannot track; it also bundles Grafana
+# (we will run grafana-operator instead, INFRA-7) and a node-exporter
+# DaemonSet (NixOS hosts run their own exporters and push, INFRA-9/11).
+# The CRs here are written in Nix like every other app, and dashboards/rules
+# will arrive as pinned `fetchurl`s in their own tickets.
+#
+# Why VMSingle and VLSingle, one replica each, on `ceph-block`: at three
+# nodes and a few hundred thousand active series the cluster variants
+# (VMCluster/VLCluster) only add pods. RBD re-attaches the PVC elsewhere
+# during a drain; VMAgent's persistent queue and journal-upload's cursor
+# resume where they stopped. `ceph-block` is replicated 3, min_size 2.
+#
+# The operator in Argo CD:
+#   - its webhook certificate is in cert-manager mode (Issuer, CA,
+#     Certificate and the inject-ca-from annotations), so Helm's `lookup`
+#     is not involved and a render is deterministic; the chart's default
+#     self-generated certificate would be regenerated on every render.
+#   - VM_PROMETHEUSCONVERTERADDARGOCDIGNOREANNOTATIONS=true makes converted
+#     prometheus-operator objects ignore Argo's tracking annotations;
+#     VM_ENABLEDPROMETHEUSCONVERTEROWNERREFERENCES=true gives converted
+#     objects an owner reference to their source, so deleting a
+#     ServiceMonitor/PodMonitor/... also deletes what the operator converted.
+#   - serverSideApply because the CRDs are too large for client-side apply's
+#     last-applied annotation.
+#   - its own ServiceMonitor toggle is on (`serviceMonitor.vm = true`), which
+#     creates a VMServiceScrape for the operator itself.
+#   - Argo CD v3.6.3 ships a built-in wildcard health check for every
+#     operator.victoriametrics.com kind (resource_customizations/
+#     operator.victoriametrics.com/_/health.lua, reading status.updateStatus),
+#     so ./argocd.nix needs no custom Lua for the VM kinds.
+#
+# Storage: VMSingle retains 90 days with a 50Gi PVC on ceph-block; VLSingle
+# retains 30 days with a 50Gi PVC and caps its disk usage below the PVC
+# (45GB) so the filesystem cannot fill and take the pod down. VMAgent is a
+# StatefulSet with a 10Gi persistent queue PVC on ceph-block, one replica and
+# no sharding: there is one VMSingle to write to, so replicas would only
+# duplicate every sample, and three nodes and a few hundred thousand series
+# do not need sharding. `selectAllByDefault: true` picks up every VM*Scrape
+# in the cluster, and external label `cluster=hellebore` marks every sample.
+#
+# Scrapes:
+#   - kubelet and cAdvisor: two VMNodeScrape objects over HTTPS on port
+#     10250, verified against the ServiceAccount CA (no insecureSkipVerify),
+#     authenticating with the ServiceAccount token; the operator's
+#     VMAgent ClusterRole grants nodes/metrics and nodes (plus discovery).
+#   - kube-apiserver: VMServiceScrape over the default/kubernetes Service's
+#     `https` port, verified against the ServiceAccount CA and bearer token;
+#     the same ClusterRole grants the /metrics nonResourceURL.
+#   - kube-state-metrics: its own pinned chart (chart 9.2.0, v2.21.0) with
+#     an explicit VMServiceScrape.
+#   - the VictoriaMetrics components themselves: the operator chart's
+#     ServiceMonitor (VMServiceScrape) and the auto-created self-scrapes of
+#     VMSingle, VLSingle and VMAgent.
+#   - prometheus.io annotations: one cluster-wide VMPodScrape
+#     (`prometheus-annotations`) keeps pods annotated
+#     `prometheus.io/scrape: "true"`, matches `prometheus.io/port` against
+#     the container port, takes `prometheus.io/path` when set (default
+#     /metrics otherwise), drops init containers and labels the node.
+#
+# Versions (2026-12-16): VictoriaMetrics operator chart 0.69.0 / operator
+# v0.76.0 (VictoriaMetrics v1.158.0, VictoriaLogs v1.56.0), prometheus-
+# operator CRDs v0.96.0, kube-state-metrics chart 9.2.0 / v2.21.0.
+{ den, ... }:
+{
+  den.aspects.victoria-metrics.k8s =
+    {
+      cluster,
+      lib,
+      pkgs,
+      ...
+    }:
+    let
+      namespace = "monitoring";
+      vmOperatorChartVersion = "0.69.0";
+      prometheusOperatorVersion = "v0.96.0";
+      kubeStateMetricsChartVersion = "9.2.0";
+      kubeStateMetricsVersion = "v2.21.0";
+
+      # Prometheus-operator CRDs used by the converter (the stripped-down release
+      # manifest carries these plus the Prometheus/Alertmanager/ThanosRuler ones
+      # the VM operator does not convert, so select just the six).
+      prometheusCrdsFile = pkgs.fetchurl {
+        url = "https://github.com/prometheus-operator/prometheus-operator/releases/download/${prometheusOperatorVersion}/stripped-down-crds.yaml";
+        hash = "sha256-QWL5MpVGk7F3FBCjxbyNzzTa37fw+pJ82OYfa6d6/To=";
+      };
+      prometheusCrds = lib.importJSON (
+        pkgs.runCommand "prometheus-operator-crds-${prometheusOperatorVersion}.json"
+          {
+            nativeBuildInputs = [ pkgs.yq-go ];
+          }
+          ''
+            yq eval-all --output-format=json '[select(.kind == "CustomResourceDefinition" and (
+              .metadata.name == "servicemonitors.monitoring.coreos.com" or
+              .metadata.name == "podmonitors.monitoring.coreos.com" or
+              .metadata.name == "prometheusrules.monitoring.coreos.com" or
+              .metadata.name == "probes.monitoring.coreos.com" or
+              .metadata.name == "scrapeconfigs.monitoring.coreos.com" or
+              .metadata.name == "alertmanagerconfigs.monitoring.coreos.com"
+            ))]' ${prometheusCrdsFile} > $out
+          ''
+      );
+
+      # The CR names, and the prefix the operator gives the Deployments,
+      # Services and PVCs (`vmsingle-hellebore`, `vlsingle-hellebore`,
+      # `vmagent-hellebore`).
+      name = cluster.name;
+      multiNode = builtins.length cluster.nodes > 1;
+
+      retry = {
+        limit = 10;
+        backoff = {
+          duration = "30s";
+          factor = 2;
+          maxDuration = "10m";
+        };
+      };
+
+      # Objects nixidy has no typed schema for (operator.victoriametrics.com
+      # kinds); also the prometheus-operator CRDs are passed through here.
+      asYamls = objects: map builtins.toJSON objects;
+
+      annotationsRelabel = [
+        {
+          # Never scrape a pod's init containers.
+          action = "drop";
+          sourceLabels = [ "__meta_kubernetes_pod_container_init" ];
+          regex = "true";
+        }
+        {
+          # prometheus.io/port must name a declared container port.
+          action = "keep_if_equal";
+          sourceLabels = [
+            "__meta_kubernetes_pod_annotation_prometheus_io_port"
+            "__meta_kubernetes_pod_container_port_number"
+          ];
+        }
+        {
+          action = "keep";
+          sourceLabels = [ "__meta_kubernetes_pod_annotation_prometheus_io_scrape" ];
+          regex = "true";
+        }
+        {
+          # Use prometheus.io/path when present; otherwise keep the endpoint's
+          # default (/metrics).
+          action = "replace";
+          sourceLabels = [ "__meta_kubernetes_pod_annotation_prometheus_io_path" ];
+          regex = "(.+)";
+          targetLabel = "__metrics_path__";
+          replacement = "$1";
+        }
+        {
+          sourceLabels = [ "__meta_kubernetes_pod_node_name" ];
+          targetLabel = "node";
+        }
+      ];
+
+      kubeletRelabel = job: [
+        {
+          action = "labelmap";
+          regex = "__meta_kubernetes_node_label_(.+)";
+        }
+        {
+          sourceLabels = [ "__metrics_path__" ];
+          targetLabel = "metrics_path";
+        }
+        {
+          action = "replace";
+          targetLabel = "job";
+          replacement = job;
+        }
+      ];
+
+      nodeScrape = job: path: {
+        apiVersion = "operator.victoriametrics.com/v1beta1";
+        kind = "VMNodeScrape";
+        metadata = {
+          name = job;
+          inherit namespace;
+        };
+        spec = {
+          scheme = "https";
+          port = "10250";
+          path = path;
+          interval = "30s";
+          scrapeTimeout = "10s";
+          # Verified against the cluster CA (kubelet certificates carry the
+          # node's InternalIP as a SAN); no insecureSkipVerify.
+          tlsConfig.caFile = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+          bearerTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+          relabelConfigs = kubeletRelabel job;
+        };
+      };
+
+      serviceAccountTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+      serviceAccountCaFile = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+
+      stackObjects = [
+        # VMSingle: the single-node metrics store. Ingest-only (the operator's
+        # default) because VMAgent does the scraping.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMSingle";
+          metadata = {
+            inherit name namespace;
+          };
+          spec = {
+            retentionPeriod = "90d";
+            useDefaultResources = false;
+            resources = {
+              requests = {
+                cpu = "250m";
+                memory = "1Gi";
+              };
+              limits.memory = "4Gi";
+            };
+            storage = {
+              storageClassName = "ceph-block";
+              accessModes = [ "ReadWriteOnce" ];
+              resources.requests.storage = "50Gi";
+            };
+          };
+        }
+
+        # VLSingle: the single-node logs store. The disk cap is below the PVC
+        # size (50Gi) so a full disk cannot wedge the process.
+        {
+          apiVersion = "operator.victoriametrics.com/v1";
+          kind = "VLSingle";
+          metadata = {
+            inherit name namespace;
+          };
+          spec = {
+            retentionPeriod = "30d";
+            retentionMaxDiskSpaceUsageBytes = "45GB";
+            useDefaultResources = false;
+            resources = {
+              requests = {
+                cpu = "250m";
+                memory = "512Mi";
+              };
+              limits.memory = "2Gi";
+            };
+            storage = {
+              storageClassName = "ceph-block";
+              accessModes = [ "ReadWriteOnce" ];
+              resources.requests.storage = "50Gi";
+            };
+          };
+        }
+
+        # VMAgent: scrapes every scrape object in the cluster and remote-writes
+        # to VMSingle. StatefulSet so its persistent queue is on a PVC.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMAgent";
+          metadata = {
+            inherit name namespace;
+          };
+          spec = {
+            selectAllByDefault = true;
+            replicaCount = 1;
+            externalLabels.cluster = cluster.name;
+            scrapeInterval = "30s";
+            scrapeTimeout = "15s";
+            statefulMode = true;
+            statefulRollingUpdateStrategy = "OnDelete";
+            statefulStorage.volumeClaimTemplate.spec = {
+              storageClassName = "ceph-block";
+              accessModes = [ "ReadWriteOnce" ];
+              resources.requests.storage = "10Gi";
+            };
+            useDefaultResources = false;
+            resources = {
+              requests = {
+                cpu = "200m";
+                memory = "256Mi";
+              };
+              limits.memory = "1Gi";
+            };
+            remoteWrite = [
+              {
+                url = "http://vmsingle-${name}.${namespace}.svc:8428/api/v1/write";
+              }
+            ];
+          };
+        }
+
+        # Kubelet and cAdvisor, per node, over HTTPS with the cluster CA.
+        (nodeScrape "kubelet" "/metrics")
+        (nodeScrape "cadvisor" "/metrics/cadvisor")
+
+        # kube-apiserver through the default `kubernetes` Service. The Service
+        # endpoints are each apiserver's address; its certificate verifies
+        # against the ServiceAccount CA and includes the address SANs.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMServiceScrape";
+          metadata = {
+            name = "kube-apiserver";
+            inherit namespace;
+          };
+          spec = {
+            namespaceSelector.matchNames = [ "default" ];
+            selector.matchLabels = {
+              component = "apiserver";
+              provider = "kubernetes";
+            };
+            endpoints = [
+              {
+                port = "https";
+                scheme = "https";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "15s";
+                bearerTokenFile = serviceAccountTokenFile;
+                tlsConfig.caFile = serviceAccountCaFile;
+              }
+            ];
+          };
+        }
+
+        # kube-state-metrics chart's own Service (:8080, port name http).
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMServiceScrape";
+          metadata = {
+            name = "kube-state-metrics";
+            inherit namespace;
+          };
+          spec = {
+            selector.matchLabels = {
+              "app.kubernetes.io/name" = "kube-state-metrics";
+              "app.kubernetes.io/instance" = "kube-state-metrics";
+            };
+            endpoints = [
+              {
+                port = "http";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "15s";
+              }
+            ];
+          };
+        }
+
+        # Cluster-wide prometheus.io annotations discovery. Keeps pods
+        # annotated prometheus.io/scrape="true", honours prometheus.io/port
+        # (must match a declared container port) and prometheus.io/path.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMPodScrape";
+          metadata = {
+            name = "prometheus-annotations";
+            inherit namespace;
+          };
+          spec = {
+            jobLabel = "app.kubernetes.io/name";
+            namespaceSelector.any = true;
+            selector = { };
+            podMetricsEndpoints = [
+              {
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "10s";
+                relabelConfigs = annotationsRelabel;
+              }
+            ];
+          };
+        }
+      ];
+    in
+    {
+      applications.victoria-metrics-operator = {
+        inherit namespace;
+        createNamespace = true;
+        # In the Istio ambient mesh (./istio.nix).
+        resources.namespaces.${namespace}.metadata.labels."istio.io/dataplane-mode" = "ambient";
+
+        syncPolicy = {
+          # The VM operator and prometheus-operator CRDs are too large for
+          # client-side apply's last-applied annotation.
+          syncOptions.serverSideApply = true;
+          inherit retry;
+        };
+
+        helm.releases.victoria-metrics-operator = {
+          chart = pkgs.fetchurl {
+            url = "https://github.com/VictoriaMetrics/helm-charts/releases/download/victoria-metrics-operator-${vmOperatorChartVersion}/victoria-metrics-operator-${vmOperatorChartVersion}.tgz";
+            hash = "sha256-1BGoVXsDGcE5LPCM10tF/pvVOYVOTFdnTx7S1kDLKts=";
+          };
+          values = {
+            fullnameOverride = "victoria-metrics-operator";
+            replicaCount = if multiNode then 2 else 1;
+            podDisruptionBudget = {
+              enabled = multiNode;
+              minAvailable = 1;
+            };
+            topologySpreadConstraints = lib.optionals multiNode [
+              {
+                maxSkew = 1;
+                topologyKey = "kubernetes.io/hostname";
+                whenUnsatisfiable = "DoNotSchedule";
+              }
+            ];
+            resources = {
+              requests = {
+                cpu = "100m";
+                memory = "128Mi";
+              };
+              limits = {
+                cpu = "500m";
+                memory = "512Mi";
+              };
+            };
+            # See the header for why these two converter settings matter
+            # under Argo CD.
+            operator = {
+              prometheus_converter_add_argocd_ignore_annotations = true;
+              enable_converter_ownership = true;
+            };
+            # Cert-manager issues the admission webhook certificate (and
+            # injects its CA), so Helm `lookup` never regenerates it on a
+            # render. cert-manager's CRDs already exist in this cluster.
+            admissionWebhooks.certManager.enabled = true;
+            # Scrape the operator itself with a VMServiceScrape.
+            serviceMonitor = {
+              enabled = true;
+              vm = true;
+            };
+          };
+        };
+
+        # The prometheus-operator CRDs (monitoring.coreos.com) so charts that
+        # toggle a ServiceMonitor/PodMonitor still work; the VM operator
+        # converts them into its own objects.
+        yamls = asYamls prometheusCrds;
+      };
+
+      applications.victoria-metrics = {
+        inherit namespace;
+        syncPolicy = {
+          inherit retry;
+        };
+
+        # kube-state-metrics' own pinned chart, in the monitoring namespace.
+        helm.releases.kube-state-metrics = {
+          chart = pkgs.fetchurl {
+            url = "https://github.com/prometheus-community/helm-charts/releases/download/kube-state-metrics-${kubeStateMetricsChartVersion}/kube-state-metrics-${kubeStateMetricsChartVersion}.tgz";
+            hash = "sha256-0ggiUQthmTAa3uJocWPiLn6B9ouEUonMsR9mopbkOng=";
+          };
+          values = {
+            fullnameOverride = "kube-state-metrics";
+            image.tag = kubeStateMetricsVersion;
+            replicas = 1;
+            # We create the VMServiceScrape explicitly below.
+            prometheus.monitor.enabled = false;
+            prometheusScrape = false;
+            resources = {
+              requests = {
+                cpu = "100m";
+                memory = "256Mi";
+              };
+              limits.memory = "1Gi";
+            };
+          };
+        };
+
+        yamls = asYamls stackObjects;
+      };
+    };
+}
