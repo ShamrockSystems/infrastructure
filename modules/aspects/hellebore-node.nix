@@ -133,6 +133,9 @@ in
             # Project Discord bot integration
             shamrock.kubernetes.projects.discordBot = true;
 
+            # Project GitHub webhook secret
+            shamrock.kubernetes.projects.githubWebhook = true;
+
             # Keycloak's edp admin client and Access client secrets are there
             # too (`keycloak/*`, 2026-12-03); see
             # modules/kubernetes/apps/keycloak.nix.
