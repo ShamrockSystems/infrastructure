@@ -192,12 +192,18 @@ func runServe(ctx context.Context) {
 
 func newBridge() *mcp.StdioBridge {
 	cfg := config.LoadRunner()
+	// mcp-call and finish-run both go through CallTool, which retries
+	// transient failures within RetryBudget and caps each attempt at
+	// AttemptTimeout; finish_run still arrives across a brief Projects API
+	// restart, and past the budget the runner watchdog closes the run.
 	return &mcp.StdioBridge{
 		ProjectsAPIURL:    cfg.ProjectsAPIURL,
 		KeycloakTokenURL:  cfg.KeycloakTokenURL,
 		KeycloakTokenPath: cfg.KeycloakTokenPath,
 		DefaultRole:       "worker",
-		HTTPClient:        &http.Client{Timeout: 60 * time.Second},
+		HTTPClient:        &http.Client{Timeout: mcp.DefaultAttemptTimeout},
+		RetryBudget:       mcp.DefaultRetryBudget,
+		AttemptTimeout:    mcp.DefaultAttemptTimeout,
 	}
 }
 
