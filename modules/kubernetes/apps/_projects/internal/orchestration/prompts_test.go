@@ -25,6 +25,45 @@ func TestOrchestratorPrompt(t *testing.T) {
 	}
 }
 
+func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3)
+	iBacklog := strings.Index(p, "G. backlog maintenance (only when idle)")
+	iFinish := strings.Index(p, "## 3. Finish")
+	if iBacklog < 0 || iFinish < 0 || iBacklog > iFinish {
+		t.Fatal("backlog step must sit after the brief steps and before Finish")
+	}
+	for _, earlier := range []string{"## 2. Work the brief", "A. answered:", "E. ready:", "F. unreported:"} {
+		if i := strings.Index(p, earlier); i < 0 || i > iBacklog {
+			t.Fatalf("%q must precede backlog maintenance", earlier)
+		}
+	}
+	section := p[iBacklog:iFinish]
+	for _, want := range []string{
+		"no budget count as nothing dispatchable",
+		"get_board infrastructure",
+		"columns.backlog",
+		"at most 3 backlog tickets",
+		"Goal / Acceptance criteria / Notes",
+		"transition_ticket it to ready",
+		"Prune candidate",
+		"post_message to the project",
+		"Never close or wontfix it yourself",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("backlog step lacks %q", want)
+		}
+	}
+	for _, want := range []string{"Backlog promoted", "Prune candidates", "If you skipped backlog maintenance"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("finish summary lacks %q", want)
+		}
+	}
+	// Hard rules unchanged: still never closes, merges, approves or deploys.
+	if !strings.Contains(p, "Never move a ticket to done or wontfix, merge, approve, or deploy.") {
+		t.Fatal("hard rules missing")
+	}
+}
+
 func TestReviewPrompt(t *testing.T) {
 	p := ReviewPrompt(model.Ticket{Key: "INFRA-9", Title: "x", PRURL: "https://github.com/o/r/pull/12"}, "12")
 	for _, want := range []string{"gh pr diff 12", "gh pr review 12 --comment", "Never --approve", "verdict"} {
