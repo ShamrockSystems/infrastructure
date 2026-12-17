@@ -71,7 +71,7 @@ function SignIn() {
   return (
     <div class="signin">
       <div class="signin-card">
-        <div class="logo">☘</div>
+        <div class="logo">🍀</div>
         <h1>Shamrock Projects</h1>
         <p class="muted">Boards, agent runs and schedules for the Shamrock estate.</p>
         <a class="btn primary" href={`/auth/login?return_to=${returnTo}`}>
@@ -256,7 +256,7 @@ function Sidebar(props: { slug: string }) {
   return (
     <aside class="sidebar" aria-label="Projects">
       <A href="/" class="brand">
-        <span class="logo">☘</span> Projects
+        <span class="logo">🍀</span> Projects
       </A>
       <nav class="side-nav">
         <For each={projects()}>
