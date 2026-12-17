@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -365,6 +366,96 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	if ms, err := st.ListRunSteering(ctx, fix.ID); err != nil || len(ms) != 1 || ms[0].Message != "also fix the docs" {
 		t.Fatalf("steering: %+v %v", ms, err)
 	}
+	// ── Run activity snapshots (INFRA-23) ──
+	tAct := newTicket("worker with activity")
+	rAct := newRun(tAct, "qwen:high")
+	rAct, err = st.ClaimNextQueuedRun(ctx, allow("qwen"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 17, 1, 20, 0, 0, time.UTC)
+	since := at.Add(-2 * time.Minute)
+	act := model.RunActivity{
+		V:          model.RunActivityVersion,
+		ObservedAt: at,
+		Source: model.ActivitySource{
+			CLI:        "pi",
+			Version:    "1.6.0",
+			SessionID:  "sess-1",
+			Confidence: model.ConfidenceTranscript,
+		},
+		State:      model.ActivityWorking,
+		StateSince: &since,
+		StatusMsg:  "INFRA-23",
+		Turn:       7,
+		Model:      "claude-opus-5-5",
+		Thinking:   "high",
+		Current:    model.ActivityCurrent{Kind: model.CurrentTool, Tool: "bash", Summary: "go test ./...", StartedAt: &at},
+		Counters:   model.ActivityCounters{ToolCalls: 12, ToolErrors: 1, AssistantMessages: 5, InputTokens: 1000, OutputTokens: 200, CacheReadTokens: 50, ContextPct: 31.5, CostUSD: 0.02},
+		Children: []model.ActivityChild{{
+			Kind: model.ChildHC, ID: "t2c", Name: "qual", Agent: "pi", State: "working", Summary: "waiting", StartedAt: &at,
+		}, {
+			Kind: model.ChildSubagent, ID: "sub-1", Agent: "claude", State: "finished", StartedAt: &since,
+		}},
+		Recent: []model.ActivityRecent{
+			{At: at, Kind: model.RecentTool, Tool: "edit", Summary: "runner.go", OK: true, MS: 41},
+			{At: at, Kind: model.RecentError, Tool: "bash", Summary: "go test", OK: false, MS: 1200},
+		},
+		LastText: "Pushed the branch.",
+	}
+	// Storing and reading back the full snapshot.
+	stored, err := st.UpdateRunActivity(ctx, rAct.ID, act)
+	if err != nil || !stored {
+		t.Fatalf("store activity: stored=%v err=%v", stored, err)
+	}
+	gotAct, err := st.GetRun(ctx, rAct.ID)
+	if err != nil || gotAct.Activity == nil {
+		t.Fatalf("read activity: %+v err=%v", gotAct.Activity, err)
+	}
+	ga := gotAct.Activity
+	if ga.V != act.V || !ga.ObservedAt.Equal(at) || ga.State != act.State || ga.StatusMsg != act.StatusMsg ||
+		ga.Current.Summary != "go test ./..." || ga.Counters.ToolCalls != 12 || ga.Counters.ContextPct != 31.5 ||
+		len(ga.Children) != 2 || len(ga.Recent) != 2 || ga.LastText != act.LastText ||
+		ga.Source.Confidence != model.ConfidenceTranscript {
+		t.Fatalf("activity round trip mismatch: %+v", ga)
+	}
+	if gotAct.ActivityAt == nil || time.Since(*gotAct.ActivityAt) > time.Minute {
+		t.Fatalf("activity_at not stamped: %v", gotAct.ActivityAt)
+	}
+	// The list query returns only the projection, never the full snapshot.
+	list, err := st.ListRunsFiltered(ctx, store.RunFilter{TicketKey: tAct.Key})
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list activity run: %+v err=%v", list, err)
+	}
+	lr := list[0]
+	if lr.Activity != nil || lr.ActivityLine != "go test ./..." || lr.ChildrenActive != 1 || lr.ActivityAt == nil {
+		t.Fatalf("list activity projection: %+v", lr)
+	}
+	// Oversized snapshots are refused, and leave the stored one alone.
+	oversize := act
+	oversize.LastText = strings.Repeat("x", model.MaxRunActivityBytes+1024)
+	if stored, err := st.UpdateRunActivity(ctx, rAct.ID, oversize); stored || !errors.Is(err, store.ErrActivityTooLarge) {
+		t.Fatalf("oversize activity: stored=%v err=%v", stored, err)
+	}
+	if got, _ := st.GetRun(ctx, rAct.ID); got.Activity == nil || got.Activity.LastText != act.LastText {
+		t.Fatalf("oversize activity overwrote the stored snapshot: %+v", got.Activity)
+	}
+	// A snapshot for an ended run is ignored and keeps what it had.
+	if _, err := lc.Abandon(ctx, rAct, model.RunAbandoned, "went idle", ""); err != nil {
+		t.Fatal(err)
+	}
+	late := act
+	late.Current.Summary = "late snapshot"
+	if stored, err := st.UpdateRunActivity(ctx, rAct.ID, late); err != nil || stored {
+		t.Fatalf("activity on ended run: stored=%v err=%v", stored, err)
+	}
+	if got, _ := st.GetRun(ctx, rAct.ID); got.Activity == nil || got.Activity.Current.Summary != "go test ./..." {
+		t.Fatalf("ended run activity changed: %+v", got.Activity)
+	}
+	if stored, err := st.UpdateRunActivity(ctx, "missing-run", act); err != nil || stored {
+		t.Fatalf("activity on missing run: stored=%v err=%v", stored, err)
+	}
+
 	// Bindings can be removed.
 	bs, _ := st.ListRoleBindings(ctx)
 	if len(bs) == 0 {

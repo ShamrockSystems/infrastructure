@@ -15,8 +15,9 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
+	ErrNotFound         = errors.New("not found")
+	ErrConflict         = errors.New("conflict")
+	ErrActivityTooLarge = errors.New("activity snapshot exceeds 32 KiB")
 )
 
 type Store struct {
@@ -1116,18 +1117,46 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 
 func (s *Store) GetRun(ctx context.Context, id string) (model.AgentRun, error) {
 	var r model.AgentRun
+	var actRaw []byte
+	var actAt *time.Time
+	// GetRun is the full read (GET /api/v1/runs/{id} and MCP get_run), so it
+	// carries the activity snapshot; lists select only the projection below.
 	err := s.pool.QueryRow(ctx, `
-		SELECT `+runColumns+`
+		SELECT `+runColumns+`, r.activity, r.activity_at
 		FROM agent_runs r
 		JOIN projects p ON p.id = r.project_id
 		LEFT JOIN tickets t ON t.id = r.ticket_id
 		WHERE r.id = $1
-	`, id).Scan(runScanTargets(&r)...)
+	`, id).Scan(append(runScanTargets(&r), &actRaw, &actAt)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.AgentRun{}, ErrNotFound
 	}
-	return r, err
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	if len(actRaw) > 0 && string(actRaw) != "null" {
+		var a model.RunActivity
+		if err := json.Unmarshal(actRaw, &a); err != nil {
+			return model.AgentRun{}, fmt.Errorf("decode run activity: %w", err)
+		}
+		r.Activity = &a
+	}
+	r.ActivityAt = actAt
+	return r, nil
 }
+
+// runProjectionColumns is the small list projection of an activity snapshot:
+// a one-line summary, how many children are still active, and when a snapshot
+// was last stored. Keep it cheap: list endpoints never return the full JSON.
+const runProjectionColumns = `COALESCE(
+		NULLIF(r.activity->'current'->>'summary', ''),
+		NULLIF(r.activity->'current'->>'tool', ''),
+		NULLIF(r.activity->>'status_msg', ''),
+		'') AS activity_line,
+	COALESCE((SELECT count(*) FROM jsonb_array_elements(
+		CASE WHEN jsonb_typeof(r.activity->'children') = 'array' THEN r.activity->'children' ELSE '[]'::jsonb END
+	) c WHERE COALESCE(c->>'state', '') NOT IN ('done','finished','exited','error','failed','abandoned')), 0)::int AS children_active,
+	r.activity_at`
 
 func (s *Store) ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error) {
 	return s.ListRunsFiltered(ctx, RunFilter{Project: projectSlug, ActiveOnly: activeOnly, Limit: limit})
@@ -1166,7 +1195,7 @@ func (s *Store) ListRunsFiltered(ctx context.Context, f RunFilter) ([]model.Agen
 	}
 	args = append(args, limit)
 	q := fmt.Sprintf(`
-		SELECT `+runColumns+`
+		SELECT `+runColumns+`, `+runProjectionColumns+`
 		FROM agent_runs r
 		JOIN projects p ON p.id = r.project_id
 		LEFT JOIN tickets t ON t.id = r.ticket_id
@@ -1182,7 +1211,7 @@ func (s *Store) ListRunsFiltered(ctx context.Context, f RunFilter) ([]model.Agen
 	var out []model.AgentRun
 	for rows.Next() {
 		var r model.AgentRun
-		if err := rows.Scan(runScanTargets(&r)...); err != nil {
+		if err := rows.Scan(append(runScanTargets(&r), &r.ActivityLine, &r.ChildrenActive, &r.ActivityAt)...); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1280,6 +1309,29 @@ func (s *Store) UpdateRunStatus(ctx context.Context, runID string, status model.
 		WHERE id = $1 AND status IN `+activeRunStatusesSQL+`
 	`, finishedSQL), runID, string(status), hcAddr, hcName, turnCount, lastErr)
 	return err
+}
+
+// UpdateRunActivity stores a run's activity snapshot in one UPDATE. It is a
+// no-op (updated false) once the run has ended, so a late snapshot can't
+// overwrite what an ended run last showed; an oversized snapshot is refused
+// with ErrActivityTooLarge.
+func (s *Store) UpdateRunActivity(ctx context.Context, runID string, activity model.RunActivity) (bool, error) {
+	raw, err := json.Marshal(activity)
+	if err != nil {
+		return false, err
+	}
+	if len(raw) > model.MaxRunActivityBytes {
+		return false, ErrActivityTooLarge
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE agent_runs
+		SET activity = $2::jsonb, activity_at = now()
+		WHERE id = $1 AND status IN `+activeRunStatusesSQL,
+		runID, string(raw))
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 func (s *Store) EnqueueSteering(ctx context.Context, runID, senderDiscordID string, mode model.SteeringMode, message string) (model.SteeringMessage, error) {

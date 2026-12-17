@@ -343,6 +343,149 @@ type Schedule struct {
 	CreatedAt      time.Time   `json:"created_at"`
 }
 
+// ── Run activity (RunActivity v1) ───────────────────────────────────────────
+//
+// The runner's snapshot of what a run's agent is doing now, shared by the
+// runner (which derives it) and the server (which stores, redacts and serves
+// it). Summaries are derived, never copied: no tool results or output,
+// thinking, user/system prompts or file contents are ever shipped.
+
+// RunActivityVersion is the only schema version this server stores today.
+const RunActivityVersion = 1
+
+// MaxRunActivityBytes caps one activity snapshot, both as the runner's POST
+// body and as the stored JSONB value (32 KiB).
+const MaxRunActivityBytes = 32 << 10
+
+type ActivityConfidence string
+
+const (
+	ConfidenceTranscript ActivityConfidence = "transcript"
+	ConfidenceStatus     ActivityConfidence = "status"
+	ConfidenceScreen     ActivityConfidence = "screen"
+)
+
+// ActivityState is the hc/OSC 7501 state of the agent.
+type ActivityState string
+
+const (
+	ActivityWorking ActivityState = "working"
+	ActivityIdle    ActivityState = "idle"
+	ActivityDone    ActivityState = "done"
+	ActivityBlocked ActivityState = "blocked"
+	ActivityError   ActivityState = "error"
+	ActivityExited  ActivityState = "exited"
+)
+
+// BlockedKind is the kind of interactive dialog blocking the agent, when
+// its state is blocked.
+type BlockedKind string
+
+const (
+	BlockedPermission BlockedKind = "permission"
+	BlockedQuestion   BlockedKind = "question"
+	BlockedAuth       BlockedKind = "auth"
+)
+
+// CurrentKind is what the agent is doing now.
+type CurrentKind string
+
+const (
+	CurrentTool            CurrentKind = "tool"
+	CurrentResponding      CurrentKind = "responding"
+	CurrentCompacting      CurrentKind = "compacting"
+	CurrentWaitingChildren CurrentKind = "waiting_children"
+	CurrentIdle            CurrentKind = "idle"
+	CurrentBlocked         CurrentKind = "blocked"
+)
+
+// ChildKind is the kind of helper a run has running.
+type ChildKind string
+
+const (
+	ChildHC         ChildKind = "hc"
+	ChildSubagent   ChildKind = "subagent"
+	ChildBackground ChildKind = "background"
+	ChildJob        ChildKind = "job"
+)
+
+// RecentKind is the kind of an entry in the recent-activity ring buffer.
+type RecentKind string
+
+const (
+	RecentTool       RecentKind = "tool"
+	RecentText       RecentKind = "text"
+	RecentError      RecentKind = "error"
+	RecentCompaction RecentKind = "compaction"
+	RecentNudge      RecentKind = "nudge"
+	RecentSteer      RecentKind = "steer"
+)
+
+type ActivitySource struct {
+	CLI        string             `json:"cli,omitempty"`
+	Version    string             `json:"version,omitempty"`
+	SessionID  string             `json:"session_id,omitempty"`
+	Confidence ActivityConfidence `json:"confidence,omitempty"`
+}
+
+type ActivityCurrent struct {
+	Kind      CurrentKind `json:"kind,omitempty"`
+	Tool      string      `json:"tool,omitempty"`
+	Summary   string      `json:"summary,omitempty"`
+	StartedAt *time.Time  `json:"started_at,omitempty"`
+}
+
+type ActivityCounters struct {
+	ToolCalls         int     `json:"tool_calls"`
+	ToolErrors        int     `json:"tool_errors"`
+	AssistantMessages int     `json:"assistant_messages"`
+	InputTokens       int64   `json:"input_tokens"`
+	OutputTokens      int64   `json:"output_tokens"`
+	CacheReadTokens   int64   `json:"cache_read_tokens"`
+	ContextPct        float64 `json:"context_pct"`
+	CostUSD           float64 `json:"cost_usd"`
+}
+
+type ActivityChild struct {
+	Kind      ChildKind  `json:"kind,omitempty"`
+	ID        string     `json:"id,omitempty"`
+	Name      string     `json:"name,omitempty"`
+	Agent     string     `json:"agent,omitempty"`
+	State     string     `json:"state,omitempty"`
+	Summary   string     `json:"summary,omitempty"`
+	StartedAt *time.Time `json:"started_at,omitempty"`
+}
+
+type ActivityRecent struct {
+	At      time.Time  `json:"at"`
+	Kind    RecentKind `json:"kind,omitempty"`
+	Tool    string     `json:"tool,omitempty"`
+	Summary string     `json:"summary,omitempty"`
+	OK      bool       `json:"ok"`
+	MS      int64      `json:"ms,omitempty"`
+}
+
+// RunActivity is the v1 snapshot posted by the runner to
+// POST /v1/runner/runs/{id}/activity and returned with a run. The fields and
+// their JSON names are the shared contract (web/src/api.ts mirrors this type).
+type RunActivity struct {
+	V           int              `json:"v"`
+	ObservedAt  time.Time        `json:"observed_at"`
+	Source      ActivitySource   `json:"source"`
+	State       ActivityState    `json:"state,omitempty"`
+	StateSince  *time.Time       `json:"state_since,omitempty"`
+	StatusMsg   string           `json:"status_msg,omitempty"`
+	BlockedKind BlockedKind      `json:"blocked_kind,omitempty"`
+	Turn        int              `json:"turn"`
+	Model       string           `json:"model,omitempty"`
+	Thinking    string           `json:"thinking,omitempty"`
+	Current     ActivityCurrent  `json:"current"`
+	Counters    ActivityCounters `json:"counters"`
+	Children    []ActivityChild  `json:"children"`
+	Recent      []ActivityRecent `json:"recent"`
+	LastText    string           `json:"last_text,omitempty"`
+}
+
 type AgentRun struct {
 	ID                     string     `json:"id"`
 	ProjectID              string     `json:"project_id"`
@@ -378,6 +521,15 @@ type AgentRun struct {
 	ParentRunID *string `json:"parent_run_id,omitempty"`
 	// TicketPRURL is the ticket's PR, which a review run checks out.
 	TicketPRURL string `json:"ticket_pr_url,omitempty"`
+	// Activity is the run's latest activity snapshot (GET /api/v1/runs/{id}
+	// and MCP get_run); the list endpoints return only the projection below.
+	Activity *RunActivity `json:"activity,omitempty"`
+	// ActivityLine, ChildrenActive and ActivityAt are the small list
+	// projection: roughly current.summary, the count of active children, and
+	// when the server last stored a snapshot.
+	ActivityLine   string     `json:"activity_line,omitempty"`
+	ChildrenActive int        `json:"children_active,omitempty"`
+	ActivityAt     *time.Time `json:"activity_at,omitempty"`
 }
 
 // RunSessionRef is the STS session_ref of a run's agent; the MCP server

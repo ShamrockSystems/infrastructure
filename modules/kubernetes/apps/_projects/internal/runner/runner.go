@@ -19,6 +19,7 @@ import (
 
 	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/redact"
 	"shamrock.systems/projects/internal/usage"
 	"shamrock.systems/projects/internal/workspace"
 )
@@ -884,7 +885,7 @@ func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStat
 	_, err := r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/abandon", map[string]any{
 		"status":          status,
 		"reason":          reason,
-		"transcript_tail": Redact(lastLines(tail, 60)),
+		"transcript_tail": redact.Redact(lastLines(tail, 60)),
 		"nudge_count":     a.nudges,
 	}, nil)
 	if err != nil {

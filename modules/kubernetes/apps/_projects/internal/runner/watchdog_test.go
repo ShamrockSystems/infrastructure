@@ -164,25 +164,6 @@ func TestLaneCapacity(t *testing.T) {
 	}
 }
 
-func TestRedact(t *testing.T) {
-	in := "Authorization: Bearer abcdefghijklmnopqrstuvwxyz123\n" +
-		"export GH_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123\n" +
-		"token: eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4\n" +
-		"AGE-SECRET-KEY-1QQQQQQQQQQQQQQQ\n" +
-		"password=hunter2hunter2\n" +
-		"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----\n" +
-		"git push origin agent/INFRA-2"
-	out := Redact(in)
-	for _, leak := range []string{"abcdefghijklmnopqrstuvwxyz123", "ghp_abc", "eyJhbGci", "AGE-SECRET-KEY-1Q", "hunter2", "b3BlbnNzaC1rZXk"} {
-		if strings.Contains(out, leak) {
-			t.Fatalf("Redact leaked %q:\n%s", leak, out)
-		}
-	}
-	if !strings.Contains(out, "git push origin agent/INFRA-2") {
-		t.Fatalf("Redact ate ordinary output:\n%s", out)
-	}
-}
-
 func TestTaskPromptCarriesContract(t *testing.T) {
 	ws := workspace.Workspace{Dir: "/w/infrastructure/wt/INFRA-2", Repo: "https://github.com/ShamrockSystems/infrastructure.git", Branch: "agent/infra-2", Base: "main"}
 	p := TaskPrompt(model.AgentRun{ID: "b9db94b8aa947580e60a5a85", ProjectSlug: "infrastructure", AssumedRole: "worker", TicketKey: "INFRA-2", Prompt: "Do the thing."}, ws)
