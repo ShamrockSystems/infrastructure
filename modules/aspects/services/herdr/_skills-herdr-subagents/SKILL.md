@@ -1,6 +1,6 @@
 ---
 name: herdr-subagents
-description: Spawn and coordinate coding agents (local Qwen, Claude via claude-bridge, OpenCode Go, Claude Code, Antigravity) in persistent herdr `hc` terminals. Use for parallel or delegated tasks, tests, and reviews.
+description: Spawn and coordinate coding agents (local Qwen, Claude via claude-bridge, OpenCode Go, Command Code, Claude Code, Antigravity) in persistent herdr `hc` terminals. Use for parallel or delegated tasks, tests, and reviews.
 ---
 
 # Herdr subagents
@@ -19,14 +19,18 @@ Launch children with `scripts/spawn.sh`, not `hc run pi ...`.
 | Claude Code CLI | `claude` or `claude:claude-sonnet-5-5` | Claude Pro quota, parallel | self-contained modules |
 | pi + **OpenCode Go (free)** | `go:muse-ember-1.1-free:high` | free on Go, parallel | default parallel delegated coding |
 | pi + OpenCode Go (DeepSeek) | `go:deepseek-v4.1-flash:high` | Go subscription quota, parallel | fast open worker when free tier isn't enough |
+| pi + **Command Code (DeepSeek)** | `pi:commandcode/deepseek/deepseek-v4.1-flash:high` | Command Code subscription (Provider API plan), parallel | fast hosted worker; only this Command Code model is allowed |
 | pi + any provider | `pi:PROVIDER/MODEL[:LEVEL]`, e.g. `pi:antigravity/gemini-4-hydrogen` | varies | anything allowed below |
 | Antigravity CLI | `agy:gemini-4-hydrogen-high` | Google subscription | Gemini second opinion (prompts for approvals) |
 | hc templates | `hc run --bg --name X --cwd D pi\|claude\|agy "task"` | | `pi` = Strata Qwen `low`; takes no extra CLI flags |
 
 - **Model policy, providers and templates:** `docs/herdr/models.md` in the
   infrastructure repo, seeded as `~/.config/herdr/docs/models.md` (OpenCode Go
-  allowlist, the `pi --list-models` caveat, Claude ids, Antigravity limits,
-  template defaults). `spawn.sh` enforces the Go allowlist.
+  and Command Code allowlists, the `pi --list-models` caveat, provider plan
+  requirements, Claude ids, Antigravity limits, template defaults).
+  `spawn.sh` enforces the Go allowlist and the Command Code allowlist (only
+  `commandcode/deepseek/deepseek-v4.1-flash`, default thinking `high`; Pi
+  supports `off|low|high|max` there, not `medium`).
 
 ## Workflow
 
@@ -38,6 +42,7 @@ Launch children with `scripts/spawn.sh`, not `hc run pi ...`.
    $S model  ~/work/app qwen:low                   "Implement app/model.py per SPEC.md. Edit only that file."
    $S render ~/work/app go:muse-ember-1.1-free:high "Implement app/render.py per SPEC.md. Edit only that file."
    $S tests  ~/work/app pi:claude-haiku-5-5:low    "Write tests/ from SPEC.md only; don't read the implementation."
+   $S audit  ~/work/app pi:commandcode/deepseek/deepseek-v4.1-flash:high "Audit app/ against SPEC.md; report findings only."
    ```
    Use `@file` for long tasks, and `SPAWN_ALLOW_SUBAGENTS=1` if the child may
    spawn its own children.
@@ -77,3 +82,5 @@ Default `low` for delegated, well-specified coding (measured 2026-11-24 on
 Strata's Qwen: fewest tokens and tool calls, all hidden tests passed; `high`
 once burned 23k tokens on one turn, and on a one-request-at-a-time GPU tokens
 are wall time). `off` for trivial chores; raise only if `low` fails.
+Exceptions: OpenCode Go and Command Code default to `high` in `spawn.sh`;
+Command Code's model supports only `off|low|high|max` (`medium` is rejected).

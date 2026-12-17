@@ -11,7 +11,9 @@
 #   qwen4[:LEVEL]        pi on dandelion0 Qwen4-35B-A3B (P4000, MTP)
 #   qwen9b[:LEVEL]       pi on dandelion0 Qwen3.5-9B (P4000, by hand)
 #   pi:MODEL[:LEVEL]     pi on claude-bridge MODEL, e.g. pi:claude-haiku-5-5:low;
-#                        MODEL may be PROVIDER/MODEL for any pi provider (pi --list-models)
+#                        MODEL may be PROVIDER/MODEL for any pi provider (pi --list-models),
+#                        e.g. pi:commandcode/deepseek/deepseek-v4.1-flash:high
+#                        (Command Code allows only that model; thinking off|low|high|max, default high)
 #   go:MODEL[:LEVEL]     pi on OpenCode Go: muse-ember-1.1-free or deepseek-v4.1-flash
 #                        (default thinking: high)
 #   claude[:MODEL]       Claude Code CLI, e.g. claude:claude-sonnet-5-5 (default: its configured model)
@@ -33,7 +35,7 @@
 set -euo pipefail
 
 if [ $# -lt 4 ]; then
-  sed -n '2,15p' "$0" >&2
+  sed -n '2,20p' "$0" >&2
   exit 64
 fi
 
@@ -56,6 +58,16 @@ check_go_model() {
   esac
 }
 
+check_commandcode_model() {
+  case $1 in
+    deepseek/deepseek-v4.1-flash) ;;
+    *)
+      echo "disallowed commandcode model: $1 (allowed: deepseek/deepseek-v4.1-flash)" >&2
+      exit 64
+      ;;
+  esac
+}
+
 pi_bin=$(command -v pi)
 claude_bin=$(command -v claude)
 IFS=: read -r kind a b <<<"$backend"
@@ -64,14 +76,26 @@ case $kind in
   qwen4)  argv=("$pi_bin" --model dandelion0/Qwen4-35B-A3B-UD-Q4_K_XL --thinking "${a:-low}") ;;
   qwen9b) argv=("$pi_bin" --model dandelion0/Qwen3.5-9B-UD-Q4_K_XL --thinking "${a:-low}") ;;
   pi)     m=${a:?pi:MODEL needed}; [[ $m == */* ]] || m=claude-bridge/$m
+          level=${b:-medium}
           case $m in
             opencode/*)
               echo "disallowed provider: $m (use go:muse-ember-1.1-free or go:deepseek-v4.1-flash)" >&2
               exit 64
               ;;
             opencode-go/*) check_go_model "${m#opencode-go/}" ;;
+            commandcode/*)
+              check_commandcode_model "${m#commandcode/}"
+              level=${b:-high}
+              case $level in
+                off|low|high|max) ;;
+                *)
+                  echo "disallowed commandcode thinking level: $level (allowed: off, low, high, max)" >&2
+                  exit 64
+                  ;;
+              esac
+              ;;
           esac
-          argv=("$pi_bin" --model "$m" --thinking "${b:-medium}") ;;
+          argv=("$pi_bin" --model "$m" --thinking "$level") ;;
   go)     check_go_model "${a:?go:MODEL needed}"
           argv=("$pi_bin" --model "opencode-go/$a" --thinking "${b:-high}") ;;
   claude) argv=("$claude_bin"); [ -n "${a:-}" ] && argv+=(--model "$a") ;;
