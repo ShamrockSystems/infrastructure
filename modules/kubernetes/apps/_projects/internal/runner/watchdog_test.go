@@ -173,3 +173,84 @@ func TestTaskPromptCarriesContract(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchdogLeavesWaitingRunAlone(t *testing.T) {
+	r := testRunner()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-5 * time.Hour)
+	ar := &activeRun{
+		run:       model.AgentRun{AssumedRole: "worker", StartedAt: &started, Status: model.RunWaiting},
+		waiting:   true,
+		adopted:   true,
+		idleSince: now.Add(-4 * time.Hour),
+	}
+	// No nudge, no overtime, no StaleAdoptIdle while parked.
+	if d := r.decide(ar, model.RunIdle, "", now); d.act != actNone {
+		t.Fatalf("waiting idle: got %+v, want none", d)
+	}
+	if d := r.decide(ar, model.RunBlocked, "", now); d.act != actNone {
+		t.Fatalf("waiting blocked: got %+v, want none", d)
+	}
+	// Only the server's status is needed, even if the local flag isn't set.
+	ar2 := &activeRun{run: model.AgentRun{AssumedRole: "worker", StartedAt: &started, Status: model.RunWaiting}, idleSince: now.Add(-time.Hour)}
+	if d := r.decide(ar2, model.RunIdle, "", now); d.act != actNone {
+		t.Fatalf("waiting run without local flag: got %+v, want none", d)
+	}
+}
+
+func TestWatchdogMaxRuntimeExcludesWaitedTime(t *testing.T) {
+	r := testRunner()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-3 * time.Hour)
+	ar := &activeRun{run: model.AgentRun{AssumedRole: "worker", StartedAt: &started, WaitedSeconds: int64((2 * time.Hour).Seconds())}}
+	// 3h elapsed minus 2h waited = 1h under the 2h limit.
+	if d := r.decide(ar, model.RunWorking, "", now); d.act != actNone {
+		t.Fatalf("within runtime after wait: got %v, want none", d.act)
+	}
+	// Only 30m waited means 2h30m working time: over the limit.
+	ar.run.WaitedSeconds = int64((30 * time.Minute).Seconds())
+	if d := r.decide(ar, model.RunWorking, "", now); d.act != actOvertime {
+		t.Fatalf("over runtime excluding waited time: got %v, want overtime", d.act)
+	}
+}
+
+func TestAvailablePrefixesExcludeWaitingRuns(t *testing.T) {
+	r := testRunner()
+	r.cfg.StrataMaxConcurrent = 1
+	r.cfg.P4000MaxConcurrent = 1
+	r.cfg.CloudMaxConcurrent = 1
+	r.active = map[string]*activeRun{
+		"w": {lane: LaneStrata, run: model.AgentRun{Status: model.RunWaiting}, waiting: true},
+		"k": {lane: LaneP4000, run: model.AgentRun{Status: model.RunWaking}, waking: true},
+	}
+	has := func(prefixes []string, want string) bool {
+		for _, p := range prefixes {
+			if p == want {
+				return true
+			}
+		}
+		return false
+	}
+	prefixes := r.availablePrefixes()
+	if !has(prefixes, "qwen") || !has(prefixes, "qwen4") || !has(prefixes, "go:") {
+		t.Fatalf("parked runs blocked lanes: %v", prefixes)
+	}
+	r.active["busy"] = &activeRun{lane: LaneStrata, run: model.AgentRun{Status: model.RunWorking}}
+	prefixes = r.availablePrefixes()
+	if has(prefixes, "qwen") || has(prefixes, "local") {
+		t.Fatalf("working run did not fill the strata lane: %v", prefixes)
+	}
+	if !has(prefixes, "qwen4") || !has(prefixes, "go:") {
+		t.Fatalf("other lanes lost capacity: %v", prefixes)
+	}
+}
+
+func TestTaskPromptExplainsWaiting(t *testing.T) {
+	ws := workspace.Workspace{Dir: "/w/infrastructure/wt/INFRA-2", Repo: "https://github.com/ShamrockSystems/infrastructure.git", Branch: "agent/infra-2", Base: "main"}
+	p := TaskPrompt(model.AgentRun{ID: "b9db94b8aa947580e60a5a85", ProjectSlug: "infrastructure", AssumedRole: "worker", TicketKey: "INFRA-2", Prompt: "Do the thing."}, ws)
+	for _, want := range []string{"wait_for_event", "parked", "END YOUR TURN", "waiting", "cancel_wait", "wait.timeout"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("prompt lacks waiting contract %q:\n%s", want, p)
+		}
+	}
+}

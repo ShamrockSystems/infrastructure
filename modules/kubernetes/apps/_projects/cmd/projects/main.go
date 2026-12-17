@@ -177,7 +177,7 @@ func runServe(ctx context.Context) {
 	startWorker(bot.Start)
 	startWorker(sched.Start)
 	startWorker(lc.Sweep)
-	startWorker(subscriptions.NewMatcher(pool, subscriptions.LogAction{}).Run)
+	startWorker(subscriptions.NewMatcher(pool, subscriptions.WakeAction{}).Run)
 
 	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
 	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter

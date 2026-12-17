@@ -240,8 +240,8 @@ export interface AgentRun {
   activity_at?: string;
 }
 
-export type RunStatus = 'queued' | 'booting' | 'working' | 'idle' | 'blocked' | 'finished' | 'lost' | 'failed' | 'abandoned';
-export const ACTIVE_RUN_STATUSES: RunStatus[] = ['queued', 'booting', 'working', 'idle', 'blocked'];
+export type RunStatus = 'queued' | 'booting' | 'working' | 'idle' | 'blocked' | 'waiting' | 'waking' | 'finished' | 'lost' | 'failed' | 'abandoned';
+export const ACTIVE_RUN_STATUSES: RunStatus[] = ['queued', 'booting', 'working', 'idle', 'blocked', 'waiting', 'waking'];
 export const isActiveRun = (r: AgentRun) => ACTIVE_RUN_STATUSES.includes(r.status);
 
 export interface SteeringMessage {

@@ -692,7 +692,7 @@ func getTicketBy(ctx context.Context, q querier, where string, arg any) (model.T
 		SELECT t.id, t.project_id, p.slug, t.epic_id, t.number, t.key, t.title, t.body_md, t.status, t.priority, t.labels,
 		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at,
 		       COALESCE(cb.discord_channel_id, ''), COALESCE(cb.discord_guild_id, ''),
-		       (SELECT count(*) FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN ('queued','booting','working','idle','blocked'))
+		       (SELECT count(*) FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN `+activeRunStatusesSQL+`)
 		FROM tickets t
 		JOIN projects p ON p.id = t.project_id
 		LEFT JOIN channel_bindings cb ON cb.owner_type='ticket' AND cb.owner_id=t.id AND cb.state='active' AND cb.kind='thread'
@@ -711,6 +711,9 @@ func getTicketBy(ctx context.Context, q querier, where string, arg any) (model.T
 	t.DiscordURL = model.DiscordChannelURL(guildID, t.DiscordThreadID)
 	if lease, err := getActiveLease(ctx, q, t.ID); err == nil {
 		t.Lease = &lease
+	}
+	if err := populateTicketWait(ctx, q, &t); err != nil {
+		return model.Ticket{}, err
 	}
 	return t, nil
 }
@@ -758,7 +761,7 @@ func (s *Store) ListTickets(ctx context.Context, projectSlug, status, label, que
 		SELECT t.id, t.project_id, p.slug, t.epic_id, t.number, t.key, t.title, t.body_md, t.status, t.priority, t.labels,
 		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at,
 		       COALESCE(cb.discord_channel_id, ''), COALESCE(cb.discord_guild_id, ''),
-		       (SELECT count(*) FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN ('queued','booting','working','idle','blocked')),
+		       (SELECT count(*) FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN `+activeRunStatusesSQL+`),
 		       COALESCE(l.holder_label, '')
 		FROM tickets t
 		JOIN projects p ON p.id = t.project_id
@@ -1375,23 +1378,37 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
-		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, '')`
+		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, ''),
+		       r.waited_seconds, r.wait_started_at`
 
 func runScanTargets(r *model.AgentRun) []any {
 	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.ScheduleID,
 		&r.RequestedByPrincipalID, &r.AssumedRole, &r.Backend, &r.Prompt, &r.HCAddr, &r.HCName,
 		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
-		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL}
+		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL,
+		&r.WaitedSeconds, &r.WaitStartedAt}
 }
 
-// activeRunStatuses are the statuses of a run that holds (or waits for) a
-// lane. Keep in step with model.RunStatus.IsActive.
-const activeRunStatusesSQL = `('queued','booting','working','idle','blocked')`
+// activeRunStatuses are the statuses of a run that is still alive. Keep in
+// step with model.RunStatus.IsActive.
+const activeRunStatusesSQL = `('queued','booting','working','idle','blocked','waiting','waking')`
 
 // launchedRunStatusesSQL are the active statuses of a run the runner has
-// claimed: everything active but queued.
-const launchedRunStatusesSQL = `('booting','working','idle','blocked')`
+// claimed: everything active but queued. Waiting and waking runs still have
+// a live process, so the runner tracks/adopts them and the stale sweeper
+// expects its heartbeat to include them.
+const launchedRunStatusesSQL = `('booting','working','idle','blocked','waiting','waking')`
+
+// laneRunStatusesSQL are the statuses of a run that holds a model lane. A
+// waiting run frees its lane slot; a waking run has not been granted one
+// again until the claim loop serves it, so neither counts.
+const laneRunStatusesSQL = `('booting','working','idle','blocked')`
+
+// loadRunStatusesSQL are the statuses model selection counts against a
+// model's concurrency: active runs except parked/waking ones, which do not
+// hold a lane.
+const loadRunStatusesSQL = `('queued','booting','working','idle','blocked')`
 
 func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun, error) {
 	if r.Status == "" {
@@ -1471,6 +1488,9 @@ func getRun(ctx context.Context, q querier, id string) (model.AgentRun, error) {
 		r.Activity = &a
 	}
 	r.ActivityAt = actAt
+	if err := populateRunWait(ctx, q, &r); err != nil {
+		return model.AgentRun{}, err
+	}
 	return r, nil
 }
 
@@ -1516,7 +1536,7 @@ func (s *Store) ListRunsFiltered(ctx context.Context, f RunFilter) ([]model.Agen
 		}
 	}
 	if f.ActiveOnly {
-		conds = append(conds, "r.status IN ('queued','booting','working','idle','blocked')")
+		conds = append(conds, "r.status IN "+activeRunStatusesSQL)
 	}
 	where := ""
 	if len(conds) > 0 {
@@ -1545,7 +1565,15 @@ func (s *Store) ListRunsFiltered(ctx context.Context, f RunFilter) ([]model.Agen
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if err := populateRunWait(ctx, s.pool, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) listActiveRuns(ctx context.Context, where string, args ...any) ([]model.AgentRun, error) {
@@ -1569,7 +1597,15 @@ func (s *Store) listActiveRuns(ctx context.Context, where string, args ...any) (
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if err := populateRunWait(ctx, s.pool, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // ListActiveRunsForTicket lists the active runs attached to a ticket (the
@@ -1587,8 +1623,10 @@ func (s *Store) ListActiveRunsForProject(ctx context.Context, projectID string, 
 	return s.listActiveRuns(ctx, `r.project_id = $1`, projectID)
 }
 
-// ClaimNextQueuedRun atomically claims the oldest queued run whose backend
-// allow admits (a lane with capacity).
+// ClaimNextQueuedRun atomically claims a run whose backend allow admits (a
+// lane with capacity). Waking runs (a matched wait waiting for a lane) are
+// served before queued runs so a wake can't starve; choosing a waking run
+// moves it back to working so the runner delivers its wake steering row.
 func (s *Store) ClaimNextQueuedRun(ctx context.Context, allow func(backend string) bool) (model.AgentRun, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1596,29 +1634,57 @@ func (s *Store) ClaimNextQueuedRun(ctx context.Context, allow func(backend strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := tx.Query(ctx, `
-		SELECT id, backend FROM agent_runs
-		WHERE status = 'queued'
-		ORDER BY created_at ASC
-		FOR UPDATE SKIP LOCKED
-		LIMIT 20
-	`)
+	pick := func(status string) (string, error) {
+		rows, err := tx.Query(ctx, `
+			SELECT id, backend FROM agent_runs
+			WHERE status = $1
+			ORDER BY created_at ASC
+			FOR UPDATE SKIP LOCKED
+			LIMIT 20
+		`, status)
+		if err != nil {
+			return "", err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, backend string
+			if err := rows.Scan(&id, &backend); err != nil {
+				return "", err
+			}
+			if allow(backend) {
+				return id, nil
+			}
+		}
+		return "", rows.Err()
+	}
+
+	wakingID, err := pick(string(model.RunWaking))
 	if err != nil {
 		return model.AgentRun{}, err
 	}
-	var chosenID string
-	for rows.Next() {
-		var id, backend string
-		if err := rows.Scan(&id, &backend); err != nil {
-			rows.Close()
+	if wakingID != "" {
+		tag, err := tx.Exec(ctx, `
+			UPDATE agent_runs
+			SET status = 'working', wait_started_at = NULL
+			WHERE id = $1 AND status = 'waking'
+		`, wakingID)
+		if err != nil {
 			return model.AgentRun{}, err
 		}
-		if allow(backend) {
-			chosenID = id
-			break
+		if tag.RowsAffected() == 0 {
+			return model.AgentRun{}, ErrNotFound
 		}
+		if err := tx.Commit(ctx); err != nil {
+			return model.AgentRun{}, err
+		}
+		s.notifyRunsChanged()
+		return s.GetRun(ctx, wakingID)
 	}
-	rows.Close()
+
+	chosenID, err := pick(string(model.RunQueued))
+	if err != nil {
+		return model.AgentRun{}, err
+	}
 	if chosenID == "" {
 		return model.AgentRun{}, ErrNotFound
 	}
@@ -1661,25 +1727,10 @@ func (s *Store) ClaimNextQueuedRun(ctx context.Context, allow func(backend strin
 
 // UpdateRunStatus records the runner's view of a run that is still active;
 // a run that already ended (finish_run, abandon, the sweeper) keeps its
-// final status.
+// final status. It delegates to ApplyRunnerStatus, which also applies the
+// waiting rule (idle plus an open wait parks the run).
 func (s *Store) UpdateRunStatus(ctx context.Context, runID string, status model.RunStatus, hcAddr, hcName string, turnCount int, lastErr string) error {
-	finishedSQL := "finished_at"
-	if !status.IsActive() {
-		finishedSQL = "COALESCE(finished_at, now())"
-	}
-	_, err := s.pool.Exec(ctx, fmt.Sprintf(`
-		UPDATE agent_runs
-		SET status = $2,
-		    hc_addr = CASE WHEN $3 <> '' THEN $3 ELSE hc_addr END,
-		    hc_name = CASE WHEN $4 <> '' THEN $4 ELSE hc_name END,
-		    turn_count = CASE WHEN $5 > 0 THEN $5 ELSE turn_count END,
-		    last_error = CASE WHEN $6 <> '' THEN $6 ELSE last_error END,
-		    finished_at = %s
-		WHERE id = $1 AND status IN `+activeRunStatusesSQL+`
-	`, finishedSQL), runID, string(status), hcAddr, hcName, turnCount, lastErr)
-	if err == nil {
-		s.notifyRunsChanged()
-	}
+	_, err := s.ApplyRunnerStatus(ctx, runID, status, hcAddr, hcName, turnCount, lastErr)
 	return err
 }
 
@@ -1706,14 +1757,52 @@ func (s *Store) UpdateRunActivity(ctx context.Context, runID string, activity mo
 	return tag.RowsAffected() > 0, nil
 }
 
+// EnqueueSteering queues an operator or Discord steering message. Steering a
+// waiting run uses the wake path: the run moves to waking (accumulating its
+// wait time) so the runner claims a lane before delivering the message.
 func (s *Store) EnqueueSteering(ctx context.Context, runID, senderDiscordID string, mode model.SteeringMode, message string) (model.SteeringMessage, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.SteeringMessage{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	kind := model.SteeringKindMessage
+	var cur model.RunStatus
+	err = tx.QueryRow(ctx, `SELECT status FROM agent_runs WHERE id = $1 FOR UPDATE`, runID).Scan(&cur)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.SteeringMessage{}, ErrNotFound
+	}
+	if err != nil {
+		return model.SteeringMessage{}, err
+	}
+	if cur == model.RunWaiting || cur == model.RunWaking {
+		// Any steering to a parked/waking run takes the wake path: the
+		// runner claims a lane and delivers it as an immediate wake row.
+		kind = model.SteeringKindWake
+		if mode == model.SteerQueue {
+			mode = model.SteerImmediate
+		}
+		if cur == model.RunWaiting {
+			if err := wakeRunInTx(ctx, tx, runID, cur, ""); err != nil {
+				return model.SteeringMessage{}, err
+			}
+		}
+	}
 	var m model.SteeringMessage
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO steering_queue (run_id, sender_discord_id, mode, message)
-		VALUES ($1, $2, $3, $4)
-		RETURNING id, run_id, sender_discord_id, mode, message, status, error, created_at, delivered_at
-	`, runID, senderDiscordID, string(mode), message).Scan(&m.ID, &m.RunID, &m.SenderDiscordID, &m.Mode, &m.Message, &m.Status, &m.Error, &m.CreatedAt, &m.DeliveredAt)
-	return m, err
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO steering_queue (run_id, sender_discord_id, mode, kind, compact, message)
+		VALUES ($1, $2, $3, $4, false, $5)
+		RETURNING id, run_id, sender_discord_id, mode, kind, compact, message, status, error, created_at, delivered_at
+	`, runID, senderDiscordID, string(mode), kind, message).Scan(&m.ID, &m.RunID, &m.SenderDiscordID, &m.Mode, &m.Kind, &m.Compact, &m.Message, &m.Status, &m.Error, &m.CreatedAt, &m.DeliveredAt); err != nil {
+		return model.SteeringMessage{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.SteeringMessage{}, err
+	}
+	if kind == model.SteeringKindWake {
+		s.notifyRunsChanged()
+	}
+	return m, nil
 }
 
 func (s *Store) ListPendingSteering(ctx context.Context, runIDs []string) ([]model.SteeringMessage, error) {
@@ -1721,7 +1810,7 @@ func (s *Store) ListPendingSteering(ctx context.Context, runIDs []string) ([]mod
 		return nil, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, run_id, sender_discord_id, mode, message, status, error, created_at, delivered_at
+		SELECT id, run_id, sender_discord_id, mode, kind, compact, message, status, error, created_at, delivered_at
 		FROM steering_queue
 		WHERE status = 'pending' AND run_id = ANY($1)
 		ORDER BY created_at ASC
@@ -1733,7 +1822,7 @@ func (s *Store) ListPendingSteering(ctx context.Context, runIDs []string) ([]mod
 	var out []model.SteeringMessage
 	for rows.Next() {
 		var m model.SteeringMessage
-		if err := rows.Scan(&m.ID, &m.RunID, &m.SenderDiscordID, &m.Mode, &m.Message, &m.Status, &m.Error, &m.CreatedAt, &m.DeliveredAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.RunID, &m.SenderDiscordID, &m.Mode, &m.Kind, &m.Compact, &m.Message, &m.Status, &m.Error, &m.CreatedAt, &m.DeliveredAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -1896,7 +1985,7 @@ func (s *Store) HasActiveRunForSchedule(ctx context.Context, scheduleID string) 
 	err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM agent_runs
-			WHERE schedule_id = $1 AND status IN ('queued','booting','working','idle','blocked')
+			WHERE schedule_id = $1 AND status IN `+activeRunStatusesSQL+`
 		)
 	`, scheduleID).Scan(&exists)
 	return exists, err
@@ -1941,7 +2030,7 @@ func (s *Store) RunnerHeartbeat(ctx context.Context, seenIDs []string) ([]model.
 // LaunchedRunBackends returns the backend of every launched run, for lane
 // accounting that survives runner restarts.
 func (s *Store) LaunchedRunBackends(ctx context.Context) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT backend FROM agent_runs WHERE status IN `+launchedRunStatusesSQL)
+	rows, err := s.pool.Query(ctx, `SELECT backend FROM agent_runs WHERE status IN `+laneRunStatusesSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -1997,7 +2086,10 @@ func (s *Store) CloseRunWithEffects(ctx context.Context, runID string, status mo
 		    outcome_summary = $4,
 		    last_error = CASE WHEN $5 <> '' THEN $5 ELSE last_error END,
 		    reported_at = now(),
-		    finished_at = COALESCE(finished_at, now())
+		    finished_at = COALESCE(finished_at, now()),
+		    waited_seconds = waited_seconds + CASE WHEN wait_started_at IS NOT NULL
+		        THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - wait_started_at))::bigint) ELSE 0 END,
+		    wait_started_at = NULL
 		WHERE id = $1 AND outcome = '' AND status IN `+activeRunStatusesSQL+`
 		RETURNING project_id, ticket_id
 	`, runID, string(status), string(outcome), summary, lastErr).Scan(&projectID, &ticketID)
@@ -2032,6 +2124,12 @@ func (s *Store) CloseRunWithEffects(ctx context.Context, runID string, status mo
 		ev.Data = events.RunAbandonedData{Status: status, Reason: lastErr}
 	}
 	if _, err := events.Emit(ctx, tx, ev); err != nil {
+		return model.AgentRun{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE event_subscriptions SET status = 'cancelled'
+		WHERE owner_kind = 'run' AND run_id = $1 AND status = 'open'
+	`, runID); err != nil {
 		return model.AgentRun{}, err
 	}
 	closed, err := getRun(ctx, tx, runID)
@@ -2082,7 +2180,7 @@ func (s *Store) CancelQueuedRun(ctx context.Context, runID, why string) (model.A
 // ListRunSteering returns the messages queued for a run, oldest first.
 func (s *Store) ListRunSteering(ctx context.Context, runID string) ([]model.SteeringMessage, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, run_id, sender_discord_id, mode, message, status, error, created_at, delivered_at
+		SELECT id, run_id, sender_discord_id, mode, kind, compact, message, status, error, created_at, delivered_at
 		FROM steering_queue WHERE run_id = $1 ORDER BY created_at
 	`, runID)
 	if err != nil {
@@ -2092,7 +2190,7 @@ func (s *Store) ListRunSteering(ctx context.Context, runID string) ([]model.Stee
 	var out []model.SteeringMessage
 	for rows.Next() {
 		var m model.SteeringMessage
-		if err := rows.Scan(&m.ID, &m.RunID, &m.SenderDiscordID, &m.Mode, &m.Message, &m.Status, &m.Error, &m.CreatedAt, &m.DeliveredAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.RunID, &m.SenderDiscordID, &m.Mode, &m.Kind, &m.Compact, &m.Message, &m.Status, &m.Error, &m.CreatedAt, &m.DeliveredAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -2170,7 +2268,7 @@ func (s *Store) ListStaleRuns(ctx context.Context, cutoff time.Time) ([]model.Ag
 // ActiveRunCounts counts active runs (queued included) per backend spec,
 // for model selection's concurrency limits.
 func (s *Store) ActiveRunCounts(ctx context.Context) (map[string]int, error) {
-	rows, err := s.pool.Query(ctx, `SELECT backend, count(*) FROM agent_runs WHERE status IN `+activeRunStatusesSQL+` GROUP BY backend`)
+	rows, err := s.pool.Query(ctx, `SELECT backend, count(*) FROM agent_runs WHERE status IN `+loadRunStatusesSQL+` GROUP BY backend`)
 	if err != nil {
 		return nil, err
 	}

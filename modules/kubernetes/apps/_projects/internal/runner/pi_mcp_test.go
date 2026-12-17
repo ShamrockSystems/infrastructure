@@ -17,33 +17,36 @@ func TestPiRoleTools(t *testing.T) {
 		"worker": {
 			"worker",
 			[]string{
-				"claim_ticket", "finish_run", "get_ticket", "page_operator",
-				"post_message", "read_messages", "request_clarification",
-				"transition_ticket", "whoami",
+				"cancel_wait", "claim_ticket", "finish_run", "get_ticket",
+				"page_operator", "post_message", "read_messages",
+				"request_clarification", "transition_ticket", "wait_for_event",
+				"whoami",
 			},
 		},
 		"default": {
 			"",
 			[]string{
-				"claim_ticket", "finish_run", "get_ticket", "page_operator",
-				"post_message", "read_messages", "request_clarification",
-				"transition_ticket", "whoami",
+				"cancel_wait", "claim_ticket", "finish_run", "get_ticket",
+				"page_operator", "post_message", "read_messages",
+				"request_clarification", "transition_ticket", "wait_for_event",
+				"whoami",
 			},
 		},
 		"reviewer": {
 			"reviewer",
 			[]string{
-				"finish_run", "get_ticket", "page_operator", "post_message",
-				"read_messages", "whoami",
+				"cancel_wait", "finish_run", "get_ticket", "page_operator",
+				"post_message", "read_messages", "wait_for_event", "whoami",
 			},
 		},
 		"orchestrator": {
 			"orchestrator",
 			[]string{
-				"claim_ticket", "create_ticket", "dispatch_review", "dispatch_run",
-				"finish_run", "get_board", "get_capacity", "get_orchestration_brief",
-				"get_ticket", "page_operator", "post_message", "read_messages",
-				"request_clarification", "transition_ticket", "update_ticket", "whoami",
+				"cancel_wait", "claim_ticket", "create_ticket", "dispatch_review",
+				"dispatch_run", "finish_run", "get_board", "get_capacity",
+				"get_orchestration_brief", "get_ticket", "page_operator",
+				"post_message", "read_messages", "request_clarification",
+				"transition_ticket", "update_ticket", "wait_for_event", "whoami",
 			},
 		},
 	}

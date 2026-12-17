@@ -32,6 +32,8 @@ var (
 		"request_clarification",
 		"transition_ticket",
 		"finish_run",
+		"wait_for_event",
+		"cancel_wait",
 	}
 	reviewerPiTools = []string{
 		"whoami",
@@ -40,6 +42,8 @@ var (
 		"post_message",
 		"page_operator",
 		"finish_run",
+		"wait_for_event",
+		"cancel_wait",
 	}
 	orchestratorPiTools = []string{
 		"whoami",
@@ -58,6 +62,8 @@ var (
 		"dispatch_run",
 		"dispatch_review",
 		"create_ticket",
+		"wait_for_event",
+		"cancel_wait",
 	}
 )
 

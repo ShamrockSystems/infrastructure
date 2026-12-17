@@ -42,12 +42,14 @@ type Item struct {
 }
 
 type RunItem struct {
-	RunID   string `json:"run_id"`
-	Ticket  string `json:"ticket,omitempty"`
-	Role    string `json:"role"`
-	Backend string `json:"backend"`
-	Status  string `json:"status"`
-	Minutes int    `json:"minutes"`
+	RunID     string     `json:"run_id"`
+	Ticket    string     `json:"ticket,omitempty"`
+	Role      string     `json:"role"`
+	Backend   string     `json:"backend"`
+	Status    string     `json:"status"`
+	Minutes   int        `json:"minutes"`
+	WaitingOn string     `json:"waiting_on,omitempty"`
+	WaitUntil *time.Time `json:"wait_until,omitempty"`
 }
 
 type Brief struct {
@@ -190,6 +192,7 @@ func BuildBrief(ctx context.Context, st *store.Store, projectSlug string, review
 		b.InFlight = append(b.InFlight, RunItem{
 			RunID: r.ID, Ticket: r.TicketKey, Role: r.AssumedRole, Backend: r.Backend,
 			Status: string(r.Status), Minutes: int(now.Sub(started).Minutes()),
+			WaitingOn: r.WaitingOn, WaitUntil: r.WaitUntil,
 		})
 	}
 	return b, nil
