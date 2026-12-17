@@ -683,6 +683,12 @@ in
         # Each run works in its own worktree or scratch directory under
         # here (internal/workspace), never in a checkout under ~/work.
         PROJECTS_WORKSPACE_ROOT = "${home}/work/.projects";
+        # Concurrent cloud-backend runs (go:, pi:, claude, agy). The
+        # runner's built-in default of 3 held a normal burst of 8
+        # dispatched runs in `queued`; 8 lets them all launch at once
+        # (INFRA-65). The local lanes keep their defaults of 1: Strata and
+        # the P4000 each serve one model request at a time.
+        PROJECTS_LANE_CLOUD_MAX = "8";
       };
       serviceConfig = {
         ExecStart = "${lib.getExe projectsCli} runner";

@@ -138,6 +138,10 @@ func LoadServer() Config {
 }
 
 func LoadRunner() Config {
+	// Per-lane cap on concurrently active runs. The cloud lane (go:, pi:,
+	// claude, agy) is subscriptions; the local GPU lanes stay at 1. herdr's
+	// herdr-runner unit sets PROJECTS_LANE_CLOUD_MAX=8 so a burst of 8
+	// dispatched cloud runs does not sit in `queued` (INFRA-65).
 	return Config{
 		ProjectsAPIURL:       strings.TrimRight(envOr("PROJECTS_API_URL", "http://projects.projects.svc.cluster.local:8081"), "/"),
 		KeycloakTokenURL:     envOr("PROJECTS_KEYCLOAK_TOKEN_URL", "http://keycloak-service.keycloak.svc.cluster.local:8080/realms/shamrock/protocol/openid-connect/token"),

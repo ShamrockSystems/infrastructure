@@ -396,7 +396,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	slog.Info("herdr-runner started", "api", r.cfg.ProjectsAPIURL, "workspaces", r.cfg.WorkspaceRoot)
+	slog.Info("herdr-runner started", "api", r.cfg.ProjectsAPIURL, "workspaces", r.cfg.WorkspaceRoot, "lane_limits", r.laneLimits())
 	if r.cfg.UsageProbes {
 		go r.probeUsage(ctx)
 	}
