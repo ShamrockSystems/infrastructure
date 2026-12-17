@@ -119,6 +119,7 @@ var idempotentMCPTools = map[string]bool{
 	"finish_run":     true,
 	"claim_ticket":   true,
 	"release_ticket": true,
+	"cancel_wait":    true,
 }
 
 func toolAllowsAmbiguousRetry(name string) bool {

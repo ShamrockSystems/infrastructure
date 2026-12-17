@@ -312,14 +312,15 @@ func (s *InternalServer) handleRunnerStatus(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ended", "run_status": string(cur.Status)})
 		return
 	}
-	if err := s.store.UpdateRunStatus(r.Context(), id, req.Status, req.HCAddr, req.HCName, req.TurnCount, req.LastError); err != nil {
+	effective, err := s.store.ApplyRunnerStatus(r.Context(), id, req.Status, req.HCAddr, req.HCName, req.TurnCount, req.LastError)
+	if err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if req.Nudges > 0 {
 		_ = s.store.SetRunNudges(r.Context(), id, req.Nudges)
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "run_status": effective})
 }
 
 // handleRunnerActivity stores a run's activity snapshot (model.RunActivity,

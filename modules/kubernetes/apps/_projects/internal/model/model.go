@@ -65,11 +65,18 @@ const (
 type RunStatus string
 
 const (
-	RunQueued   RunStatus = "queued"
-	RunBooting  RunStatus = "booting"
-	RunWorking  RunStatus = "working"
-	RunIdle     RunStatus = "idle"
-	RunBlocked  RunStatus = "blocked"
+	RunQueued  RunStatus = "queued"
+	RunBooting RunStatus = "booting"
+	RunWorking RunStatus = "working"
+	RunIdle    RunStatus = "idle"
+	RunBlocked RunStatus = "blocked"
+	// RunWaiting is a launched run parked on one or more open event
+	// subscriptions. It keeps its process (warm parking) and its ticket
+	// lease, but frees its model lane and is exempt from the watchdog.
+	RunWaiting RunStatus = "waiting"
+	// RunWaking is a waiting run that matched an event and has a pending
+	// wake steering row, waiting for a model lane to deliver it.
+	RunWaking   RunStatus = "waking"
 	RunFinished RunStatus = "finished"
 	RunLost     RunStatus = "lost"
 	RunFailed   RunStatus = "failed"
@@ -117,12 +124,40 @@ func ValidAgentOutcome(o RunOutcome) bool {
 
 func (s RunStatus) IsActive() bool {
 	switch s {
-	case RunQueued, RunBooting, RunWorking, RunIdle, RunBlocked:
+	case RunQueued, RunBooting, RunWorking, RunIdle, RunBlocked, RunWaiting, RunWaking:
 		return true
 	default:
 		return false
 	}
 }
+
+// Wait limits (INFRA-37-C, operator decisions 2026-12-17). A wait always has
+// a timeout; workers and reviewers may wait at most a day, the orchestrator a
+// week, and one run may hold at most three open waits.
+const (
+	DefaultWaitTimeout         = 2 * time.Hour
+	MaxWaitTimeoutWorker       = 24 * time.Hour
+	MaxWaitTimeoutOrchestrator = 7 * 24 * time.Hour
+	MaxOpenWaitsPerRun         = 3
+	// MaxWarmParkedRuns caps the number of warm-parked (waiting/waking)
+	// processes herdr holds at once.
+	MaxWarmParkedRuns = 6
+)
+
+// WaitTimeoutLimit returns the longest timeout a run of role may request.
+func WaitTimeoutLimit(role string) time.Duration {
+	if role == "orchestrator" {
+		return MaxWaitTimeoutOrchestrator
+	}
+	return MaxWaitTimeoutWorker
+}
+
+// Steering kinds: ordinary steering (operator or Discord) and a wake written
+// by the event matcher when a wait matches or times out.
+const (
+	SteeringKindMessage = "message"
+	SteeringKindWake    = "wake"
+)
 
 type SteeringMode string
 
@@ -265,6 +300,9 @@ type Ticket struct {
 	ActiveRunCount      int          `json:"active_run_count,omitempty"`
 	DiscordThreadID     string       `json:"discord_thread_id,omitempty"`
 	DiscordURL          string       `json:"discord_url,omitempty"`
+	// WaitingOn and WaitUntil project the ticket's earliest open run wait.
+	WaitingOn string     `json:"waiting_on,omitempty"`
+	WaitUntil *time.Time `json:"wait_until,omitempty"`
 }
 
 // DiscordChannelURL builds the discord.com link to a guild channel or thread.
@@ -551,6 +589,14 @@ type AgentRun struct {
 	ActivityLine   string     `json:"activity_line,omitempty"`
 	ChildrenActive int        `json:"children_active,omitempty"`
 	ActivityAt     *time.Time `json:"activity_at,omitempty"`
+	// WaitedSeconds and WaitStartedAt track time spent parked so max runtime
+	// excludes it. WaitingOn and WaitUntil project the run's earliest open
+	// wait (get_run, get_ticket, the brief): a subscription's note or filter
+	// description and its deadline.
+	WaitedSeconds int64      `json:"waited_seconds,omitempty"`
+	WaitStartedAt *time.Time `json:"wait_started_at,omitempty"`
+	WaitingOn     string     `json:"waiting_on,omitempty"`
+	WaitUntil     *time.Time `json:"wait_until,omitempty"`
 }
 
 // RunSessionRef is the STS session_ref of a run's agent; the MCP server
@@ -572,6 +618,8 @@ type SteeringMessage struct {
 	RunID           string       `json:"run_id"`
 	SenderDiscordID string       `json:"sender_discord_id,omitempty"`
 	Mode            SteeringMode `json:"mode"`
+	Kind            string       `json:"kind,omitempty"`
+	Compact         bool         `json:"compact,omitempty"`
 	Message         string       `json:"message"`
 	Status          string       `json:"status"`
 	Error           string       `json:"error,omitempty"`

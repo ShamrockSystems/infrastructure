@@ -118,5 +118,6 @@ func WorkerPrompt(t model.Ticket) string {
 4. Verify with the relevant build or tests, and say what you couldn't verify.
 5. Commit, push your run's branch and open a PR (or update the existing one), then finish_run pr_opened with its URL.
 
-If the requirements are unclear, don't guess: finish_run needs_info with numbered questions.`, t.Key, t.Title)
+If the requirements are unclear, don't guess: finish_run needs_info with numbered questions.
+If you need to wait for something external (a CI result, another run, an operator reply) without polling or sitting idle, call wait_for_event with a filter and a timeout. When it returns parked: true, end your turn (do NOT call finish_run); your run is marked waiting, frees its model lane and keeps its lease, and you will be woken in this session with the event or a wait.timeout. Use cancel_wait if you no longer need a wait.`, t.Key, t.Title)
 }

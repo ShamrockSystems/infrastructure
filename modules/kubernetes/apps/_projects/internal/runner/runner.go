@@ -249,6 +249,12 @@ type activeRun struct {
 	ended   bool // ended server-side; kill once quiet or after endGrace
 	endedAt time.Time
 
+	// waiting/waking mirror the server's parked status: the run has an open
+	// wait (waiting) or a pending wake row (waking). Parked runs are exempt
+	// from nudges/overtime/StaleAdoptIdle and hold no lane slot.
+	waiting bool
+	waking  bool
+
 	tokenFile string
 	tokenExp  time.Time
 
@@ -401,7 +407,10 @@ func (r *Runner) postRunStatus(ctx context.Context, a *activeRun, status model.R
 	if lastErr != "" {
 		payload["last_error"] = lastErr
 	}
-	code, err := r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", payload, nil)
+	var out struct {
+		RunStatus model.RunStatus `json:"run_status"`
+	}
+	code, err := r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", payload, &out)
 	if err != nil {
 		slog.Warn("runner: status post failed", "run_id", a.run.ID, "status", status, "err", err)
 		return false
@@ -409,6 +418,13 @@ func (r *Runner) postRunStatus(ctx context.Context, a *activeRun, status model.R
 	if code != 0 && (code < 200 || code >= 300) {
 		slog.Warn("runner: status post failed", "run_id", a.run.ID, "status", status, "http", code)
 		return false
+	}
+	if out.RunStatus != "" {
+		r.mu.Lock()
+		a.run.Status = out.RunStatus
+		a.waiting = out.RunStatus == model.RunWaiting
+		a.waking = out.RunStatus == model.RunWaking
+		r.mu.Unlock()
 	}
 	return true
 }
@@ -441,6 +457,12 @@ func (r *Runner) availablePrefixes() []string {
 	defer r.mu.Unlock()
 	counts := map[Lane]int{}
 	for _, a := range r.active {
+		// Waiting and waking runs hold no lane slot: waiting freed it when
+		// parked, waking is waiting to be claimed back onto a slot.
+		if a.waiting || a.waking || a.state == model.RunWaiting || a.state == model.RunWaking ||
+			a.run.Status == model.RunWaiting || a.run.Status == model.RunWaking {
+			continue
+		}
 		counts[a.lane]++
 	}
 	var prefixes []string
@@ -519,6 +541,27 @@ func (r *Runner) step(ctx context.Context) {
 		return
 	}
 	if code == http.StatusNoContent || run.ID == "" {
+		return
+	}
+	if existing := r.active[run.ID]; existing != nil {
+		// A waking run already tracked here was served by the claim loop:
+		// it got its lane slot back, so deliver its pending wake steering
+		// row instead of launching a second terminal.
+		r.mu.Lock()
+		existing.waiting = false
+		existing.waking = false
+		existing.run.Status = run.Status
+		existing.run.WaitedSeconds = run.WaitedSeconds
+		existing.run.WaitStartedAt = run.WaitStartedAt
+		existing.run.WaitingOn = run.WaitingOn
+		existing.run.WaitUntil = run.WaitUntil
+		// Local state stays idle until the woken terminal reports working,
+		// so the next poll doesn't POST idle and re-park the run mid-turn.
+		existing.state = model.RunIdle
+		existing.idleSince = r.now()
+		r.mu.Unlock()
+		slog.Info("runner: claimed wake", "run_id", run.ID, "backend", run.Backend, "ticket", run.TicketKey)
+		r.processSteering(ctx)
 		return
 	}
 	ar := &activeRun{
@@ -783,8 +826,9 @@ const reportingContract = `## Reporting (required)
 - Nobody reads this terminal. Anything you only say here is lost: record progress, questions and results with the shamrock-projects MCP tools (whoami, get_ticket, claim_ticket, post_message, transition_ticket, page_operator, finish_run).
 - End the run by calling finish_run exactly once, as your last action, whatever happened. outcome: pr_opened (give pr_url) | done (deliverable posted without a PR) | no_change (nothing needed doing) | needs_info (numbered questions for the operator in the summary) | blocked (an external blocker) | failed (say what you tried). summary: what you did, what is left, and what the operator must decide.
 - finish_run moves the ticket and releases your lease; you don't need transition_ticket or release_ticket at the end.
+- Waiting: if you need to wait for an event (CI, another run, an operator reply) without polling or sitting idle, call wait_for_event with a filter (types/ticket/subject/source, optional CEL where) and a timeout (default 2h; max 24h for workers/reviewers, 7d for the orchestrator; at most 3 open waits). If it returns parked: true, END YOUR TURN immediately: do not call finish_run and do not reply with a message; your run is marked waiting, frees its model lane and keeps its ticket lease, and you will be woken in this session with the matching event (or wait.timeout when the deadline passes). Use cancel_wait to drop a wait you no longer need.
 - If the MCP tools aren't available in this session, use the shell: ` + "`project-mcp call <tool> '<json arguments>'`" + `, and to finish: ` + "`project-mcp finish --outcome <outcome> [--pr-url <url>] <<'EOF'`" + ` with the summary on the following lines and EOF on the last.
-- A session that goes idle without finish_run is reminded, then closed as unreported and its ticket set aside for triage.`
+- A session that goes idle without finish_run (and without an open wait) is reminded, then closed as unreported and its ticket set aside for triage.`
 
 // nudgeMessage is the watchdog's reminder, sent into the agent's session.
 func nudgeMessage(n, max int, interval time.Duration) string {
@@ -869,16 +913,32 @@ func (r *Runner) decide(ar *activeRun, st model.RunStatus, errMsg string, now ti
 		return decision{}
 	}
 
+	// Parked runs (waiting on an event, or waking with a pending wake row)
+	// are not nudged, are not over time and are never StaleAdoptIdle: the
+	// watchdog leaves them alone until they are woken and working again.
+	if ar.waiting || ar.waking || ar.state == model.RunWaiting || ar.state == model.RunWaking ||
+		ar.run.Status == model.RunWaiting || ar.run.Status == model.RunWaking {
+		return decision{}
+	}
+
 	if ar.adopted && st == model.RunIdle && !ar.idleSince.IsZero() && now.Sub(ar.idleSince) >= r.cfg.StaleAdoptIdle {
 		return abandon(model.RunAbandoned, fmt.Sprintf("it had been idle for %s without calling finish_run when the runner restarted", now.Sub(ar.idleSince).Round(time.Minute)))
 	}
 
-	if limit := r.maxRuntime(ar.run.AssumedRole); limit > 0 && ar.run.StartedAt != nil && now.Sub(*ar.run.StartedAt) > limit {
-		if ar.overtimeAt.IsZero() {
-			return decision{act: actOvertime}
+	if limit := r.maxRuntime(ar.run.AssumedRole); limit > 0 && ar.run.StartedAt != nil {
+		elapsed := now.Sub(*ar.run.StartedAt) - time.Duration(ar.run.WaitedSeconds)*time.Second
+		if ar.run.WaitStartedAt != nil {
+			if d := now.Sub(*ar.run.WaitStartedAt); d > 0 {
+				elapsed -= d
+			}
 		}
-		if now.Sub(ar.overtimeAt) >= r.cfg.NudgeInterval {
-			return abandon(model.RunAbandoned, fmt.Sprintf("it ran past its %s time limit", limit))
+		if elapsed > limit {
+			if ar.overtimeAt.IsZero() {
+				return decision{act: actOvertime}
+			}
+			if now.Sub(ar.overtimeAt) >= r.cfg.NudgeInterval {
+				return abandon(model.RunAbandoned, fmt.Sprintf("it ran past its %s time limit", limit))
+			}
 		}
 	}
 
@@ -1086,7 +1146,17 @@ func (r *Runner) heartbeat(ctx context.Context) error {
 	defer r.mu.Unlock()
 	for _, run := range out.Runs {
 		a := r.active[run.ID]
-		if a == nil || a.ended || run.Status.IsActive() {
+		if a == nil || a.ended {
+			continue
+		}
+		if run.Status.IsActive() {
+			a.run.Status = run.Status
+			a.waiting = run.Status == model.RunWaiting
+			a.waking = run.Status == model.RunWaking
+			a.run.WaitedSeconds = run.WaitedSeconds
+			a.run.WaitStartedAt = run.WaitStartedAt
+			a.run.WaitingOn = run.WaitingOn
+			a.run.WaitUntil = run.WaitUntil
 			continue
 		}
 		a.ended = true
@@ -1137,6 +1207,8 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			// re-reads the terminal on the next sync tick.
 			observer: observe.ForBackend(run, r.hc),
 			activity: newRunActivity(run.Backend),
+			waiting:  run.Status == model.RunWaiting,
+			waking:   run.Status == model.RunWaking,
 		}
 		t, ok := byAddr[run.HCAddr]
 		if run.HCAddr == "" || !ok || (run.HCName != "" && t.Name != run.HCName) {
@@ -1218,6 +1290,24 @@ func (r *Runner) processSteering(ctx context.Context) {
 				continue
 			}
 			r.ackSteering(ctx, m.ID, nil)
+			continue
+		}
+
+		if m.Kind == model.SteeringKindWake {
+			r.mu.Lock()
+			parked := ar.waiting || ar.waking || ar.state == model.RunWaiting || ar.state == model.RunWaking ||
+				ar.run.Status == model.RunWaiting || ar.run.Status == model.RunWaking
+			r.mu.Unlock()
+			if parked {
+				// Leave the wake pending until the claim loop grants a lane
+				// and moves the run to working.
+				continue
+			}
+			if m.Mode == model.SteerInterrupt {
+				_ = r.hc.Interrupt(ctx, ar.hcAddr)
+				_ = r.hc.Wait(ctx, ar.hcAddr, 15)
+			}
+			r.ackSteering(ctx, m.ID, r.hc.Send(ctx, ar.hcAddr, m.Message))
 			continue
 		}
 

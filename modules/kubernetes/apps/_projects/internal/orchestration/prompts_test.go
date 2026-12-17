@@ -97,3 +97,12 @@ func TestReviewPrompt(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerPromptExplainsWaiting(t *testing.T) {
+	p := WorkerPrompt(model.Ticket{Key: "INFRA-9", Title: "x"})
+	for _, want := range []string{"wait_for_event", "parked", "end your turn", "waiting", "wait.timeout", "cancel_wait"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("worker prompt lacks waiting explanation %q:\n%s", want, p)
+		}
+	}
+}

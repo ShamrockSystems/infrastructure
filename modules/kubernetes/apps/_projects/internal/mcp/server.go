@@ -52,6 +52,7 @@ func NewServer(st *store.Store, dc discord.ChannelManager, lc *lifecycle.Service
 	s.registerTools()
 	s.registerOrchestrationTools()
 	s.registerSubscriptionTools()
+	s.registerWaitTools()
 	return s
 }
 

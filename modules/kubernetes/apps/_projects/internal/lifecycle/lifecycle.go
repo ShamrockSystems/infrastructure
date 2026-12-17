@@ -404,6 +404,11 @@ func (s *Service) SweepOnce(ctx context.Context) {
 	} else if n > 0 {
 		slog.Info("lifecycle: requeued orphaned claims", "runs", n)
 	}
+	if n, err := s.store.ExtendWaitingRunLeases(ctx); err != nil {
+		slog.Warn("lifecycle: extending waiting run leases failed", "err", err)
+	} else if n > 0 {
+		slog.Info("lifecycle: extended leases of waiting runs", "leases", n)
+	}
 	runs, err := s.store.ListStaleRuns(ctx, time.Now().Add(-StaleAfter))
 	if err != nil {
 		slog.Warn("lifecycle: stale sweep failed", "err", err)
