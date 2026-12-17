@@ -18,6 +18,15 @@
 #   - Kyverno 1.20 (`chart 3.10.0`) drops execution of legacy `kyverno.io/v1`
 #     `ClusterPolicy`/`Policy`; write policies against `policies.kyverno.io/v1`.
 #
+# Monitoring: each controller's chart ServiceMonitor is enabled (admission,
+# background, cleanup and reports); the chart creates four ServiceMonitors in
+# `kyverno`, each selecting that controller's Service on port `metrics-port`
+# (8000), path /metrics, 30s/25s over HTTP. The namespace is ambient with no
+# NetworkPolicy (each controller's `networkPolicy.enabled` defaults false)
+# and no AuthorizationPolicy, so VMAgent needs no extra policy. The existing
+# sync retry also covers the ServiceMonitors needing the day-2
+# prometheus-operator CRDs (./victoria-metrics.nix) on a fresh cluster.
+#
 # Version: chart 3.10.0, Kyverno v1.20.0 (2026-12-16).
 {
   den.aspects.kyverno.k8s =
@@ -89,9 +98,14 @@
               ++ [ "[Node,*,*]" ];
             };
 
-            admissionController.replicas = if multiNode then 2 else 1;
+            admissionController = {
+              replicas = if multiNode then 2 else 1;
+              # Chart ServiceMonitors for all four controllers (see the header).
+              serviceMonitor.enabled = true;
+            };
             backgroundController = {
               replicas = if multiNode then 2 else 1;
+              serviceMonitor.enabled = true;
               # GeneratingPolicy triggers on Secrets require cluster-scoped
               # read-only Secret list/watch for RBACPermissionsGranted and
               # generateExisting; write verbs stay scoped by namespace Roles.
@@ -107,9 +121,13 @@
                 }
               ];
             };
-            cleanupController.replicas = 1;
+            cleanupController = {
+              replicas = 1;
+              serviceMonitor.enabled = true;
+            };
             reportsController = {
               replicas = 1;
+              serviceMonitor.enabled = true;
               # Policy status checks verify reporting RBAC for trigger kinds
               # ("Policy is not ready for reporting"); GeneratingPolicy on
               # Secrets needs read-only Secret get/list/watch here as well.

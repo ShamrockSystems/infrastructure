@@ -36,6 +36,19 @@
 # sends expiry mail, and an address here would only be another place it is
 # published.
 #
+# Monitoring: the chart's `prometheus.servicemonitor.enabled` creates one
+# ServiceMonitor in `cert-manager`, selecting the controller, webhook and
+# cainjector Services by their labels and scraping `targetPort: http-metrics`
+# (9402), path /metrics. Enabling it also makes the chart drop the
+# `prometheus.io/*` pod annotations it adds when neither monitor is enabled,
+# so the cluster-wide annotation VMPodScrape stops scraping them as the pods
+# roll. `prometheus.podmonitor` stays disabled (the chart rejects both).
+# cert-manager is ambient with no NetworkPolicy (the chart's
+# `networkPolicy.enabled` defaults false) and no AuthorizationPolicy, so
+# VMAgent needs no extra policy. The app's existing sync retry also covers the
+# ServiceMonitor needing the day-2 prometheus-operator CRDs
+# (./victoria-metrics.nix) on a fresh cluster.
+#
 # Version: v1.21.3 (newest stable on 2026-12-02). Its CRDs come with the
 # chart (crds.enabled); crds.keep leaves them in place if the app is ever
 # removed, so Certificates are not deleted with it.
@@ -53,9 +66,10 @@
         resources.namespaces.cert-manager.metadata.labels."istio.io/dataplane-mode" = "ambient";
 
         # The CRDs are too large for client-side apply's last-applied
-        # annotation; and the ClusterIssuer below is a kind the same sync
-        # brings, so the first sync fails it until the CRDs are served and
-        # the retry lands it.
+        # annotation; the ClusterIssuer below is a kind the same sync brings,
+        # and the chart's ServiceMonitor needs the day-2 prometheus-operator
+        # CRD from ./victoria-metrics.nix, so a first sync fails them until
+        # those CRDs are served and the retry lands them.
         syncPolicy = {
           syncOptions.serverSideApply = true;
           retry = {
@@ -84,6 +98,10 @@
             # A Helm post-install hook that only proves the webhook answers;
             # Argo's health checks already say as much.
             startupapicheck.enabled = false;
+            # One ServiceMonitor for controller, webhook and cainjector; see
+            # the header. PodMonitor stays off (mutually exclusive).
+            prometheus.servicemonitor.enabled = true;
+            prometheus.podmonitor.enabled = false;
           };
         };
 
