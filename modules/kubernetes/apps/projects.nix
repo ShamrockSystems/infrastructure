@@ -29,6 +29,7 @@ let
   app = "projects";
   publicName = "project.shamrock.systems";
   wi = import ./_workload-identity.nix;
+  monitoring = import ./_monitoring.nix;
 
   uiPort = 8080;
   apiPort = 8081;
@@ -146,7 +147,12 @@ let
 in
 {
   den.aspects.projects.k8s =
-    { pkgs, nix-snapshotter, ... }:
+    {
+      cluster,
+      pkgs,
+      nix-snapshotter,
+      ...
+    }:
     let
       inherit (import ./_nix-image.nix { inherit pkgs nix-snapshotter; }) buildNixImage;
 
@@ -471,6 +477,9 @@ in
               };
             };
           }
+          # 5432 only from projects and the instances; the instance manager
+          # only from the CNPG operator and the instances; instance metrics
+          # (9187) only from VMAgent (./_monitoring.nix).
           {
             apiVersion = "security.istio.io/v1";
             kind = "AuthorizationPolicy";
@@ -504,9 +513,14 @@ in
                   ];
                   to = [ { operation.ports = [ "8000" ]; } ];
                 }
+                (monitoring.allowVmagent cluster [ 9187 ])
               ];
             };
           }
+          (monitoring.cnpgPodMonitor {
+            name = "projects-db";
+            inherit namespace;
+          })
           # Scoped RBAC for Kyverno background-controller to clone only this
           # Keycloak web client's generated secret into `projects`.
           {

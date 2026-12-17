@@ -141,6 +141,7 @@ let
   operatorNamespace = "grafana-operator";
   publicName = "grafana.shamrock.systems";
   wi = import ./_workload-identity.nix;
+  monitoring = import ./_monitoring.nix;
 
   # The Grafana CR's name; the operator derives grafana-sa, grafana-service,
   # grafana-deployment, grafana-admin-credentials and the pod label
@@ -598,7 +599,8 @@ in
           };
         }
         # 5432 only from Grafana and the instances; the instance manager
-        # only from the CNPG operator and the instances.
+        # only from the CNPG operator and the instances; instance metrics
+        # (9187) only from VMAgent (./_monitoring.nix).
         {
           apiVersion = "security.istio.io/v1";
           kind = "AuthorizationPolicy";
@@ -632,9 +634,14 @@ in
                 ];
                 to = [ { operation.ports = [ "8000" ]; } ];
               }
+              (monitoring.allowVmagent cluster [ 9187 ])
             ];
           };
         }
+        (monitoring.cnpgPodMonitor {
+          name = "grafana-db";
+          inherit namespace;
+        })
       ];
 
       # The Grafana CR names the image, a store path, which `yamls` can't

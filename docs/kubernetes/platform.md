@@ -4,7 +4,13 @@
   operator (chart 0.29.2, operator 1.30.2) in `cnpg-system`, two replicas.
   A database is a CNPG `Cluster` in its app's namespace, on `ceph-block`;
   its app reads the `<cluster>-app` Secret. The admission webhooks fail
-  closed, so with no operator running, no Cluster can be changed.
+  closed, so with no operator running, no Cluster can be changed. VMAgent
+  scrapes the operator (the chart's PodMonitor in `cnpg-system`, port
+  `metrics` 8080, path `/metrics`) and every database Cluster (one
+  `PodMonitor` per Cluster from `modules/kubernetes/apps/_monitoring.nix`,
+  selector `cnpg.io/cluster: <name>`, port `metrics` 9187, path `/metrics`,
+  30s/15s); each database's ambient ALLOW `AuthorizationPolicy` admits the
+  VMAgent principal on 9187 alongside its 5432/8000 rules.
 
 - **Nix binary cache** (`modules/kubernetes/apps/nix-cache.nix`): attic in
   namespace `nix-cache`, so nodes can start day-2 Nix images (bootstrap
@@ -81,8 +87,10 @@
   `argocd.nix` needs no custom Lua. Query pod logs after a merge with
   `{kubernetes.pod_namespace="argocd", kubernetes.pod_node_name="hellebore0"}`
   (or `* | stats by (kubernetes.pod_namespace) count() rows` for volume). Host
-  push (INFRA-9/10/11), UPS (INFRA-12), per-app monitors (INFRA-13),
-  alerting (INFRA-14) and Kubernetes Events are separate tickets.
+  push (INFRA-9/10/11), UPS (INFRA-12), the remaining per-app monitors
+  (INFRA-13; CNPG operator and databases are in place through
+  `_monitoring.nix`), alerting (INFRA-14) and Kubernetes Events are
+  separate tickets.
 
 - **Host telemetry ingest** (`modules/kubernetes/apps/victoria-metrics.nix`,
   INFRA-9): a write-only VMAuth (`ingest`, 2 replicas spread over nodes) at
