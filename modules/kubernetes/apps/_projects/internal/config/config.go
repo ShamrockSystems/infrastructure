@@ -154,7 +154,7 @@ func LoadServer() Config {
 		ModelCatalog:               os.Getenv("PROJECTS_MODEL_CATALOG"),
 
 		ReviewStaleAfter:             envDurationOr("PROJECTS_REVIEW_STALE_AFTER", 24*time.Hour),
-		OrchestratorMaxDispatches:    envIntOr("PROJECTS_ORCHESTRATOR_MAX_DISPATCHES", 3),
+		OrchestratorMaxDispatches:    envIntOr("PROJECTS_ORCHESTRATOR_MAX_DISPATCHES", 6),
 		OrchestratorMaxConflictFixes: envIntOr("PROJECTS_ORCHESTRATOR_MAX_CONFLICT_FIXES", 2),
 		ConflictSettleAfter:          envDurationOr("PROJECTS_CONFLICT_SETTLE_AFTER", 30*time.Minute),
 		EventRetention:               EventRetentionFromEnv(),
