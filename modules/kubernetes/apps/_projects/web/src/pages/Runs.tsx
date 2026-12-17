@@ -5,6 +5,7 @@ import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-j
 import { AgentRun, SteeringMessage, api, isActiveRun } from '../api';
 import { OutcomeBadge, RoleBadge, RunStatusBadge, runModel } from '../components/bits';
 import { OrchestrateButton } from '../components/Orchestrate';
+import { RunActivitySections, RunActivitySummary } from '../components/RunActivity';
 import { duration, firstLine, fullDate, shortId } from '../lib/format';
 import { A, navigate, query, setQuery } from '../lib/router';
 import { toast } from '../lib/toast';
@@ -94,14 +95,19 @@ export function RunsPage(props: { slug: string; runId?: string }) {
                       }}
                     >
                       <td>
-                        <A href={`/p/${props.slug}/runs/${r.id}${location.search}`} class="mono" aria-label={`Run ${shortId(r.id)}`}>
-                          <RunStatusBadge status={r.status} />
-                        </A>
-                        <Show when={r.nudge_count > 0}>
-                          <Badge tone="warn" title="The watchdog reminded it to report">
-                            nudged {r.nudge_count}×
-                          </Badge>
-                        </Show>
+                        <div class="run-status-cell">
+                          <div class="row nowrap">
+                            <A href={`/p/${props.slug}/runs/${r.id}${location.search}`} class="mono" aria-label={`Run ${shortId(r.id)}`}>
+                              <RunStatusBadge status={r.status} />
+                            </A>
+                            <Show when={r.nudge_count > 0}>
+                              <Badge tone="warn" title="The watchdog reminded it to report">
+                                nudged {r.nudge_count}×
+                              </Badge>
+                            </Show>
+                          </div>
+                          <RunActivitySummary run={r} />
+                        </div>
                       </td>
                       <td>
                         <RoleBadge role={r.assumed_role} />
@@ -257,6 +263,8 @@ export function RunPanel(props: { runId: string; slug: string; onClose: () => vo
                   </span>
                 </Show>
               </div>
+
+              <RunActivitySections run={r()} />
 
               <Show when={r().outcome || r().outcome_summary}>
                 <section class="section">

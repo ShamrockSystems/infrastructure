@@ -1,6 +1,6 @@
 // Small domain components shared by the pages.
 import { For, Show, createMemo, createSignal } from 'solid-js';
-import { AgentRun, Priority, Ticket } from '../api';
+import { AgentRun, Priority, RunActivityConfidence, RunActivitySource, Ticket } from '../api';
 import { Badge } from '../lib/ui';
 import { modelLabel } from '../models';
 
@@ -34,6 +34,58 @@ export function RunStatusBadge(props: { status: string }) {
   return (
     <Badge tone={RUN_TONE[props.status] || 'muted'} title={RUN_HINT[props.status]} class={props.status === 'working' ? 'pulse' : ''}>
       {props.status}
+    </Badge>
+  );
+}
+
+const ACTIVITY_STATE_TONE: Record<string, Tone> = {
+  working: 'accent',
+  idle: 'info',
+  done: 'ok',
+  blocked: 'warn',
+  error: 'bad',
+  exited: 'muted',
+};
+
+const ACTIVITY_STATE_HINT: Record<string, string> = {
+  working: 'The agent is working',
+  idle: 'Waiting for input',
+  done: 'Finished its turn',
+  blocked: 'An interactive dialog is blocking the agent',
+  error: 'The agent reported an error',
+  exited: 'The agent process exited',
+};
+
+export function ActivityStateBadge(props: { state?: string }) {
+  const state = () => props.state || 'idle';
+  return (
+    <Badge
+      tone={ACTIVITY_STATE_TONE[state()] || 'muted'}
+      title={ACTIVITY_STATE_HINT[state()]}
+      class={state() === 'working' ? 'pulse' : ''}
+    >
+      {state()}
+    </Badge>
+  );
+}
+
+const CONFIDENCE: Record<RunActivityConfidence, { label: string; tone: Tone; hint: string }> = {
+  transcript: { label: 'from transcript', tone: 'ok', hint: 'Derived from the CLI transcript tail' },
+  status: { label: 'from status', tone: 'info', hint: 'Derived from hc / OSC 7501 status and the process tree' },
+  screen: { label: 'from screen', tone: 'warn', hint: 'Inferred from the terminal screen' },
+};
+
+// ConfidencePill says how much to trust the activity snapshot, rather than
+// presenting every reading as exact.
+export function ConfidencePill(props: { confidence?: RunActivityConfidence; source?: RunActivitySource }) {
+  const c = () => CONFIDENCE[props.confidence || 'status'] || CONFIDENCE.status;
+  const detail = () =>
+    [props.source?.cli, props.source?.version, props.source?.session_id ? `session ${props.source.session_id}` : '']
+      .filter(Boolean)
+      .join(' ');
+  return (
+    <Badge tone={c().tone} title={detail() ? `${c().hint} (${detail()})` : c().hint}>
+      {c().label}
     </Badge>
   );
 }

@@ -41,6 +41,21 @@ export function fullDate(iso?: string | null): string {
   return iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
 }
 
+// millis formats a short duration in milliseconds (tool calls in recent activity).
+export function millis(ms?: number): string {
+  if (!ms) return '';
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+}
+
+// compactCount shortens large counts such as token totals: 950, 1.2k, 12k, 1.2M.
+const trimZero = (s: string) => s.replace(/\.0$/, '');
+export function compactCount(n?: number): string {
+  const v = n || 0;
+  if (v < 1000) return String(v);
+  if (v < 1_000_000) return `${trimZero((v / 1000).toFixed(v < 10_000 ? 1 : 0))}k`;
+  return `${trimZero((v / 1_000_000).toFixed(1))}M`;
+}
+
 export function slugify(s: string): string {
   return s
     .toLowerCase()
