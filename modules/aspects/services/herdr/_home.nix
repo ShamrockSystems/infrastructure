@@ -14,11 +14,14 @@
 #                  design (change the flake instead).
 #   json.<path>    merged into whatever is there: `defaults` fill keys the
 #                  file lacks, `force` overwrites keys (both deep merges,
-#                  arrays replaced whole), and `unions` add values to
-#                  arrays without dropping what the app or the user added.
-#                  A missing or unparseable file starts from {}, unless
-#                  `onlyIfExists` (files whose absence means something to
-#                  the app, like ~/.claude.json before onboarding).
+#                  arrays replaced whole), `remove` deletes JSON paths (jq
+#                  `delpaths`, applied before `force`, because a deep merge
+#                  never deletes a key the app or an older seed left), and
+#                  `unions` add values to arrays without dropping what the
+#                  app or the user added. A missing or unparseable file
+#                  starts from {}, unless `onlyIfExists` (files whose
+#                  absence means something to the app, like ~/.claude.json
+#                  before onboarding).
 #   directories    created with a mode (~/.ssh needs 0700).
 #
 # `preScript` runs first, for edits that fit none of these (stripping keys
@@ -67,6 +70,11 @@ let
         type = types.attrsOf types.anything;
         default = { };
       };
+      remove = mkOption {
+        type = types.listOf (types.listOf types.str);
+        default = [ ];
+        description = "JSON paths (jq delpaths) deleted before `force`.";
+      };
       unions = mkOption {
         type = types.listOf (
           types.submodule {
@@ -89,12 +97,14 @@ let
     };
   };
 
-  # (defaults * file) * force, then each union appended without duplicates,
-  # keeping order (jq's `unique` would sort).
+  # (defaults * file) with `remove` paths deleted, then * force, then each
+  # union appended without duplicates, keeping order (jq's `unique` would
+  # sort). `remove` runs before `force` so a path the flake still forces
+  # wins, and a path it no longer sets is really gone.
   mergeFilter = pkgs.writeText "herdr-json-merge.jq" ''
     def dedupe: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
     $spec[0] as $s
-    | ($s.defaults * .) * $s.force
+    | (($s.defaults * .) | delpaths($s.remove)) * $s.force
     | reduce $s.unions[] as $u (.;
         setpath($u.path; ((getpath($u.path) // []) + $u.values) | dedupe))
   '';
@@ -111,7 +121,14 @@ let
     path: j:
     let
       spec = pkgs.writeText "herdr-json-spec.json" (
-        builtins.toJSON { inherit (j) defaults force unions; }
+        builtins.toJSON {
+          inherit (j)
+            defaults
+            force
+            unions
+            remove
+            ;
+        }
       );
     in
     "merge_json ${spec} \"$home\"/${q path} ${j.mode} ${if j.onlyIfExists then "1" else "0"}"
