@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/events"
@@ -33,6 +34,14 @@ type Store struct {
 
 	projectsChangedMu sync.RWMutex
 	projectsChanged   func(projectID string)
+}
+
+// querier is what the shared query helpers need from *pgxpool.Pool and pgx.Tx,
+// so the same SQL runs inside or outside a transaction.
+type querier interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
 func New(pool *pgxpool.Pool) *Store {
@@ -671,10 +680,14 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 }
 
 func (s *Store) getTicketBy(ctx context.Context, where string, arg any) (model.Ticket, error) {
+	return getTicketBy(ctx, s.pool, where, arg)
+}
+
+func getTicketBy(ctx context.Context, q querier, where string, arg any) (model.Ticket, error) {
 	var t model.Ticket
 	var labels []byte
 	var guildID string
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT t.id, t.project_id, p.slug, t.epic_id, t.number, t.key, t.title, t.body_md, t.status, t.priority, t.labels,
 		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at,
 		       COALESCE(cb.discord_channel_id, ''), COALESCE(cb.discord_guild_id, ''),
@@ -695,7 +708,7 @@ func (s *Store) getTicketBy(ctx context.Context, where string, arg any) (model.T
 	}
 	_ = json.Unmarshal(labels, &t.Labels)
 	t.DiscordURL = model.DiscordChannelURL(guildID, t.DiscordThreadID)
-	if lease, err := s.GetActiveLease(ctx, t.ID); err == nil {
+	if lease, err := getActiveLease(ctx, q, t.ID); err == nil {
 		t.Lease = &lease
 	}
 	return t, nil
@@ -800,9 +813,21 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 		return model.Ticket{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	cur, err := updateTicket(ctx, tx, ticketID, p, actorID, assumedRole)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Ticket{}, err
+	}
+	s.notifyTicketsChanged(cur.ID)
+	return cur, nil
+}
 
+func updateTicket(ctx context.Context, tx pgx.Tx, ticketID string, p UpdateTicketParams, actorID *string, assumedRole string) (model.Ticket, error) {
 	var cur model.Ticket
 	var curLabels []byte
+	var err error
 	err = tx.QueryRow(ctx, `
 		SELECT t.id, t.project_id, pr.slug, t.epic_id, t.number, t.key, t.title, t.body_md, t.status, t.priority, t.labels,
 		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at
@@ -883,11 +908,6 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 	}); err != nil {
 		return model.Ticket{}, err
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return model.Ticket{}, err
-	}
-	s.notifyTicketsChanged(cur.ID)
 	return cur, nil
 }
 
@@ -933,7 +953,18 @@ func (s *Store) TransitionTicket(ctx context.Context, ticketID string, from, to 
 		return model.Ticket{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	cur, err := transitionTicket(ctx, tx, ticketID, from, to, prURL, actorID, assumedRole)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.Ticket{}, err
+	}
+	s.notifyTicketsChanged(cur.ID)
+	return cur, nil
+}
 
+func transitionTicket(ctx context.Context, tx pgx.Tx, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
 	var closedExpr string
 	if to == model.StatusDone || to == model.StatusWontFix {
 		closedExpr = "COALESCE(closed_at, now())"
@@ -943,6 +974,7 @@ func (s *Store) TransitionTicket(ctx context.Context, ticketID string, from, to 
 
 	var cur model.Ticket
 	var labels []byte
+	var err error
 	err = tx.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE tickets
 		SET status = $2,
@@ -985,17 +1017,16 @@ func (s *Store) TransitionTicket(ctx context.Context, ticketID string, from, to 
 	}); err != nil {
 		return model.Ticket{}, err
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return model.Ticket{}, err
-	}
-	s.notifyTicketsChanged(cur.ID)
 	return cur, nil
 }
 
 func (s *Store) GetActiveLease(ctx context.Context, ticketID string) (model.TicketLease, error) {
+	return getActiveLease(ctx, s.pool, ticketID)
+}
+
+func getActiveLease(ctx context.Context, q querier, ticketID string) (model.TicketLease, error) {
 	var l model.TicketLease
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT ticket_id, sts_session_id, holder_principal_id, holder_label, expires_at, updated_at
 		FROM ticket_leases WHERE ticket_id = $1 AND expires_at > now()
 	`, ticketID).Scan(&l.TicketID, &l.STSSessionID, &l.HolderPrincipalID, &l.HolderLabel, &l.ExpiresAt, &l.UpdatedAt)
@@ -1045,11 +1076,15 @@ func (s *Store) ClaimLease(ctx context.Context, ticketID string, stsSessionID *s
 }
 
 func (s *Store) ReleaseLease(ctx context.Context, ticketID, principalID string, force bool) error {
+	return releaseLease(ctx, s.pool, ticketID, principalID, force)
+}
+
+func releaseLease(ctx context.Context, q querier, ticketID, principalID string, force bool) error {
 	if force {
-		_, err := s.pool.Exec(ctx, `DELETE FROM ticket_leases WHERE ticket_id = $1`, ticketID)
+		_, err := q.Exec(ctx, `DELETE FROM ticket_leases WHERE ticket_id = $1`, ticketID)
 		return err
 	}
-	tag, err := s.pool.Exec(ctx, `DELETE FROM ticket_leases WHERE ticket_id = $1 AND holder_principal_id = $2`, ticketID, principalID)
+	tag, err := q.Exec(ctx, `DELETE FROM ticket_leases WHERE ticket_id = $1 AND holder_principal_id = $2`, ticketID, principalID)
 	if err != nil {
 		return err
 	}
@@ -1378,12 +1413,16 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 }
 
 func (s *Store) GetRun(ctx context.Context, id string) (model.AgentRun, error) {
+	return getRun(ctx, s.pool, id)
+}
+
+func getRun(ctx context.Context, q querier, id string) (model.AgentRun, error) {
 	var r model.AgentRun
 	var actRaw []byte
 	var actAt *time.Time
 	// GetRun is the full read (GET /api/v1/runs/{id} and MCP get_run), so it
 	// carries the activity snapshot; lists select only the projection below.
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT `+runColumns+`, r.activity, r.activity_at
 		FROM agent_runs r
 		JOIN projects p ON p.id = r.project_id
@@ -1906,6 +1945,15 @@ func (s *Store) SetRunNudges(ctx context.Context, runID string, n int) error {
 // the run already ended (or already has an outcome), so two closers (the
 // agent's finish_run racing the watchdog) settle on exactly one.
 func (s *Store) CloseRun(ctx context.Context, runID string, status model.RunStatus, outcome model.RunOutcome, summary, lastErr string, verdict ...model.ReviewVerdict) (model.AgentRun, error) {
+	return s.CloseRunWithEffects(ctx, runID, status, outcome, summary, lastErr, nil, verdict...)
+}
+
+// CloseRunWithEffects does what CloseRun does and runs effects in the same
+// Postgres transaction, before commit: the run's close and the ticket/lease
+// consequences commit together or not at all. effects receives the closed
+// run and a Tx handle; an error rolls both back. ErrConflict still means only
+// that the run itself had already ended.
+func (s *Store) CloseRunWithEffects(ctx context.Context, runID string, status model.RunStatus, outcome model.RunOutcome, summary, lastErr string, effects func(ctx context.Context, tx *Tx, closed model.AgentRun) error, verdict ...model.ReviewVerdict) (model.AgentRun, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.AgentRun{}, err
@@ -1958,12 +2006,32 @@ func (s *Store) CloseRun(ctx context.Context, runID string, status model.RunStat
 	if _, err := events.Emit(ctx, tx, ev); err != nil {
 		return model.AgentRun{}, err
 	}
+	closed, err := getRun(ctx, tx, runID)
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	effectsTx := &Tx{tx: tx}
+	if effects != nil {
+		if err := effects(ctx, effectsTx, closed); err != nil {
+			return model.AgentRun{}, &EffectError{Err: err}
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return model.AgentRun{}, err
 	}
+	for _, id := range effectsTx.touched {
+		s.notifyTicketsChanged(id)
+	}
 	s.notifyRunsChanged()
-	return s.GetRun(ctx, runID)
+	return closed, nil
 }
+
+// EffectError reports a failure inside a CloseRunWithEffects transaction.
+// It deliberately does not unwrap, so errors.Is(err, ErrConflict) keeps
+// meaning "the run had already ended", not a ticket conflict.
+type EffectError struct{ Err error }
+
+func (e *EffectError) Error() string { return "close run effects: " + e.Err.Error() }
 
 // CancelQueuedRun abandons a run the runner hasn't claimed yet. ErrConflict:
 // it was claimed (or ended) first, and has to be stopped through the runner.

@@ -735,7 +735,32 @@ func (s *Server) registerTools() {
 		}
 		closed, note, err := s.lifecycle.Finish(ctx, run, actor, model.RunOutcome(args.Outcome), args.Summary, args.PRURL, model.ReviewVerdict(args.Verdict))
 		if errors.Is(err, lifecycle.ErrAlreadyClosed) {
-			return errResult(fmt.Sprintf("run %s already ended (status %s); nothing more to do, stop here", shortID(run.ID), run.Status))
+			final, getErr := s.store.GetRun(ctx, runID)
+			if getErr != nil {
+				return errResult(fmt.Sprintf("run %s already ended, and its final state could not be read: %v; stop here", shortID(run.ID), getErr))
+			}
+			// A retried finish_run with the same report (the first call
+			// committed but its response was lost) is idempotent: the ticket
+			// and lease effects committed with the close, so this only
+			// acknowledges it without re-posting (a completion message lost
+			// after commit is accepted, and a posted one must not duplicate).
+			// Anything else reports what actually ended the run (a second
+			// different report, or the watchdog).
+			if final.Status == model.RunFinished && final.Outcome == model.RunOutcome(args.Outcome) && final.OutcomeSummary == strings.TrimSpace(args.Summary) {
+				return jsonResult(map[string]any{
+					"run_id":     final.ID,
+					"status":     final.Status,
+					"outcome":    final.Outcome,
+					"ticket":     "",
+					"idempotent": true,
+					"next":       "Your run is closed and your session will be ended. Do not call any more tools.",
+				})
+			}
+			outcome := string(final.Outcome)
+			if outcome == "" {
+				outcome = "none"
+			}
+			return errResult(fmt.Sprintf("run %s already ended (status %s, outcome %s); this report was not applied, stop here", shortID(final.ID), final.Status, outcome))
 		}
 		if err != nil {
 			return errResult(err.Error())

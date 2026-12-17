@@ -465,7 +465,24 @@ func (s *InternalServer) handleRunnerAbandon(w http.ResponseWriter, r *http.Requ
 	}
 	closed, err := s.lifecycle.Abandon(r.Context(), run, req.Status, req.Reason, req.Tail, req.Activity)
 	if errors.Is(err, lifecycle.ErrAlreadyClosed) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ended", "run_status": string(run.Status)})
+		// A retry (the first abandon/finish committed but its response was
+		// lost): reload the run so the reply carries its final state, not the
+		// active status read before the close attempt.
+		final, getErr := s.store.GetRun(r.Context(), id)
+		if getErr != nil {
+			if errors.Is(getErr, store.ErrNotFound) {
+				apiErr(w, http.StatusNotFound, "run not found")
+			} else {
+				apiErr(w, http.StatusInternalServerError, getErr.Error())
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "ended",
+			"run_status": string(final.Status),
+			"outcome":    final.Outcome,
+			"run":        final,
+		})
 		return
 	}
 	if err != nil {
