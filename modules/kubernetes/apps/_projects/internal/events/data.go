@@ -27,6 +27,10 @@ const (
 	TypeGithubCheckSuiteCompleted        = "github.check_suite.completed"
 	TypeGithubIssueCommentCreated        = "github.issue_comment.created"
 	TypeGithubPush                       = "github.push"
+	// TypeGithubPullRequestMergeability is synthetic: the runner's PR probe
+	// (INFRA-73) saw a PR start or stop conflicting with its base, or its
+	// conflicting files change. GitHub sends no webhook for that.
+	TypeGithubPullRequestMergeability = "github.pull_request.mergeability"
 
 	TypeTimerFired      = "timer.fired"
 	TypeWaitTimeout     = "wait.timeout"
@@ -118,6 +122,19 @@ type PullRequestData struct {
 	Merged  bool   `json:"merged,omitempty"`
 	HeadSHA string `json:"head_sha,omitempty"`
 	Branch  string `json:"branch,omitempty"`
+}
+
+// PullRequestMergeabilityData is the payload of
+// github.pull_request.mergeability. Reconciled is always true: the event is
+// derived from a probe of GitHub's state, not from a webhook delivery.
+type PullRequestMergeabilityData struct {
+	Number     int    `json:"number"`
+	Mergeable  string `json:"mergeable"`
+	Previous   string `json:"previous,omitempty"`
+	HeadSHA    string `json:"head_sha,omitempty"`
+	BaseSHA    string `json:"base_sha,omitempty"`
+	FilesCount int    `json:"files_count"`
+	Reconciled bool   `json:"reconciled"`
 }
 
 // PullRequestReviewData is the payload of github.pull_request_review.submitted.

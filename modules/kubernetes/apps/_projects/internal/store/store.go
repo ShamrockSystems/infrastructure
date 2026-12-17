@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -598,9 +599,9 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 	if p.Status == "" {
 		p.Status = model.StatusTriage
 	}
-	if p.Labels == nil {
-		p.Labels = []string{}
-	}
+	// Server-managed labels are set by the server's reconcilers only, never
+	// at creation.
+	p.Labels = keepServerLabels(nil, p.Labels)
 	labelsJSON, _ := json.Marshal(p.Labels)
 
 	tx, err := s.pool.Begin(ctx)
@@ -805,6 +806,10 @@ type UpdateTicketParams struct {
 	PRURL       *string
 	CommitSHA   *string
 	AssigneeRol *string
+	// ServerLabels lets this update add or remove the server-managed labels
+	// (model.ServerManagedLabels). Only the server's own reconcilers set it:
+	// any other label edit keeps those labels as they were.
+	ServerLabels bool
 }
 
 func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicketParams, actorID *string, assumedRole string) (model.Ticket, error) {
@@ -860,6 +865,9 @@ func updateTicket(ctx context.Context, tx pgx.Tx, ticketID string, p UpdateTicke
 			p.Labels = []string{}
 		}
 		cur.Labels = p.Labels
+		if !p.ServerLabels {
+			cur.Labels = keepServerLabels(before.Labels, p.Labels)
+		}
 	}
 	if p.ClearEpic {
 		cur.EpicID = nil
@@ -909,6 +917,26 @@ func updateTicket(ctx context.Context, tx pgx.Tx, ticketID string, p UpdateTicke
 		return model.Ticket{}, err
 	}
 	return cur, nil
+}
+
+// keepServerLabels returns requested with the server-managed labels as they
+// are in before: a server label requested but not in before is dropped, one
+// in before but not requested is kept (appended at the end), and one in both
+// keeps its requested position. It never returns nil.
+func keepServerLabels(before, requested []string) []string {
+	out := []string{}
+	for _, l := range requested {
+		if model.IsServerManagedLabel(l) && !slices.Contains(before, l) {
+			continue
+		}
+		out = append(out, l)
+	}
+	for _, l := range before {
+		if model.IsServerManagedLabel(l) && !slices.Contains(out, l) {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // ticketChanges lists the fields an update changed, as {"from", "to"}

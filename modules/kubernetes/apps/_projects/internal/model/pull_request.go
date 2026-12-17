@@ -1,0 +1,136 @@
+package model
+
+// Pull request mergeability model types (INFRA-73): what the runner's PR probe
+// reports, what the server stores per PR, and the server-managed merge-conflict
+// label.
+
+import (
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// LabelMergeConflict marks a ticket whose open PR conflicts with its base
+// branch. The server owns it (INFRA-73): the PR probe adds and removes it,
+// and agents' or the UI's label edits keep it as it was.
+const LabelMergeConflict = "merge-conflict"
+
+// ServerManagedLabels are the labels only the server sets.
+var ServerManagedLabels = []string{LabelMergeConflict}
+
+// IsServerManagedLabel reports whether only the server may add or remove l.
+func IsServerManagedLabel(l string) bool {
+	return slices.Contains(ServerManagedLabels, l)
+}
+
+// Mergeable is GitHub's PullRequest.mergeable.
+type Mergeable string
+
+const (
+	MergeableMergeable   Mergeable = "MERGEABLE"
+	MergeableConflicting Mergeable = "CONFLICTING"
+	MergeableUnknown     Mergeable = "UNKNOWN"
+)
+
+// Valid reports whether m is one of GitHub's three values.
+func (m Mergeable) Valid() bool {
+	return m == MergeableMergeable || m == MergeableConflicting || m == MergeableUnknown
+}
+
+// PullRequest is the probe's last view of a ticket's open PR (the
+// pull_requests table, migration 011).
+type PullRequest struct {
+	PRURL         string     `json:"pr_url"`
+	TicketID      string     `json:"ticket_id"`
+	TicketKey     string     `json:"ticket_key,omitempty"`
+	Number        int        `json:"number"`
+	HeadRef       string     `json:"head_ref"`
+	HeadSHA       string     `json:"head_sha"`
+	BaseRef       string     `json:"base_ref"`
+	BaseSHA       string     `json:"base_sha"`
+	CrossRepo     bool       `json:"cross_repo"`
+	Author        string     `json:"author"`
+	Draft         bool       `json:"draft"`
+	Mergeable     Mergeable  `json:"mergeable"`
+	ConflictFiles []string   `json:"conflict_files"`
+	ConflictSince *time.Time `json:"conflict_since,omitempty"`
+	CheckedAt     *time.Time `json:"checked_at,omitempty"`
+
+	Attempts         int    `json:"attempts"`
+	LastAttemptHead  string `json:"last_attempt_head,omitempty"`
+	LastAttemptBase  string `json:"last_attempt_base,omitempty"`
+	LastAttemptRunID string `json:"last_attempt_run_id,omitempty"`
+	ManualReason     string `json:"manual_reason,omitempty"`
+
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// CanonicalPRURL normalizes a GitHub pull request URL to
+// "https://<host>/<owner>/<repo>/pull/<n>" with host, owner and repo in lower
+// case (GitHub treats them case-insensitively), dropping any trailing path
+// ("/files"), query or fragment. It returns "" for anything else, so two
+// spellings of one PR compare equal and a ticket's pr_url maps to what
+// `gh pr list` reports.
+func CanonicalPRURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[2] != "pull" || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	n, err := strconv.Atoi(parts[3])
+	if err != nil || n <= 0 {
+		return ""
+	}
+	return "https://" + strings.ToLower(u.Host) + "/" + strings.ToLower(parts[0]) + "/" +
+		strings.ToLower(strings.TrimSuffix(parts[1], ".git")) + "/pull/" + strconv.Itoa(n)
+}
+
+// PRProbeTarget is a ticket whose PR the runner's probe checks.
+type PRProbeTarget struct {
+	Key         string       `json:"key"`
+	PRURL       string       `json:"pr_url"`
+	Status      TicketStatus `json:"status"`
+	SourceTrust TrustTier    `json:"source_trust"`
+	Labels      []string     `json:"labels"`
+}
+
+// PRProbeProject is a project with a repository, and its probe targets
+// (POST /v1/runner/prs/targets).
+type PRProbeProject struct {
+	Slug       string          `json:"slug"`
+	RepoURL    string          `json:"repo_url"`
+	BaseBranch string          `json:"base_branch"`
+	Targets    []PRProbeTarget `json:"targets"`
+}
+
+// PRObservation is one open PR as the runner's probe saw it: the fields of
+// `gh pr list --json` plus the conflicting files from `git merge-tree`.
+type PRObservation struct {
+	TicketKey        string    `json:"ticket_key"`
+	URL              string    `json:"url"`
+	Number           int       `json:"number"`
+	HeadRef          string    `json:"head_ref"`
+	HeadSHA          string    `json:"head_sha"`
+	BaseRef          string    `json:"base_ref"`
+	BaseSHA          string    `json:"base_sha"`
+	CrossRepo        bool      `json:"cross_repo"`
+	Author           string    `json:"author"`
+	Draft            bool      `json:"draft"`
+	Mergeable        Mergeable `json:"mergeable"`
+	MergeStateStatus string    `json:"merge_state_status,omitempty"`
+	ConflictFiles    []string  `json:"conflict_files,omitempty"`
+}
+
+// PRReport is one project's probe result (POST /v1/runner/prs). Closed lists
+// target PRs that are no longer open (merged or closed); the runner only
+// fills it when its PR list was complete.
+type PRReport struct {
+	Project string          `json:"project"`
+	PRs     []PRObservation `json:"prs"`
+	Closed  []string        `json:"closed,omitempty"`
+}

@@ -77,6 +77,8 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runner/tickets/state", s.withRunnerAuth(s.handleRunnerTicketState))
 	mux.HandleFunc("POST /v1/runner/tickets/{key}/merged", s.withRunnerAuth(s.handleRunnerTicketMerged))
 	mux.HandleFunc("POST /v1/runner/tickets/{key}/note", s.withRunnerAuth(s.handleRunnerTicketNote))
+	mux.HandleFunc("POST /v1/runner/prs/targets", s.withRunnerAuth(s.handleRunnerPRTargets))
+	mux.HandleFunc("POST /v1/runner/prs", s.withRunnerAuth(s.handleRunnerPRs))
 	mux.HandleFunc("POST /v1/runner/steering/poll", s.withRunnerAuth(s.handleRunnerSteerPoll))
 	mux.HandleFunc("POST /v1/runner/steering/{id}/ack", s.withRunnerAuth(s.handleRunnerSteerAck))
 	return mux
@@ -604,4 +606,41 @@ func (s *InternalServer) handleRunnerUsage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleRunnerPRTargets lists, per project with a repository, the tickets
+// whose PRs the runner's mergeability probe checks (INFRA-73).
+func (s *InternalServer) handleRunnerPRTargets(w http.ResponseWriter, r *http.Request) {
+	projects, err := s.store.ListPRProbeTargets(r.Context())
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
+}
+
+// handleRunnerPRs records one project's probe result: PR mergeability,
+// the merge-conflict label and github.pull_request.mergeability events.
+// A report is at most 100 PRs (the runner's gh pr list limit) of a few
+// conflicting files each, well under the 1 MiB cap.
+func (s *InternalServer) handleRunnerPRs(w http.ResponseWriter, r *http.Request) {
+	var req model.PRReport
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Project == "" {
+		apiErr(w, http.StatusBadRequest, "project required")
+		return
+	}
+	res, err := s.store.RecordPullRequests(r.Context(), req)
+	if errors.Is(err, store.ErrNotFound) {
+		apiErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
