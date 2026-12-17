@@ -190,6 +190,111 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 		t.Fatalf("replay wrote events: %d -> %d", before, after)
 	}
 
+	// ── Recovery marker: already-recorded original stays reconciled=false ──
+	const webhookURL = "https://project.example/webhooks/github"
+	reserve := func(guid, event, action string, statusCode int) model.WebhookDeliveryReportResult {
+		t.Helper()
+		at := time.Now().UTC()
+		res, err := st.RecordWebhookDeliveryReport(ctx, model.WebhookDeliveryReport{
+			Project:      proj.Slug,
+			HookID:       4242,
+			ScannedUntil: at,
+			Deliveries: []model.WebhookDeliveryObservation{{
+				GUID:        guid,
+				DeliveryID:  7000 + int64(len(guid)),
+				DeliveredAt: at.Add(-time.Minute),
+				Status:      "failed",
+				StatusCode:  statusCode,
+				Event:       event,
+				Action:      action,
+			}},
+		}, webhookURL, at, 5)
+		if err != nil {
+			t.Fatalf("reserve %s: %v", guid, err)
+		}
+		if len(res.Actions) != 1 || res.Actions[0].GUID != guid {
+			t.Fatalf("reserve %s actions = %+v", guid, res.Actions)
+		}
+		if requested, err := st.WebhookDeliveryRedeliveryRequested(ctx, proj.ID, guid); err != nil || !requested {
+			t.Fatalf("marker %s: requested=%v err=%v", guid, requested, err)
+		}
+		return res
+	}
+
+	// Reserve an attempt for the GUID whose original event was already stored
+	// before GitHub saw a timeout; the replay dedupes and keeps reconciled=false.
+	reserve("db-delivery-closed", "pull_request", "closed", 502)
+	rec = post("pull_request", "db-delivery-closed", closedMerged)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("marked replay status = %d %s", rec.Code, rec.Body.String())
+	}
+	var closedCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE dedupe_key = $1`, "db-delivery-closed").Scan(&closedCount); err != nil {
+		t.Fatal(err)
+	}
+	if closedCount != 1 {
+		t.Fatalf("marked replay stored %d closed events, want 1", closedCount)
+	}
+	_, closedRaw, ok := eventByDedupe("db-delivery-closed")
+	if !ok {
+		t.Fatal("closed merged event disappeared")
+	}
+	var closedData events.PullRequestData
+	if err := json.Unmarshal(closedRaw, &closedData); err != nil {
+		t.Fatal(err)
+	}
+	if closedData.Reconciled {
+		t.Fatalf("existing first-written event changed to reconciled: %s", closedRaw)
+	}
+
+	// ── Reconciler-requested redelivery records the event reconciled ──
+	const reconciledGUID = "db-delivery-reconciled"
+	reserve(reconciledGUID, "check_run", "completed", 0)
+	checkRun := webhookFixture(t, "check_run_completed.json")
+	rec = post("check_run", reconciledGUID, checkRun)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("reconciled delivery status = %d %s", rec.Code, rec.Body.String())
+	}
+	reconciledEv, reconciledRaw, ok := eventByDedupe(reconciledGUID)
+	if !ok {
+		t.Fatal("reconciled event not stored")
+	}
+	if reconciledEv.Type != events.TypeGithubCheckRunCompleted || reconciledEv.ProjectID != proj.ID || reconciledEv.TicketID != tPR.ID {
+		t.Fatalf("reconciled event: %+v", reconciledEv)
+	}
+	var checkData events.CheckData
+	if err := json.Unmarshal(reconciledRaw, &checkData); err != nil {
+		t.Fatal(err)
+	}
+	if !checkData.Reconciled || checkData.Name != "build" || checkData.Conclusion != "success" {
+		t.Fatalf("reconciled check data: %+v (%s)", checkData, reconciledRaw)
+	}
+	var reconciledFields map[string]any
+	if err := json.Unmarshal(reconciledRaw, &reconciledFields); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reconciledFields["reconciled"]; !ok || got != true {
+		t.Fatalf("stored reconciled JSON = %s, want reconciled=true", reconciledRaw)
+	}
+	countReconciled := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE dedupe_key = $1`, reconciledGUID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if got := countReconciled(); got != 1 {
+		t.Fatalf("reconciled event count = %d, want 1", got)
+	}
+	rec = post("check_run", reconciledGUID, checkRun)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("reconciled replay status = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := countReconciled(); got != 1 {
+		t.Fatalf("reconciled replay created duplicates: count = %d, want 1", got)
+	}
+
 	// ── Ticket mapping falls back to the agent/<key> branch ──
 	var opened map[string]any
 	if err := json.Unmarshal(webhookFixture(t, "pull_request_opened.json"), &opened); err != nil {
