@@ -37,10 +37,6 @@ spec:
               value: "1582674648691114139"
             - name: PROJECTS_DISCORD_BOT_TOKEN_FILE
               value: /run/projects-discord/bot-token
-            - name: PROJECTS_DISCORD_GRAVEYARD_CATEGORY_ID
-              value: "1582672610964283422"
-            - name: PROJECTS_DISCORD_GRAVEYARD_MAX
-              value: "8"
             - name: PROJECTS_DISCORD_GUILD_ID
               value: "1090406981153591307"
             - name: PROJECTS_DISCORD_OPERATOR_IDS
@@ -59,7 +55,7 @@ spec:
               value: https://project.shamrock.systems
             - name: PROJECTS_UI_LISTEN
               value: :8080
-          image: nix:0/nix/store/48mnnc21azds1rkn8yxga12ch00lgg74-nix-image-projects.tar
+          image: nix:0/nix/store/xq2ddxcbpv8xw51c31r9qy26360nwkaf-nix-image-projects.tar
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
