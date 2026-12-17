@@ -103,9 +103,15 @@
   cainjector on `targetPort: http-metrics`, 9402), Kyverno's four
   (admission, background, cleanup and reports controllers on `metrics-port`,
   8000), KubeVirt's (all `prometheus.kubevirt.io=true` components on
-  `metrics`/8443) and CDI's (`cdi-operator` and `cdi-deployment` on
-  `metrics`/8443, with the `cdi-metrics-reader-token` bearer token), all
-  converted by the VM operator. Kept as two apps
+  `metrics`/8443), CDI's (`cdi-operator` and `cdi-deployment` on
+  `metrics`/8443, with the `cdi-metrics-reader-token` bearer token), and
+  Rook/Ceph's `rook-ceph-mgr` (`http-metrics` 9283) and `rook-ceph-exporter`
+  (`ceph-exporter-http-metrics` 9926) in `rook-ceph`, created by the Rook
+  v1.21.3 operator when `CephCluster.spec.monitoring.enabled = true` (no
+  mesh policy: `rook-ceph` is host-network, not ambient), plus the pinned
+  Rook v1.21.3 `localrules.yaml` as VMRule `monitoring/rook-ceph` (the
+  operator creates no PrometheusRules), all converted/picked up by the VM
+  operator and VMAgent. Kept as two apps
   so deleting the CRs never strands finalizers without the operator. Argo
   CD 3.6.3 has a built-in wildcard health check for all
   `operator.victoriametrics.com` kinds (`status.updateStatus`), so
@@ -121,9 +127,9 @@
   (verify the certificate against VMAgent's Alpine ca-certificates). Host
   push (INFRA-9/10/11), UPS (INFRA-12), the remaining per-app monitors
   (INFRA-13; CNPG operator and databases are in place through
-  `_monitoring.nix`, as are cert-manager, Kyverno, KubeVirt and CDI through
-  their own operators/charts), alerting (INFRA-14) and Kubernetes Events are
-  separate tickets.
+  `_monitoring.nix`, as are cert-manager, Kyverno, KubeVirt, CDI and
+  Rook/Ceph through their own operators/charts), alerting (INFRA-14) and
+  Kubernetes Events are separate tickets.
 
 - **Host telemetry ingest** (`modules/kubernetes/apps/victoria-metrics.nix`,
   INFRA-9): a write-only VMAuth (`ingest`, 2 replicas spread over nodes) at

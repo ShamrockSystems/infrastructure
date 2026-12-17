@@ -6,6 +6,10 @@
 # `monitoring-apps`, in
 # namespace `monitoring`. VMAgent's `selectAllByDefault: true`
 # (./victoria-metrics.nix) picks these objects up from there.
+# Rook/Ceph's mgr and exporter are deliberately not here: Rook v1.21.3
+# creates those ServiceMonitors itself when `CephCluster.spec.monitoring.enabled`
+# is true (see ./rook-ceph.nix), and the VM operator converts them to
+# VMServiceScrapes, so day-2 duplicates would double-scrape both endpoints.
 #
 # The namespace and the VictoriaMetrics operator CRDs belong to
 # ./victoria-metrics.nix, so this app creates neither; it retries until both

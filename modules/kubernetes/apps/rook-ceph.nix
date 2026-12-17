@@ -98,6 +98,45 @@
 # Disks: hellebore.osdDisks in modules/hosts.nix, by WWN. All 18 were wiped
 # blank on 2026-12-02 (modules/hosts/hellebore2/hellebore2.nix).
 #
+# ── Monitoring ───────────────────────────────────────────────────────────
+#
+# Rook/Ceph mgr and exporter metrics (INFRA-13). Rook v1.21.3's operator
+# creates its own ServiceMonitors when CephCluster.spec.monitoring.enabled is
+# true: `rook-ceph-mgr` (Service port `http-metrics` 9283) and
+# `rook-ceph-exporter` (`ceph-exporter-http-metrics` 9926) in `rook-ceph`,
+# path /metrics, interval 10s, honorLabels, relabel `cluster=rook-ceph`.
+# The VM operator converts those to VMServiceScrapes in `rook-ceph` and
+# VMAgent's `selectAllByDefault: true` picks them up, so `monitoring-apps`
+# deliberately adds no day-2 VMServiceScrapes for these endpoints (that would
+# double-scrape them; same pattern as cert-manager, Kyverno, KubeVirt and
+# CDI). The operator creates no PrometheusRules: since Rook v1.9 the rules
+# live in the `rook-ceph-cluster` Helm chart (`monitoring.createPrometheusRules`),
+# which this repo does not use because it writes the CephCluster CR directly.
+# The pinned Rook v1.21.3 `localrules.yaml` is rendered here as the VMRule
+# `rook-ceph` in `monitoring` (see `rookRules` below), beside the other
+# monitoring rules.
+#
+# The `rook-ceph` chart's `monitoring.enabled = true` only adds the
+# `rook-ceph-monitoring` and `rook-ceph-monitoring-mgr` Role/RoleBindings
+# (ServiceMonitor management in `rook-ceph`); it creates no scrape objects.
+# `CephCluster.spec.monitoring.enabled = true` leaves `metricsDisabled` at
+# its false default: the mgr prometheus module and ceph-exporter are already
+# enabled and running on the live cluster today (their Services exist even
+# with monitoring disabled), so the toggle only adds the two ServiceMonitors
+# and flips the mgr `watch-active` sidecar's `ROOK_MONITORING_ENABLED` env.
+# That env is the only affected pod-template difference: Rook recreates the
+# two mgr Deployments (one at a time, Recreate strategy, active/standby), not
+# the OSDs, mons or CSI, and no Ceph pool, configuration, storage or network
+# changes. No mesh policy is needed: `rook-ceph` is host-network and not in
+# the ambient mesh (its namespace has no ambient label), and the mgr and
+# exporter Services are plain ClusterIPs with no NetworkPolicy blocking them.
+#
+# `csi.serviceMonitor.enabled` stays false: the chart template selects
+# Service label `app: csi-metrics` on port `csi-http-metrics`, but no such
+# Service exists in the live cluster (ceph-csi-operator / ceph-csi-drivers
+# 1.1.0 creates plugin pods and the controller-manager, no `csi-metrics`
+# Service), so enabling it would create a ServiceMonitor with no targets.
+#
 # Versions: Rook v1.21.3 (newest on 2026-12-02; Kubernetes 1.32-1.37), Ceph
 # v20.2.4 Tentacle (the image Rook v1.21.3's examples pin).
 {
@@ -536,6 +575,10 @@ in
             enabled = true;
             ssl = false;
           };
+          # Rook v1.21.3 creates the rook-ceph-mgr and rook-ceph-exporter
+          # ServiceMonitors itself (and no PrometheusRules); see the header.
+          # metricsDisabled stays at its false default.
+          monitoring.enabled = true;
           network = {
             provider = "host";
             addressRanges = {
@@ -631,6 +674,31 @@ in
             dnsNames = [ s3Name ];
           };
         };
+      };
+
+      # The Rook v1.21.3 local alert rules (prometheus/localrules.yaml from the
+      # rook-ceph-cluster chart), where Rook moved them in v1.9. The operator
+      # creates no rules on v1.21.3, so there is nothing to dedupe. They live
+      # in monitoring beside the cluster's other VMRules; VMAlert picks them
+      # up once INFRA-14 deploys.
+      rookRulesSource = pkgs.fetchurl {
+        url = "https://raw.githubusercontent.com/rook/rook/${rookVersion}/deploy/charts/rook-ceph-cluster/prometheus/localrules.yaml";
+        hash = "sha256-4niw5u7ngs9J9sZDfKH0B/uQmvRkpMUwPUdftVhMsjE=";
+      };
+      rookRulesGroups = lib.importJSON (
+        pkgs.runCommand "rook-ceph-rules-${rookVersion}.json" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
+          yq --output-format=json '.groups' ${rookRulesSource} > $out
+        ''
+      );
+      rookRules = {
+        apiVersion = "operator.victoriametrics.com/v1beta1";
+        kind = "VMRule";
+        metadata = {
+          name = "rook-ceph";
+          namespace = "monitoring";
+          annotations = crdKind;
+        };
+        spec.groups = rookRulesGroups;
       };
 
       # ── Public: the store through the cluster's tunnel (./cloudflared.nix)
@@ -793,11 +861,18 @@ in
             # Only on first install may this be anything but true; turning it
             # off later can destroy the cluster (the chart's own warning).
             crds.enabled = true;
+            # Monitoring RBAC for the operator and mgr in rook-ceph; the
+            # chart itself creates a ServiceMonitor only when both this and
+            # csi.serviceMonitor.enabled are true (see the header).
+            monitoring.enabled = true;
             # Rook writes the ceph-csi-operator's Driver and connection
             # objects itself. The chart templates this key without a default,
             # which renders as null (a type error in nixidy); "true" is what
             # deploy/examples/operator.yaml sets.
             csi.createCsiOperatorResources = true;
+            # Left false: no csi-metrics Service exists in this ceph-csi-operator
+            # setup (see the header).
+            csi.serviceMonitor.enabled = false;
           };
         };
 
@@ -871,6 +946,7 @@ in
           publicAdminDeny
           (snapshotClass "rbd")
           (snapshotClass "cephfs")
+          rookRules
         ];
 
         resources = {

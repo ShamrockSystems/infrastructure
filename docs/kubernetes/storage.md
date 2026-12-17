@@ -39,7 +39,18 @@
   only at start). Keys the kernel uses (CSI, `client.dandelion`) are pinned
   to the AES cipher: Tentacle makes new keys AES256K, which the kernel reads
   only from Linux 7.0 (`kernelKeys` in `rook-ceph.nix`). Toolbox:
-  `kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s`.
+  `kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s`. Monitoring:
+  the `rook-ceph` chart's `monitoring.enabled = true` adds the
+  `rook-ceph-monitoring` Role/RoleBinding for ServiceMonitors (the CSI
+  ServiceMonitor stays off: no `csi-metrics` Service exists), and
+  `CephCluster.spec.monitoring.enabled = true` (with the default
+  `metricsDisabled: false`) makes Rook v1.21.3 create the `rook-ceph-mgr`
+  (`http-metrics` 9283) and `rook-ceph-exporter`
+  (`ceph-exporter-http-metrics` 9926) ServiceMonitors in `rook-ceph`, which
+  the VM operator converts to VMServiceScrapes for VMAgent. Rook v1.21.3
+  creates no PrometheusRules (they moved to the `rook-ceph-cluster` chart
+  in v1.9); the upstream v1.21.3 `localrules.yaml` is pinned as the VMRule
+  `monitoring/rook-ceph`.
 
 ## Hazards
 
