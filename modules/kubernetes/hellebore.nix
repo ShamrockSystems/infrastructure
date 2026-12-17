@@ -35,5 +35,6 @@
     den.aspects.grants # agents ask for SSH and cluster-admin grants, the operator approves (OpenBao signs)
     den.aspects.kyverno # policy engine (also clones confidential Keycloak client secrets)
     den.aspects.projects # Kanban, STS/RBAC, MCP, herdr runner, scheduler, Discord bot
+    den.aspects.nut-ups # NUT UPS metrics: nut_exporter, VMStaticScrape, VMRule and dashboard
   ];
 }
