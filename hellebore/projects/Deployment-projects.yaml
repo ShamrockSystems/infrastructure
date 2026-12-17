@@ -59,7 +59,7 @@ spec:
               value: https://project.shamrock.systems
             - name: PROJECTS_UI_LISTEN
               value: :8080
-          image: nix:0/nix/store/fnax451xdvzrd3ffgq89h59gk7b4s9x3-nix-image-projects.tar
+          image: nix:0/nix/store/8skz0gkkq1npi4psj8hdknjib2y1z7x6-nix-image-projects.tar
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:

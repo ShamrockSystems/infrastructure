@@ -33,6 +33,8 @@ spec:
   mon:
     allowMultiplePerNode: false
     count: 3
+  monitoring:
+    enabled: true
   network:
     addressRanges:
       cluster:
