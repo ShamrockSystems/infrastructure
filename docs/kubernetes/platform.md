@@ -52,7 +52,19 @@
   checklist below; first one `vm-canary`) (the `vmi/<name>.<ns>` form no longer parses). Raw block
   volumes need containerd's `device_ownership_from_security_context`
   (`node/containerd.nix`), which QEMU and CDI's importer (non-root) rely
-  on.
+  on. Monitoring: the KubeVirt CR sets `monitorNamespace: monitoring`,
+  `monitorAccount: vmagent-hellebore` (from `_monitoring.nix`) and
+  `serviceMonitorNamespace: monitoring`, so virt-operator creates the
+  `prometheus-kubevirt-rules` ServiceMonitor in `monitoring` (selector
+  `prometheus.kubevirt.io=true` in `kubevirt`, port `metrics` 8443, HTTPS,
+  `insecureSkipVerify`), its PrometheusRule in `kubevirt` (v1.10 always
+  keeps the rule in the KubeVirt namespace), and the `kubevirt-monitoring`
+  Role/RoleBinding; VM operator converts them to VMServiceScrape and VMRule,
+  picked up by VMAgent. CDI 1.67 has no opt-out; its operator auto-creates
+  `cdi/service-monitor-cdi` (HTTPS, `insecureSkipVerify`, bearer token from
+  Secret `cdi-metrics-reader-token`) and `cdi/prometheus-cdi-rules`, converted
+  to VMServiceScrape and VMRule in `cdi`. Both namespaces stay unmeshed with
+  no policies, and no repo scrape objects duplicate the operators'.
 
 - **Monitoring core** (`modules/kubernetes/apps/victoria-metrics.nix`):
   namespace `monitoring` (ambient mesh), two Argo apps:
@@ -88,9 +100,12 @@
   one cluster-wide VMPodScrape for
   `prometheus.io/scrape`, `/port` and `/path` annotations, and the app
   charts' own ServiceMonitors: cert-manager's (controller, webhook and
-  cainjector on `targetPort: http-metrics`, 9402) and Kyverno's four
+  cainjector on `targetPort: http-metrics`, 9402), Kyverno's four
   (admission, background, cleanup and reports controllers on `metrics-port`,
-  8000), all converted by the VM operator. Kept as two apps
+  8000), KubeVirt's (all `prometheus.kubevirt.io=true` components on
+  `metrics`/8443) and CDI's (`cdi-operator` and `cdi-deployment` on
+  `metrics`/8443, with the `cdi-metrics-reader-token` bearer token), all
+  converted by the VM operator. Kept as two apps
   so deleting the CRs never strands finalizers without the operator. Argo
   CD 3.6.3 has a built-in wildcard health check for all
   `operator.victoriametrics.com` kinds (`status.updateStatus`), so
@@ -106,8 +121,9 @@
   (verify the certificate against VMAgent's Alpine ca-certificates). Host
   push (INFRA-9/10/11), UPS (INFRA-12), the remaining per-app monitors
   (INFRA-13; CNPG operator and databases are in place through
-  `_monitoring.nix`, as are cert-manager and Kyverno through their charts),
-  alerting (INFRA-14) and Kubernetes Events are separate tickets.
+  `_monitoring.nix`, as are cert-manager, Kyverno, KubeVirt and CDI through
+  their own operators/charts), alerting (INFRA-14) and Kubernetes Events are
+  separate tickets.
 
 - **Host telemetry ingest** (`modules/kubernetes/apps/victoria-metrics.nix`,
   INFRA-9): a write-only VMAuth (`ingest`, 2 replicas spread over nodes) at
