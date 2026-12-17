@@ -354,7 +354,7 @@ func applyTicket(ctx context.Context, tx *store.Tx, run model.AgentRun, actor Ac
 		}
 	}
 	if to != "" && t.Status != to {
-		if _, err := tx.TransitionTicket(ctx, t.ID, t.Status, to, prURL, actor.PrincipalID, actor.Role); err != nil {
+		if _, err := tx.TransitionTicketSystem(ctx, t.ID, t.Status, to, prURL, actor.PrincipalID, actor.Role); err != nil {
 			slog.Warn("lifecycle: ticket transition failed", "ticket", t.Key, "err", err)
 			return "", err
 		}
@@ -404,7 +404,7 @@ func (s *Service) MarkMerged(ctx context.Context, key, prURL string) (bool, erro
 	if t.Status != model.StatusInReview || t.PRURL == "" || t.PRURL != prURL {
 		return false, nil
 	}
-	if _, err := s.store.TransitionTicket(ctx, t.ID, t.Status, model.StatusDone, "", nil, "system"); err != nil {
+	if _, err := s.store.TransitionTicketSystem(ctx, t.ID, t.Status, model.StatusDone, "", nil, "system"); err != nil {
 		return false, err
 	}
 	// The note lands after the close: the Discord bot reopens the closed

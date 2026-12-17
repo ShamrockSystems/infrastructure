@@ -590,6 +590,12 @@ type CreateTicketParams struct {
 	SourceTrust model.TrustTier
 	CreatedBy   *string
 	AssumedRole string
+	// ParentKey links the new ticket as a subtask (same project, open
+	// ticket). DependsOn adds hard-blocking dependencies on existing tickets
+	// in the same project. Both are validated and written in the creation
+	// transaction.
+	ParentKey string
+	DependsOn []string
 }
 
 func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.Ticket, error) {
@@ -625,14 +631,23 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 	}
 	key := fmt.Sprintf("%s-%d", prefix, num)
 
+	plan, err := planCreateTicketLinks(ctx, tx, p.ProjectID, p.Status, p.ParentKey, p.DependsOn)
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	var parentArg any
+	if plan.ParentID != nil {
+		parentArg = *plan.ParentID
+	}
+
 	var t model.Ticket
 	var gotLabels []byte
 	err = tx.QueryRow(ctx, `
-		INSERT INTO tickets (project_id, epic_id, number, key, title, body_md, status, priority, labels, source_trust, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)
+		INSERT INTO tickets (project_id, epic_id, number, key, title, body_md, status, priority, labels, source_trust, created_by, parent_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12)
 		RETURNING id, project_id, epic_id, number, key, title, body_md, status, priority, labels,
 		          assignee_principal_id, assignee_role, pr_url, commit_sha, source_trust, created_by, created_at, updated_at, closed_at
-	`, p.ProjectID, p.EpicID, num, key, p.Title, p.BodyMD, string(p.Status), p.Priority, string(labelsJSON), string(p.SourceTrust), p.CreatedBy).Scan(
+	`, p.ProjectID, p.EpicID, num, key, p.Title, p.BodyMD, string(p.Status), p.Priority, string(labelsJSON), string(p.SourceTrust), p.CreatedBy, parentArg).Scan(
 		&t.ID, &t.ProjectID, &t.EpicID, &t.Number, &t.Key, &t.Title, &t.BodyMD, &t.Status, &t.Priority, &gotLabels,
 		&t.AssigneePrincipalID, &t.AssigneeRole, &t.PRURL, &t.CommitSHA, &t.SourceTrust, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
 	)
@@ -641,6 +656,15 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 	}
 	t.ProjectSlug = slug
 	_ = json.Unmarshal(gotLabels, &t.Labels)
+
+	for _, dep := range plan.DependsOn {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO ticket_dependencies (ticket_id, blocker_id, created_by)
+			VALUES ($1, $2, $3)
+		`, t.ID, dep.ID, p.CreatedBy); err != nil {
+			return model.Ticket{}, err
+		}
+	}
 
 	evPayload, _ := json.Marshal(map[string]any{"status": t.Status, "title": t.Title})
 	if _, err := tx.Exec(ctx, `
@@ -673,6 +697,28 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 		return model.Ticket{}, err
 	}
 
+	if plan.ParentKey != "" || len(plan.DependsOn) > 0 {
+		changes := map[string]any{}
+		if plan.ParentKey != "" {
+			changes["parent_id"] = map[string]any{"from": "", "to": plan.ParentKey}
+		}
+		if len(plan.DependsOn) > 0 {
+			depKeys := make([]string, len(plan.DependsOn))
+			for i, dep := range plan.DependsOn {
+				depKeys[i] = dep.Key
+			}
+			changes["dependencies"] = map[string]any{"from": []string{}, "to": depKeys}
+		}
+		if err := recordTicketLinkChange(ctx, tx, linkChangeTarget{
+			ID: t.ID, ProjectID: t.ProjectID, Key: t.Key, PRURL: t.PRURL,
+		}, p.CreatedBy, p.AssumedRole, changes); err != nil {
+			return model.Ticket{}, err
+		}
+	}
+
+	if t, err = getTicketBy(ctx, tx, "t.id = $1", t.ID); err != nil {
+		return model.Ticket{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return model.Ticket{}, err
 	}
@@ -713,6 +759,9 @@ func getTicketBy(ctx context.Context, q querier, where string, arg any) (model.T
 		t.Lease = &lease
 	}
 	if err := populateTicketWait(ctx, q, &t); err != nil {
+		return model.Ticket{}, err
+	}
+	if err := populateTicketRelations(ctx, q, &t); err != nil {
 		return model.Ticket{}, err
 	}
 	return t, nil
@@ -762,11 +811,12 @@ func (s *Store) ListTickets(ctx context.Context, projectSlug, status, label, que
 		       t.assignee_principal_id, t.assignee_role, t.pr_url, t.commit_sha, t.source_trust, t.created_by, t.created_at, t.updated_at, t.closed_at,
 		       COALESCE(cb.discord_channel_id, ''), COALESCE(cb.discord_guild_id, ''),
 		       (SELECT count(*) FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN `+activeRunStatusesSQL+`),
-		       COALESCE(l.holder_label, '')
+		       COALESCE(l.holder_label, ''), COALESCE(parent.key, '')
 		FROM tickets t
 		JOIN projects p ON p.id = t.project_id
 		LEFT JOIN channel_bindings cb ON cb.owner_type='ticket' AND cb.owner_id=t.id AND cb.state='active' AND cb.kind='thread'
 		LEFT JOIN ticket_leases l ON l.ticket_id = t.id AND l.expires_at > now()
+		LEFT JOIN tickets parent ON parent.id = t.parent_id
 		%s
 		ORDER BY CASE t.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, t.created_at DESC
 	`, where)
@@ -784,7 +834,7 @@ func (s *Store) ListTickets(ctx context.Context, projectSlug, status, label, que
 		if err := rows.Scan(
 			&t.ID, &t.ProjectID, &t.ProjectSlug, &t.EpicID, &t.Number, &t.Key, &t.Title, &t.BodyMD, &t.Status, &t.Priority, &labels,
 			&t.AssigneePrincipalID, &t.AssigneeRole, &t.PRURL, &t.CommitSHA, &t.SourceTrust, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &t.ClosedAt,
-			&t.DiscordThreadID, &guildID, &t.ActiveRunCount, &leaseHolder,
+			&t.DiscordThreadID, &guildID, &t.ActiveRunCount, &leaseHolder, &t.ParentKey,
 		); err != nil {
 			return nil, err
 		}
@@ -795,7 +845,14 @@ func (s *Store) ListTickets(ctx context.Context, projectSlug, status, label, que
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if err := populateTicketSummaries(ctx, s.pool, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 type UpdateTicketParams struct {
@@ -986,12 +1043,26 @@ func ticketChanges(a, b model.Ticket) map[string]any {
 }
 
 func (s *Store) TransitionTicket(ctx context.Context, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
+	return s.transitionTicket(ctx, ticketID, from, to, prURL, actorID, assumedRole, false)
+}
+
+// TransitionTicketSystem is TransitionTicket for lifecycle's server-driven
+// transitions (finish_run/abandon/watchdog and MarkMerged). It bypasses the
+// unfinished-blocker guard so delivered work and real merges are still
+// recorded when a dependency was added or reopened while the run was in
+// flight; the ticket is then surfaced as dependency-blocked and cannot be
+// dispatched or moved forward further until blockers resolve.
+func (s *Store) TransitionTicketSystem(ctx context.Context, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
+	return s.transitionTicket(ctx, ticketID, from, to, prURL, actorID, assumedRole, true)
+}
+
+func (s *Store) transitionTicket(ctx context.Context, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string, allowBlocked bool) (model.Ticket, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.Ticket{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	cur, err := transitionTicket(ctx, tx, ticketID, from, to, prURL, actorID, assumedRole)
+	cur, err := transitionTicket(ctx, tx, ticketID, from, to, prURL, actorID, assumedRole, allowBlocked)
 	if err != nil {
 		return model.Ticket{}, err
 	}
@@ -1002,7 +1073,33 @@ func (s *Store) TransitionTicket(ctx context.Context, ticketID string, from, to 
 	return cur, nil
 }
 
-func transitionTicket(ctx context.Context, tx pgx.Tx, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
+func transitionTicket(ctx context.Context, tx pgx.Tx, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string, allowBlocked bool) (model.Ticket, error) {
+	// Lock the ticket row first so a concurrent dependency link edit either
+	// commits before this check (and blocks the transition) or waits behind
+	// the transition and sees its result. Read the current status to keep the
+	// existing compare-and-swap behavior for a stale "from".
+	var lockKey string
+	var lockStatus model.TicketStatus
+	err := tx.QueryRow(ctx, `SELECT key, status FROM tickets WHERE id = $1 FOR UPDATE`, ticketID).Scan(&lockKey, &lockStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Ticket{}, ErrConflict
+	}
+	if err != nil {
+		return model.Ticket{}, err
+	}
+	if lockStatus != from {
+		return model.Ticket{}, ErrConflict
+	}
+	if !allowBlocked && to != lockStatus && to.RequiresDependenciesResolved() {
+		blockers, err := unresolvedBlockers(ctx, tx, ticketID)
+		if err != nil {
+			return model.Ticket{}, err
+		}
+		if len(blockers) > 0 {
+			return model.Ticket{}, &DependencyBlockedError{TicketKey: lockKey, Blockers: blockers}
+		}
+	}
+
 	var closedExpr string
 	if to == model.StatusDone || to == model.StatusWontFix {
 		closedExpr = "COALESCE(closed_at, now())"
@@ -1012,7 +1109,6 @@ func transitionTicket(ctx context.Context, tx pgx.Tx, ticketID string, from, to 
 
 	var cur model.Ticket
 	var labels []byte
-	var err error
 	err = tx.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE tickets
 		SET status = $2,
@@ -1439,6 +1535,27 @@ func createRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun) (model.AgentR
 	if r.Status == "" {
 		r.Status = model.RunQueued
 	}
+	subject := ""
+	if r.TicketID != nil && *r.TicketID != "" {
+		// Lock the ticket row so a dependency link edit cannot slip between
+		// the blocker check and the run insert: link mutations lock the ticket
+		// row too, so either the edge commits first (and blocks this run) or
+		// the run commits first (and the later link edit is allowed without
+		// cancelling it).
+		if err := tx.QueryRow(ctx, `SELECT key FROM tickets WHERE id = $1 FOR UPDATE`, *r.TicketID).Scan(&subject); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return model.AgentRun{}, fmt.Errorf("%w: ticket %s", ErrNotFound, *r.TicketID)
+			}
+			return model.AgentRun{}, err
+		}
+		blockers, err := unresolvedBlockers(ctx, tx, *r.TicketID)
+		if err != nil {
+			return model.AgentRun{}, err
+		}
+		if len(blockers) > 0 {
+			return model.AgentRun{}, &DependencyBlockedError{TicketKey: subject, Blockers: blockers}
+		}
+	}
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id, review_head_sha, purpose)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
@@ -1447,10 +1564,6 @@ func createRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun) (model.AgentR
 		return model.AgentRun{}, err
 	}
 
-	subject := ""
-	if r.TicketID != nil && *r.TicketID != "" {
-		_ = tx.QueryRow(ctx, `SELECT key FROM tickets WHERE id = $1`, *r.TicketID).Scan(&subject)
-	}
 	if _, err := events.Emit(ctx, tx, events.Event{
 		Type:             events.TypeRunQueued,
 		Source:           events.SourceProjects,
