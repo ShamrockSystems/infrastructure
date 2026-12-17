@@ -24,8 +24,6 @@ type Config struct {
 	DiscordAppID          string
 	DiscordGuildID        string
 	DiscordActiveCategory string
-	DiscordGraveyardCat   string
-	DiscordGraveyardMax   int
 	DiscordOperatorRoleID string
 	DiscordOperatorIDs    []string
 
@@ -128,8 +126,6 @@ func LoadServer() Config {
 		DiscordAppID:          envOr("PROJECTS_DISCORD_APP_ID", "1582674648691114139"),
 		DiscordGuildID:        envOr("PROJECTS_DISCORD_GUILD_ID", "1090406981153591307"),
 		DiscordActiveCategory: envOr("PROJECTS_DISCORD_ACTIVE_CATEGORY_ID", "1582630696546082856"),
-		DiscordGraveyardCat:   envOr("PROJECTS_DISCORD_GRAVEYARD_CATEGORY_ID", "1582672610964283422"),
-		DiscordGraveyardMax:   envIntOr("PROJECTS_DISCORD_GRAVEYARD_MAX", 8),
 		DiscordOperatorRoleID: envOr("PROJECTS_DISCORD_OPERATOR_ROLE_ID", "1582681391366152343"),
 		DiscordOperatorIDs:    envList("PROJECTS_DISCORD_OPERATOR_IDS"),
 		ModelCatalog:          os.Getenv("PROJECTS_MODEL_CATALOG"),

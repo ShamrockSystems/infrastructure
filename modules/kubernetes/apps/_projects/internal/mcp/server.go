@@ -85,12 +85,13 @@ func errResult(msg string) (*sdkmcp.CallToolResult, any, error) {
 }
 
 // ensureTicketThread lazily creates a ticket's Discord thread when Discord
-// is connected, updating the ticket's thread id and link.
-func (s *Server) ensureTicketThread(ctx context.Context, t *model.Ticket, allowTerminal bool) {
+// is connected, updating the ticket's thread id and link. Done and wontfix
+// tickets get none (the bot's sync creates one if the ticket reopens).
+func (s *Server) ensureTicketThread(ctx context.Context, t *model.Ticket) {
 	if s.discord == nil || !s.discord.Enabled() || t.DiscordThreadID != "" {
 		return
 	}
-	if !allowTerminal && (t.Status == model.StatusDone || t.Status == model.StatusWontFix) {
+	if t.Status == model.StatusDone || t.Status == model.StatusWontFix {
 		return
 	}
 	b, err := s.discord.EnsureTicketThread(ctx, *t)
@@ -260,7 +261,7 @@ func (s *Server) registerTools() {
 		if err != nil {
 			return errResult("ticket not found: " + args.Key)
 		}
-		s.ensureTicketThread(ctx, &t, false)
+		s.ensureTicketThread(ctx, &t)
 		events, _ := s.store.ListTicketEvents(ctx, t.ID)
 		msgs, _ := s.store.ListMessages(ctx, model.OwnerTicket, t.ID, 30)
 		return jsonResult(map[string]any{
@@ -318,7 +319,7 @@ func (s *Server) registerTools() {
 		if err != nil {
 			return errResult(err.Error())
 		}
-		s.ensureTicketThread(ctx, &t, true)
+		s.ensureTicketThread(ctx, &t)
 		return jsonResult(t)
 	})
 
@@ -391,10 +392,8 @@ func (s *Server) registerTools() {
 		if err != nil {
 			return errResult(err.Error())
 		}
-		if s.discord != nil && s.discord.Enabled() {
-			// Non-fatal; the ticket already moved cleanly in Postgres.
-			_ = s.discord.SetTicketThreadState(ctx, updated)
-		}
+		// The Discord bot reconciles the ticket's thread from the store's
+		// tickets-changed hook.
 		return jsonResult(updated)
 	})
 

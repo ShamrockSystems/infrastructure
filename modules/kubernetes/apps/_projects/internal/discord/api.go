@@ -28,6 +28,11 @@ type discordAPI interface {
 	// ChannelEdit also edits threads: Archived, Locked, Name and
 	// AutoArchiveDuration.
 	ChannelEdit(channelID string, data *discordgo.ChannelEdit, options ...discordgo.RequestOption) (*discordgo.Channel, error)
+	// Channel reads a channel or thread, including a thread's archived and
+	// locked state, so the lifecycle reconcile sees Discord's real state.
+	Channel(channelID string, options ...discordgo.RequestOption) (*discordgo.Channel, error)
+	// ChannelPermissionSet makes an archived project's board read-only.
+	ChannelPermissionSet(channelID, targetID string, targetType discordgo.PermissionOverwriteType, allow, deny int64, options ...discordgo.RequestOption) error
 
 	// Threads. ThreadStart starts a bare public thread in the channel,
 	// without a starter message.
