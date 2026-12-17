@@ -542,6 +542,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 			"last_error": msg,
 		}, nil)
 		_ = os.Remove(ar.tokenFile)
+		_ = os.RemoveAll(r.piAgentDir(run.ID))
 		_ = r.ws.Release(ctx, ar.ws)
 		r.mu.Lock()
 		delete(r.active, run.ID)
@@ -585,6 +586,20 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	// observer can find it again on adoption after a runner restart.
 	extraArgv, extraEnv := observer.Prepare(run, ws)
 	argv = append(argv, extraArgv...)
+	// pi declares only the run role's shamrock-projects tools directly: the
+	// user-level mcp.json leaves the server deferred for interactive sessions,
+	// so each pi run gets its own agent dir with a role-specific mcp.json.
+	if observe.CLIForBackend(run.Backend) == "pi" {
+		agentDir, err := r.preparePiAgentDir(run.ID, run.AssumedRole)
+		if err != nil {
+			fail("pi agent dir: " + err.Error())
+			return
+		}
+		if extraEnv == nil {
+			extraEnv = map[string]string{}
+		}
+		extraEnv["PI_CODING_AGENT_DIR"] = agentDir
+	}
 
 	envFile := filepath.Join(r.runtimeDir(), run.ID+".env")
 	var envBody strings.Builder
@@ -973,6 +988,7 @@ func (r *Runner) cleanup(ctx context.Context, a *activeRun, kill bool) {
 		_ = r.hc.Rm(ctx, a.hcAddr)
 	}
 	_ = os.Remove(a.tokenFile)
+	_ = os.RemoveAll(r.piAgentDir(a.run.ID))
 	_ = r.ws.Release(ctx, a.ws)
 	r.mu.Lock()
 	delete(r.active, a.run.ID)
@@ -1063,6 +1079,7 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			}, nil); err != nil {
 				slog.Warn("runner: closing orphaned run failed", "run_id", run.ID, "err", err)
 			}
+			_ = os.RemoveAll(r.piAgentDir(run.ID))
 			continue
 		}
 		owned[t.Address] = true
