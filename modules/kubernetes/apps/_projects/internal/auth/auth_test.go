@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -73,5 +74,45 @@ func TestForeignContributorTransitionRBAC(t *testing.T) {
 	}
 	if err := caller.RequireCap(model.CapRunDispatch, "infrastructure"); err == nil {
 		t.Fatalf("expected foreign-contributor run:dispatch to be denied")
+	}
+}
+
+func TestOrchestratorCanCreateTicketsInAllowedStatuses(t *testing.T) {
+	caller := Caller{
+		Principal: model.Principal{ID: "p_orch", TrustTier: model.TrustInternal},
+		Role: model.VirtualRole{
+			Name:                  "orchestrator",
+			Capabilities:          []string{model.CapTicketCreate},
+			AllowedCreateStatuses: []model.TicketStatus{model.StatusTriage, model.StatusBacklog, model.StatusReady},
+		},
+		ProjectScope: []string{"infrastructure"},
+	}
+	for _, status := range []model.TicketStatus{model.StatusTriage, model.StatusBacklog, model.StatusReady} {
+		if err := caller.ValidateCreateTicket("infrastructure", status); err != nil {
+			t.Fatalf("orchestrator create in %q: %v", status, err)
+		}
+	}
+	for _, status := range []model.TicketStatus{model.StatusInProgress, model.StatusInReview, model.StatusBlocked, model.StatusDone, model.StatusWontFix} {
+		if err := caller.ValidateCreateTicket("infrastructure", status); err == nil {
+			t.Fatalf("orchestrator create in %q unexpectedly allowed", status)
+		}
+	}
+	if err := caller.ValidateCreateTicket("other-project", model.StatusTriage); err == nil {
+		t.Fatal("orchestrator create outside project scope unexpectedly allowed")
+	}
+}
+
+func TestCreateTicketRequiresCapability(t *testing.T) {
+	caller := Caller{
+		Principal: model.Principal{ID: "p_rev", TrustTier: model.TrustInternal},
+		Role: model.VirtualRole{
+			Name:                  "reviewer",
+			AllowedCreateStatuses: model.AllStatuses,
+		},
+		ProjectScope: []string{"infrastructure"},
+	}
+	err := caller.ValidateCreateTicket("infrastructure", model.StatusTriage)
+	if err == nil || !strings.Contains(err.Error(), `lacks capability "ticket:create"`) {
+		t.Fatalf("role without ticket:create: got %v", err)
 	}
 }

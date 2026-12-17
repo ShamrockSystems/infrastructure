@@ -25,6 +25,22 @@ func TestOrchestratorPrompt(t *testing.T) {
 	}
 }
 
+func TestOrchestratorPromptCanCreateSubTickets(t *testing.T) {
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3)
+	if strings.Contains(p, "Don't create the sub-tickets yourself") {
+		t.Fatal("orchestrator prompt still forbids creating sub-tickets")
+	}
+	for _, want := range []string{
+		"When the plan comes back, create the sub-tickets yourself with create_ticket",
+		"triage or backlog (never ready)",
+		"Never use create_ticket to bypass triage",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("orchestrator prompt lacks %q", want)
+		}
+	}
+}
+
 func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3)
 	iBacklog := strings.Index(p, "G. backlog maintenance (only when idle)")
