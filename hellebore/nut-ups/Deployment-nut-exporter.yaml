@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nut-exporter
+  namespace: monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nut-exporter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nut-exporter
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - args:
+            - --web.listen-address=:9199
+            - --nut.vars_enable=battery.charge,battery.charge.low,battery.charge.warning,battery.runtime,battery.runtime.low,battery.voltage,battery.voltage.low,battery.voltage.high,battery.voltage.nominal,input.voltage,input.voltage.nominal,output.voltage,ups.load,ups.status
+          image: nix:0/nix/store/18iz3pljw3gdr505v0dq2w1n6x828qgg-nix-image-nut-exporter.tar
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: 9199
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          name: nut-exporter
+          ports:
+            - containerPort: 9199
+              name: metrics
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: 9199
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+      securityContext:
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault

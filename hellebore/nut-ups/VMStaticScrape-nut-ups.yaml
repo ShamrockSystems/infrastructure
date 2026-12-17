@@ -1,0 +1,68 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMStaticScrape
+metadata:
+  name: nut-ups
+  namespace: monitoring
+spec:
+  jobName: nut-exporter
+  targetEndpoints:
+    - interval: 30s
+      labels:
+        host: nut-rack-2200
+        ups: rack-2200
+      path: /ups_metrics
+      relabelConfigs:
+        - sourceLabels:
+            - __address__
+          targetLabel: __param_server
+        - sourceLabels:
+            - ups
+          targetLabel: __param_ups
+        - sourceLabels:
+            - host
+          targetLabel: instance
+        - replacement: nut-exporter.monitoring.svc:9199
+          targetLabel: __address__
+      scrapeTimeout: 10s
+      targets:
+        - 10.62.0.11
+    - interval: 30s
+      labels:
+        host: nut-rack-1500
+        ups: rack-1500
+      path: /ups_metrics
+      relabelConfigs:
+        - sourceLabels:
+            - __address__
+          targetLabel: __param_server
+        - sourceLabels:
+            - ups
+          targetLabel: __param_ups
+        - sourceLabels:
+            - host
+          targetLabel: instance
+        - replacement: nut-exporter.monitoring.svc:9199
+          targetLabel: __address__
+      scrapeTimeout: 10s
+      targets:
+        - 10.62.0.12
+    - interval: 30s
+      labels:
+        host: nut-office
+        ups: office-shelf
+      path: /ups_metrics
+      relabelConfigs:
+        - sourceLabels:
+            - __address__
+          targetLabel: __param_server
+        - sourceLabels:
+            - ups
+          targetLabel: __param_ups
+        - sourceLabels:
+            - host
+          targetLabel: instance
+        - replacement: nut-exporter.monitoring.svc:9199
+          targetLabel: __address__
+      scrapeTimeout: 10s
+      targets:
+        - 10.62.0.10

@@ -1,0 +1,58 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: nut-ups
+  namespace: monitoring
+spec:
+  groups:
+    - interval: 30s
+      name: nut-ups
+      rules:
+        - alert: UPSOnBattery
+          annotations:
+            description: Mains power is out; the UPS is running from its battery. Check the remaining runtime and load.
+            summary: UPS {{ $labels.ups }} on {{ $labels.host }} is on battery
+          expr: network_ups_tools_ups_status{job="nut-exporter",flag="OB"} == 1
+          for: 1m
+          labels:
+            severity: warning
+        - alert: UPSLowBattery
+          annotations:
+            description: The UPS reports its low-battery flag; shutdown is near.
+            summary: UPS {{ $labels.ups }} on {{ $labels.host }} has a low battery
+          expr: network_ups_tools_ups_status{job="nut-exporter",flag="LB"} == 1
+          for: 30s
+          labels:
+            severity: critical
+        - alert: UPSLowRuntime
+          annotations:
+            description: The UPS's estimated battery runtime is below 300 seconds.
+            summary: UPS {{ $labels.ups }} on {{ $labels.host }} has under 5 minutes of runtime
+          expr: network_ups_tools_battery_runtime{job="nut-exporter"} < 300
+          for: 1m
+          labels:
+            severity: critical
+        - alert: UPSOverload
+          annotations:
+            description: The UPS reports an overload; shed load before it cuts output.
+            summary: UPS {{ $labels.ups }} on {{ $labels.host }} is overloaded
+          expr: network_ups_tools_ups_status{job="nut-exporter",flag="OVER"} == 1
+          for: 1m
+          labels:
+            severity: critical
+        - alert: UPSBatteryNeedsReplacement
+          annotations:
+            description: The UPS reports the replace-battery (RB) status flag.
+            summary: UPS {{ $labels.ups }} on {{ $labels.host }} needs a battery replacement
+          expr: network_ups_tools_ups_status{job="nut-exporter",flag="RB"} == 1
+          for: 5m
+          labels:
+            severity: warning
+        - alert: UPSExporterUnreachable
+          annotations:
+            description: The exporter's scrape of upsd failed. nut_exporter returns an invalid metric when it cannot connect, so the target is down (up == 0); check the exporter pod, the NUT node, and greennet's firewall path.
+            summary: nut_exporter cannot scrape UPS {{ $labels.ups }} on {{ $labels.host }}
+          expr: up{job="nut-exporter"} == 0
+          for: 2m
+          labels:
+            severity: critical
