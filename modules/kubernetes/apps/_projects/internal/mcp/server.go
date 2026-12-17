@@ -709,7 +709,8 @@ func (s *Server) registerTools() {
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name: "finish_run",
 		Description: "End your dispatched run and report its outcome. Call it exactly once, as your LAST action, whatever happened; " +
-			"a run that stops without it is nudged and then closed as unreported. It posts your summary to the ticket thread, " +
+			"a run that stops without it is nudged and then closed as unreported. It posts your summary to the ticket thread " +
+			"(to the project channel for a run without a ticket, such as an orchestration pass), " +
 			"moves your ticket (pr_opened/done/no_change -> in_review; needs_info/blocked/failed -> blocked, labelled), " +
 			"releases your lease, and ends your session. Outcomes: pr_opened (you opened a PR: give pr_url); " +
 			"done (deliverable posted without a PR, e.g. a proposal or an orchestration pass); no_change (nothing needed doing: say why); " +

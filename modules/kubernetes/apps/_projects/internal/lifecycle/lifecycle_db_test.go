@@ -18,6 +18,7 @@ import (
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/db"
+	"shamrock.systems/projects/internal/discord"
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
@@ -858,4 +859,137 @@ func containsKey(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+// recordingChannels is a discord.ChannelManager that records every post it
+// is asked to mirror to Discord (and stores it, as the bot does).
+type recordingChannels struct {
+	st    *store.Store
+	posts []discord.PostTarget
+	texts []string
+}
+
+func (r *recordingChannels) Enabled() bool { return true }
+func (r *recordingChannels) EnsureBoardChannel(context.Context, model.Project) (model.ChannelBinding, error) {
+	return model.ChannelBinding{}, nil
+}
+func (r *recordingChannels) EnsureTicketThread(context.Context, model.Ticket) (model.ChannelBinding, error) {
+	return model.ChannelBinding{}, nil
+}
+func (r *recordingChannels) Post(ctx context.Context, target discord.PostTarget, actorID *string, assumedRole, sessionID, authorDisplay string, trust model.TrustTier, content string, _ bool, _ *discord.MessageEmbed) (model.ChannelMessage, error) {
+	r.posts = append(r.posts, target)
+	r.texts = append(r.texts, content)
+	var sid *string
+	if sessionID != "" {
+		sid = &sessionID
+	}
+	return r.st.AppendMessage(ctx, model.ChannelMessage{
+		OwnerType: target.OwnerType, OwnerID: target.OwnerID, Source: "mcp",
+		ActorPrincipalID: actorID, AssumedRole: assumedRole, SessionID: sid,
+		AuthorDisplay: authorDisplay, TrustTier: trust, Content: content,
+	})
+}
+
+// TestOrchestratorPassNotifiesOnceAgainstPostgres covers INFRA-90: an
+// orchestrator pass (a run without a ticket) that reports through finish_run
+// gets exactly one Discord message with its summary, in the project channel,
+// recorded on the board; its other post_message calls during the pass still
+// go out, and a retried finish_run adds nothing.
+func TestOrchestratorPassNotifiesOnceAgainstPostgres(t *testing.T) {
+	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SeedDefaults(ctx, pool, db.SeedConfig{Issuer: "https://id.example/realms/x", OperatorSub: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	dc := &recordingChannels{st: st}
+	lc := lifecycle.New(st, dc)
+	mcpSrv := mcp.NewServer(st, dc, lc, nil, "https://project.shamrock.systems")
+
+	var herdrID string
+	if err := pool.QueryRow(ctx, `SELECT id FROM principals WHERE azp = 'herdr'`).Scan(&herdrID); err != nil {
+		t.Fatal(err)
+	}
+	proj, err := st.CreateProject(ctx, "lc-orch", "LCO", "LC orchestrator test", "", nil, "qwen4:high", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := orchestration.RenderOrchestratorPrompt(orchestration.DefaultOrchestratorPrompt, proj.Slug, 3)
+	if _, err := st.CreateRun(ctx, model.AgentRun{ProjectID: proj.ID, AssumedRole: "orchestrator", Backend: "qwen4:orch", Prompt: prompt}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.ClaimNextQueuedRun(ctx, func(b string) bool { return runner.BackendAllowed(b, []string{"qwen4"}) })
+	if err != nil || run.AssumedRole != "orchestrator" || run.TicketKey != "" {
+		t.Fatalf("claim orchestrator run: %+v %v", run, err)
+	}
+	call := func(tool string, args map[string]string) (bool, string) {
+		t.Helper()
+		handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			caller := auth.Caller{
+				Principal:    model.Principal{ID: herdrID, DisplayName: "herdr VM", TrustTier: model.TrustInternal},
+				Role:         model.VirtualRole{Name: "orchestrator", Capabilities: []string{model.CapDiscordPost}},
+				ProjectScope: []string{proj.Slug},
+				SessionRef:   model.RunSessionRef(run.ID),
+			}
+			mcpSrv.HTTPHandler().ServeHTTP(w, req.WithContext(auth.WithCaller(req.Context(), caller)))
+		})
+		b, _ := json.Marshal(args)
+		return callMCPTool(t, handler, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tool+`","arguments":`+string(b)+`}}`)
+	}
+
+	// A mid-pass post_message (a prune candidate) still goes to the project.
+	prune := "Prune candidate: LCO-1 — old idea, superseded; operator to decide."
+	if isErr, text := call("post_message", map[string]string{"target_type": "project", "target_id": proj.Slug, "content": prune}); isErr {
+		t.Fatalf("post_message: %s", text)
+	}
+	// The pass ends with finish_run alone, as the default prompt now says.
+	summary := "Triaged: none. Dispatched: none. Deferred: none. Needs the operator: LCO-1 prune."
+	if isErr, text := call("finish_run", map[string]string{"outcome": "done", "summary": summary}); isErr || !strings.Contains(text, `"status": "finished"`) {
+		t.Fatalf("finish_run: err=%v %s", isErr, text)
+	}
+	// A retry whose first response was lost is acknowledged without a post.
+	if isErr, text := call("finish_run", map[string]string{"outcome": "done", "summary": summary}); isErr || !strings.Contains(text, `"idempotent": true`) {
+		t.Fatalf("retried finish_run: err=%v %s", isErr, text)
+	}
+
+	withSummary := 0
+	for i, target := range dc.posts {
+		if target.OwnerType != model.OwnerProject || target.OwnerID != proj.ID {
+			t.Fatalf("post %d went to %+v, want the project channel", i, target)
+		}
+		if strings.Contains(dc.texts[i], summary) {
+			withSummary++
+		}
+	}
+	if len(dc.posts) != 2 || dc.texts[0] != prune || withSummary != 1 || !strings.Contains(dc.texts[1], "Run finished: done") {
+		t.Fatalf("Discord posts for the pass (want the prune note, then one finish summary): %q", dc.texts)
+	}
+	// The board records the same two messages, the summary once.
+	msgs, err := st.ListMessages(ctx, model.OwnerProject, proj.ID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorded := 0
+	for _, m := range msgs {
+		if strings.Contains(m.Content, summary) {
+			recorded++
+		}
+	}
+	if len(msgs) != 2 || recorded != 1 {
+		t.Fatalf("project channel history: %d messages, summary recorded %d times", len(msgs), recorded)
+	}
+	if got, _ := st.GetRun(ctx, run.ID); got.Status != model.RunFinished || got.OutcomeSummary != summary {
+		t.Fatalf("run after finish: %s %q", got.Status, got.OutcomeSummary)
+	}
 }
