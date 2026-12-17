@@ -49,10 +49,12 @@ func loadPiContextWindows() map[string]int {
 	return parsePiListModels(string(out))
 }
 
-// parsePiListModels reads the table `pi --list-models` prints:
+// parsePiListModels reads the table `pi --list-models` prints (provider and
+// model ids may contain slashes, e.g. Command Code's deepseek/deepseek-v4.1-flash):
 //
-//	provider       model       context  max-out  thinking  images
-//	claude-bridge  claude-...  1M       128K     yes       yes
+//	provider       model                          context  max-out  thinking  images
+//	claude-bridge  claude-...                     1M       128K     yes       yes
+//	commandcode    deepseek/deepseek-v4.1-flash   1M       65.5K    yes       yes
 func parsePiListModels(out string) map[string]int {
 	models := map[string]int{}
 	for i, line := range strings.Split(out, "\n") {

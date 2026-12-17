@@ -110,7 +110,7 @@ func TestApplyBudgetKnobsFlipBudget(t *testing.T) {
 
 func TestApplyModelOverrides(t *testing.T) {
 	c := mustParse(t)
-	if got := ids(c); !slices.Equal(got, []string{"opus", "hydrogen", "deepseek", "flash-next"}) {
+	if got := ids(c); !slices.Equal(got, []string{"opus", "hydrogen", "deepseek-cc-max", "deepseek", "deepseek-cc", "flash-next"}) {
 		t.Fatalf("base order %v", got)
 	}
 
@@ -123,10 +123,10 @@ func TestApplyModelOverrides(t *testing.T) {
 	if _, err := demoted.Resolve(Request{Role: "worker", TierMin: 4}, healthy()); !errors.Is(err, ErrNoCapacity) {
 		t.Fatalf("tier_min 4 with opus demoted: %v", err)
 	}
-	// Opus down to tier 2: hydrogen is the strongest; opus sorts after
-	// deepseek, which the catalog lists first.
+	// Opus down to tier 2: hydrogen is the strongest; at tier 2 the catalog
+	// order is deepseek, deepseek-cc, opus.
 	demoted, _ = c.Apply(Overrides{Models: map[string]ModelOverride{"opus": {Tier: ptr(2)}}})
-	if got := ids(demoted); !slices.Equal(got, []string{"hydrogen", "deepseek", "opus", "flash-next"}) {
+	if got := ids(demoted); !slices.Equal(got, []string{"hydrogen", "deepseek-cc-max", "deepseek", "deepseek-cc", "opus", "flash-next"}) {
 		t.Fatalf("re-sorted order %v", got)
 	}
 	if ch, err := demoted.Resolve(Request{Role: "worker"}, healthy()); err != nil || ch.ModelID != "hydrogen" {
@@ -138,7 +138,7 @@ func TestApplyModelOverrides(t *testing.T) {
 	// Flash Next up to tier 4 joins opus there, before it: the catalog
 	// lists it first.
 	promoted, _ := c.Apply(Overrides{Models: map[string]ModelOverride{"flash-next": {Tier: ptr(4)}}})
-	if got := ids(promoted); !slices.Equal(got, []string{"flash-next", "opus", "hydrogen", "deepseek"}) {
+	if got := ids(promoted); !slices.Equal(got, []string{"flash-next", "opus", "hydrogen", "deepseek-cc-max", "deepseek", "deepseek-cc"}) {
 		t.Fatalf("promoted order %v", got)
 	}
 
@@ -165,6 +165,34 @@ func TestApplyModelOverrides(t *testing.T) {
 	}
 	if !c.Availability(mustModel(t, c, "deepseek"), st).Available {
 		t.Fatal("Apply changed the base's deepseek")
+	}
+
+	// Command Code entries are ordinary models: their tier and
+	// max_concurrent can be overridden independently of OpenCode Go.
+	st = healthy()
+	st.Active["pi:commandcode/deepseek/deepseek-v4.1-flash:high"] = 2
+	if c.Availability(mustModel(t, c, "deepseek-cc"), st).Available {
+		t.Fatal("deepseek-cc at its default limit of 2")
+	}
+	if !c.Availability(mustModel(t, c, "deepseek"), st).Available {
+		t.Fatal("Command Code active runs must not count against deepseek")
+	}
+	ccRaised, warnings := c.Apply(Overrides{Models: map[string]ModelOverride{"deepseek-cc": {MaxConcurrent: ptr(3)}}})
+	if a := ccRaised.Availability(mustModel(t, ccRaised, "deepseek-cc"), st); !a.Available || !a.ConcurrentOK {
+		t.Fatalf("deepseek-cc raised to 3: %+v", a)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], `model "deepseek-cc": max_concurrent 3 is above its Nix default of 2`) {
+		t.Fatalf("raising deepseek-cc above its default must warn: %v", warnings)
+	}
+	ccDemoted, warnings := c.Apply(Overrides{Models: map[string]ModelOverride{"deepseek-cc": {Tier: ptr(1)}}})
+	if len(warnings) > 0 {
+		t.Fatal(warnings)
+	}
+	if m, _ := ccDemoted.ByID("deepseek-cc"); m.Tier != 1 {
+		t.Fatalf("deepseek-cc tier override: %+v", m)
+	}
+	if m, ok := ccDemoted.ByBackend("pi:commandcode/deepseek/deepseek-v4.1-flash:high"); !ok || m.ID != "deepseek-cc" || m.Tier != 1 {
+		t.Fatalf("deepseek-cc backend index not rebuilt: %+v", m)
 	}
 }
 
@@ -213,8 +241,9 @@ func TestValidate(t *testing.T) {
 	good := Overrides{
 		Policy: PolicyOverride{Reserve5hPct: ptr(100.0), PaceSlackPct: ptr(0.0), ReviewerMinTier: ptr(4), TrivialMaxTier: ptr(1), Orchestrator: ptr("opus")},
 		Models: map[string]ModelOverride{
-			"hydrogen": {MaxConcurrent: ptr(5)}, // above the Nix default is allowed
-			"opus":     {Tier: ptr(1)},
+			"hydrogen":    {MaxConcurrent: ptr(5)}, // above the Nix default is allowed
+			"opus":        {Tier: ptr(1)},
+			"deepseek-cc": {MaxConcurrent: ptr(3)},
 		},
 	}
 	if err := c.Validate(good); err != nil {

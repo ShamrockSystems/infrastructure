@@ -106,12 +106,22 @@ let
   # OpenCode Go quota, as long as Go's other models aren't used) or the
   # free local Qwen, and orchestrate with DeepSeek.
   #   quota: the provider whose subscription the runner probes for it
-  #          (internal/usage); none for local models.
+  #          (internal/usage); none for local models. Command Code's
+  #          deepseek-cc entries use their own "commandcode" key, distinct
+  #          from OpenCode Go's "opencode-go", so the two subscriptions
+  #          pace independently once Command Code is probed; until then
+  #          its quota is unknown and counted as available.
   #   max_concurrent: Hydrogen is held to one at a time: the antigravity
   #          bridge warns that automation beyond one person's normal use
   #          risks the account. Flash Next is Strata's single request lane.
-  #   Tier 3 has one fallback after Hydrogen (2026-12-17): deepseek-max
-  #   (Go's DeepSeek at max thinking).
+  #          Command Code is held to 2 per entry (4 across both): it is an
+  #          unofficial provider bridge on a subscription plan, so start
+  #          conservative.
+  #   Tier 3 has two fallbacks after Hydrogen (2026-12-17): deepseek-max
+  #   (Go's DeepSeek at max thinking) and deepseek-cc-max (Command Code).
+  # Go is listed before Command Code at each tier so today's OpenCode Go
+  # dispatch stays first and Command Code is the overflow fallback; both
+  # are separate catalog ids/backends, not a hidden DeepSeek pool.
   modelCatalog = {
     models = [
       {
@@ -142,6 +152,15 @@ let
         notes = "OpenCode Go, max thinking";
       }
       {
+        id = "deepseek-cc-max";
+        label = "DeepSeek V4.1 Flash · max (Command Code)";
+        tier = 3;
+        backend = "pi:commandcode/deepseek/deepseek-v4.1-flash:max";
+        quota = "commandcode";
+        max_concurrent = 2;
+        notes = "Command Code, max thinking";
+      }
+      {
         id = "deepseek";
         label = "DeepSeek V4.1 Flash · high";
         tier = 2;
@@ -149,6 +168,15 @@ let
         quota = "opencode-go";
         max_concurrent = 6;
         notes = "OpenCode Go";
+      }
+      {
+        id = "deepseek-cc";
+        label = "DeepSeek V4.1 Flash · high (Command Code)";
+        tier = 2;
+        backend = "pi:commandcode/deepseek/deepseek-v4.1-flash:high";
+        quota = "commandcode";
+        max_concurrent = 2;
+        notes = "Command Code";
       }
       {
         id = "flash-next";
