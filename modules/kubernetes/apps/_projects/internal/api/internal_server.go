@@ -123,6 +123,12 @@ func (s *InternalServer) handleSTSAssume(w http.ResponseWriter, r *http.Request)
 		apiErr(w, http.StatusForbidden, "unknown virtual role")
 		return
 	}
+	// Special roles are additive web-only capabilities: no workload or agent
+	// session may ever assume one, even if it is bound to the principal.
+	if role.Special {
+		apiErr(w, http.StatusForbidden, "special roles cannot be assumed")
+		return
+	}
 	ok, err := s.store.CanAssumeRole(r.Context(), p.ID, role.Name, req.Projects)
 	if err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())

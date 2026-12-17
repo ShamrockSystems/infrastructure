@@ -315,7 +315,7 @@ function Sidebar(props: { slug: string }) {
         </Show>
       </nav>
       <div class="side-foot">
-        <Show when={can('project:manage')}>
+        <Show when={can('project:manage') || (me()?.special_roles?.length || 0) > 0}>
           <NavItem href="/admin" active={page() === 'admin'}>
             Access
           </NavItem>
@@ -325,6 +325,7 @@ function Sidebar(props: { slug: string }) {
             <div class="me-name">{me()?.principal?.display_name}</div>
             <div class="muted small">
               {me()?.role?.name}
+              <Show when={(me()?.special_roles?.length || 0) > 0}> + {me()?.special_roles?.join(', ')}</Show>
               <Show when={me()?.discord_enabled}> · Discord on</Show>
             </div>
           </div>

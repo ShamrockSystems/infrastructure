@@ -43,6 +43,12 @@ export function AdminPage() {
   });
 
   const manage = () => can('project:manage');
+  const canGrant = (r: VirtualRole) => (r.special ? r.capabilities.length > 0 && r.capabilities.every((c) => can(c)) : manage());
+  const canManageBinding = (b: RoleBinding) => {
+    const r = roles().find((x) => x.name === b.role_name);
+    return Boolean(r && canGrant(r));
+  };
+  const canBindSome = () => roles().some((r) => r.special && canGrant(r));
 
   return (
     <div class="page">
@@ -112,7 +118,7 @@ export function AdminPage() {
                                 <Show when={b.project_id}>
                                   <span class="muted"> · {projectName(b.project_id)}</span>
                                 </Show>
-                                <Show when={manage()}>
+                                <Show when={canManageBinding(b)}>
                                   <button aria-label={`Remove ${b.role_name}`} onClick={() => void unbind(b, p)}>
                                     ×
                                   </button>
@@ -120,7 +126,7 @@ export function AdminPage() {
                               </span>
                             )}
                           </For>
-                          <Show when={manage()}>
+                          <Show when={manage() || canBindSome()}>
                             <Button size="sm" variant="ghost" onClick={() => setBinding(p)}>
                               + role
                             </Button>
@@ -142,15 +148,23 @@ export function AdminPage() {
               {(r) => (
                 <details class="role-card">
                   <summary>
-                    <strong>{r.name}</strong> <span class="muted">{r.description}</span>
+                    <strong>{r.name}</strong>
+                    <Show when={r.special}>
+                      {' '}
+                      <Badge tone="accent" title="Additive: never a session's role, cannot be assumed, binds globally">
+                        special
+                      </Badge>
+                    </Show>{' '}
+                    <span class="muted">{r.description}</span>
                   </summary>
                   <div class="row">
                     <For each={r.capabilities}>{(c) => <span class="tag mono">{c}</span>}</For>
                   </div>
                   <p class="muted small">
+                    {r.special ? 'Additive: bound globally only, never a session\'s role, never assumable. ' : ''}
                     {r.require_swarm_eligible ? 'Only swarm-eligible tickets. ' : ''}
                     {r.require_pr_for_review ? 'Needs a PR to move a ticket to review. ' : ''}
-                    Sessions last up to {Math.round(r.max_ttl_seconds / 60)} minutes.
+                    <Show when={!r.special}>Sessions last up to {Math.round(r.max_ttl_seconds / 60)} minutes.</Show>
                   </p>
                 </details>
               )}
@@ -260,13 +274,14 @@ function AddPrincipal(props: { onClose: () => void; onDone: () => void }) {
 }
 
 function BindRole(props: { principal: Principal; roles: VirtualRole[]; existing: RoleBinding[]; onClose: () => void; onDone: () => void }) {
-  const available = createMemo(() => props.roles.filter((r) => !props.existing.some((b) => b.role_name === r.name && !b.project_id)));
+  const canGrant = (r: VirtualRole) => (r.special ? r.capabilities.length > 0 && r.capabilities.every((c) => can(c)) : can('project:manage'));
+  const available = createMemo(() => props.roles.filter((r) => canGrant(r) && !props.existing.some((b) => b.role_name === r.name && !b.project_id)));
   const [role, setRole] = createSignal(available()[0]?.name || '');
   const [project, setProject] = createSignal('');
   const desc = () => props.roles.find((r) => r.name === role());
   const [busy, submit] = action(async () => {
     if (!role()) throw new Error('Pick a role');
-    await api.createBinding({ principal_id: props.principal.id, role_name: role(), project_id: project() || null });
+    await api.createBinding({ principal_id: props.principal.id, role_name: role(), project_id: desc()?.special ? null : project() || null });
     toast(`${props.principal.display_name} can now act as ${role()}`);
     props.onDone();
   });
@@ -287,15 +302,20 @@ function BindRole(props: { principal: Principal; roles: VirtualRole[]; existing:
       <div class="stack">
         <Field label="Role" hint={desc()?.description}>
           <select value={role()} onChange={(e) => setRole(e.currentTarget.value)} autofocus>
-            <For each={available()}>{(r) => <option value={r.name}>{r.name}</option>}</For>
+            <For each={available()}>{(r) => <option value={r.name}>{r.name}{r.special ? ' (special)' : ''}</option>}</For>
           </select>
         </Field>
-        <Field label="In" hint="Limit the role to one project, or allow it everywhere">
-          <select value={project()} onChange={(e) => setProject(e.currentTarget.value)}>
-            <option value="">All projects</option>
-            <For each={projects()}>{(p) => <option value={p.id}>{p.name}</option>}</For>
-          </select>
-        </Field>
+        <Show
+          when={!desc()?.special}
+          fallback={<p class="muted small">Special roles always apply globally; they cannot be scoped to one project.</p>}
+        >
+          <Field label="In" hint="Limit the role to one project, or allow it everywhere">
+            <select value={project()} onChange={(e) => setProject(e.currentTarget.value)}>
+              <option value="">All projects</option>
+              <For each={projects()}>{(p) => <option value={p.id}>{p.name}</option>}</For>
+            </select>
+          </Field>
+        </Show>
       </div>
     </Dialog>
   );

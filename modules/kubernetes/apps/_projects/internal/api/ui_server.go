@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -165,7 +166,16 @@ func (s *UIServer) sessionCaller(r *http.Request) (auth.Caller, auth.WebSessionC
 		// Authenticated human with no write binding gets read-only role.
 		role = model.VirtualRole{Name: "viewer"}
 	}
-	return auth.Caller{Principal: p, Role: role, SessionRef: "web"}, sess, nil
+	specials, err := s.store.ListGlobalSpecialRoles(r.Context(), p.ID)
+	if err != nil {
+		return auth.Caller{}, auth.WebSessionClaims{}, err
+	}
+	caller := auth.Caller{Principal: p, Role: role, SessionRef: "web", SpecialRoles: []string{}}
+	for _, sr := range specials {
+		caller.SpecialRoles = append(caller.SpecialRoles, sr.Name)
+		caller.ExtraCaps = append(caller.ExtraCaps, sr.Capabilities...)
+	}
+	return caller, sess, nil
 }
 
 func (s *UIServer) requireSession(checkCSRF bool, next func(http.ResponseWriter, *http.Request, auth.Caller)) http.HandlerFunc {
@@ -201,6 +211,8 @@ func (s *UIServer) handleMe(w http.ResponseWriter, r *http.Request) {
 		"authenticated":                true,
 		"principal":                    caller.Principal,
 		"role":                         caller.Role,
+		"capabilities":                 caller.Capabilities(),
+		"special_roles":                caller.SpecialRoles,
 		"csrf":                         sess.CSRF,
 		"discord_enabled":              s.discord != nil && s.discord.Enabled(),
 		"default_orchestrator_backend": s.dispatch.DefaultOrchestrator(r.Context()),
@@ -1100,10 +1112,6 @@ func (s *UIServer) handleCreatePrincipal(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *UIServer) handleCreateBinding(w http.ResponseWriter, r *http.Request, c auth.Caller) {
-	if err := c.RequireCap(model.CapProjectManage, ""); err != nil {
-		apiErr(w, http.StatusForbidden, err.Error())
-		return
-	}
 	var req struct {
 		PrincipalID string  `json:"principal_id"`
 		RoleName    string  `json:"role_name"`
@@ -1111,6 +1119,23 @@ func (s *UIServer) handleCreateBinding(w http.ResponseWriter, r *http.Request, c
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	role, err := s.store.GetVirtualRole(r.Context(), req.RoleName)
+	if errors.Is(err, store.ErrNotFound) {
+		apiErr(w, http.StatusBadRequest, "unknown role")
+		return
+	}
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := c.RequireGrantRole(role); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if role.Special && req.ProjectID != nil {
+		apiErr(w, http.StatusBadRequest, "special roles can only be bound globally")
 		return
 	}
 	if err := s.store.BindPrincipalRole(r.Context(), req.PrincipalID, req.RoleName, req.ProjectID); err != nil {
@@ -1305,21 +1330,35 @@ func (s *UIServer) handleSchedulePreview(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *UIServer) handleDeleteBinding(w http.ResponseWriter, r *http.Request, c auth.Caller) {
-	if err := c.RequireCap(model.CapProjectManage, ""); err != nil {
-		apiErr(w, http.StatusForbidden, err.Error())
-		return
-	}
 	id := r.PathValue("id")
 	bindings, err := s.store.ListRoleBindings(r.Context())
 	if err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	for _, b := range bindings {
-		if b.ID == id && b.PrincipalID == c.Principal.ID && b.RoleName == c.Role.Name {
-			apiErr(w, http.StatusConflict, "that is the binding you are signed in with: removing it would lock you out")
-			return
+	var target *model.PrincipalRoleBinding
+	for i := range bindings {
+		if bindings[i].ID == id {
+			target = &bindings[i]
+			break
 		}
+	}
+	if target == nil {
+		apiErr(w, http.StatusNotFound, "binding not found")
+		return
+	}
+	role, err := s.store.GetVirtualRole(r.Context(), target.RoleName)
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := c.RequireGrantRole(role); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if target.PrincipalID == c.Principal.ID && (target.RoleName == c.Role.Name || slices.Contains(c.SpecialRoles, target.RoleName)) {
+		apiErr(w, http.StatusConflict, "that is the binding you are signed in with: removing it would lock you out")
+		return
 	}
 	b, err := s.store.DeleteRoleBinding(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {

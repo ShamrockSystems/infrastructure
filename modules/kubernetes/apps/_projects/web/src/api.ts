@@ -41,6 +41,7 @@ export interface VirtualRole {
   name: string;
   description: string;
   capabilities: string[];
+  special: boolean;
   require_swarm_eligible: boolean;
   require_pr_for_review: boolean;
   max_ttl_seconds: number;
@@ -61,6 +62,8 @@ export interface MeResponse {
   default_orchestrator_prompt?: string;
   principal?: Principal;
   role?: VirtualRole;
+  capabilities?: string[];
+  special_roles?: string[];
   csrf?: string;
 }
 

@@ -121,8 +121,8 @@ func SeedDefaults(ctx context.Context, pool *pgxpool.Pool, cfg SeedConfig) error
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO virtual_roles (
 				name, description, capabilities, allowed_create_statuses, allowed_transitions,
-				require_swarm_eligible, require_pr_for_review, max_ttl_seconds, ping_cooldown_seconds
-			) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6, $7, $8, $9)
+				require_swarm_eligible, require_pr_for_review, max_ttl_seconds, ping_cooldown_seconds, special
+			) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10)
 			ON CONFLICT (name) DO UPDATE SET
 				description = EXCLUDED.description,
 				capabilities = EXCLUDED.capabilities,
@@ -131,9 +131,10 @@ func SeedDefaults(ctx context.Context, pool *pgxpool.Pool, cfg SeedConfig) error
 				require_swarm_eligible = EXCLUDED.require_swarm_eligible,
 				require_pr_for_review = EXCLUDED.require_pr_for_review,
 				max_ttl_seconds = EXCLUDED.max_ttl_seconds,
-				ping_cooldown_seconds = EXCLUDED.ping_cooldown_seconds
+				ping_cooldown_seconds = EXCLUDED.ping_cooldown_seconds,
+				special = EXCLUDED.special
 		`, r.Name, r.Description, string(caps), string(createStatuses), string(transitions),
-			r.RequireSwarmEligible, r.RequirePRForReview, r.MaxTTLSeconds, r.PingCooldownSeconds); err != nil {
+			r.RequireSwarmEligible, r.RequirePRForReview, r.MaxTTLSeconds, r.PingCooldownSeconds, r.Special); err != nil {
 			return fmt.Errorf("seed role %s: %w", r.Name, err)
 		}
 	}
@@ -149,12 +150,14 @@ func SeedDefaults(ctx context.Context, pool *pgxpool.Pool, cfg SeedConfig) error
 		`, cfg.Issuer, cfg.OperatorSub, cfg.OperatorDiscord).Scan(&opID); err != nil {
 			return fmt.Errorf("seed operator principal: %w", err)
 		}
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO principal_role_bindings (principal_id, role_name, project_id)
-			VALUES ($1, 'operator', NULL)
-			ON CONFLICT DO NOTHING
-		`, opID); err != nil {
-			return err
+		for _, roleName := range []string{"operator", "budgeter"} {
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO principal_role_bindings (principal_id, role_name, project_id)
+				VALUES ($1, $2, NULL)
+				ON CONFLICT DO NOTHING
+			`, opID, roleName); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -276,6 +279,20 @@ func defaultVirtualRoles() []model.VirtualRole {
 			AllowedTransitions:    allTrans,
 			MaxTTLSeconds:         43200,
 			PingCooldownSeconds:   0,
+		},
+		{
+			// Additive role: never a session's primary role and refused by
+			// STS; its capability is added to a human's primary role when
+			// bound globally. Budget is global, so project bindings are put
+			// on this role at the API instead.
+			Name:        "budgeter",
+			Description: "Additive budget role: may grant or revoke the budget role and manage model budget settings.",
+			Capabilities: []string{
+				model.CapBudgetManage,
+			},
+			Special:             true,
+			MaxTTLSeconds:       43200,
+			PingCooldownSeconds: 0,
 		},
 		{
 			Name:        "orchestrator",

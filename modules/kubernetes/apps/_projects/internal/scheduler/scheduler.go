@@ -59,6 +59,7 @@ type schedulerStore interface {
 	HasActiveRunForSchedule(ctx context.Context, scheduleID string) (bool, error)
 	ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error)
 	GetProjectBySlug(ctx context.Context, slug string) (model.Project, error)
+	PruneEvents(ctx context.Context, olderThan time.Time) (int64, error)
 }
 
 type Scheduler struct {

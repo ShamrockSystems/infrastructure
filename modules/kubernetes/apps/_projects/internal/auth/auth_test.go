@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +100,58 @@ func TestOrchestratorCanCreateTicketsInAllowedStatuses(t *testing.T) {
 	}
 	if err := caller.ValidateCreateTicket("other-project", model.StatusTriage); err == nil {
 		t.Fatal("orchestrator create outside project scope unexpectedly allowed")
+	}
+}
+
+func TestCallerSpecialRoleCapabilities(t *testing.T) {
+	operatorRole := model.VirtualRole{
+		Name:         "operator",
+		Capabilities: []string{model.CapProjectManage, model.CapRunDispatch},
+	}
+	budgeterRole := model.VirtualRole{
+		Name:         "budgeter",
+		Capabilities: []string{model.CapBudgetManage},
+		Special:      true,
+	}
+	viewerRole := model.VirtualRole{Name: "viewer"}
+
+	operator := Caller{Role: operatorRole, Principal: model.Principal{ID: "p_op"}}
+	if operator.HasCap(model.CapBudgetManage) {
+		t.Fatal("operator alone must not hold budget:manage")
+	}
+	if err := operator.RequireGrantRole(budgeterRole); err == nil {
+		t.Fatal("operator without budget:manage must not grant the special role")
+	}
+	if err := operator.RequireGrantRole(model.VirtualRole{Name: "worker"}); err != nil {
+		t.Fatalf("operator with project:manage should grant an ordinary role: %v", err)
+	}
+
+	withBudgeter := Caller{
+		Role:         operatorRole,
+		Principal:    model.Principal{ID: "p_op"},
+		ExtraCaps:    budgeterRole.Capabilities,
+		SpecialRoles: []string{budgeterRole.Name},
+	}
+	if !withBudgeter.HasCap(model.CapBudgetManage) {
+		t.Fatal("operator + budgeter should hold budget:manage")
+	}
+	caps := withBudgeter.Capabilities()
+	if !slices.Contains(caps, model.CapProjectManage) || !slices.Contains(caps, model.CapBudgetManage) {
+		t.Fatalf("effective capabilities = %v, want operator and budgeter capabilities", caps)
+	}
+	if err := withBudgeter.RequireGrantRole(budgeterRole); err != nil {
+		t.Fatalf("operator + budgeter should grant the special role: %v", err)
+	}
+
+	viewer := Caller{Role: viewerRole, ExtraCaps: budgeterRole.Capabilities, SpecialRoles: []string{budgeterRole.Name}}
+	if !viewer.HasCap(model.CapBudgetManage) {
+		t.Fatal("viewer + budgeter should hold budget:manage")
+	}
+	if err := viewer.RequireGrantRole(budgeterRole); err != nil {
+		t.Fatalf("budgeter holder should grant the special role: %v", err)
+	}
+	if err := viewer.RequireGrantRole(model.VirtualRole{Name: "worker"}); err == nil {
+		t.Fatal("viewer without project:manage must not grant an ordinary role")
 	}
 }
 

@@ -133,19 +133,21 @@ const (
 )
 
 const (
-	CapProjectManage    = "project:manage"
-	CapScheduleManage   = "schedule:manage"
-	CapEpicManage       = "epic:manage"
-	CapTicketCreate     = "ticket:create"
-	CapTicketEdit       = "ticket:edit"
-	CapTicketTransition = "ticket:transition"
-	CapTicketCloseDone  = "ticket:close_done"
-	CapTicketClaim      = "ticket:claim_lease"
-	CapRunDispatch      = "run:dispatch"
-	CapRunStop          = "run:stop"
-	CapDiscordPost      = "discord:post_message"
-	CapDiscordPing      = "discord:ping_operator"
-	CapHerdrSteer       = "herdr:steer"
+	CapProjectManage     = "project:manage"
+	CapScheduleManage    = "schedule:manage"
+	CapEpicManage        = "epic:manage"
+	CapTicketCreate      = "ticket:create"
+	CapTicketEdit        = "ticket:edit"
+	CapTicketTransition  = "ticket:transition"
+	CapTicketCloseDone   = "ticket:close_done"
+	CapTicketClaim       = "ticket:claim_lease"
+	CapRunDispatch       = "run:dispatch"
+	CapRunStop           = "run:stop"
+	CapDiscordPost       = "discord:post_message"
+	CapDiscordPing       = "discord:ping_operator"
+	CapDiscordCreateChan = "discord:create_channel"
+	CapHerdrSteer        = "herdr:steer"
+	CapBudgetManage      = "budget:manage"
 )
 
 type Principal struct {
@@ -166,9 +168,13 @@ type TransitionRule struct {
 }
 
 type VirtualRole struct {
-	Name                  string           `json:"name"`
-	Description           string           `json:"description"`
-	Capabilities          []string         `json:"capabilities"`
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	Capabilities []string `json:"capabilities"`
+	// Special marks an additive role: it is never selected as a session's
+	// primary role and cannot be assumed through STS; its capabilities are
+	// added to a web human's primary role when bound globally.
+	Special               bool             `json:"special"`
 	AllowedCreateStatuses []TicketStatus   `json:"allowed_create_statuses"`
 	AllowedTransitions    []TransitionRule `json:"allowed_transitions"`
 	RequireSwarmEligible  bool             `json:"require_swarm_eligible"`

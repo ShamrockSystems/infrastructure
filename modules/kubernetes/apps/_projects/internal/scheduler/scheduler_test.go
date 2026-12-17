@@ -79,6 +79,10 @@ func (f *fakeSchedulerStore) GetProjectBySlug(context.Context, string) (model.Pr
 	return f.project, nil
 }
 
+func (f *fakeSchedulerStore) PruneEvents(context.Context, time.Time) (int64, error) {
+	return 0, nil
+}
+
 type fakeLockConn struct {
 	events *[]string
 

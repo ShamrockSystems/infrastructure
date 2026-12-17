@@ -21,7 +21,7 @@ setUnauthorizedHandler(() => {
   if (m?.authenticated) setMe({ ...m, authenticated: false });
 });
 
-export const caps = () => me()?.role?.capabilities || [];
+export const caps = () => me()?.capabilities || [];
 export const can = (cap: string) => caps().includes(cap);
 
 export async function loadMe() {

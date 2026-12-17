@@ -162,25 +162,60 @@ func (s *Store) ListRoleBindings(ctx context.Context) ([]model.PrincipalRoleBind
 	return out, rows.Err()
 }
 
-func (s *Store) GetVirtualRole(ctx context.Context, name string) (model.VirtualRole, error) {
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanVirtualRole(row rowScanner) (model.VirtualRole, error) {
 	var r model.VirtualRole
 	var caps, createSt, trans []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT name, description, capabilities, allowed_create_statuses, allowed_transitions,
-		       require_swarm_eligible, require_pr_for_review, max_ttl_seconds, ping_cooldown_seconds
-		FROM virtual_roles WHERE name = $1
-	`, name).Scan(&r.Name, &r.Description, &caps, &createSt, &trans,
-		&r.RequireSwarmEligible, &r.RequirePRForReview, &r.MaxTTLSeconds, &r.PingCooldownSeconds)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return model.VirtualRole{}, ErrNotFound
-	}
-	if err != nil {
+	if err := row.Scan(&r.Name, &r.Description, &caps, &createSt, &trans,
+		&r.RequireSwarmEligible, &r.RequirePRForReview, &r.MaxTTLSeconds, &r.PingCooldownSeconds, &r.Special); err != nil {
 		return model.VirtualRole{}, err
 	}
 	_ = json.Unmarshal(caps, &r.Capabilities)
 	_ = json.Unmarshal(createSt, &r.AllowedCreateStatuses)
 	_ = json.Unmarshal(trans, &r.AllowedTransitions)
 	return r, nil
+}
+
+func (s *Store) GetVirtualRole(ctx context.Context, name string) (model.VirtualRole, error) {
+	r, err := scanVirtualRole(s.pool.QueryRow(ctx, `
+		SELECT name, description, capabilities, allowed_create_statuses, allowed_transitions,
+		       require_swarm_eligible, require_pr_for_review, max_ttl_seconds, ping_cooldown_seconds, special
+		FROM virtual_roles WHERE name = $1
+	`, name))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.VirtualRole{}, ErrNotFound
+	}
+	return r, err
+}
+
+// ListGlobalSpecialRoles returns the special roles bound globally to a
+// principal. Their capabilities are additive: the web session unions them
+// into the caller's primary role, and they are never assumed via STS.
+func (s *Store) ListGlobalSpecialRoles(ctx context.Context, principalID string) ([]model.VirtualRole, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT vr.name, vr.description, vr.capabilities, vr.allowed_create_statuses, vr.allowed_transitions,
+		       vr.require_swarm_eligible, vr.require_pr_for_review, vr.max_ttl_seconds, vr.ping_cooldown_seconds, vr.special
+		FROM principal_role_bindings b
+		JOIN virtual_roles vr ON vr.name = b.role_name
+		WHERE b.principal_id = $1 AND b.project_id IS NULL AND vr.special
+		ORDER BY vr.name
+	`, principalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.VirtualRole{}
+	for rows.Next() {
+		r, err := scanVirtualRole(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) ListVirtualRoles(ctx context.Context) ([]model.VirtualRole, error) {
@@ -212,8 +247,9 @@ func (s *Store) CanAssumeRole(ctx context.Context, principalID, roleName string,
 	var global bool
 	if err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS(
-			SELECT 1 FROM principal_role_bindings
-			WHERE principal_id = $1 AND role_name = $2 AND project_id IS NULL
+			SELECT 1 FROM principal_role_bindings b
+			JOIN virtual_roles vr ON vr.name = b.role_name
+			WHERE b.principal_id = $1 AND b.role_name = $2 AND b.project_id IS NULL AND NOT vr.special
 		)
 	`, principalID, roleName).Scan(&global); err != nil {
 		return false, err
@@ -228,6 +264,7 @@ func (s *Store) CanAssumeRole(ctx context.Context, principalID, roleName string,
 	if err := s.pool.QueryRow(ctx, `
 		SELECT count(DISTINCT p.slug)
 		FROM principal_role_bindings b
+		JOIN virtual_roles vr ON vr.name = b.role_name AND NOT vr.special
 		JOIN projects p ON p.id = b.project_id
 		WHERE b.principal_id = $1 AND b.role_name = $2 AND p.slug = ANY($3)
 	`, principalID, roleName, projectSlugs).Scan(&count); err != nil {
@@ -241,7 +278,8 @@ func (s *Store) HighestHumanRole(ctx context.Context, principalID string) (model
 	err := s.pool.QueryRow(ctx, `
 		SELECT b.role_name
 		FROM principal_role_bindings b
-		WHERE b.principal_id = $1 AND b.project_id IS NULL
+		JOIN virtual_roles vr ON vr.name = b.role_name
+		WHERE b.principal_id = $1 AND b.project_id IS NULL AND NOT vr.special
 		ORDER BY CASE b.role_name
 			WHEN 'operator' THEN 1
 			WHEN 'orchestrator' THEN 2
