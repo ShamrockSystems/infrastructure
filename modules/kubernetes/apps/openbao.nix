@@ -33,6 +33,20 @@
 # label OpenBao's Kubernetes service registration keeps on its own pod), so
 # it has no endpoint until the cluster is initialised and unsealed.
 #
+# Monitoring (operator's decision, 2026-12-17: "Yes to bao metric
+# listener"): a dedicated listener on [::]:8203 serves only metrics, over
+# the same Let's Encrypt certificate. The primary listener (8200) disallows
+# metrics, and 8203 is on neither Service: VMAgent scrapes the pods directly
+# through the VMPodScrape in ./monitoring-apps.nix, and the
+# CiliumNetworkPolicy below admits only the VMAgent pods. A dedicated
+# listener beats a standing read token: no new credential to store in sops
+# or rotate, and the authenticated API listener stays clean. VMAgent's
+# VictoriaMetrics image is the Alpine-based variant (`victoriametrics/vmagent:
+# v1.157.0`, not `-scratch`), whose base copies Alpine's ca-certificates
+# (`/etc/ssl/certs/ca-certificates.crt`, including Let's Encrypt's roots), so
+# the scrape verifies the certificate with `tlsConfig.serverName` and no
+# extra CA mount.
+#
 # A second listener, on the pod's loopback only (8202), keeps the legacy
 # unauthenticated rekey and generate-root endpoints, which OpenBao turns
 # off by default since 2.5 because anyone who can reach them can cancel an
@@ -82,6 +96,8 @@ let
   clusterPort = 8201;
   # Loopback only: the ceremony's port-forwards (see the header).
   ceremonyPort = 8202;
+  # Dedicated metrics-only listener, scraped by VMAgent (see the header).
+  metricsPort = 8203;
   # 65532 is the "nonroot" uid the other Nix images here run as.
   uid = 65532;
 
@@ -137,6 +153,7 @@ in
     }:
     let
       inherit (import ./_nix-image.nix { inherit pkgs nix-snapshotter; }) buildNixImage;
+      monitoring = import ./_monitoring.nix;
       address = addressOf cluster;
       labels."app.kubernetes.io/name" = app;
       pods = serverNames cluster;
@@ -249,11 +266,31 @@ in
         # directory is in the image (SHAMROCK_OPENBAO_PLUGINS).
         plugin_directory = "${githubPlugin.directory}"
 
+        telemetry {
+          prometheus_retention_time = "30s"
+          disable_hostname          = true
+        }
+
         listener "tcp" {
           address         = "[::]:${toString apiPort}"
           cluster_address = "[::]:${toString clusterPort}"
           tls_cert_file   = "/tls/tls.crt"
           tls_key_file    = "/tls/tls.key"
+          telemetry {
+            disallow_metrics = true
+          }
+        }
+
+        # Metrics only and unauthenticated, for VMAgent only (the
+        # CiliumNetworkPolicy restricts it to the VMAgent pods).
+        listener "tcp" {
+          address       = "[::]:${toString metricsPort}"
+          tls_cert_file = "/tls/tls.crt"
+          tls_key_file  = "/tls/tls.key"
+          telemetry {
+            metrics_only                   = true
+            unauthenticated_metrics_access = true
+          }
         }
 
         # Loopback only: reached by `kubectl port-forward` alone (the header).
@@ -426,6 +463,11 @@ in
                       {
                         name = "cluster";
                         containerPort = clusterPort;
+                        protocol = "TCP";
+                      }
+                      {
+                        name = "metrics";
+                        containerPort = metricsPort;
                         protocol = "TCP";
                       }
                     ];
@@ -756,6 +798,25 @@ in
                       ports = [
                         {
                           port = toString clusterPort;
+                          protocol = "TCP";
+                        }
+                      ];
+                    }
+                  ];
+                }
+                # Metrics-only listener: VMAgent pods only. VMAgent is in
+                # the ambient mesh and OpenBao is not, but ztunnel passes
+                # unmeshed destinations through with the original source IP
+                # spoofed, so Cilium sees the VMAgent pod's identity here
+                # rather than ztunnel's; the helper's labels are the same
+                # selector the VMAuth ingest policy uses.
+                {
+                  fromEndpoints = monitoring.vmagentCiliumPeers cluster;
+                  toPorts = [
+                    {
+                      ports = [
+                        {
+                          port = toString metricsPort;
                           protocol = "TCP";
                         }
                       ];

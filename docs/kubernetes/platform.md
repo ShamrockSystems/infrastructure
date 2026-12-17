@@ -96,7 +96,14 @@
   `operator.victoriametrics.com` kinds (`status.updateStatus`), so
   `argocd.nix` needs no custom Lua. Query pod logs after a merge with
   `{kubernetes.pod_namespace="argocd", kubernetes.pod_node_name="hellebore0"}`
-  (or `* | stats by (kubernetes.pod_namespace) count() rows` for volume). Host
+  (or `* | stats by (kubernetes.pod_namespace) count() rows` for volume).
+  OpenBao exposes a dedicated metrics-only unauthenticated TLS listener on
+  8203 (same Let's Encrypt certificate; the primary 8200 listener disallows
+  metrics, 8203 is on neither Service, and its CiliumNetworkPolicy admits
+  only VMAgent pods); the day-2 `VMPodScrape` in `monitoring-apps` scrapes
+  all three servers on port `metrics`, path `/v1/sys/metrics`,
+  `format=prometheus`, `tlsConfig.serverName=bao.lan.shamrock.systems`
+  (verify the certificate against VMAgent's Alpine ca-certificates). Host
   push (INFRA-9/10/11), UPS (INFRA-12), the remaining per-app monitors
   (INFRA-13; CNPG operator and databases are in place through
   `_monitoring.nix`, as are cert-manager and Kyverno through their charts),

@@ -53,8 +53,12 @@
   nixbot effects with their ID tokens (`nixbot`), workloads with Keycloak
   tokens (`keycloak`). A CronJob saves a Raft snapshot daily into the RGW
   bucket `openbao-backup` (30 days); a snapshot opens only with the shares
-  current when it was taken. The deploy SSH CA (`ssh-deploy`,
-  `modules/ci/deploy-ca.nix`) signs CI's deploy effects 10-minute
+  current when it was taken. VMAgent scrapes all three servers through
+  OpenBao's dedicated unauthenticated metrics-only TLS listener on 8203
+  (`metrics`, same Let's Encrypt cert; the primary 8200 listener disallows
+  metrics, 8203 is on neither Service, and Cilium admits only the VMAgent
+  pods) via the `VMPodScrape` in `monitoring-apps`. The deploy SSH CA
+  (`ssh-deploy`, `modules/ci/deploy-ca.nix`) signs CI's deploy effects 10-minute
   certificates, each valid only for its own host's `deploy` user (and
   `deploy-jump`), once `keys.deployCa` is set; break-glass is the
   operator's own `just switch`, which doesn't need OpenBao.
