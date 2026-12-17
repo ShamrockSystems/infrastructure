@@ -49,3 +49,27 @@ func TestDeadChannelName(t *testing.T) {
 		t.Fatalf("dead channel name not sanitized: %q", n)
 	}
 }
+
+func TestSessionAvatarURL(t *testing.T) {
+	a := SessionAvatarURL("run-11112222")
+	if a == "" || !strings.HasPrefix(a, "https://api.dicebear.com/11.x/landscape/png?") {
+		t.Fatalf("unexpected avatar URL %q", a)
+	}
+	if !strings.Contains(a, "seed=run-11112222") {
+		t.Fatalf("avatar URL %q is not seeded by the session", a)
+	}
+	if again := SessionAvatarURL("run-11112222"); again != a {
+		t.Fatalf("not deterministic: %q != %q", a, again)
+	}
+	if b := SessionAvatarURL("run-33334444"); b == a {
+		t.Fatalf("different sessions share avatar %q", a)
+	}
+	for _, empty := range []string{"", "  "} {
+		if got := SessionAvatarURL(empty); got != "" {
+			t.Fatalf("empty session %q should keep the default icon, got %q", empty, got)
+		}
+	}
+	if got := SessionAvatarURL("a b&c=d"); !strings.Contains(got, "seed=a+b%26c%3Dd") {
+		t.Fatalf("seed not query-escaped: %q", got)
+	}
+}
