@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,8 +13,10 @@ const testCatalog = `{
   "models": [
     {"id": "flash-next", "label": "Qwen Flash Next", "tier": 1, "backend": "qwen:high", "max_concurrent": 1},
     {"id": "deepseek", "label": "DeepSeek", "tier": 2, "backend": "go:deepseek-v4.1-flash:high", "quota": "opencode-go", "max_concurrent": 3},
+    {"id": "deepseek-cc", "label": "DeepSeek (Command Code)", "tier": 2, "backend": "pi:commandcode/deepseek/deepseek-v4.1-flash:high", "quota": "commandcode", "max_concurrent": 2},
     {"id": "opus", "label": "Opus", "tier": 4, "backend": "pi:claude-bridge/claude-opus-5-5:high", "quota": "claude", "max_concurrent": 2},
-    {"id": "hydrogen", "label": "Hydrogen", "tier": 3, "backend": "pi:antigravity/gemini-4-hydrogen:high", "quota": "antigravity", "max_concurrent": 1}
+    {"id": "hydrogen", "label": "Hydrogen", "tier": 3, "backend": "pi:antigravity/gemini-4-hydrogen:high", "quota": "antigravity", "max_concurrent": 1},
+    {"id": "deepseek-cc-max", "label": "DeepSeek max (Command Code)", "tier": 3, "backend": "pi:commandcode/deepseek/deepseek-v4.1-flash:max", "quota": "commandcode", "max_concurrent": 2}
   ],
   "tiers": {"4": "strong", "3": "high-mid", "2": "mid", "1": "low-mid"},
   "policy": {"orchestrator": "deepseek", "reviewer_min_tier": 3, "trivial_max_tier": 2, "reserve_5h_pct": 80, "pace_slack_pct": 10}
@@ -28,6 +31,7 @@ func healthy() State {
 		"claude":      {Provider: "claude", FetchedAt: now, Windows: []Window{{Name: "5h", UsedPct: 10, ResetsAt: at(3 * time.Hour)}, {Name: "weekly", UsedPct: 40, ResetsAt: at(3 * 24 * time.Hour)}}},
 		"antigravity": {Provider: "antigravity", FetchedAt: now, Windows: []Window{{Name: "5h", UsedPct: 0, ResetsAt: at(5 * time.Hour)}, {Name: "weekly", UsedPct: 20, ResetsAt: at(5 * 24 * time.Hour)}}},
 		"opencode-go": {Provider: "opencode-go", FetchedAt: now, Windows: []Window{{Name: "5h", UsedPct: 0, ResetsAt: at(5 * time.Hour)}, {Name: "monthly", UsedPct: 72, ResetsAt: at(9 * 24 * time.Hour)}}},
+		"commandcode": {Provider: "commandcode", FetchedAt: now, Windows: []Window{{Name: "5h", UsedPct: 0, ResetsAt: at(5 * time.Hour)}, {Name: "weekly", UsedPct: 10, ResetsAt: at(5 * 24 * time.Hour)}}},
 	}}
 }
 
@@ -41,8 +45,8 @@ func mustParse(t *testing.T) *Catalog {
 
 func TestStrongestFirst(t *testing.T) {
 	c := mustParse(t)
-	if c.Models[0].ID != "opus" || c.Models[3].ID != "flash-next" {
-		t.Fatalf("not ordered strongest first: %v", c.ids())
+	if got := c.ids(); !slices.Equal(got, []string{"opus", "hydrogen", "deepseek-cc-max", "deepseek", "deepseek-cc", "flash-next"}) {
+		t.Fatalf("not ordered strongest first: %v", got)
 	}
 	ch, err := c.Resolve(Request{Role: "worker"}, healthy())
 	if err != nil || ch.ModelID != "opus" {
@@ -59,8 +63,12 @@ func TestTrivialStaysCheap(t *testing.T) {
 	st := healthy()
 	st.Active["go:deepseek-v4.1-flash:high"] = 3
 	ch, err = c.Resolve(Request{Role: "worker", Trivial: true, TierMin: 2}, st)
-	if !errors.Is(err, ErrNoCapacity) {
-		t.Fatalf("trivial with deepseek full and tier_min 2: %+v %v", ch, err)
+	if err != nil || ch.ModelID != "deepseek-cc" {
+		t.Fatalf("trivial with Go full falls to Command Code at tier 2: %+v %v", ch, err)
+	}
+	st.Active["pi:commandcode/deepseek/deepseek-v4.1-flash:high"] = 2
+	if ch, err := c.Resolve(Request{Role: "worker", Trivial: true, TierMin: 2}, st); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("trivial with both tier-2 models full and tier_min 2: %+v %v", ch, err)
 	}
 	ch, err = c.Resolve(Request{Role: "worker", Trivial: true}, st)
 	if err != nil || ch.ModelID != "flash-next" {
@@ -78,8 +86,14 @@ func TestBudgetFallsThroughTiers(t *testing.T) {
 	}
 	// Weekly ahead of pace: 3 of 7 days left means 57% elapsed; 80% used.
 	st.Usage["antigravity"].Windows[1] = Window{Name: "weekly", UsedPct: 80, ResetsAt: at(3 * 24 * time.Hour)}
+	ch, err = c.Resolve(Request{Role: "worker", TierMin: 3}, st)
+	if err != nil || ch.ModelID != "deepseek-cc-max" || !strings.Contains(ch.Note, "hydrogen: weekly window ahead of pace") {
+		t.Fatalf("Command Code max is the tier-3 fallback: %+v %v", ch, err)
+	}
+	// Command Code out of budget too: nothing at tier >= 3.
+	st.Usage["commandcode"].Windows[0].UsedPct = 85
 	if _, err := c.Resolve(Request{Role: "worker", TierMin: 3}, st); !errors.Is(err, ErrNoCapacity) {
-		t.Fatalf("both premium out: %v", err)
+		t.Fatalf("all tier-3 out: %v", err)
 	}
 	ch, err = c.Resolve(Request{Role: "worker", TierMin: 1}, st)
 	if err != nil || ch.ModelID != "deepseek" {
@@ -111,12 +125,22 @@ func TestPreferenceAndReviewer(t *testing.T) {
 	st := healthy()
 	st.Active["pi:antigravity/gemini-4-hydrogen:high"] = 1
 	ch, _ = c.Resolve(Request{Role: "worker", TierMin: 1, TierPref: 3}, st)
+	if ch.ModelID != "deepseek-cc-max" {
+		t.Fatalf("pref 3 busy falls to the next tier-3 model: %+v", ch)
+	}
+	st.Active["pi:commandcode/deepseek/deepseek-v4.1-flash:max"] = 2
+	ch, _ = c.Resolve(Request{Role: "worker", TierMin: 1, TierPref: 3}, st)
 	if ch.ModelID != "opus" {
 		t.Fatalf("pref 3 busy goes up before down: %+v", ch)
 	}
 	st.Active["pi:claude-bridge/claude-opus-5-5:high"] = 2
 	if _, err := c.Resolve(Request{Role: "reviewer"}, st); !errors.Is(err, ErrNoCapacity) {
 		t.Fatalf("reviewer must not fall below tier 3: %v", err)
+	}
+	// With opus full but the tier-3 fallback free, a reviewer takes it.
+	st.Active["pi:commandcode/deepseek/deepseek-v4.1-flash:max"] = 1
+	if ch, err := c.Resolve(Request{Role: "reviewer"}, st); err != nil || ch.ModelID != "deepseek-cc-max" {
+		t.Fatalf("reviewer tier-3 fallback: %+v %v", ch, err)
 	}
 }
 
@@ -130,12 +154,43 @@ func TestNamedAndSpecs(t *testing.T) {
 	if err != nil || ch.Backend != "pi:antigravity/gemini-4-hydrogen:high" {
 		t.Fatalf("by id: %+v %v", ch, err)
 	}
+	ch, err = c.Resolve(Request{Backend: "deepseek-cc"}, healthy())
+	if err != nil || ch.Backend != "pi:commandcode/deepseek/deepseek-v4.1-flash:high" || ch.ModelID != "deepseek-cc" || ch.Tier != 2 {
+		t.Fatalf("Command Code by id: %+v %v", ch, err)
+	}
+	ch, err = c.Resolve(Request{Backend: "pi:commandcode/deepseek/deepseek-v4.1-flash:max"}, healthy())
+	if err != nil || ch.ModelID != "deepseek-cc-max" || ch.Backend != "pi:commandcode/deepseek/deepseek-v4.1-flash:max" {
+		t.Fatalf("Command Code by spec: %+v %v", ch, err)
+	}
 	ch, err = c.Resolve(Request{Backend: "qwen4:low"}, healthy())
 	if err != nil || ch.Backend != "qwen4:low" || ch.ModelID != "" {
 		t.Fatalf("raw spec: %+v %v", ch, err)
 	}
 	if _, err := c.Resolve(Request{Backend: "sonnet"}, healthy()); err == nil {
 		t.Fatal("unknown id accepted")
+	}
+}
+
+func TestCommandCodeDeepSeekSeparateQuota(t *testing.T) {
+	c := mustParse(t)
+	st := healthy()
+	st.Usage["opencode-go"].Windows[0].UsedPct = 85
+	ch, err := c.Resolve(Request{Role: "worker", Trivial: true}, st)
+	if err != nil || ch.ModelID != "deepseek-cc" || !strings.Contains(ch.Note, "deepseek: 5h window 85% used") {
+		t.Fatalf("Command Code takes over when OpenCode Go is out: %+v %v", ch, err)
+	}
+
+	// Command Code's quota is its own: OpenCode Go stays usable while
+	// Command Code is spent.
+	st = healthy()
+	st.Usage["commandcode"].Windows[0].UsedPct = 85
+	ch, err = c.Resolve(Request{Role: "worker", Trivial: true}, st)
+	if err != nil || ch.ModelID != "deepseek" {
+		t.Fatalf("OpenCode Go stays available with Command Code out: %+v %v", ch, err)
+	}
+	ch, err = c.Resolve(Request{Backend: "deepseek-cc"}, st)
+	if err != nil || ch.ModelID != "deepseek-cc" || !strings.Contains(ch.Note, "over its budget or concurrency") {
+		t.Fatalf("named Command Code over budget: %+v %v", ch, err)
 	}
 }
 
@@ -173,11 +228,24 @@ func TestRenderedCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Policy.Orchestrator != "deepseek" || c.TierName(4) != "strong" || len(c.Models) != 4 {
+	if c.Policy.Orchestrator != "deepseek" || c.TierName(4) != "strong" || len(c.Models) != 7 {
 		t.Fatalf("rendered catalog: %+v", c)
 	}
 	ch, err := c.Resolve(Request{Role: "worker", Trivial: true}, healthy())
 	if err != nil || ch.ModelID != "deepseek" {
 		t.Fatalf("rendered catalog, trivial: %+v %v", ch, err)
+	}
+	cc, ok := c.ByID("deepseek-cc")
+	if !ok || cc.Tier != 2 || cc.Label != "DeepSeek V4.1 Flash · high (Command Code)" || cc.Backend != "pi:commandcode/deepseek/deepseek-v4.1-flash:high" || cc.Quota != "commandcode" {
+		t.Fatalf("rendered catalog, deepseek-cc: %+v ok=%v", cc, ok)
+	}
+	if ccMax, ok := c.ByID("deepseek-cc-max"); !ok || ccMax.Tier != 3 || ccMax.Backend != "pi:commandcode/deepseek/deepseek-v4.1-flash:max" || ccMax.Quota != "commandcode" {
+		t.Fatalf("rendered catalog, deepseek-cc-max: %+v ok=%v", ccMax, ok)
+	}
+	st := healthy()
+	st.Usage["opencode-go"].Windows[0].Limited = true
+	ch, err = c.Resolve(Request{Role: "worker", Trivial: true}, st)
+	if err != nil || ch.ModelID != "deepseek-cc" {
+		t.Fatalf("rendered catalog, Go out falls to Command Code: %+v %v", ch, err)
 	}
 }

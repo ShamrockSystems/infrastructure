@@ -44,9 +44,12 @@ export const modelLabel = (backendOrId?: string) => modelFor(backendOrId)?.label
 export const TIER_NAMES: Record<number, string> = {};
 export const tierName = (n: number) => models().find((m) => m.tier === n)?.tier_name || `tier ${n}`;
 
+// Quota provider keys from the catalog (internal/usage) -> labels shown in
+// capacity and budget UI; unknown keys fall back to the raw key.
 export const PROVIDER_NAMES: Record<string, string> = {
   claude: 'Claude',
   antigravity: 'Gemini',
   'opencode-go': 'OpenCode Go',
+  commandcode: 'Command Code',
 };
 export const providerName = (p: string) => PROVIDER_NAMES[p] || p;

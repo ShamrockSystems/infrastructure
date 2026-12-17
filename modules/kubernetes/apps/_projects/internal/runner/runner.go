@@ -58,8 +58,14 @@ func PrefixesForLane(l Lane) []string {
 	}
 }
 
+// commandCodeDeepSeekModel is the only Command Code model the pi: branch
+// allows (matching herdr's spawn.sh allowlist): the subscription's API plan
+// entitles DeepSeek V4.1 Flash, not the rest of Command Code's catalog.
+const commandCodeDeepSeekModel = "commandcode/deepseek/deepseek-v4.1-flash"
+
 // ResolveBackendCommand turns a backend spec (e.g. "qwen:low", "qwen4:low",
-// "go:muse-ember-1.1-free:high") into argv for hc run without matching hc templates.
+// "go:muse-ember-1.1-free:high", "pi:commandcode/deepseek/deepseek-v4.1-flash:high")
+// into argv for hc run without matching hc templates.
 func ResolveBackendCommand(backend string, lookup func(string) (string, error)) ([]string, error) {
 	parts := strings.SplitN(backend, ":", 3)
 	kind := parts[0]
@@ -131,6 +137,9 @@ func ResolveBackendCommand(backend string, lookup func(string) (string, error)) 
 		if strings.HasPrefix(m, "opencode/") {
 			return nil, fmt.Errorf("disallowed provider in %q", m)
 		}
+		if strings.HasPrefix(strings.ToLower(m), "commandcode/") && m != commandCodeDeepSeekModel {
+			return nil, fmt.Errorf("disallowed commandcode model %q", m)
+		}
 		bin, err := piBin()
 		if err != nil {
 			return nil, err
@@ -138,6 +147,11 @@ func ResolveBackendCommand(backend string, lookup func(string) (string, error)) 
 		lvl := arg2
 		if lvl == "" {
 			lvl = "medium"
+			// Command Code DeepSeek supports off|low|high|max, not medium;
+			// default to high when the spec omits the thinking level.
+			if m == commandCodeDeepSeekModel {
+				lvl = "high"
+			}
 		}
 		return []string{bin, "--model", m, "--thinking", lvl}, nil
 	case "claude":

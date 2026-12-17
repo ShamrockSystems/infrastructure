@@ -621,10 +621,12 @@ antigravity    gemini-4-hydrogen             1M       65.5K    yes       yes
 claude-bridge  claude-opus-5-5               1M       128K     yes       yes
 dandelion0     Qwen3.8-Flash-Next-UD-IQ4_XS-Strata  524.3K  32.8K  yes     no
 opencode-go    deepseek-v4.1-flash           1.0M     384K     yes       yes
+commandcode    deepseek/deepseek-v4.1-flash  1M       65.5K    yes       yes
 `
 	m := parsePiListModels(out)
 	if m["claude-bridge\x00claude-opus-5-5"] != 1_000_000 || m["gemini-4-hydrogen"] != 1_000_000 ||
-		m["Qwen3.8-Flash-Next-UD-IQ4_XS-Strata"] != 524_300 || m["opencode-go\x00deepseek-v4.1-flash"] != 1_000_000 {
+		m["Qwen3.8-Flash-Next-UD-IQ4_XS-Strata"] != 524_300 || m["opencode-go\x00deepseek-v4.1-flash"] != 1_000_000 ||
+		m["commandcode\x00deepseek/deepseek-v4.1-flash"] != 1_000_000 {
 		t.Fatalf("parsed context windows: %+v", m)
 	}
 	if got := parsePiTokenCount("32.8K"); got != 32_800 {
