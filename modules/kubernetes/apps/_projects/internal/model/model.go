@@ -54,6 +54,25 @@ func ValidStatus(s TicketStatus) bool {
 	return false
 }
 
+// SatisfiesDependency reports whether the status satisfies a blocking
+// dependency: only done and wontfix are terminal, every other status
+// (including an in-flight blocker) still blocks. Reopening a blocker changes
+// this answer automatically because blocking is computed from current state.
+func (s TicketStatus) SatisfiesDependency() bool {
+	return s == StatusDone || s == StatusWontFix
+}
+
+// RequiresDependenciesResolved reports whether moving a ticket into s is a
+// forward transition that the store refuses while unfinished blockers exist.
+// Parking in triage, backlog, blocked or wontfix is always allowed.
+func (s TicketStatus) RequiresDependenciesResolved() bool {
+	switch s {
+	case StatusReady, StatusInProgress, StatusInReview, StatusDone:
+		return true
+	}
+	return false
+}
+
 type ChannelOwnerType string
 
 const (
@@ -287,6 +306,27 @@ type TicketLease struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
+// TicketRef is the light reference to a related ticket (a direct parent or
+// subtask), enough for links, breadcrumbs and progress without loading the
+// whole ticket.
+type TicketRef struct {
+	Key    string       `json:"key"`
+	Title  string       `json:"title"`
+	Status TicketStatus `json:"status"`
+}
+
+// TicketDependency is a ticket on one side of a blocking dependency edge:
+// either something this ticket is blocked by (blocked_by) or something it
+// blocks (blocks). InFlight marks a related ticket with an active run;
+// Resolved is computed from its status and is true only for done/wontfix.
+type TicketDependency struct {
+	Key      string       `json:"key"`
+	Title    string       `json:"title"`
+	Status   TicketStatus `json:"status"`
+	InFlight bool         `json:"in_flight"`
+	Resolved bool         `json:"resolved"`
+}
+
 type Ticket struct {
 	ID                  string       `json:"id"`
 	ProjectID           string       `json:"project_id"`
@@ -315,6 +355,20 @@ type Ticket struct {
 	// WaitingOn and WaitUntil project the ticket's earliest open run wait.
 	WaitingOn string     `json:"waiting_on,omitempty"`
 	WaitUntil *time.Time `json:"wait_until,omitempty"`
+
+	// Relationships (INFRA-96): detail reads fill all fields, list reads fill
+	// the light summary fields and leave the detail lists empty. Empty lists
+	// are omitted in JSON like other optional collections.
+	Parent            *TicketRef         `json:"parent,omitempty"`
+	ParentKey         string             `json:"parent_key,omitempty"`
+	Subtasks          []TicketRef        `json:"subtasks,omitempty"`
+	SubtaskTotal      int                `json:"subtask_total,omitempty"`
+	SubtaskDone       int                `json:"subtask_done,omitempty"`
+	BlockedBy         []TicketDependency `json:"blocked_by,omitempty"`
+	Blocks            []TicketDependency `json:"blocks,omitempty"`
+	DependencyBlocked bool               `json:"dependency_blocked"`
+	BlockedByKeys     []string           `json:"blocked_by_keys,omitempty"`
+	BlockedByCount    int                `json:"blocked_by_count,omitempty"`
 }
 
 // DiscordChannelURL builds the discord.com link to a guild channel or thread.
@@ -329,15 +383,21 @@ func DiscordChannelURL(guildID, channelID string) string {
 }
 
 type TicketSummary struct {
-	Key            string       `json:"key"`
-	Title          string       `json:"title"`
-	Status         TicketStatus `json:"status"`
-	Priority       string       `json:"priority"`
-	Labels         []string     `json:"labels"`
-	EpicID         *string      `json:"epic_id,omitempty"`
-	AssigneeRole   string       `json:"assignee_role,omitempty"`
-	LeaseHolder    string       `json:"lease_holder,omitempty"`
-	ActiveRunCount int          `json:"active_run_count"`
+	Key               string       `json:"key"`
+	Title             string       `json:"title"`
+	Status            TicketStatus `json:"status"`
+	Priority          string       `json:"priority"`
+	Labels            []string     `json:"labels"`
+	EpicID            *string      `json:"epic_id,omitempty"`
+	AssigneeRole      string       `json:"assignee_role,omitempty"`
+	LeaseHolder       string       `json:"lease_holder,omitempty"`
+	ActiveRunCount    int          `json:"active_run_count"`
+	ParentKey         string       `json:"parent_key,omitempty"`
+	SubtaskTotal      int          `json:"subtask_total,omitempty"`
+	SubtaskDone       int          `json:"subtask_done,omitempty"`
+	DependencyBlocked bool         `json:"dependency_blocked"`
+	BlockedByKeys     []string     `json:"blocked_by_keys,omitempty"`
+	BlockedByCount    int          `json:"blocked_by_count,omitempty"`
 }
 
 type TicketEvent struct {

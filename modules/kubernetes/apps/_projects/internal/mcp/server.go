@@ -185,15 +185,21 @@ func (s *Server) registerTools() {
 				holder = t.Lease.HolderLabel
 			}
 			columns[t.Status] = append(columns[t.Status], model.TicketSummary{
-				Key:            t.Key,
-				Title:          t.Title,
-				Status:         t.Status,
-				Priority:       t.Priority,
-				Labels:         t.Labels,
-				EpicID:         t.EpicID,
-				AssigneeRole:   t.AssigneeRole,
-				LeaseHolder:    holder,
-				ActiveRunCount: t.ActiveRunCount,
+				Key:               t.Key,
+				Title:             t.Title,
+				Status:            t.Status,
+				Priority:          t.Priority,
+				Labels:            t.Labels,
+				EpicID:            t.EpicID,
+				AssigneeRole:      t.AssigneeRole,
+				LeaseHolder:       holder,
+				ActiveRunCount:    t.ActiveRunCount,
+				ParentKey:         t.ParentKey,
+				SubtaskTotal:      t.SubtaskTotal,
+				SubtaskDone:       t.SubtaskDone,
+				DependencyBlocked: t.DependencyBlocked,
+				BlockedByKeys:     t.BlockedByKeys,
+				BlockedByCount:    t.BlockedByCount,
 			})
 		}
 		return jsonResult(map[string]any{

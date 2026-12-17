@@ -60,7 +60,18 @@ func (tx *Tx) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicketP
 }
 
 func (tx *Tx) TransitionTicket(ctx context.Context, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
-	t, err := transitionTicket(ctx, tx.tx, ticketID, from, to, prURL, actorID, assumedRole)
+	t, err := transitionTicket(ctx, tx.tx, ticketID, from, to, prURL, actorID, assumedRole, false)
+	if err == nil {
+		tx.touch(t.ID)
+	}
+	return t, err
+}
+
+// TransitionTicketSystem is TransitionTicket for lifecycle's server-driven
+// transitions (finish_run/abandon/watchdog); it bypasses the dependency
+// blocker guard so delivered work is still recorded.
+func (tx *Tx) TransitionTicketSystem(ctx context.Context, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
+	t, err := transitionTicket(ctx, tx.tx, ticketID, from, to, prURL, actorID, assumedRole, true)
 	if err == nil {
 		tx.touch(t.ID)
 	}
