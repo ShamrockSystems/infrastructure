@@ -214,6 +214,10 @@ const heartbeatEvery = 10 * time.Second
 // agent wrapping up after finish_run) before its terminal is killed.
 const endGrace = 2 * time.Minute
 
+// defaultStatusRetryEvery is how often a failed status POST is retried while
+// the Projects server is unreachable.
+const defaultStatusRetryEvery = 2 * time.Second
+
 // lostAfter consecutive failed `hc get`s mark a terminal lost.
 const lostAfter = 3
 
@@ -229,6 +233,11 @@ type activeRun struct {
 	launched bool // prompt delivered (or adopted): the watchdog applies
 	state    model.RunStatus
 	turns    int
+	// addrPosted and ackedNudges track what the server last acked on
+	// /status; state and turns only advance on a successful POST so a
+	// failed send is retried on the next tick.
+	addrPosted  bool
+	ackedNudges int
 
 	lostStreak int
 	idleSince  time.Time
@@ -265,6 +274,8 @@ type Runner struct {
 
 	// apiPostFn lets tests intercept runner API calls; nil uses the real one.
 	apiPostFn func(ctx context.Context, path string, payload any, dst any) (int, error)
+	// statusRetryEvery overrides the status retry interval in tests.
+	statusRetryEvery time.Duration
 
 	mu            sync.Mutex
 	active        map[string]*activeRun
@@ -362,6 +373,59 @@ func (r *Runner) apiPost(ctx context.Context, path string, payload any, dst any)
 		return resp.StatusCode, fmt.Errorf("%s: HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return resp.StatusCode, nil
+}
+
+func (r *Runner) statusRetryInterval() time.Duration {
+	if r.statusRetryEvery > 0 {
+		return r.statusRetryEvery
+	}
+	return defaultStatusRetryEvery
+}
+
+// postRunStatus posts one status update, always carrying hc_addr and hc_name
+// so a boot report lost to a server restart is repaired by any later status
+// update. The fields already existed on /status, so the payload is additive
+// and an older server keeps accepting it. It reports true only when the
+// server acknowledged the POST.
+func (r *Runner) postRunStatus(ctx context.Context, a *activeRun, status model.RunStatus, turnCount, nudges int, lastErr string) bool {
+	r.mu.Lock()
+	hcAddr, hcName := a.hcAddr, a.hcName
+	r.mu.Unlock()
+	payload := map[string]any{
+		"status":      status,
+		"hc_addr":     hcAddr,
+		"hc_name":     hcName,
+		"turn_count":  turnCount,
+		"nudge_count": nudges,
+	}
+	if lastErr != "" {
+		payload["last_error"] = lastErr
+	}
+	code, err := r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", payload, nil)
+	if err != nil {
+		slog.Warn("runner: status post failed", "run_id", a.run.ID, "status", status, "err", err)
+		return false
+	}
+	if code != 0 && (code < 200 || code >= 300) {
+		slog.Warn("runner: status post failed", "run_id", a.run.ID, "status", status, "http", code)
+		return false
+	}
+	return true
+}
+
+// postStatusUntilAcked retries a status update until the server acknowledges
+// it or ctx ends.
+func (r *Runner) postStatusUntilAcked(ctx context.Context, a *activeRun, status model.RunStatus, turnCount, nudges int, lastErr string) bool {
+	for {
+		if r.postRunStatus(ctx, a, status, turnCount, nudges, lastErr) {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(r.statusRetryInterval()):
+		}
+	}
 }
 
 func (r *Runner) laneLimits() map[Lane]int {
@@ -537,10 +601,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	run := ar.run
 	fail := func(msg string) {
 		slog.Error("runner: launch failed", "run_id", run.ID, "err", msg)
-		_, _ = r.apiPost(ctx, "/v1/runner/runs/"+run.ID+"/status", map[string]any{
-			"status":     model.RunFailed,
-			"last_error": msg,
-		}, nil)
+		_ = r.postStatusUntilAcked(ctx, ar, model.RunFailed, 0, 0, msg)
 		_ = os.Remove(ar.tokenFile)
 		_ = r.ws.Release(ctx, ar.ws)
 		r.mu.Lock()
@@ -625,11 +686,16 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	ar.hcAddr = hcRes.Address
 	ar.hcName = hcName
 	r.mu.Unlock()
-	_, _ = r.apiPost(ctx, "/v1/runner/runs/"+run.ID+"/status", map[string]any{
-		"status":  model.RunBooting,
-		"hc_addr": hcRes.Address,
-		"hc_name": hcName,
-	}, nil)
+	// Retry until the server has the hc terminal recorded: a Projects restart
+	// during launch must not leave hc_addr empty (a later runner restart
+	// would then abandon a live run).
+	if !r.postStatusUntilAcked(ctx, ar, model.RunBooting, 0, 0, "") {
+		return
+	}
+	r.mu.Lock()
+	ar.state = model.RunBooting
+	ar.addrPosted = true
+	r.mu.Unlock()
 
 	// Wait for agent readiness (mirrors spawn.sh).
 	_ = r.hc.Wait(ctx, hcRes.Address, 90)
@@ -867,15 +933,17 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 			continue
 		}
 
-		// Report live states; ended ones go through the abandon path.
-		if (st == model.RunWorking || st == model.RunIdle || st == model.RunBlocked) && (st != a.state || hs.Turn != a.turns) {
-			a.state = st
-			a.turns = hs.Turn
-			_, _ = r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", map[string]any{
-				"status":      st,
-				"turn_count":  hs.Turn,
-				"nudge_count": a.nudges,
-			}, nil)
+		// Report live states; ended ones go through the abandon path. state
+		// and turns advance only after the POST is acked, so a failed send is
+		// retried on the next tick; every attempt carries hc_addr/hc_name.
+		if (st == model.RunWorking || st == model.RunIdle || st == model.RunBlocked) &&
+			(st != a.state || hs.Turn != a.turns || a.nudges != a.ackedNudges || !a.addrPosted) {
+			if r.postRunStatus(ctx, a, st, hs.Turn, a.nudges, "") {
+				a.state = st
+				a.turns = hs.Turn
+				a.ackedNudges = a.nudges
+				a.addrPosted = true
+			}
 		}
 
 		d := r.decide(a, st, hs.Status.Msg, now)
@@ -894,11 +962,12 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 			if err := r.hc.Send(ctx, a.hcAddr, nudgeMessage(a.nudges, r.cfg.MaxNudges, r.cfg.NudgeInterval)); err != nil {
 				slog.Warn("runner: nudge failed", "run_id", a.run.ID, "err", err)
 			}
-			_, _ = r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/status", map[string]any{
-				"status":      st,
-				"turn_count":  hs.Turn,
-				"nudge_count": a.nudges,
-			}, nil)
+			if r.postRunStatus(ctx, a, st, hs.Turn, a.nudges, "") {
+				a.state = st
+				a.turns = hs.Turn
+				a.ackedNudges = a.nudges
+				a.addrPosted = true
+			}
 			r.postActivity(ctx, a, true)
 		case actOvertime:
 			a.overtimeAt = now
@@ -927,7 +996,7 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 // server renders as the "Last activity" block) and a cleaned screen tail
 // (only a fallback when there is no activity or it came from the screen),
 // and removes the terminal.
-func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStatus, reason string) {
+func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStatus, reason string) error {
 	slog.Info("runner: closing unreported run", "run_id", a.run.ID, "status", status, "reason", reason)
 	// Post the final snapshot before closing the run: the activity endpoint
 	// ignores snapshots for ended runs.
@@ -959,9 +1028,10 @@ func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStat
 	if err != nil {
 		// Leave it tracked: the next pass tries again.
 		slog.Warn("runner: abandon failed", "run_id", a.run.ID, "err", err)
-		return
+		return err
 	}
 	r.cleanup(ctx, a, status != model.RunLost)
+	return nil
 }
 
 // cleanup kills and removes a run's terminal and forgets the run.
@@ -1125,8 +1195,12 @@ func (r *Runner) processSteering(ctx context.Context) {
 			r.ackSteering(ctx, m.ID, r.hc.Interrupt(ctx, ar.hcAddr))
 			continue
 		case "__kill__":
+			if err := r.abandon(ctx, ar, model.RunAbandoned, "the operator stopped it"); err != nil {
+				// Don't ack: leave the steering row pending so the stop is
+				// retried on the next poll.
+				continue
+			}
 			r.ackSteering(ctx, m.ID, nil)
-			r.abandon(ctx, ar, model.RunAbandoned, "the operator stopped it")
 			continue
 		}
 
