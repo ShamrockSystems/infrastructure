@@ -161,6 +161,9 @@
             authentication-kubeconfig = "${kc}/controller-manager.conf";
             authorization-kubeconfig = "${kc}/controller-manager.conf";
             bind-address = "127.0.0.1";
+            secure-port = 10257;
+            tls-cert-file = "${pki}/control-plane-metrics.crt";
+            tls-private-key-file = "${pki}/control-plane-metrics.key";
             client-ca-file = "${pki}/ca.crt";
             requestheader-client-ca-file = "${pki}/front-proxy-ca.crt";
             cluster-name = cluster.name;
@@ -189,6 +192,10 @@
             authentication-kubeconfig = "${kc}/scheduler.conf";
             authorization-kubeconfig = "${kc}/scheduler.conf";
             bind-address = "127.0.0.1";
+            secure-port = 10259;
+            tls-cert-file = "${pki}/control-plane-metrics.crt";
+            tls-private-key-file = "${pki}/control-plane-metrics.key";
+            client-ca-file = "${pki}/ca.crt";
             leader-elect = true;
           }
         }"

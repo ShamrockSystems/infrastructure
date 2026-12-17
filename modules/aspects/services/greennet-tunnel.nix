@@ -59,6 +59,8 @@ let
   inherit (cloudflare) account;
 
   tunnel = "cloudflare_zero_trust_tunnel_cloudflared.greennet";
+  # Loopback only; registered below with the host vmagent (monitoring-agent.nix).
+  metricsPort = 9110;
 in
 {
   den.aspects.greennet-tunnel = {
@@ -99,7 +101,7 @@ in
             User = "cloudflared";
             Group = "cloudflared";
             EnvironmentFile = config.sops.templates."cloudflared-greennet.env".path;
-            ExecStart = "${pkgs.cloudflared}/bin/cloudflared --no-autoupdate --metrics 127.0.0.1:0 tunnel run";
+            ExecStart = "${pkgs.cloudflared}/bin/cloudflared --no-autoupdate --metrics 127.0.0.1:${toString metricsPort} tunnel run";
             Restart = "always";
             RestartSec = "5s";
 
@@ -123,7 +125,9 @@ in
           };
         };
 
-        # Nothing is opened in the firewall: the tunnel dials out.
+        # Nothing is opened in the firewall: the tunnel dials out. cloudflared
+        # serves its Prometheus metrics on loopback only.
+        shamrock.monitoring.scrapes.cloudflared.port = metricsPort;
       };
 
     cloudflare = {

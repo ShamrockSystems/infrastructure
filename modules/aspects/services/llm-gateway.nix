@@ -69,7 +69,13 @@ in
             # experimental_speed_projection or llama.cpp's
             # chat_template_kwargs, are passed through unchanged (checked
             # against 1.86.0).
-            litellm_settings.telemetry = false;
+            # Prometheus metrics are open source since LiteLLM 1.80; the
+            # callback mounts /metrics on the proxy port behind the master key
+            # (monitoring-dandelion0.nix scrapes it).
+            litellm_settings = {
+              telemetry = false;
+              callbacks = [ "prometheus" ];
+            };
           };
 
           # The module's defaults, plus: use the cost map shipped in the

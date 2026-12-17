@@ -22,6 +22,9 @@
     den.aspects.victoria-metrics # monitoring core: VM operator, VMSingle/VLSingle, VMAgent, core scrapes
     den.aspects.monitoring-apps # day-2 scrapes for CoreDNS, Istio, metrics-server and cloudflared
     den.aspects.grafana # grafana-operator, Grafana (Keycloak SSO), its datasources and dashboards
+    den.aspects.monitoring-agent-dashboards # Node Exporter Full and node-exporter rules
+    den.aspects.monitoring-dandelion0-dashboards # GPU and SMART dashboards
+    den.aspects.monitoring-hellebore-dashboards # etcd dashboard and etcd mixin rules
     den.aspects.cloudflared # public ingress: the cluster's tunnel connectors
     den.aspects.cnpg # PostgreSQL operator
     den.aspects.nix-cache # attic: where nodes get day-2 Nix images

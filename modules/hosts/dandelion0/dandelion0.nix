@@ -43,6 +43,7 @@ in
       # CI deploys it on every change (../../aspects/deploy-target.nix).
       den.aspects.deploy-target
       den.aspects.monitoring-agent
+      den.aspects.monitoring-dandelion0
     ];
 
     nixos =

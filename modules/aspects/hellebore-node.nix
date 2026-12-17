@@ -66,6 +66,9 @@ in
     # Push host metrics and journald to the cluster's ingest endpoint
     # (./monitoring-agent.nix); no inbound port is opened on the node.
     den.aspects.monitoring-agent
+    # etcd, controller-manager, scheduler, containerd and boot-NVMe SMART
+    # metrics on loopback (./monitoring-hellebore.nix).
+    den.aspects.monitoring-hellebore
     # CI deploys the nodes one at a time with the safe switch
     # (./deploy-target.nix, ../ci/effects.nix deployNode).
     den.aspects.deploy-target

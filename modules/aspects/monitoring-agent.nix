@@ -28,11 +28,22 @@
 #     path = "/metrics";       # default
 #     scheme = "http";         # default
 #     params = { };            # default; extra query parameters
+#     bearerTokenFile = null;  # default; e.g. a systemd credential path
+#     tls = {                  # default; HTTPS client auth
+#       caFile = null;
+#       certFile = null;
+#       keyFile = null;
+#       serverName = null;
+#       insecureSkipVerify = false;
+#     };
 #   };
 #
 # Every sample gets the external label `host=<hostname>` and `instance` is
 # rewritten from 127.0.0.1:<port> to the hostname, so stock node-exporter
 # dashboards (Node Exporter Full) group and filter by host out of the box.
+# Secrets (bearer tokens, client keys) are passed to vmagent through systemd
+# LoadCredential= and referenced by their /run/credentials/vmagent.service/
+# path, never copied into the Nix store or a config file.
 # vmagent keeps a persistent on-disk queue under its systemd CacheDirectory
 # (`/var/cache/vmagent/remote_write_tmp`, passed by the NixOS module as
 # `-remoteWrite.tmpDataPath=%C/vmagent/remote_write_tmp`), capped with
@@ -59,9 +70,10 @@
 # deploy-target in ../ci/effects.nix), so INFRA-14 can generate "host stopped
 # reporting" rules from hosts.nix without forcing NixOS evaluation.
 #
-# The Node Exporter Full dashboard is not here yet: INFRA-7 (Grafana) has not
-# landed. When it does, add it as a GrafanaDashboard with a pinned
-# `pkgs.fetchurl` JSON, next to the Grafana app.
+# The Node Exporter Full dashboard and kube-prometheus v0.19.0's
+# node-exporter alert rules are a cluster (k8s) aspect in this file,
+# monitoring-agent-dashboards, included by kubernetes/hellebore.nix. The
+# rules' job="node-exporter" selector is rewritten to this agent's job `node`.
 { den, ipam, ... }:
 let
   ingest = ipam.kubernetes.clusters.hellebore.loadBalancers.addresses.ingest;
@@ -114,6 +126,49 @@ in
                       type = lib.types.attrsOf (lib.types.listOf lib.types.str);
                       default = { };
                       description = "Extra query parameters for the scrape request.";
+                    };
+                    bearerTokenFile = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                      description = ''
+                        File containing a bearer token for the scrape. Use a
+                        systemd credential path (e.g.
+                        /run/credentials/vmagent.service/<id>), never a
+                        Nix store path.
+                      '';
+                    };
+                    tls = lib.mkOption {
+                      type = lib.types.submodule {
+                        options = {
+                          caFile = lib.mkOption {
+                            type = lib.types.nullOr lib.types.str;
+                            default = null;
+                            description = "CA certificate file to verify the exporter's certificate.";
+                          };
+                          certFile = lib.mkOption {
+                            type = lib.types.nullOr lib.types.str;
+                            default = null;
+                            description = "Client certificate file for mutual TLS.";
+                          };
+                          keyFile = lib.mkOption {
+                            type = lib.types.nullOr lib.types.str;
+                            default = null;
+                            description = "Client private key file for mutual TLS.";
+                          };
+                          serverName = lib.mkOption {
+                            type = lib.types.nullOr lib.types.str;
+                            default = null;
+                            description = "Server name to verify in the certificate (defaults to the target address).";
+                          };
+                          insecureSkipVerify = lib.mkOption {
+                            type = lib.types.bool;
+                            default = false;
+                            description = "Skip TLS certificate verification (prefer caFile).";
+                          };
+                        };
+                      };
+                      default = { };
+                      description = "TLS client settings for HTTPS scrapes.";
                     };
                   };
                 }
@@ -168,6 +223,15 @@ in
               };
               scrape_configs = lib.mapAttrsToList (
                 name: s:
+                let
+                  tlsConfig = lib.filterAttrs (_: v: v != null && v != false) {
+                    ca_file = s.tls.caFile;
+                    cert_file = s.tls.certFile;
+                    key_file = s.tls.keyFile;
+                    server_name = s.tls.serverName;
+                    insecure_skip_verify = if s.tls.insecureSkipVerify then true else null;
+                  };
+                in
                 {
                   job_name = name;
                   inherit (s) scheme;
@@ -186,6 +250,12 @@ in
                       replacement = hostName;
                     }
                   ];
+                }
+                // lib.optionalAttrs (s.bearerTokenFile != null) {
+                  bearer_token_file = s.bearerTokenFile;
+                }
+                // lib.optionalAttrs (tlsConfig != { }) {
+                  tls_config = tlsConfig;
                 }
                 // lib.optionalAttrs (s.params != { }) { inherit (s) params; }
               ) cfg.scrapes;
@@ -223,5 +293,65 @@ in
           };
         })
       ];
+    };
+
+  den.aspects.monitoring-agent-dashboards.k8s =
+    { lib, pkgs, ... }:
+    let
+      mkDashboard = import ../kubernetes/apps/_grafana-dashboard.nix { inherit pkgs; };
+
+      # kube-prometheus v0.19.0's node-exporter rules, rewritten from its
+      # job="node-exporter" to this agent's job `node`.
+      nodeExporterRuleSource = pkgs.fetchurl {
+        url = "https://raw.githubusercontent.com/prometheus-operator/kube-prometheus/v0.19.0/manifests/nodeExporter-prometheusRule.yaml";
+        hash = "sha256-rhYFdb0zpNFygRgMrwzN1ROVembLeQ8lYn/x3REKmio=";
+      };
+      nodeExporterGroups = lib.importJSON (
+        pkgs.runCommand "node-exporter-rules.json"
+          {
+            nativeBuildInputs = [
+              pkgs.yq-go
+              pkgs.jq
+            ];
+          }
+          ''
+            yq --output-format=json '.spec.groups' ${nodeExporterRuleSource} \
+              | jq 'walk(if type == "string" then gsub("job=\"node-exporter\""; "job=\"node\"") else . end)' > $out
+          ''
+      );
+      nodeExporterVmRule = {
+        apiVersion = "operator.victoriametrics.com/v1beta1";
+        kind = "VMRule";
+        metadata = {
+          name = "node-exporter";
+          namespace = "monitoring";
+        };
+        spec.groups = nodeExporterGroups;
+      };
+    in
+    {
+      applications.host-metrics = {
+        namespace = "monitoring";
+        syncPolicy = {
+          syncOptions.serverSideApply = true;
+          retry = {
+            limit = 10;
+            backoff = {
+              duration = "30s";
+              factor = 2;
+              maxDuration = "10m";
+            };
+          };
+        };
+        yamls = [
+          (builtins.toJSON (mkDashboard {
+            name = "node-exporter";
+            folder = "Hosts";
+            url = "https://grafana.com/api/dashboards/1860/revisions/46/download";
+            hash = "sha256-5Y3cXcU11MkB+U2pZIvD49Wue2946Y4YW86LKJlhzqM=";
+          }))
+          (builtins.toJSON nodeExporterVmRule)
+        ];
+      };
     };
 }

@@ -24,6 +24,7 @@
       den.aspects.openbao-dns
       den.aspects.monitoring-ingest-dns
       den.aspects.monitoring-agent
+      den.aspects.monitoring-router
       den.aspects.kubernetes-dns
       den.aspects.rook-ceph-dns
       den.aspects.rook-ceph-public
