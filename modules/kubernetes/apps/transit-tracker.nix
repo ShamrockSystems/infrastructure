@@ -54,6 +54,7 @@ let
   namespace = "transit-tracker";
   publicName = "transit-tracker.greencappuccino.net";
   port = 3000;
+  monitoring = import ./_monitoring.nix;
 
   # Same PostgreSQL image as keycloak-db and attic-db.
   postgresImage = "ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f";
@@ -571,6 +572,9 @@ in
               };
             };
           }
+          # 5432 only from transit-tracker-api and the instances; the
+          # instance manager only from the CNPG operator and the instances;
+          # instance metrics (9187) only from VMAgent (./_monitoring.nix).
           {
             apiVersion = "security.istio.io/v1";
             kind = "AuthorizationPolicy";
@@ -604,9 +608,14 @@ in
                   ];
                   to = [ { operation.ports = [ "8000" ]; } ];
                 }
+                (monitoring.allowVmagent cluster [ 9187 ])
               ];
             };
           }
+          (monitoring.cnpgPodMonitor {
+            name = "transit-tracker-db";
+            inherit namespace;
+          })
           {
             apiVersion = "security.istio.io/v1";
             kind = "AuthorizationPolicy";

@@ -66,7 +66,8 @@
 # In the ambient mesh, as is cnpg-system (operator's call, 2026-12-03: enroll,
 # test, keep it if it holds). The point is an L4 AuthorizationPolicy on the
 # database: 5432 only from atticd and the instances themselves, the instance
-# manager (8000) only from the CNPG operator and the instances. Nodes
+# manager (8000) only from the CNPG operator and the instances, the instance
+# metrics (9187) only from VMAgent (./_monitoring.nix). Nodes
 # pulling from atticd are outside the mesh and pass through ztunnel
 # plaintext; atticd to RGW (host networking, unmeshed) likewise. No policy
 # on atticd: it is a public-read cache, pushes need a token, and its clients
@@ -107,6 +108,7 @@ let
   # (./_nix-cache-client.nix, shared with KubeVirt guests).
   cacheAddressOf = c: c.loadBalancers.addresses.cache;
   client = import ./_nix-cache-client.nix { inherit keys; };
+  monitoring = import ./_monitoring.nix;
   apiPort = client.ports.attic;
 in
 {
@@ -423,9 +425,14 @@ in
                   ];
                   to = [ { operation.ports = [ "8000" ]; } ];
                 }
+                (monitoring.allowVmagent cluster [ 9187 ])
               ];
             };
           }
+          (monitoring.cnpgPodMonitor {
+            name = "attic-db";
+            inherit namespace;
+          })
         ];
       };
     };

@@ -136,6 +136,7 @@
 }:
 let
   wi = import ./_workload-identity.nix;
+  monitoring = import ./_monitoring.nix;
   inherit (wi) namespace realm publicName;
 
   keycloakVersion = "26.8.2";
@@ -501,7 +502,8 @@ in
               }
               # 5432 only from Keycloak (pods and import Job) and the
               # instances; the instance manager only from the CNPG operator
-              # and the instances. As for attic-db (./nix-cache.nix).
+              # and the instances; instance metrics only from VMAgent
+              # (./_monitoring.nix). As for attic-db (./nix-cache.nix).
               {
                 apiVersion = "security.istio.io/v1";
                 kind = "AuthorizationPolicy";
@@ -535,9 +537,14 @@ in
                       ];
                       to = [ { operation.ports = [ "8000" ]; } ];
                     }
+                    (monitoring.allowVmagent cluster [ 9187 ])
                   ];
                 };
               }
+              (monitoring.cnpgPodMonitor {
+                name = "keycloak-db";
+                inherit namespace;
+              })
               {
                 apiVersion = "k8s.keycloak.org/v2beta1";
                 kind = "Keycloak";
