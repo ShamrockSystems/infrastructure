@@ -1,0 +1,14 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: projects-db
+  namespace: projects
+spec:
+  podMetricsEndpoints:
+    - interval: 30s
+      path: /metrics
+      port: metrics
+      scrapeTimeout: 15s
+  selector:
+    matchLabels:
+      cnpg.io/cluster: projects-db

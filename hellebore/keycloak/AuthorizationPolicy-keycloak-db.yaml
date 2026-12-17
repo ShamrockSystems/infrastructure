@@ -24,6 +24,14 @@ spec:
         - operation:
             ports:
               - "8000"
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/monitoring/sa/vmagent-hellebore
+      to:
+        - operation:
+            ports:
+              - "9187"
   selector:
     matchLabels:
       cnpg.io/cluster: keycloak-db
