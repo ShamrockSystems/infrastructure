@@ -27,6 +27,12 @@ type Store struct {
 
 	runsChangedMu sync.RWMutex
 	runsChanged   func()
+
+	ticketsChangedMu sync.RWMutex
+	ticketsChanged   func(ticketID string)
+
+	projectsChangedMu sync.RWMutex
+	projectsChanged   func(projectID string)
 }
 
 func New(pool *pgxpool.Pool) *Store {
@@ -51,6 +57,45 @@ func (s *Store) notifyRunsChanged() {
 	s.runsChangedMu.RUnlock()
 	if fn != nil {
 		fn()
+	}
+}
+
+// SetTicketsChangedHook installs a callback run with the ticket's id after a
+// ticket is created, transitioned or updated and the transaction committed
+// (the Discord bot uses it to reconcile the ticket's thread). Like
+// SetRunsChangedHook it must return quickly: it is called on the database
+// call path. Pass nil to clear it.
+func (s *Store) SetTicketsChangedHook(fn func(ticketID string)) {
+	s.ticketsChangedMu.Lock()
+	s.ticketsChanged = fn
+	s.ticketsChangedMu.Unlock()
+}
+
+func (s *Store) notifyTicketsChanged(ticketID string) {
+	s.ticketsChangedMu.RLock()
+	fn := s.ticketsChanged
+	s.ticketsChangedMu.RUnlock()
+	if fn != nil {
+		fn(ticketID)
+	}
+}
+
+// SetProjectsChangedHook installs a callback run with the project's id after
+// a project is created or archived (the Discord bot ensures its board
+// channel, or makes an archived project's board read-only). It must return
+// quickly. Pass nil to clear it.
+func (s *Store) SetProjectsChangedHook(fn func(projectID string)) {
+	s.projectsChangedMu.Lock()
+	s.projectsChanged = fn
+	s.projectsChangedMu.Unlock()
+}
+
+func (s *Store) notifyProjectsChanged(projectID string) {
+	s.projectsChangedMu.RLock()
+	fn := s.projectsChanged
+	s.projectsChangedMu.RUnlock()
+	if fn != nil {
+		fn(projectID)
 	}
 }
 
@@ -407,6 +452,9 @@ func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc s
 		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
+	if err == nil {
+		s.notifyProjectsChanged(p.ID)
+	}
 	return p, err
 }
 
@@ -450,6 +498,9 @@ func (s *Store) ArchiveProject(ctx context.Context, slug string) (model.Project,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Project{}, ErrNotFound
+	}
+	if err == nil {
+		s.notifyProjectsChanged(p.ID)
 	}
 	return p, err
 }
@@ -615,6 +666,7 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 	if err := tx.Commit(ctx); err != nil {
 		return model.Ticket{}, err
 	}
+	s.notifyTicketsChanged(t.ID)
 	return t, nil
 }
 
@@ -835,6 +887,7 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 	if err := tx.Commit(ctx); err != nil {
 		return model.Ticket{}, err
 	}
+	s.notifyTicketsChanged(cur.ID)
 	return cur, nil
 }
 
@@ -936,6 +989,7 @@ func (s *Store) TransitionTicket(ctx context.Context, ticketID string, from, to 
 	if err := tx.Commit(ctx); err != nil {
 		return model.Ticket{}, err
 	}
+	s.notifyTicketsChanged(cur.ID)
 	return cur, nil
 }
 
@@ -1046,10 +1100,6 @@ func (s *Store) queryBinding(ctx context.Context, where string, args ...any) (mo
 	return b, err
 }
 
-func (s *Store) GetActiveBinding(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string) (model.ChannelBinding, error) {
-	return s.queryBinding(ctx, `owner_type = $1 AND owner_id = $2 AND state = 'active'`, string(ownerType), ownerID)
-}
-
 // GetBoardChannel returns a project's active board channel binding.
 func (s *Store) GetBoardChannel(ctx context.Context, projectID string) (model.ChannelBinding, error) {
 	return s.queryBinding(ctx, `owner_type = 'project' AND owner_id = $1 AND state = 'active' AND kind = 'channel'`, projectID)
@@ -1076,33 +1126,32 @@ func (s *Store) CreateChannelBinding(ctx context.Context, b model.ChannelBinding
 	return b, err
 }
 
-func (s *Store) MarkBindingArchived(ctx context.Context, bindingID, graveyardCategoryID, deadSlug string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE channel_bindings
-		SET state = 'archived', managed = false, discord_category_id = $2, slug = $3, archived_at = COALESCE(archived_at, now())
-		WHERE id = $1
-	`, bindingID, graveyardCategoryID, deadSlug)
-	return err
-}
-
+// MarkBindingDetachedByChannelID moves the active binding of a deleted
+// Discord channel or thread to state (normally "deleted"), together with the
+// active thread bindings under it: deleting a board channel deletes its
+// threads, and Discord sends no THREAD_DELETE for them. The next sync then
+// recreates what is still wanted.
 func (s *Store) MarkBindingDetachedByChannelID(ctx context.Context, discordChannelID, state string) error {
 	// Only active bindings track deletes; legacy and archived rows keep their
 	// state (an operator deleting an old per-ticket/epic channel leaves its
 	// binding legacy).
 	_, err := s.pool.Exec(ctx, `
 		UPDATE channel_bindings SET state = $2, managed = false, archived_at = COALESCE(archived_at, now())
-		WHERE discord_channel_id = $1 AND state = 'active'
+		WHERE (discord_channel_id = $1 OR (kind = 'thread' AND parent_channel_id = $1)) AND state = 'active'
 	`, discordChannelID, state)
 	return err
 }
 
-func (s *Store) ListArchivedBindings(ctx context.Context, graveyardCategoryID string) ([]model.ChannelBinding, error) {
+// ListLegacyBindings lists the old per-ticket and per-epic channels migration
+// 008 left unmanaged (state 'legacy'). The bot never moves, archives or
+// deletes them; it reports them so the operator can delete them by hand.
+func (s *Store) ListLegacyBindings(ctx context.Context) ([]model.ChannelBinding, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+bindingColumns+`
 		FROM channel_bindings
-		WHERE state = 'archived' AND discord_category_id = $1
-		ORDER BY archived_at ASC NULLS FIRST, created_at ASC
-	`, graveyardCategoryID)
+		WHERE state = 'legacy'
+		ORDER BY owner_type, created_at
+	`)
 	if err != nil {
 		return nil, err
 	}

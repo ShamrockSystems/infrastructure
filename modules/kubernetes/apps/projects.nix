@@ -46,9 +46,7 @@ let
     publicKey = "161fa32ea87e709a6fbd9a94a16b2bc6d35d2aea5c851e93ea7dbfe69ae60d96";
     guildId = "1090406981153591307";
     activeCategoryId = "1582630696546082856";
-    graveyardCategoryId = "1582672610964283422";
     operatorRoleId = "1582681391366152343";
-    graveyardMax = "8";
   };
 
   # The models dispatched runs may use, strongest first, and how to choose
@@ -318,8 +316,6 @@ in
                       PROJECTS_DISCORD_APP_ID = discordConfig.appId;
                       PROJECTS_DISCORD_GUILD_ID = discordConfig.guildId;
                       PROJECTS_DISCORD_ACTIVE_CATEGORY_ID = discordConfig.activeCategoryId;
-                      PROJECTS_DISCORD_GRAVEYARD_CATEGORY_ID = discordConfig.graveyardCategoryId;
-                      PROJECTS_DISCORD_GRAVEYARD_MAX = discordConfig.graveyardMax;
                       PROJECTS_DISCORD_OPERATOR_ROLE_ID = discordConfig.operatorRoleId;
                       PROJECTS_DISCORD_OPERATOR_IDS = keys.operatorDiscordId or "";
                       PROJECTS_MODEL_CATALOG = builtins.toJSON modelCatalog;

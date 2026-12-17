@@ -299,14 +299,13 @@ func (s *Service) MarkMerged(ctx context.Context, key, prURL string) (bool, erro
 	if t.Status != model.StatusInReview || t.PRURL == "" || t.PRURL != prURL {
 		return false, nil
 	}
-	updated, err := s.store.TransitionTicket(ctx, t.ID, t.Status, model.StatusDone, "", nil, "system")
-	if err != nil {
+	if _, err := s.store.TransitionTicket(ctx, t.ID, t.Status, model.StatusDone, "", nil, "system"); err != nil {
 		return false, err
 	}
+	// The note lands after the close: the Discord bot reopens the closed
+	// thread for it and archives and locks it again (its tickets-changed
+	// hook does the close itself).
 	s.Note(ctx, t, fmt.Sprintf("**PR merged:** %s. %s: in_review → done; its worktree is removed.", prURL, t.Key))
-	if s.discord != nil && s.discord.Enabled() {
-		_ = s.discord.SetTicketThreadState(ctx, updated)
-	}
 	return true, nil
 }
 

@@ -105,16 +105,6 @@ func TestResolveTargetRunZeroOneMany(t *testing.T) {
 	}
 }
 
-func TestDeadChannelName(t *testing.T) {
-	n := DeadChannelName("1234567890", "Infra_Fix BGP!!")
-	if !strings.HasPrefix(n, "dead-") || len(n) > 100 {
-		t.Fatalf("unexpected dead channel name: %q", n)
-	}
-	if strings.Contains(n, " ") || strings.Contains(n, "!") {
-		t.Fatalf("dead channel name not sanitized: %q", n)
-	}
-}
-
 func TestSessionAvatarURL(t *testing.T) {
 	a := SessionAvatarURL("run-11112222")
 	if a == "" || !strings.HasPrefix(a, "https://api.dicebear.com/11.x/landscape/png?") {

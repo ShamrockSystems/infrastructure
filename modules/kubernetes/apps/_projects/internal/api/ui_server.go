@@ -486,7 +486,8 @@ func (s *UIServer) handleCreateTicket(w http.ResponseWriter, r *http.Request, c 
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.discord != nil && s.discord.Enabled() {
+	// A ticket created done or wontfix gets no thread, like the sweep.
+	if s.discord != nil && s.discord.Enabled() && t.Status != model.StatusDone && t.Status != model.StatusWontFix {
 		if b, err := s.discord.EnsureTicketThread(r.Context(), t); err == nil {
 			t.DiscordThreadID = b.DiscordChannelID
 			t.DiscordURL = model.DiscordChannelURL(b.DiscordGuildID, b.DiscordChannelID)
@@ -612,9 +613,8 @@ func (s *UIServer) handleTransitionTicket(w http.ResponseWriter, r *http.Request
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.discord != nil && s.discord.Enabled() {
-		_ = s.discord.SetTicketThreadState(r.Context(), updated)
-	}
+	// The Discord bot reconciles the ticket's thread from the store's
+	// tickets-changed hook.
 	writeJSON(w, http.StatusOK, updated)
 }
 

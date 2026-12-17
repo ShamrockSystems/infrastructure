@@ -4,6 +4,7 @@ package discord
 
 import (
 	"fmt"
+	"net/http"
 	"sync"
 
 	"github.com/bwmarrin/discordgo"
@@ -13,10 +14,18 @@ import (
 // with a copy of its arguments, methods return predictable fake IDs unless a
 // per-method hook overrides the result or the error. It has no network or
 // gateway dependencies.
+//
+// It also simulates the channels it created: a thread's name, archived and
+// locked state follow ChannelEdit, Channel returns the current state, and a
+// channel passed to deleteChannel answers every later call with Discord's
+// 404 Unknown Channel.
 type fakeDiscordAPI struct {
 	mu    sync.Mutex
 	calls []fakeCall
 	seq   int
+
+	channels map[string]*discordgo.Channel
+	deleted  map[string]bool
 
 	guildChannelCreateFunc   func(guildID string, data discordgo.GuildChannelCreateData) (*discordgo.Channel, error)
 	channelEditFunc          func(channelID string, data *discordgo.ChannelEdit) (*discordgo.Channel, error)
@@ -29,6 +38,111 @@ type fakeDiscordAPI struct {
 	reactionAddFunc          func(channelID, messageID, emojiID string) error
 	channelWebhooksFunc      func(channelID string) ([]*discordgo.Webhook, error)
 	webhookCreateFunc        func(channelID, name, avatar string) (*discordgo.Webhook, error)
+	permissionSetFunc        func(channelID, targetID string, targetType discordgo.PermissionOverwriteType, allow, deny int64) error
+}
+
+// errUnknownChannel is the error discordgo returns for a deleted channel.
+func errUnknownChannel() error {
+	return &discordgo.RESTError{
+		Response: &http.Response{StatusCode: http.StatusNotFound, Status: "404 Not Found"},
+		Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownChannel, Message: "Unknown Channel"},
+	}
+}
+
+// track stores ch as a live simulated channel.
+func (f *fakeDiscordAPI) track(ch *discordgo.Channel) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.channels == nil {
+		f.channels = map[string]*discordgo.Channel{}
+	}
+	c := *ch
+	if ch.ThreadMetadata != nil {
+		md := *ch.ThreadMetadata
+		c.ThreadMetadata = &md
+	}
+	f.channels[ch.ID] = &c
+}
+
+// isDeleted reports whether id was deleted with deleteChannel.
+func (f *fakeDiscordAPI) isDeleted(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleted[id]
+}
+
+// deleteChannel simulates deleting a channel or thread in Discord.
+func (f *fakeDiscordAPI) deleteChannel(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deleted == nil {
+		f.deleted = map[string]bool{}
+	}
+	f.deleted[id] = true
+	delete(f.channels, id)
+}
+
+// state returns a copy of a simulated channel's current state.
+func (f *fakeDiscordAPI) state(id string) (discordgo.Channel, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch, ok := f.channels[id]
+	if !ok {
+		return discordgo.Channel{}, false
+	}
+	c := *ch
+	if ch.ThreadMetadata != nil {
+		md := *ch.ThreadMetadata
+		c.ThreadMetadata = &md
+	}
+	return c, true
+}
+
+// setThreadState changes a simulated thread as if someone did it in
+// Discord (for example the 7-day auto-archive or a hand rename).
+func (f *fakeDiscordAPI) setThreadState(id string, archived, locked bool, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch, ok := f.channels[id]
+	if !ok {
+		return
+	}
+	if ch.ThreadMetadata == nil {
+		ch.ThreadMetadata = &discordgo.ThreadMetadata{}
+	}
+	ch.ThreadMetadata.Archived = archived
+	ch.ThreadMetadata.Locked = locked
+	if name != "" {
+		ch.Name = name
+	}
+}
+
+func (f *fakeDiscordAPI) Channel(channelID string, _ ...discordgo.RequestOption) (*discordgo.Channel, error) {
+	f.record("Channel", map[string]any{"channelID": channelID})
+	if f.isDeleted(channelID) {
+		return nil, errUnknownChannel()
+	}
+	if ch, ok := f.state(channelID); ok {
+		return &ch, nil
+	}
+	return &discordgo.Channel{ID: channelID}, nil
+}
+
+func (f *fakeDiscordAPI) ChannelPermissionSet(channelID, targetID string, targetType discordgo.PermissionOverwriteType, allow, deny int64, _ ...discordgo.RequestOption) error {
+	f.record("ChannelPermissionSet", map[string]any{
+		"channelID":  channelID,
+		"targetID":   targetID,
+		"targetType": targetType,
+		"allow":      allow,
+		"deny":       deny,
+	})
+	if f.permissionSetFunc != nil {
+		return f.permissionSetFunc(channelID, targetID, targetType, allow, deny)
+	}
+	if f.isDeleted(channelID) {
+		return errUnknownChannel()
+	}
+	return nil
 }
 
 // fakeCall is one recorded transport call. Args are named by the method's
@@ -93,14 +207,16 @@ func (f *fakeDiscordAPI) GuildChannelCreateComplex(guildID string, data discordg
 	if f.guildChannelCreateFunc != nil {
 		return f.guildChannelCreateFunc(guildID, data)
 	}
-	return &discordgo.Channel{
+	ch := &discordgo.Channel{
 		ID:       f.nextID("channel"),
 		GuildID:  guildID,
 		Name:     data.Name,
 		Topic:    data.Topic,
 		Type:     data.Type,
 		ParentID: data.ParentID,
-	}, nil
+	}
+	f.track(ch)
+	return ch, nil
 }
 
 func (f *fakeDiscordAPI) ChannelEdit(channelID string, data *discordgo.ChannelEdit, _ ...discordgo.RequestOption) (*discordgo.Channel, error) {
@@ -108,14 +224,37 @@ func (f *fakeDiscordAPI) ChannelEdit(channelID string, data *discordgo.ChannelEd
 	if f.channelEditFunc != nil {
 		return f.channelEditFunc(channelID, data)
 	}
-	ch := &discordgo.Channel{ID: channelID}
+	if f.isDeleted(channelID) {
+		return nil, errUnknownChannel()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch, ok := f.channels[channelID]
+	if !ok {
+		ch = &discordgo.Channel{ID: channelID}
+	}
 	if data != nil {
-		ch.Name = data.Name
-		if data.Archived != nil {
-			ch.ThreadMetadata = &discordgo.ThreadMetadata{Archived: *data.Archived}
+		if data.Name != "" {
+			ch.Name = data.Name
+		}
+		if data.Archived != nil || data.Locked != nil {
+			if ch.ThreadMetadata == nil {
+				ch.ThreadMetadata = &discordgo.ThreadMetadata{}
+			}
+			if data.Archived != nil {
+				ch.ThreadMetadata.Archived = *data.Archived
+			}
+			if data.Locked != nil {
+				ch.ThreadMetadata.Locked = *data.Locked
+			}
 		}
 	}
-	return ch, nil
+	out := *ch
+	if ch.ThreadMetadata != nil {
+		md := *ch.ThreadMetadata
+		out.ThreadMetadata = &md
+	}
+	return &out, nil
 }
 
 func (f *fakeDiscordAPI) ThreadStart(channelID, name string, typ discordgo.ChannelType, archiveDuration int, _ ...discordgo.RequestOption) (*discordgo.Channel, error) {
@@ -128,7 +267,10 @@ func (f *fakeDiscordAPI) ThreadStart(channelID, name string, typ discordgo.Chann
 	if f.threadStartFunc != nil {
 		return f.threadStartFunc(channelID, name, typ, archiveDuration)
 	}
-	return &discordgo.Channel{
+	if f.isDeleted(channelID) {
+		return nil, errUnknownChannel()
+	}
+	ch := &discordgo.Channel{
 		ID:       f.nextID("thread"),
 		Name:     name,
 		Type:     typ,
@@ -136,13 +278,18 @@ func (f *fakeDiscordAPI) ThreadStart(channelID, name string, typ discordgo.Chann
 		ThreadMetadata: &discordgo.ThreadMetadata{
 			AutoArchiveDuration: archiveDuration,
 		},
-	}, nil
+	}
+	f.track(ch)
+	return ch, nil
 }
 
 func (f *fakeDiscordAPI) ThreadJoin(id string, _ ...discordgo.RequestOption) error {
 	f.record("ThreadJoin", map[string]any{"id": id})
 	if f.threadJoinFunc != nil {
 		return f.threadJoinFunc(id)
+	}
+	if f.isDeleted(id) {
+		return errUnknownChannel()
 	}
 	return nil
 }
@@ -178,6 +325,9 @@ func (f *fakeDiscordAPI) WebhookThreadExecute(webhookID, token string, wait bool
 	})
 	if f.webhookThreadExecuteFunc != nil {
 		return f.webhookThreadExecuteFunc(webhookID, token, wait, threadID, data)
+	}
+	if f.isDeleted(threadID) {
+		return nil, errUnknownChannel()
 	}
 	return &discordgo.Message{ID: f.nextID("message"), ChannelID: threadID}, nil
 }

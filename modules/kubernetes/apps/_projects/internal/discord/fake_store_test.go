@@ -26,6 +26,9 @@ type fakeStore struct {
 	prins    map[string]model.Principal
 	steering []model.SteeringMessage
 	runsHook func()
+
+	ticketsHook  func(string)
+	projectsHook func(string)
 }
 
 func newFakeStore() *fakeStore {
@@ -47,6 +50,70 @@ func (s *fakeStore) SetRunsChangedHook(fn func()) {
 	s.mu.Lock()
 	s.runsHook = fn
 	s.mu.Unlock()
+}
+
+func (s *fakeStore) SetTicketsChangedHook(fn func(string)) {
+	s.mu.Lock()
+	s.ticketsHook = fn
+	s.mu.Unlock()
+}
+
+func (s *fakeStore) SetProjectsChangedHook(fn func(string)) {
+	s.mu.Lock()
+	s.projectsHook = fn
+	s.mu.Unlock()
+}
+
+// putTicket stores t (as create, transition or update would) and fires the
+// tickets-changed hook after the "commit".
+func (s *fakeStore) putTicket(t model.Ticket) {
+	s.mu.Lock()
+	s.tickets[t.ID] = t
+	hook := s.ticketsHook
+	s.mu.Unlock()
+	if hook != nil {
+		hook(t.ID)
+	}
+}
+
+func (s *fakeStore) ListTickets(_ context.Context, projectSlug, status, _, _ string, includeClosed bool) ([]model.Ticket, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Ticket
+	for _, t := range s.tickets {
+		p := s.projects[t.ProjectID]
+		t.ProjectSlug = p.Slug
+		if projectSlug != "" && p.Slug != projectSlug {
+			continue
+		}
+		if status != "" && string(t.Status) != status {
+			continue
+		}
+		if status == "" && !includeClosed && (t.Status == model.StatusDone || t.Status == model.StatusWontFix) {
+			continue
+		}
+		for _, b := range s.bindings {
+			if b.OwnerType == model.OwnerTicket && b.OwnerID == t.ID && b.State == "active" && b.Kind == model.ChannelKindThread {
+				t.DiscordThreadID = b.DiscordChannelID
+			}
+		}
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out, nil
+}
+
+func (s *fakeStore) ListLegacyBindings(_ context.Context) ([]model.ChannelBinding, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.ChannelBinding
+	for _, b := range s.bindings {
+		if b.State == "legacy" {
+			out = append(out, b)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
 func (s *fakeStore) ListRunsFiltered(_ context.Context, f store.RunFilter) ([]model.AgentRun, error) {
@@ -152,14 +219,6 @@ func (s *fakeStore) GetTicketThread(_ context.Context, ticketID string) (model.C
 	})
 }
 
-func (s *fakeStore) GetActiveBinding(_ context.Context, ownerType model.ChannelOwnerType, ownerID string) (model.ChannelBinding, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.findBinding(func(b model.ChannelBinding) bool {
-		return b.OwnerType == ownerType && b.OwnerID == ownerID && b.State == "active"
-	})
-}
-
 func (s *fakeStore) GetBindingByChannelID(_ context.Context, channelID string) (model.ChannelBinding, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -182,28 +241,14 @@ func (s *fakeStore) CreateChannelBinding(_ context.Context, b model.ChannelBindi
 	return b, nil
 }
 
-func (s *fakeStore) MarkBindingArchived(_ context.Context, bindingID, categoryID, slug string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	b, ok := s.bindings[bindingID]
-	if !ok {
-		return store.ErrNotFound
-	}
-	b.State = "archived"
-	b.Managed = false
-	b.DiscordCategoryID = categoryID
-	b.Slug = slug
-	now := time.Now()
-	b.ArchivedAt = &now
-	s.bindings[bindingID] = b
-	return nil
-}
-
 func (s *fakeStore) MarkBindingDetachedByChannelID(_ context.Context, channelID, state string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, b := range s.bindings {
-		if b.DiscordChannelID == channelID {
+		if b.State != "active" {
+			continue
+		}
+		if b.DiscordChannelID == channelID || (b.Kind == model.ChannelKindThread && b.ParentChannelID == channelID) {
 			b.State = state
 			b.Managed = false
 			now := time.Now()
@@ -212,18 +257,6 @@ func (s *fakeStore) MarkBindingDetachedByChannelID(_ context.Context, channelID,
 		}
 	}
 	return nil
-}
-
-func (s *fakeStore) ListArchivedBindings(_ context.Context, categoryID string) ([]model.ChannelBinding, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []model.ChannelBinding
-	for _, b := range s.bindings {
-		if b.State == "archived" && b.DiscordCategoryID == categoryID {
-			out = append(out, b)
-		}
-	}
-	return out, nil
 }
 
 func (s *fakeStore) AppendMessage(_ context.Context, m model.ChannelMessage) (model.ChannelMessage, error) {
