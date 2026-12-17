@@ -16,14 +16,16 @@ spec:
   remoteWrite:
     - url: http://vlsingle-hellebore.monitoring.svc:9428/insert/native
   remoteWriteSettings:
+    maxBlockSize: 2MiB
     maxDiskUsagePerURL: 1GiB
+    queues: 4
     tmpDataPath: /vlagent-data/remotewrite
   resources:
     limits:
-      memory: 512Mi
+      memory: 1Gi
     requests:
       cpu: 50m
-      memory: 128Mi
+      memory: 256Mi
   tmpDataPath: /vlagent-data
   tolerations:
     - operator: Exists

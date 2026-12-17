@@ -10,7 +10,7 @@ spec:
   port: "10250"
   relabelConfigs:
     - action: labelmap
-      regex: __meta_kubernetes_node_label_(.+)
+      regex: __meta_kubernetes_node_label_(beta_kubernetes_io_arch|beta_kubernetes_io_os|kubernetes_io_arch|kubernetes_io_hostname|kubernetes_io_os|node_role_kubernetes_io_.+|topology_kubernetes_io_.+)
     - sourceLabels:
         - __metrics_path__
       targetLabel: metrics_path
