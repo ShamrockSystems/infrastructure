@@ -852,7 +852,7 @@ export default function continuityExtension(pi: ExtensionAPI): void {
 				if (ctx.hasUI) ctx.ui.notify("continuity: checking configured provider quotas...", "info");
 				const snapshots = await probeAllConfiguredQuotas(ctx, ctx.signal);
 				if (snapshots.length === 0) {
-					ctx.ui.notify("continuity: no quota-probeable credentials found (Claude, Antigravity, OpenCode Go, Codex).", "info");
+					ctx.ui.notify("continuity: no quota-probeable credentials found (Claude, Antigravity, OpenCode Go, Codex, Command Code).", "info");
 				} else {
 					ctx.ui.notify(snapshots.map((s) => formatQuotaSummary(s)).join("\n\n"), "info");
 				}

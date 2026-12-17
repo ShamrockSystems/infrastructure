@@ -40,6 +40,10 @@ const PERMANENT_PATTERNS: readonly RegExp[] = [
 	/not\s+logged\s+in|please\s+(?:run\s+)?\/?(?:log[ -]?in|sign[ -]?in)|(?:must|need to)\s+(?:log[ -]?in|sign[ -]?in)|login[\s_-]*required|login\s+missing\s+or\s+expired|agy\s+acp\s+--login/i,
 	/(?:invalid|missing|no)[\s_-]*(?:api[\s_-]*)?key\b|No API key for provider/i,
 	/(?:access|refresh|auth|oauth)[\s_-]*(?:token|session)[\s_-]*(?:has[\s_-]*)?(?:expired|invalid|revoked)|(?:expired|invalid|revoked)[\s_-]*(?:access|refresh|auth)[\s_-]*token|invalid_grant|\bunauthenticated\b/i,
+	// Command Code entitlement and stored-key refusals (their status is parentheses-wrapped).
+	/\b(?:upgrade_required|MODEL_NOT_IN_PLAN|invalid_token)\b/i,
+	/Command Code (?:Provider API access is required|refused this model for the current plan)/i,
+	/\brejected\s+(?:the\s+)?stored\s+(?:api\s+)?key\b/i,
 	// Request / schema / model / safety / refusal / over-cap prompt errors
 	/invalid[\s_-]*(?:request|argument|param|max_(?:output_|completion_)?tokens|temperature|top_p|model|schema|tool|role)\b/i,
 	/missing[\s_-]+(?:required[\s_-]+)?(?:param(?:eter)?|field)|unsupported[\s_-]+(?:param(?:eter)?|model|media|value|role)/i,
@@ -58,6 +62,10 @@ const SUBSCRIPTION_LIMIT_PATTERNS: readonly RegExp[] = [
 	/Antigravity quota exhausted|agy rate limit|RESOURCE_EXHAUSTED|ResourceExhausted|MODEL_CAPACITY_EXHAUSTED/i,
 	/ChatGPT usage limit|usage_limit_reached|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded/i,
 	/\busage[\s_-]?limit\b|GoUsageLimitError|FreeUsageLimitError|"code"\s*:\s*"?1308(?![0-9])/i,
+	// Command Code subscription and credit limits are recoverable quota limits.
+	/\b(?:subscription|credits?)[\s_-]*(?:usage[\s_-]*)?(?:limit|quota|exceeded|exhausted|reached|depleted)\b/i,
+	/\b(?:subscription|credits?)\b[^\n]{0,60}\b(?:limit|quota|exceeded|exhausted|reached|depleted)\b/i,
+	/\b(?:insufficient|out of|no)\s+credits?\b/i,
 ];
 
 const TERMINAL_BILLING_PATTERN =
@@ -93,7 +101,8 @@ function extractHttpStatus(error: string): number | undefined {
 		/\b(?:HTTP(?:\/\d(?:\.\d)?)?(?:[\s_-]+(?:error|status))?|status(?:[\s_-]*code)?|httpStatusCode)["']?\s*[:=(]?\s*["']?([45]\d{2})\b/i.exec(
 			error,
 		) ??
-		/\b(?:API|provider) error\s*(?:\(\s*|:\s*)([45]\d{2})\b/i.exec(error);
+		/\b(?:API|provider) error\s*(?:\(\s*|:\s*)([45]\d{2})\b/i.exec(error) ??
+		/\(\s*(?:(?:HTTP|status)(?:\s+error)?\s+)?([45]\d{2})(?=\s|\))[^)]*\)/i.exec(error);
 	return match ? Number(match[1]) : undefined;
 }
 
