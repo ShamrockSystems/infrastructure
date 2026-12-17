@@ -1092,6 +1092,17 @@ rec {
           ipv4 = "10.246.0.14";
           ipv6 = "fd91:c924:a9ee:246::14";
         };
+        # The write-only telemetry ingest endpoint (VMAuth in
+        # modules/kubernetes/apps/victoria-metrics.nix): metrics and journals
+        # from the managed hosts. Hosts push to this address, not the name,
+        # so pushing never depends on DNS; greennet serves the name anyway.
+        # Internal only: the CiliumNetworkPolicy on the VMAuth pods admits
+        # the hosts listed there and drops everyone else.
+        ingest = {
+          name = "ingest.lan.shamrock.systems";
+          ipv4 = "10.246.0.15";
+          ipv6 = "fd91:c924:a9ee:246::15";
+        };
       };
     };
 

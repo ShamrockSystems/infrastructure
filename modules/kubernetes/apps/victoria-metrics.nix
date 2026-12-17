@@ -119,11 +119,46 @@
 #     `prometheus.io/scrape: "true"`, matches `prometheus.io/port` against
 #     the container port, takes `prometheus.io/path` when set (default
 #     /metrics otherwise), drops init containers and labels the node.
+#   - VMAuth itself: our own VMServiceScrape (`vmauth-ingest`, port http,
+#     /metrics), because the CR turns the operator's self-scrape off.
+#
+# Ingest endpoint for hosts (INFRA-9): VMAuth `ingest`, at the fixed
+# load-balancer address `ingest.lan.shamrock.systems` (ipam ...
+# loadBalancers.addresses.ingest; greennet serves the name, but hosts push to
+# the address from IPAM so pushing never depends on DNS). 2 replicas, spread
+# over the nodes (topologySpreadConstraints, PDB minAvailable 1). It is
+# write-only: the unauthorized-user route map forwards only
+#   /api/v1/write and /api/v1/import/prometheus -> VMSingle (:8428)
+#   /insert/journald/.* -> VLSingle (:9428)
+# and nothing else: no read paths, no /insert/jsonline, no admin. (systemd-
+# journal-upload POSTs to <URL>/upload, so a host's URL is
+# http://10.246.0.15:80/insert/journald; the explicit port is required for
+# journal-upload to keep the path.) Everything else gets vmauth's 401.
+#
+# The VMAuth's own Service is the LoadBalancer (`serviceSpec.useAsDefault`),
+# with `lbipam.cilium.io/ips` for the fixed dual-stack address and
+# `externalTrafficPolicy: Local`, so the client's source address survives to
+# the pod. cilium-bgp's `load-balancers` advertisement matches every Service
+# with a LoadBalancerIP (and the pool covers the whole loadBalancers range);
+# with Local the nodes that have a local endpoint are the ones announcing it.
+# The CiliumNetworkPolicy on the VMAuth pods is built from IPAM, never
+# hard-coded: allowed in on vmauth's port 8427 are greennet's transit address
+# (IPv4 and ULA), dandelion0's VLAN-30 static, the hellebore nodes (entities
+# host and remote-node, which covers their host sockets and kubelet), the VM
+# pods in namespaces `agents` and `ci` (for INFRA-15), and kubelet probes
+# (SNATed to 169.254.7.127 by ambient, also cluster-wide allowed in
+# ./istio.nix). To add a source: give it an IPAM address/static and add that
+# CIDR to the CIDR rule below (or, for a cluster namespace's VM pods, add the
+# namespace to `vmIngestNamespaces`). The namespace is in the ambient mesh:
+# unmeshed sources (the hosts, VM pods) arrive on 8427, while meshed traffic
+# (the VMAgent scraping /metrics) arrives on ztunnel's HBONE port 15008, so
+# the VMAgent's endpoint selector is allowed on both. Everyone else can
+# reach the load-balancer range but not write.
 #
 # Versions (2026-12-16): VictoriaMetrics operator chart 0.69.0 / operator
 # v0.76.0 (VictoriaMetrics v1.158.0, VictoriaLogs v1.56.0), prometheus-
 # operator CRDs v0.96.0, kube-state-metrics chart 9.2.0 / v2.21.0.
-{ den, ... }:
+{ den, ipam, ... }:
 {
   den.aspects.victoria-metrics.k8s =
     {
@@ -168,6 +203,36 @@
       # `vmagent-hellebore`).
       name = cluster.name;
       multiNode = builtins.length cluster.nodes > 1;
+
+      # The host ingest VMAuth (see the header) and its fixed address.
+      ingestName = "ingest";
+      ingestAddress = cluster.loadBalancers.addresses.ingest;
+      vmauthPort = 8427;
+      # ztunnel's HBONE port in an ambient namespace (./istio.nix).
+      hbonePort = 15008;
+      # What the operator puts on the VMAuth pods and Service.
+      vmauthLabels = {
+        "app.kubernetes.io/name" = "vmauth";
+        "app.kubernetes.io/instance" = ingestName;
+        "app.kubernetes.io/component" = "monitoring";
+        "managed-by" = "vm-operator";
+      };
+      # Where a host write may come from. The addresses are IPAM facts: add
+      # a source here (or a CIDR rule below) after adding it to IPAM.
+      transit = ipam.transit;
+      dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
+      vmIngestNamespaces = [
+        "agents"
+        "ci"
+      ];
+      tcpPorts = ps: [
+        {
+          ports = map (p: {
+            port = toString p;
+            protocol = "TCP";
+          }) ps;
+        }
+      ];
 
       retry = {
         limit = 10;
@@ -495,6 +560,188 @@
             ];
           };
         }
+
+        # VMAuth `ingest`: the write-only host telemetry endpoint (header).
+        # The operator creates `vmauth-ingest` Deployment/Service/ConfigMap
+        # from this CR. The Service is overridden in place to the fixed
+        # LoadBalancer address; the secret/config reloader sidecar is the
+        # operator's default.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMAuth";
+          metadata = {
+            name = ingestName;
+            inherit namespace;
+          };
+          spec = {
+            replicaCount = if multiNode then 2 else 1;
+            port = toString vmauthPort;
+            useDefaultResources = false;
+            resources = {
+              requests = {
+                cpu = "50m";
+                memory = "64Mi";
+              };
+              limits.memory = "256Mi";
+            };
+            # One per node when there are nodes to spread over.
+            topologySpreadConstraints = lib.optionals multiNode [
+              {
+                maxSkew = 1;
+                topologyKey = "kubernetes.io/hostname";
+                whenUnsatisfiable = "DoNotSchedule";
+                labelSelector.matchLabels = vmauthLabels;
+              }
+            ];
+            # Our VMServiceScrape is below; the operator's self-scrape would
+            # duplicate it (and also scrape the config-reloader sidecar).
+            disableSelfServiceScrape = true;
+            # Write-only route map. No read paths, no /insert/jsonline, no
+            # admin, no default_url for anything unmatched. Regexes are
+            # anchored so path tricks cannot reach another backend endpoint.
+            unauthorizedUserAccessSpec.url_map = [
+              {
+                src_paths = [
+                  "^/api/v1/write$"
+                  "^/api/v1/import/prometheus$"
+                ];
+                url_prefix = "http://vmsingle-${name}.${namespace}.svc:8428";
+              }
+              {
+                src_paths = [ "^/insert/journald/.*$" ];
+                url_prefix = "http://vlsingle-${name}.${namespace}.svc:9428";
+              }
+            ];
+            serviceSpec = {
+              useAsDefault = true;
+              metadata.annotations."lbipam.cilium.io/ips" = "${ingestAddress.ipv4},${ingestAddress.ipv6}";
+              spec = {
+                type = "LoadBalancer";
+                externalTrafficPolicy = "Local";
+                ipFamilyPolicy = "RequireDualStack";
+                ipFamilies = [
+                  "IPv4"
+                  "IPv6"
+                ];
+                ports = [
+                  {
+                    name = "http";
+                    port = 80;
+                    targetPort = "http";
+                    protocol = "TCP";
+                  }
+                ];
+              };
+            };
+          }
+          // lib.optionalAttrs multiNode {
+            podDisruptionBudget.minAvailable = 1;
+          };
+        }
+
+        # VMAuth's own metrics. The CR disables the operator's self-scrape,
+        # so this is the only VMServiceScrape for `vmauth-ingest`; select its
+        # Service labels (the same as its pods') and scrape the `http` port
+        # (the load-balancer port 80 -> container 8427).
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMServiceScrape";
+          metadata = {
+            name = "vmauth-${ingestName}";
+            inherit namespace;
+          };
+          spec = {
+            selector.matchLabels = vmauthLabels;
+            endpoints = [
+              {
+                port = "http";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "10s";
+              }
+            ];
+          };
+        }
+
+        # Write-only ingress to the VMAuth pods, built from IPAM and the
+        # cluster's own entities (header: how to add a source). Unmeshed
+        # sources arrive on vmauth's port; meshed traffic (the VMAgent
+        # scraping /metrics) arrives on ztunnel's HBONE port 15008.
+        {
+          apiVersion = "cilium.io/v2";
+          kind = "CiliumNetworkPolicy";
+          metadata = {
+            name = "vmauth-${ingestName}";
+            inherit namespace;
+          };
+          spec = {
+            description = "Who may write to the telemetry ingest VMAuth (modules/kubernetes/apps/victoria-metrics.nix)";
+            endpointSelector.matchLabels = vmauthLabels;
+            ingress = [
+              # Greennet itself (and WARP traffic it forwards): transit
+              # addresses.
+              {
+                fromCIDR = [
+                  "${transit.greennet}/32"
+                  "${transit.ulaGreennet}/128"
+                ];
+                toPorts = tcpPorts [ vmauthPort ];
+              }
+              # dandelion0, on shamrock-internet (VLAN 30).
+              {
+                fromCIDR = [ "${dandelion0.ipAddress}/32" ];
+                toPorts = tcpPorts [ vmauthPort ];
+              }
+              # The hellebore nodes themselves (host metrics): node addresses
+              # have the host and remote-node identities, not pod CIDRs.
+              {
+                fromEntities = [
+                  "host"
+                  "remote-node"
+                ];
+                toPorts = tcpPorts [ vmauthPort ];
+              }
+              # VM pods in namespaces agents (herdr) and ci (nixbot), for
+              # INFRA-15; unmeshed, so they arrive on the app port.
+              {
+                fromEndpoints = map (ns: {
+                  matchLabels."k8s:io.kubernetes.pod.namespace" = ns;
+                  matchExpressions = [
+                    {
+                      key = "kubevirt.io/vm";
+                      operator = "Exists";
+                    }
+                  ];
+                }) vmIngestNamespaces;
+                toPorts = tcpPorts [ vmauthPort ];
+              }
+              # Kubelet probes: Istio ambient SNATs host probes to
+              # 169.254.7.127 (also allowed cluster-wide in ./istio.nix).
+              {
+                fromCIDR = [ "169.254.7.127/32" ];
+                toPorts = tcpPorts [ vmauthPort ];
+              }
+              # VMAgent scraping vmauth's /metrics (same namespace, ambient):
+              # meshed traffic arrives on HBONE. This is the scraper, not a
+              # host write source.
+              {
+                fromEndpoints = [
+                  {
+                    matchLabels = {
+                      "k8s:io.kubernetes.pod.namespace" = namespace;
+                      "app.kubernetes.io/name" = "vmagent";
+                      "app.kubernetes.io/instance" = name;
+                    };
+                  }
+                ];
+                toPorts = tcpPorts [
+                  hbonePort
+                  vmauthPort
+                ];
+              }
+            ];
+          };
+        }
       ];
     in
     {
@@ -594,6 +841,19 @@
         };
 
         yamls = asYamls stackObjects;
+      };
+    };
+
+  # Its name, served by greennet (included there), as openbao-dns does for
+  # bao.lan.shamrock.systems. Hosts push to the IP from IPAM, not the name.
+  den.aspects.monitoring-ingest-dns.dns.records =
+    let
+      address = ipam.kubernetes.clusters.hellebore.loadBalancers.addresses.ingest;
+    in
+    {
+      ${address.name} = {
+        a = [ address.ipv4 ];
+        aaaa = [ address.ipv6 ];
       };
     };
 }
