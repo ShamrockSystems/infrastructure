@@ -138,10 +138,20 @@ func (s *Store) ListEvents(ctx context.Context, f EventFilter) ([]events.Event, 
 
 // PruneEvents deletes events that occurred before olderThan and returns how
 // many went. The scheduler runs it daily with PROJECTS_EVENT_RETENTION
-// (default 30 days). Open subscriptions will exempt events they still
-// reference once subscriptions exist (INFRA-37-B).
+// (default 30 days). Events an open subscription could still deliver (its
+// after_seq is before the event and the project matches) are kept until the
+// subscription closes, as INFRA-37-B requires.
 func (s *Store) PruneEvents(ctx context.Context, olderThan time.Time) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM events WHERE occurred_at < $1`, olderThan)
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM events e
+		WHERE e.occurred_at < $1
+		  AND NOT EXISTS (
+		    SELECT 1 FROM event_subscriptions s
+		    WHERE s.status = 'open'
+		      AND s.project_id = e.project_id
+		      AND s.after_seq < e.seq
+		  )
+	`, olderThan)
 	if err != nil {
 		return 0, err
 	}

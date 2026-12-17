@@ -122,8 +122,8 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}
 }
 
-// pruneEvents deletes events past retention, once a day. Later, events an
-// open subscription still references (INFRA-37-B) are exempted.
+// pruneEvents deletes events past retention, once a day. Events an open
+// subscription still references are kept by store.PruneEvents.
 func (s *Scheduler) pruneEvents(ctx context.Context, retention time.Duration) {
 	cutoff := time.Now().Add(-retention)
 	n, err := s.store.PruneEvents(ctx, cutoff)
