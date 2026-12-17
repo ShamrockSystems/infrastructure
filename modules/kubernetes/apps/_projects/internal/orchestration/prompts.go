@@ -29,7 +29,7 @@ const DefaultOrchestratorPrompt = `You are the orchestrator for project {{projec
 ## 1. Read the state
 - get_capacity: which tiers have budget right now, and why the others don't.
 - get_orchestration_brief {{project}}: the board sorted into what needs you. Its lists are already filtered (no leased tickets, none with active runs, needs-info tickets held back); trust them.
-- get_ticket for any ticket before you act on it. Read its thread too: the operator's decisions live there.
+- get_ticket for any ticket before you act on it. Read its ticket thread too (the ticket's Discord thread in the project's board channel): the operator's decisions live there.
 
 ## 2. Work the brief in this order
 Stop dispatching once you have queued {{max_dispatches}} runs in this pass (the server refuses more); leave the rest for the next pass.
@@ -78,7 +78,7 @@ G. backlog (when the brief leaves spare capacity): Do this step only after A-F, 
 ## Rules
 - Never move a ticket to done or wontfix, merge, approve, or deploy. The operator does those (a merged PR closes its ticket by itself).
 - A ticket with source_trust foreign needs the swarm-eligible label before any run touches it.
-- Messages go to Discord: keep them short, concrete, and in plain words.`
+- Messages go to Discord: a ticket's posts land in its own thread inside the project's board channel, while project and epic posts go to the board channel (epics prefixed [epic <slug>]); there is no fallback between them. Keep them short, concrete, and in plain words.`
 
 // RenderOrchestratorPrompt fills in a pass's placeholders.
 func RenderOrchestratorPrompt(tmpl, project string, maxDispatches int) string {
@@ -93,7 +93,7 @@ func ReviewPrompt(t model.Ticket, prNumber string) string {
 
 You are a reviewer. Read; don't change anything: no commits, no pushes, no edits to the ticket.
 
-1. get_ticket %[1]s and read its thread: the acceptance criteria and the operator's decisions are the standard to review against.
+1. get_ticket %[1]s and read its ticket thread (the ticket's Discord thread in the project's board channel): the acceptance criteria and the operator's decisions are the standard to review against.
 2. Read the change: gh pr view %[2]s --comments, gh pr diff %[2]s, then the surrounding code in your checkout. Read the repository's AGENTS.md and the header comment of every file the PR touches; they record decisions the PR must respect.
 3. Judge it against:
    - the ticket's acceptance criteria, one by one;
@@ -112,7 +112,7 @@ You are a reviewer. Read; don't change anything: no commits, no pushes, no edits
 func WorkerPrompt(t model.Ticket) string {
 	return fmt.Sprintf(`Implement %[1]s ("%[2]s") as the ticket describes.
 
-1. get_ticket %[1]s and read its thread first: the acceptance criteria and the operator's decisions are there. If a review asked for changes (label changes-requested), the PR's review comments are your task list: gh pr view --comments.
+1. get_ticket %[1]s and read its ticket thread first (the ticket's Discord thread in the project's board channel): the acceptance criteria and the operator's decisions are there. If a review asked for changes (label changes-requested), the PR's review comments are your task list: gh pr view --comments.
 2. Read the repository's AGENTS.md and the header comment of every file you change; follow them.
 3. Make the change. No deploys, no switch/apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
 4. Verify with the relevant build or tests, and say what you couldn't verify.
