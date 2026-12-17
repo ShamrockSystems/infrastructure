@@ -3,8 +3,10 @@
 import { For, Show } from 'solid-js';
 import { QuotaWindow } from '../api';
 import { ago, fullDate } from '../lib/format';
+import { A } from '../lib/router';
 import { Ago, Badge, Popover, now } from '../lib/ui';
 import { capacity, capacityError, providerName, refreshCapacity } from '../models';
+import { can } from '../state';
 
 const tone = (w: QuotaWindow) => {
   if (w.limited || w.used_pct >= 90) return 'bad';
@@ -59,16 +61,23 @@ export function CapacityWidget() {
         </button>
       )}
     >
-      {() => (
+      {(close) => (
         <div class="capacity-pop">
           <Show when={capacity()} fallback={<p class="muted">{capacityError() || 'Loading…'}</p>}>
             {(c) => (
               <>
                 <div class="row spread">
                   <strong>Model quota</strong>
-                  <button class="link" onClick={() => void refreshCapacity()}>
-                    Refresh
-                  </button>
+                  <div class="row">
+                    <Show when={can('budget:manage')}>
+                      <A href="/budget" class="link" onClick={() => close()}>
+                        Edit budget settings
+                      </A>
+                    </Show>
+                    <button class="link" onClick={() => void refreshCapacity()}>
+                      Refresh
+                    </button>
+                  </div>
                 </div>
                 <For each={c().providers}>
                   {(p) => (
