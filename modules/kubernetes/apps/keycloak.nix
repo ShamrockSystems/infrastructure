@@ -120,6 +120,28 @@
 # Unlike Argo's, it must not select the whole namespace: nothing else here
 # is isolated, and a policy selecting a pod is what isolates it.
 #
+# Monitoring (INFRA-13): the Keycloak CR sets `metrics-enabled` and
+# `serviceMonitor.enabled`, so Keycloak serves Prometheus metrics on its
+# management port 9000 at /metrics and the operator creates a ServiceMonitor
+# `keycloak` selecting `keycloak-service` port `management` (9000). The VM
+# operator converts it to a VMServiceScrape in this namespace, which VMAgent
+# picks up (`selectAllByDefault`); the conversion drops `scrapeProtocols`
+# (`OpenMetricsText1.0.0`) and VMAgent reads Keycloak's Prometheus text
+# format with its default. The operator's NetworkPolicy already admits TCP
+# 9000 from any source; the helper-generated `allow-monitoring` NetworkPolicy
+# adds the explicit rule from the `monitoring` namespace via
+# ./_monitoring.nix (`spec.networkPolicy.management` stays unset until the
+# operator's empty-list semantics are verified), and `allow-hbone` remains
+# for ambient traffic. keycloak-db metrics are the CNPG PodMonitor and
+# AuthorizationPolicy rule below (INFRA-13-B).
+#
+# Keycloak operator 26.8.2 checks for the ServiceMonitor CRD when it first
+# reconciles a CR with metrics enabled and caches the answer
+# (KeycloakServiceMonitorDependentResource.ActivationCondition): if a fresh
+# cluster starts Keycloak before ./victoria-metrics.nix's prometheus-operator
+# CRDs exist, restart the Keycloak operator once. On hellebore the CRDs are
+# already established.
+#
 # No database backups yet: losing keycloak-db means recreating users and
 # passkeys and re-issuing the Access client secret. Follow-up: CNPG backups
 # to an RGW bucket.
@@ -442,6 +464,19 @@ in
           ];
         };
 
+        # Metrics scrape from VMAgent in `monitoring` (./_monitoring.nix) on
+        # the management port, alongside the operator's own
+        # keycloak-network-policy (which already allows TCP 9000 from any
+        # source; `spec.networkPolicy.management` is deliberately left unset
+        # until the operator's empty-list semantics are verified). Built from
+        # the shared helper so the namespace and port cannot drift;
+        # allow-hbone above remains for ambient traffic.
+        resources.networkPolicies.allow-monitoring.spec = {
+          podSelector.matchLabels = keycloakLabels;
+          policyTypes = [ "Ingress" ];
+          ingress = [ (monitoring.allowMonitoringIngress [ 9000 ]) ];
+        };
+
         # edp-keycloak-operator, managing realms in this namespace only
         # (clusterReconciliationEnabled is off).
         helm.releases.edp-keycloak-operator = {
@@ -591,9 +626,18 @@ in
                       name = "proxy-trusted-addresses";
                       value = "${cluster.pods.ipv4},${cluster.pods.ipv6}";
                     }
+                    {
+                      name = "metrics-enabled";
+                      value = "true";
+                    }
                   ];
                   ingress.enabled = false;
-                  serviceMonitor.enabled = false;
+                  # The operator creates ServiceMonitor `keycloak` selecting
+                  # `keycloak-service` port `management` (9000) on /metrics
+                  # (verified against Keycloak operator 26.8.2 and VM operator
+                  # v0.76.0 conversion; see the header). interval and
+                  # scrapeTimeout use the 30s/10s defaults.
+                  serviceMonitor.enabled = true;
                   bootstrapAdmin.service.secret = "keycloak-edp-admin";
                   resources = {
                     requests = {
