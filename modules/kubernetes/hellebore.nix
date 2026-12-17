@@ -20,7 +20,7 @@
     den.aspects.istio-ingress
     den.aspects.metrics-server
     den.aspects.victoria-metrics # monitoring core: VM operator, VMSingle/VLSingle, VMAgent, core scrapes
-    den.aspects.monitoring-apps # day-2 scrapes for CoreDNS, Istio, metrics-server and cloudflared
+    den.aspects.monitoring-apps # day-2 scrapes for CoreDNS, Istio, Argo CD, metrics-server and cloudflared
     den.aspects.grafana # grafana-operator, Grafana (Keycloak SSO), its datasources and dashboards
     den.aspects.monitoring-agent-dashboards # Node Exporter Full and node-exporter rules
     den.aspects.monitoring-dandelion0-dashboards # GPU and SMART dashboards
