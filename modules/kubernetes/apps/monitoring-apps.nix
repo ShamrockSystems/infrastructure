@@ -1,6 +1,8 @@
 # Day-2 scrape objects for targets whose own apps cannot carry them:
-# CoreDNS, Istio and Argo CD (bootstrap) and metrics-server and cloudflared
-# (day-2, without a scrape object of their own). One Argo app,
+# CoreDNS, Istio and Argo CD (bootstrap), metrics-server and cloudflared
+# (day-2, without a scrape object of their own), and OpenBao's dedicated
+# metrics-only listener (day-2; the scrape lives here with the others). One
+# Argo app,
 # `monitoring-apps`, in
 # namespace `monitoring`. VMAgent's `selectAllByDefault: true`
 # (./victoria-metrics.nix) picks these objects up from there.
@@ -33,6 +35,14 @@
 #                    argocd-applicationset-controller-metrics 8080,
 #                    all port http-metrics, /metrics. The chart's own
 #                    ServiceMonitors stay off in ./argocd.nix.
+#   openbao          VMPodScrape      openbao, app.kubernetes.io/name=openbao,
+#                    port metrics 8203, https, /v1/sys/metrics with
+#                    format=prometheus, serverName bao.lan.shamrock.systems.
+#                    All three servers (including standbys) are scraped
+#                    directly; 8203 is not on the LoadBalancer Service and
+#                    the CiliumNetworkPolicy in ./openbao.nix admits only
+#                    VMAgent. The metrics-only listener is unauthenticated
+#                    and disallows metrics on the primary 8200 listener.
 #
 # CoreDNS, Istio and Argo CD are bootstrap (`coredns.nix`, `istio.nix` and
 # `argocd.nix` are applied by every node before the prometheus-operator / VM
@@ -44,6 +54,15 @@
 # NetworkPolicies, `allow-hbone` and an explicit helper-generated
 # `allow-monitoring` on the metrics ports (`argocd.nix`); `argocd-server`'s
 # chart policy allows all ingress and cannot be narrowed additively.
+#
+# openbao TLS: the listener serves the Let's Encrypt certificate from
+# cert-manager (`letsencrypt` issuer, DNS-01). VMAgent's image
+# (`victoriametrics/vmagent:v1.157.0`, the Alpine-based tag, not
+# `-scratch`) copies Alpine's ca-certificates into
+# `/etc/ssl/certs/ca-certificates.crt`, which includes Let's Encrypt's roots,
+# so the scrape verifies the certificate against the system roots with
+# `tlsConfig.serverName: bao.lan.shamrock.systems`; no extra CA ConfigMap or
+# mount is needed.
 #
 # metrics-server TLS: the chart issues a self-signed CA/certificate through
 # cert-manager into the `kube-system/metrics-server` Secret (`ca.crt`), but
@@ -74,7 +93,8 @@
 # No new NetworkPolicy or AuthorizationPolicy is needed for these four:
 # kube-system and istio-system are unmeshed with no policies, and cloudflared
 # is ambient but has no policies either (no new policies in this app; Argo
-# CD's allow-monitoring lives with its app in `argocd.nix`).
+# CD's allow-monitoring lives with its app in `argocd.nix`). OpenBao's
+# CiliumNetworkPolicy is in `openbao.nix`, next to its listener and pods.
 { ... }:
 {
   den.aspects.monitoring-apps.k8s =
@@ -206,6 +226,34 @@
                 path = "/metrics";
                 interval = "30s";
                 scrapeTimeout = "10s";
+              }
+            ];
+          };
+        }
+
+        # OpenBao: all three servers' dedicated metrics-only listener on
+        # 8203 (`metrics`), HTTPS with the Let's Encrypt certificate; TLS
+        # roots are explained in the header.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMPodScrape";
+          metadata = {
+            name = "openbao";
+            inherit namespace;
+          };
+          spec = {
+            namespaceSelector.matchNames = [ "openbao" ];
+            selector.matchLabels."app.kubernetes.io/name" = "openbao";
+            jobLabel = "app.kubernetes.io/name";
+            podMetricsEndpoints = [
+              {
+                port = "metrics";
+                scheme = "https";
+                path = "/v1/sys/metrics";
+                params.format = [ "prometheus" ];
+                interval = "30s";
+                scrapeTimeout = "10s";
+                tlsConfig.serverName = "bao.lan.shamrock.systems";
               }
             ];
           };
