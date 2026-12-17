@@ -293,13 +293,65 @@ export interface QuotaWindow {
   elapsed_pct?: number;
 }
 
+export interface CatalogPolicy {
+  orchestrator: string;
+  reviewer_min_tier: number;
+  trivial_max_tier: number;
+  reserve_5h_pct: number;
+  pace_slack_pct: number;
+}
+
+export interface CatalogModel {
+  id: string;
+  label: string;
+  tier: number;
+  backend: string;
+  quota?: string;
+  max_concurrent?: number;
+  notes?: string;
+}
+
+export interface PolicyOverride {
+  reserve_5h_pct?: number | null;
+  pace_slack_pct?: number | null;
+  reviewer_min_tier?: number | null;
+  trivial_max_tier?: number | null;
+  orchestrator?: string | null;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export interface ModelOverride {
+  tier?: number | null;
+  max_concurrent?: number | null;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export interface CatalogOverrides {
+  policy: PolicyOverride;
+  models?: Record<string, ModelOverride>;
+}
+
+export interface CatalogResponse {
+  defaults: { policy: CatalogPolicy; models: CatalogModel[] };
+  overrides: CatalogOverrides;
+  effective: { policy: CatalogPolicy; models: CatalogModel[] };
+  tiers: Record<string, string>;
+  warnings: string[];
+  can_edit: boolean;
+}
+
 export interface Capacity {
   generated_at: string;
   models: ModelAvailability[];
   providers: { provider: string; windows: QuotaWindow[]; budget_ok: boolean; known: boolean; why?: string; error?: string; age_minutes: number }[];
   active_runs_by_lane: Record<string, number>;
   queued_runs: number;
-  policy: { orchestrator: string; trivial_max_tier: number; reviewer_min_tier: number };
+  policy: CatalogPolicy;
+  overrides?: CatalogOverrides;
+  warnings?: string[];
+  tiers?: Record<string, string>;
   unprobed_providers?: string[];
 }
 
@@ -365,6 +417,10 @@ export const api = {
   postMessage: (owner_type: string, owner_id: string, content: string) =>
     req<ChannelMessage>('/api/v1/messages', { method: 'POST', body: JSON.stringify({ owner_type, owner_id, content }) }),
   capacity: () => req<Capacity>('/api/v1/capacity'),
+  catalog: () => req<CatalogResponse>('/api/v1/catalog'),
+  putCatalogOverrides: (body: CatalogOverrides) =>
+    req<CatalogResponse>('/api/v1/catalog/overrides', { method: 'PUT', body: JSON.stringify(body) }),
+  resetCatalogOverrides: () => req<CatalogResponse>('/api/v1/catalog/overrides', { method: 'DELETE' }),
   listRuns: (f: { project?: string; ticket?: string; parent?: string; active?: boolean; limit?: number } = {}) => {
     const q = new URLSearchParams();
     if (f.project) q.set('project', f.project);

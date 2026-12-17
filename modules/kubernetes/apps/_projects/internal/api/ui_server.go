@@ -32,19 +32,24 @@ type UIServer struct {
 	issuer    string
 	publicURL string
 
+	// catalogStore persists model catalog overrides; the store's, but for
+	// handler tests.
+	catalogStore catalogOverrideStore
+
 	// MaxDispatchesPerPass fills {{max_dispatches}} in orchestrator prompts.
 	MaxDispatchesPerPass int
 }
 
 func NewUIServer(st *store.Store, oidcWeb *auth.OIDCWeb, dc discord.ChannelManager, sched *scheduler.Scheduler, dp *dispatch.Dispatcher, issuer, publicURL string) *UIServer {
 	return &UIServer{
-		store:     st,
-		dispatch:  dp,
-		oidc:      oidcWeb,
-		discord:   dc,
-		scheduler: sched,
-		issuer:    issuer,
-		publicURL: strings.TrimRight(publicURL, "/"),
+		store:        st,
+		dispatch:     dp,
+		oidc:         oidcWeb,
+		discord:      dc,
+		scheduler:    sched,
+		issuer:       issuer,
+		publicURL:    strings.TrimRight(publicURL, "/"),
+		catalogStore: st,
 	}
 }
 
@@ -87,6 +92,9 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/schedules/preview", s.requireSession(false, s.handleSchedulePreview))
 	mux.HandleFunc("DELETE /api/v1/admin/bindings/{id}", s.requireSession(true, s.handleDeleteBinding))
 	mux.HandleFunc("GET /api/v1/capacity", s.requireSession(false, s.handleCapacity))
+	mux.HandleFunc("GET /api/v1/catalog", s.requireSession(false, s.handleGetCatalog))
+	mux.HandleFunc("PUT /api/v1/catalog/overrides", s.requireSession(true, s.handlePutCatalogOverrides))
+	mux.HandleFunc("DELETE /api/v1/catalog/overrides", s.requireSession(true, s.handleDeleteCatalogOverrides))
 	mux.HandleFunc("POST /api/v1/runs", s.requireSession(true, s.handleCreateRun))
 
 	mux.HandleFunc("GET /api/v1/schedules", s.requireSession(false, s.handleListSchedules))

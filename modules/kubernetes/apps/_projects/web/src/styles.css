@@ -509,6 +509,7 @@ kbd { font-family: var(--mono); font-size: 11px; color: var(--muted); border: 1p
 .steps { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 .callout { border-radius: var(--radius-sm); padding: 10px 12px; border: 1px solid var(--border); }
 .callout.bad { border-color: var(--bad); background: var(--bad-soft); }
+.callout.warn { border-color: var(--warn); background: var(--warn-soft); }
 .callout pre { white-space: pre-wrap; font-family: var(--mono); font-size: 12px; margin-top: 4px; }
 
 /* ── Schedules, settings, access ──────────────────────────────────────── */
@@ -521,6 +522,11 @@ kbd { font-family: var(--mono); font-size: 11px; color: var(--muted); border: 1p
 .card-section h2 { font-size: 15px; }
 .card-section p { margin: 0; }
 .danger-zone { border-color: rgba(248, 81, 73, 0.4); }
+.budget-warnings ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+.budget-table td:first-child { min-width: 210px; }
+.budget-table select { width: 100%; max-width: 260px; }
+.budget-table input[type='number'] { width: 110px; }
+.budget-cell { display: flex; flex-direction: column; gap: 4px; min-width: 160px; }
 details summary { cursor: pointer; }
 .roles { display: flex; flex-direction: column; gap: 6px; }
 .role-card { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 12px; background: var(--bg-2); }

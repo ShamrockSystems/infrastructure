@@ -7,6 +7,7 @@
 //   /p/:slug/schedules      schedules
 //   /p/:slug/settings       project settings
 //   /admin                  access (principals and roles)
+//   /budget                 model budget (catalog defaults and overrides)
 //   /t/:key                 a ticket by key (links from Discord, markdown)
 import { For, JSX, Match, Show, Switch, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
 import { api } from './api';
@@ -18,6 +19,7 @@ import { ConfirmHost, Menu, PromptHost } from './lib/ui';
 import { startCapacityPolling } from './models';
 import { AdminPage } from './pages/Admin';
 import { BoardPage } from './pages/Board';
+import { BudgetPage } from './pages/Budget';
 import { RunsPage } from './pages/Runs';
 import { SchedulesPage } from './pages/Schedules';
 import { SettingsPage } from './pages/Settings';
@@ -93,6 +95,7 @@ const route = () => {
   if ((m = match('/p/:slug/settings', p))) return { page: 'settings' as const, slug: m.slug };
   if ((m = match('/p/:slug', p))) return { page: 'board' as const, slug: m.slug };
   if (match('/admin', p)) return { page: 'admin' as const, slug: '' };
+  if (match('/budget', p)) return { page: 'budget' as const, slug: '' };
   if ((m = match('/t/:key', p))) return { page: 'ticket-redirect' as const, slug: '', ticket: m.key };
   return { page: 'home' as const, slug: '' };
 };
@@ -154,7 +157,7 @@ function Shell() {
             ☰
           </button>
           <nav class="crumbs" aria-label="Breadcrumb">
-            <Show when={project()} fallback={<span>{route().page === 'admin' ? 'Access' : ''}</span>}>
+            <Show when={project()} fallback={<span>{route().page === 'admin' ? 'Access' : route().page === 'budget' ? 'Budget' : ''}</span>}>
               {(p) => (
                 <>
                   <A href={`/p/${p().slug}`} class="crumb-project">
@@ -203,6 +206,9 @@ function Shell() {
             </Match>
             <Match when={route().page === 'admin'}>
               <AdminPage />
+            </Match>
+            <Match when={route().page === 'budget'}>
+              <BudgetPage />
             </Match>
           </Switch>
         </main>
@@ -315,6 +321,9 @@ function Sidebar(props: { slug: string }) {
         </Show>
       </nav>
       <div class="side-foot">
+        <NavItem href="/budget" active={page() === 'budget'}>
+          Budget
+        </NavItem>
         <Show when={can('project:manage') || (me()?.special_roles?.length || 0) > 0}>
           <NavItem href="/admin" active={page() === 'admin'}>
             Access
