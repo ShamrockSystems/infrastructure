@@ -114,7 +114,7 @@ let
       # Stop handing a provider work at this much of its 5-hour window, and
       # keep its weekly and monthly use within this much of the window's
       # elapsed share.
-      reserve_5h_pct = 80;
+      reserve_5h_pct = 95;
       pace_slack_pct = 10;
     };
   };
