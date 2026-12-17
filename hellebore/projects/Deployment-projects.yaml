@@ -43,6 +43,10 @@ spec:
               value: ""
             - name: PROJECTS_DISCORD_OPERATOR_ROLE_ID
               value: "1582681391366152343"
+            - name: PROJECTS_GITHUB_OPERATOR_LOGIN
+              value: GreenCappuccino
+            - name: PROJECTS_GITHUB_WEBHOOK_SECRET_FILE
+              value: /run/projects-github/webhook-secret
             - name: PROJECTS_ISSUER
               value: https://id.shamrock.systems/realms/shamrock
             - name: PROJECTS_KEYCLOAK_INTERNAL
@@ -55,7 +59,7 @@ spec:
               value: https://project.shamrock.systems
             - name: PROJECTS_UI_LISTEN
               value: :8080
-          image: nix:0/nix/store/kvq6qgd4j1yvz4ja9pgkq4mffvv8972w-nix-image-projects.tar
+          image: nix:0/nix/store/fnax451xdvzrd3ffgq89h59gk7b4s9x3-nix-image-projects.tar
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
@@ -92,6 +96,9 @@ spec:
             - mountPath: /run/projects-discord
               name: discord
               readOnly: true
+            - mountPath: /run/projects-github
+              name: github-webhook
+              readOnly: true
       securityContext:
         runAsGroup: 65532
         runAsNonRoot: true
@@ -108,3 +115,7 @@ spec:
           secret:
             optional: true
             secretName: projects-discord
+        - name: github-webhook
+          secret:
+            optional: true
+            secretName: projects-github-webhook
