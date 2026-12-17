@@ -559,6 +559,10 @@
                     # otherwise it is the file's full path.
                     "--alias"
                     alias
+                    # Prometheus /metrics on the same port, still behind the
+                    # API key (monitoring-dandelion0.nix scrapes the default
+                    # Qwen4 unit on 8084).
+                    "--metrics"
                     "--flash-attn"
                     "on"
                     # One slot gets the whole context unless a unit asks for

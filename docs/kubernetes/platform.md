@@ -113,6 +113,31 @@
   arrives on HBONE 15008 in the ambient namespace); greennet serves the name
   with an A/AAAA record. Hosts use the IP from IPAM, not the name.
 
+- **Host service exporters and host dashboards** (`modules/aspects/monitoring-router.nix`,
+  `monitoring-dandelion0.nix`, `monitoring-hellebore.nix`, INFRA-11): every
+  host registers its local exporters in `shamrock.monitoring.scrapes`, all
+  bound to 127.0.0.1 and pushed through the host vmagent.
+  greennet exports Kea over its control socket, bind's statistics channel,
+  chrony, FRR (bgp6 plus bgp/route/status), WireGuard, and the greennet
+  tunnel's cloudflared `--metrics` (127.0.0.1:9110). dandelion0 exports
+  `nvidia_gpu_exporter` (nvidia-smi; includes `clocks_event_reasons` for the
+  P40 power brake), smartctl (SMR HDD/NVMe/root SSD), LiteLLM's Prometheus
+  callback on /metrics, the default llama.cpp Qwen4 unit (`--metrics` on
+  8084) and Strata (/metrics/prometheus). hellebore nodes export etcd
+  (127.0.0.1:2381, already listening), containerd (127.0.0.1:1338), smartctl
+  for the boot NVMe, and kube-controller-manager (:10257) / kube-scheduler
+  (:10259) over HTTPS. For the control plane vmagent presents a dedicated
+  cluster-CA client certificate in Kubernetes' built-in `system:monitoring`
+  group (GET /metrics, /metrics/slis, health endpoints and nodes/metrics
+  only; no new RBAC or copied kubeconfig), and both components serve a
+  cluster-CA certificate for
+  127.0.0.1. The shared llama-server API key reaches vmagent as a systemd
+  credential for the authenticated LiteLLM/llama/Strata endpoints. The Argo
+  app `host-metrics` in `monitoring` carries the pinned GrafanaDashboards
+  (Node Exporter Full, GPU, SMART, etcd) and VMRules (kube-prometheus
+  node-exporter rules rewritten to job `node`, and etcd v3.6.16's mixin
+  alerts), all rewritten to the VictoriaMetrics datasource plugin.
+
 - **Grafana** (`modules/kubernetes/apps/grafana.nix`) at
   `https://grafana.shamrock.systems` (`hellebore` tunnel, Access with the
   operator policy, then Keycloak). grafana-operator v5.26.0 (release

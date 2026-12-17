@@ -167,71 +167,141 @@
             [ -f "$kc/$k.conf" ] || { stale=1; reason="''${reason:+$reason, }$k.conf missing"; }
           done
 
-          if [ "$stale" = 0 ]; then
+          # The control-plane metrics certificates: a client certificate in
+          # the built-in system:monitoring group (GET /metrics only, no new
+          # RBAC), and a serving certificate for 127.0.0.1 used by the
+          # controller-manager and scheduler secure ports. Kept separate from
+          # the kubeadm leaves so adding them does not re-issue everything.
+          metrics_stale=0
+          metrics_reason=""
+          if ! { current "$pki/metrics-reader.crt" "$pki/ca.crt" \
+              && [ -f "$pki/metrics-reader.key" ] \
+              && openssl x509 -in "$pki/metrics-reader.crt" -noout -subject \
+                   | grep -q 'system:monitoring' \
+              && openssl x509 -in "$pki/metrics-reader.crt" -noout -subject \
+                   | grep -q 'shamrock-metrics-reader'; }; then
+            metrics_stale=1
+            metrics_reason="metrics-reader certificate missing, expiring, wrong identity or from another CA"
+          fi
+          if ! { current "$pki/control-plane-metrics.crt" "$pki/ca.crt" \
+              && [ -f "$pki/control-plane-metrics.key" ] \
+              && openssl x509 -in "$pki/control-plane-metrics.crt" -noout -subject \
+                   | grep -q 'control-plane-metrics'; }; then
+            metrics_stale=1
+            metrics_reason="''${metrics_reason:+$metrics_reason, }control-plane metrics serving certificate missing, expiring or from another CA"
+          fi
+
+          if [ "$stale" = 0 ] && [ "$metrics_stale" = 0 ]; then
             echo "certificates current"
             exit 0
           fi
-          echo "re-issuing every leaf certificate: $reason"
-
-          rm -f "$pki"/apiserver{,-kubelet-client,-etcd-client}.{crt,key} \
-                "$pki"/front-proxy-client.{crt,key} \
-                "$pki"/etcd/{server,peer,healthcheck-client}.{crt,key} \
-                "$kc"/*.conf "$kp"/kubelet.{crt,key}
-
-          for phase in apiserver apiserver-etcd-client \
-                       front-proxy-client etcd-server etcd-peer etcd-healthcheck-client; do
-            kubeadm init phase certs "$phase" --config "$config"
-          done
-          for k in admin super-admin controller-manager scheduler kubelet; do
-            kubeadm init phase kubeconfig "$k" --config "$config" --kubeconfig-dir "$kc"
-          done
 
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
 
-          # The API server's client certificate to the kubelets. Issued here
-          # rather than by kubeadm: kubeadm 1.36 dropped system:masters from
-          # it and creates a system:kubelet-api-admin binding during its RBAC
-          # phase, which we do not run.
-          openssl req -new -nodes \
-            -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-            -keyout "$pki/apiserver-kubelet-client.key" \
-            -subj "/O=system:masters/CN=kube-apiserver-kubelet-client" \
-            -out "$tmp/kc.csr"
-          cat > "$tmp/kc.ext" <<EOF
+          if [ "$stale" = 1 ]; then
+            echo "re-issuing every leaf certificate: $reason"
+
+            rm -f "$pki"/apiserver{,-kubelet-client,-etcd-client}.{crt,key} \
+                  "$pki"/front-proxy-client.{crt,key} \
+                  "$pki"/etcd/{server,peer,healthcheck-client}.{crt,key} \
+                  "$kc"/*.conf "$kp"/kubelet.{crt,key}
+
+            for phase in apiserver apiserver-etcd-client \
+                         front-proxy-client etcd-server etcd-peer etcd-healthcheck-client; do
+              kubeadm init phase certs "$phase" --config "$config"
+            done
+            for k in admin super-admin controller-manager scheduler kubelet; do
+              kubeadm init phase kubeconfig "$k" --config "$config" --kubeconfig-dir "$kc"
+            done
+
+            # The API server's client certificate to the kubelets. Issued here
+            # rather than by kubeadm: kubeadm 1.36 dropped system:masters from
+            # it and creates a system:kubelet-api-admin binding during its RBAC
+            # phase, which we do not run.
+            openssl req -new -nodes \
+              -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+              -keyout "$pki/apiserver-kubelet-client.key" \
+              -subj "/O=system:masters/CN=kube-apiserver-kubelet-client" \
+              -out "$tmp/kc.csr"
+            cat > "$tmp/kc.ext" <<EOF
           basicConstraints = critical, CA:FALSE
           keyUsage = critical, digitalSignature
           extendedKeyUsage = clientAuth
           EOF
-          openssl x509 -req -in "$tmp/kc.csr" \
-            -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
-            -days 365 -sha256 -extfile "$tmp/kc.ext" -out "$pki/apiserver-kubelet-client.crt"
+            openssl x509 -req -in "$tmp/kc.csr" \
+              -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
+              -days 365 -sha256 -extfile "$tmp/kc.ext" -out "$pki/apiserver-kubelet-client.crt"
 
-          # The kubelet's serving certificate, from the cluster CA.
-          openssl req -new -nodes \
-            -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-            -keyout "$kp/kubelet.key" \
-            -subj "/O=system:nodes/CN=system:node:${hostName}" \
-            -out "$tmp/kubelet.csr"
-          cat > "$tmp/ext" <<EOF
+            # The kubelet's serving certificate, from the cluster CA.
+            openssl req -new -nodes \
+              -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+              -keyout "$kp/kubelet.key" \
+              -subj "/O=system:nodes/CN=system:node:${hostName}" \
+              -out "$tmp/kubelet.csr"
+            cat > "$tmp/ext" <<EOF
           basicConstraints = critical, CA:FALSE
           keyUsage = critical, digitalSignature
           extendedKeyUsage = serverAuth
           subjectAltName = ${kubeletSans}
           EOF
-          openssl x509 -req -in "$tmp/kubelet.csr" \
-            -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
-            -days 365 -sha256 -extfile "$tmp/ext" -out "$kp/kubelet.crt"
+            openssl x509 -req -in "$tmp/kubelet.csr" \
+              -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
+              -days 365 -sha256 -extfile "$tmp/ext" -out "$kp/kubelet.crt"
 
-          # etcd runs as its own user and reads only its serving and peer pairs.
-          chgrp etcd "$pki"/etcd/{server,peer}.{crt,key}
-          chmod 0640 "$pki"/etcd/{server,peer}.{crt,key}
+            # etcd runs as its own user and reads only its serving and peer pairs.
+            chgrp etcd "$pki"/etcd/{server,peer}.{crt,key}
+            chmod 0640 "$pki"/etcd/{server,peer}.{crt,key}
 
-          printf '%s' "$config" > "$pki/.kubeadm-config"
+            printf '%s' "$config" > "$pki/.kubeadm-config"
+          fi
+
+          if [ "$metrics_stale" = 1 ]; then
+            echo "issuing metrics certificates: $metrics_reason"
+            rm -f "$pki"/metrics-reader.{crt,key} "$pki"/control-plane-metrics.{crt,key}
+
+            openssl req -new -nodes \
+              -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+              -keyout "$pki/metrics-reader.key" \
+              -subj "/O=system:monitoring/CN=shamrock-metrics-reader" \
+              -out "$tmp/metrics-reader.csr"
+            cat > "$tmp/metrics-reader.ext" <<EOF
+          basicConstraints = critical, CA:FALSE
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = clientAuth
+          EOF
+            openssl x509 -req -in "$tmp/metrics-reader.csr" \
+              -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
+              -days 365 -sha256 -extfile "$tmp/metrics-reader.ext" -out "$pki/metrics-reader.crt"
+
+            openssl req -new -nodes \
+              -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+              -keyout "$pki/control-plane-metrics.key" \
+              -subj "/CN=control-plane-metrics" \
+              -out "$tmp/control-plane-metrics.csr"
+            cat > "$tmp/control-plane-metrics.ext" <<EOF
+          basicConstraints = critical, CA:FALSE
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = serverAuth
+          subjectAltName = IP:127.0.0.1,DNS:localhost
+          EOF
+            openssl x509 -req -in "$tmp/control-plane-metrics.csr" \
+              -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
+              -days 365 -sha256 -extfile "$tmp/control-plane-metrics.ext" -out "$pki/control-plane-metrics.crt"
+
+            chmod 0600 "$pki"/metrics-reader.{crt,key} "$pki"/control-plane-metrics.{crt,key}
+          fi
 
           # Tell anything already running to pick up the new files; at boot
           # those units have not started yet, so try-restart does nothing.
-          systemctl try-restart ${lib.concatMapStringsSep " " (c: "${c}.service") components}
+          if [ "$stale" = 1 ]; then
+            systemctl try-restart ${lib.concatMapStringsSep " " (c: "${c}.service") components}
+          elif [ "$metrics_stale" = 1 ]; then
+            systemctl try-restart kube-controller-manager.service kube-scheduler.service
+          fi
+          if [ "$metrics_stale" = 1 ]; then
+            systemctl try-restart vmagent.service 2>/dev/null || true
+          fi
         '';
       };
     in
