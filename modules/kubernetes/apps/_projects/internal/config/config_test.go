@@ -24,3 +24,21 @@ func TestEventRetentionFromEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadServerConflictDefaults(t *testing.T) {
+	t.Setenv("PROJECTS_ORCHESTRATOR_MAX_CONFLICT_FIXES", "")
+	t.Setenv("PROJECTS_CONFLICT_SETTLE_AFTER", "")
+	cfg := LoadServer()
+	if cfg.OrchestratorMaxConflictFixes != 2 {
+		t.Errorf("OrchestratorMaxConflictFixes = %d, want 2", cfg.OrchestratorMaxConflictFixes)
+	}
+	if cfg.ConflictSettleAfter != 30*time.Minute {
+		t.Errorf("ConflictSettleAfter = %v, want 30m", cfg.ConflictSettleAfter)
+	}
+	t.Setenv("PROJECTS_ORCHESTRATOR_MAX_CONFLICT_FIXES", "4")
+	t.Setenv("PROJECTS_CONFLICT_SETTLE_AFTER", "10m")
+	cfg = LoadServer()
+	if cfg.OrchestratorMaxConflictFixes != 4 || cfg.ConflictSettleAfter != 10*time.Minute {
+		t.Errorf("overrides: max=%d settle=%v", cfg.OrchestratorMaxConflictFixes, cfg.ConflictSettleAfter)
+	}
+}

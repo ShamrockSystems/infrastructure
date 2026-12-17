@@ -70,6 +70,8 @@ type Scheduler struct {
 
 	// MaxDispatchesPerPass fills {{max_dispatches}} in orchestrator prompts.
 	MaxDispatchesPerPass int
+	// MaxConflictFixesPerPass fills {{max_conflict_fixes}} in orchestrator prompts.
+	MaxConflictFixesPerPass int
 	// EventRetention is the event log retention for the daily prune; zero
 	// reads PROJECTS_EVENT_RETENTION (default 30 days).
 	EventRetention time.Duration
@@ -243,7 +245,7 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 		if strings.TrimSpace(prompt) == "" {
 			prompt = orchestration.DefaultOrchestratorPrompt
 		}
-		prompt = orchestration.RenderOrchestratorPrompt(prompt, sc.ProjectSlug, s.MaxDispatchesPerPass)
+		prompt = orchestration.RenderOrchestratorPrompt(prompt, sc.ProjectSlug, s.MaxDispatchesPerPass, s.MaxConflictFixesPerPass)
 	}
 
 	// A schedule's backend may be "auto" or a model id: resolve it now, so

@@ -238,7 +238,7 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 
 	// ── Orchestration: the brief, clarification, reviews and verdicts ──
 	brief := func() orchestration.Brief {
-		b, err := orchestration.BuildBrief(ctx, st, proj.Slug, time.Hour, time.Now())
+		b, err := orchestration.BuildBrief(ctx, st, proj.Slug, time.Hour, 0, time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -925,7 +925,7 @@ func TestOrchestratorPassNotifiesOnceAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt := orchestration.RenderOrchestratorPrompt(orchestration.DefaultOrchestratorPrompt, proj.Slug, 3)
+	prompt := orchestration.RenderOrchestratorPrompt(orchestration.DefaultOrchestratorPrompt, proj.Slug, 3, 2)
 	if _, err := st.CreateRun(ctx, model.AgentRun{ProjectID: proj.ID, AssumedRole: "orchestrator", Backend: "qwen4:orch", Prompt: prompt}); err != nil {
 		t.Fatal(err)
 	}

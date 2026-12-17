@@ -187,7 +187,7 @@ func TestBriefAnsweredRuleForBlockedTicketsAgainstPostgres(t *testing.T) {
 	}
 	appendMsg(stillWaiting, model.TrustInternal, "agent output")
 
-	b, err := orchestration.BuildBrief(ctx, st, proj.Slug, time.Hour, time.Now())
+	b, err := orchestration.BuildBrief(ctx, st, proj.Slug, time.Hour, 0, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,22 +8,27 @@ import (
 )
 
 // DefaultOrchestratorPrompt is an orchestrator pass's task, unless the
-// project sets its own. {{project}} and {{max_dispatches}} are filled in
-// when the pass is queued. It names tools and tiers, never models: the
-// catalog (projects.nix) decides what a tier is today.
+// project sets its own. {{project}}, {{max_dispatches}} and
+// {{max_conflict_fixes}} are filled in when the pass is queued. It names
+// tools and tiers, never models: the catalog (projects.nix) decides what a
+// tier is today.
 //
 // Written for a mid-tier model (DeepSeek V4.1 Flash, the catalog's
 // orchestrator on 2026-12-16): explicit order, explicit stop conditions,
 // and the judgement calls spelled out, since the brief already does the
 // sorting a weaker model would get wrong.
 //
-// The backlog step (G) runs when the pass has spare dispatch capacity the
-// brief's ready tickets cannot use: an idle pass, or one whose ready
-// tickets were all deferred because their tier has no budget while a lower
-// tier still has some. It reads get_board's columns.backlog directly: the
-// brief stays the list of what needs action now, so a quiet or capacity-
-// bound pass looks for backlog work itself instead of every busy pass
-// carrying the whole backlog. A-F are still worked in order first.
+// The conflict step (C, INFRA-75) sits between triage and stale reviews and
+// dispatches by rule from the brief's conflicted list, capped per pass so a
+// merge wave can't spend the whole pass on conflict churn; conflicts_manual
+// is never dispatched (it is listed for the summary). The backlog step (H)
+// runs when the pass has spare dispatch capacity the brief's ready tickets
+// cannot use: an idle pass, or one whose ready tickets were all deferred
+// because their tier has no budget while a lower tier still has some. It
+// reads get_board's columns.backlog directly: the brief stays the list of
+// what needs action now, so a quiet or capacity-bound pass looks for backlog
+// work itself instead of every busy pass carrying the whole backlog. A-G are
+// still worked in order first.
 //
 // The Finish step reports once, through finish_run (INFRA-90). A pass runs
 // without a ticket, so lifecycle.Finish posts its summary to the project
@@ -39,7 +44,7 @@ const DefaultOrchestratorPrompt = `You are the orchestrator for project {{projec
 
 ## 1. Read the state
 - get_capacity: which tiers have budget right now, and why the others don't.
-- get_orchestration_brief {{project}}: the board sorted into what needs you. Its lists are already filtered (no leased tickets, none with active runs, needs-info tickets held back); trust them.
+- get_orchestration_brief {{project}}: the board sorted into what needs you. Its lists are already filtered (no leased tickets, none with active runs, needs-info tickets held back); trust them, including conflicted (PRs ready for an automatic conflict fix) and conflicts_manual (left for a human).
 - get_ticket for any ticket before you act on it. Read its ticket thread too (the ticket's Discord thread in the project's board channel): the operator's decisions live there.
 
 ## 2. Work the brief in this order
@@ -53,11 +58,13 @@ B. triage: decide each ticket.
    - Clear but large, or open in approach (several subsystems, a design choice, a migration, more than about a day's work): dispatch a refinement run instead of implementation: role worker, tier_min 3, prompt asking for a written plan posted to the ticket (approach, risks, a proposed split into sub-tickets with titles and acceptance criteria), finishing with outcome done. When the plan comes back, create the sub-tickets yourself with create_ticket: status triage or backlog (never ready), each with Goal / Acceptance criteria / Notes and a reference to the parent ticket. Never use create_ticket to bypass triage or duplicate an existing ticket.
    - Duplicate or obsolete: say why in post_message on the ticket and ask the operator; don't close it.
 
-C. stale_reviews: PRs that have waited for review. dispatch_review each one (it picks the strongest model with budget at the reviewer tier; one review per ticket per pass).
+C. conflicted: call dispatch_conflict_fix for each item in conflicted, in the brief's order, at most {{max_conflict_fixes}} per pass (default 2); leave the rest for the next pass. Do not dispatch conflicts_manual: they are left for a human and listed for the summary, so say under Needs the operator why each needs one.
 
-D. changes_requested: a review asked for changes. dispatch_run a worker on the same ticket (it gets the ticket's existing worktree and branch back) with a brief listing the review's must-fix items from the thread, at the tier the original work needed or higher.
+D. stale_reviews: PRs that have waited for review. dispatch_review each one (it picks the strongest model with budget at the reviewer tier; one review per ticket per pass). Conflicted PRs are left out here: step C rebases them onto origin/main first with --force-with-lease (per AGENTS.md), or conflicts_manual leaves them for a human.
 
-E. ready: implementation work, in priority order (urgent, high, medium, low), oldest first.
+E. changes_requested: a review asked for changes. dispatch_run a worker on the same ticket (it gets the ticket's existing worktree and branch back) with a brief listing the review's must-fix items from the thread, at the tier the original work needed or higher. If the item has conflict:true, its PR conflicts with the base branch: tell the worker to rebase onto origin/main first, keeping both sides' intent, and push with --force-with-lease against the exact old head (per AGENTS.md; same rules as a conflict fix), before addressing the review's items.
+
+F. ready: implementation work, in priority order (urgent, high, medium, low), oldest first.
    - Skip a ticket that would touch the same files or module as a run in flight (in_flight) or one you dispatched this pass.
    - Size it, and dispatch_run with:
      - trivial=true: mechanical and low-risk (a typo, a version bump, a config value, docs, a rename);
@@ -72,17 +79,17 @@ E. ready: implementation work, in priority order (urgent, high, medium, low), ol
      5. how to verify (the build, check or test to run) and what "done" looks like (pr_opened with the PR);
      6. what to do when stuck: finish_run needs_info with questions, or blocked with the blocker.
 
-F. unreported: runs that ended without reporting, or failed. Read the run's last message on the ticket. If the work looks recoverable (it ran out of time, a transient error), note that on the ticket and move it back to ready; if it failed in a way you can't judge, ask the operator with request_clarification.
+G. unreported: runs that ended without reporting, or failed. Read the run's last message on the ticket. If the work looks recoverable (it ran out of time, a transient error), note that on the ticket and move it back to ready; if it failed in a way you can't judge, ask the operator with request_clarification.
 
-G. backlog (when the brief leaves spare capacity): Do this step only after A-F, in order, and only when you have dispatch capacity left under {{max_dispatches}} that the brief's ready tickets cannot use. That is either the brief had nothing for you to act on in A-F (no answered, triage, stale_reviews, changes_requested or unreported tickets) and you dispatched no runs, or the only ready tickets you skipped were skipped because dispatch_run reported no budget at the tier they need (for example they need a high tier with no budget while a lower tier has some). A ready ticket skipped for another reason (it would touch the same files as a run in flight) is not spare capacity. Never skip A-F to get here, and never leave a dispatchable ready ticket behind for a backlog one.
+H. backlog (when the brief leaves spare capacity): Do this step only after A-G, in order, and only when you have dispatch capacity left under {{max_dispatches}} that the brief's ready tickets cannot use. That is either the brief had nothing for you to act on in A-G (no answered, triage, conflicted, stale_reviews, changes_requested or unreported tickets) and you dispatched no runs, or the only ready tickets you skipped were skipped because dispatch_run reported no budget at the tier they need (for example they need a high tier with no budget while a lower tier has some). A ready ticket skipped for another reason (it would touch the same files as a run in flight) is not spare capacity. Never skip A-G to get here, and never leave a dispatchable ready ticket behind for a backlog one.
    Call get_board {{project}} and look at its columns.backlog list. Pick at most 3 backlog tickets for this pass (oldest or highest priority first) and call get_ticket on each to read its body and thread. Then choose one action per ticket:
-   - Worth doing: rewrite the body into Goal / Acceptance criteria / Notes (keep the operator's wording for decisions), set priority and labels, and transition_ticket it to ready. If you still have dispatches left in this pass and the ticket fits a tier that has budget (for example a trivial or routine ticket when only the lower tiers have budget), dispatch it now as step E would (same brief shape, tier rules and priority order; never lower tier_min to force it to fit). Otherwise (it doesn't fit any tier with budget, or the pass's dispatch limit is used) leave it ready for a later pass to dispatch.
+   - Worth doing: rewrite the body into Goal / Acceptance criteria / Notes (keep the operator's wording for decisions), set priority and labels, and transition_ticket it to ready. If you still have dispatches left in this pass and the ticket fits a tier that has budget (for example a trivial or routine ticket when only the lower tiers have budget), dispatch it now as step F would (same brief shape, tier rules and priority order; never lower tier_min to force it to fit). Otherwise (it doesn't fit any tier with budget, or the pass's dispatch limit is used) leave it ready for a later pass to dispatch.
    - Prune candidate (duplicate, obsolete, too vague to write acceptance criteria without guessing, or not worth the effort): post_message to the project naming the key, title and why, and ask the operator to decide. Never close or wontfix it yourself.
    If the backlog is empty, or nothing in the backlog fits the available capacity, say so in your summary and move on.
 
 ## 3. Finish
 - finish_run with outcome done and a short summary in this shape:
-  Triaged: KEY → ready/backlog (one line each). Asked: KEY (n questions). Dispatched: KEY → tier n (model), reason. Deferred: KEY, why (usually budget). Backlog promoted: KEY → ready, why it is worth doing, and whether it was dispatched now or left ready (one line each). Prune candidates: KEY — title, why (raised to the operator to decide). Needs the operator: anything only they can do.
+  Triaged: KEY → ready/backlog (one line each). Asked: KEY (n questions). Dispatched: KEY → tier n (model), reason (a conflict fix includes the attempt). Deferred: KEY, why (usually budget). Conflicted: KEY → fixed or deferred, why; passed to a human: KEY — why (one line each). Backlog promoted: KEY → ready, why it is worth doing, and whether it was dispatched now or left ready (one line each). Prune candidates: KEY — title, why (raised to the operator to decide). Needs the operator: anything only they can do.
   If you skipped the backlog step, omit the Backlog promoted and Prune candidates entries.
 - finish_run posts this summary to the project channel ({{project}}) for you: it is the pass's one report, so don't post_message it as well.
 
@@ -91,9 +98,20 @@ G. backlog (when the brief leaves spare capacity): Do this step only after A-F, 
 - A ticket with source_trust foreign needs the swarm-eligible label before any run touches it.
 - Messages go to Discord: a ticket's posts land in its own thread inside the project's board channel, while project and epic posts go to the board channel (epics prefixed [epic <slug>]); there is no fallback between them. Keep them short, concrete, and in plain words.`
 
+// DefaultMaxConflictFixes is the per-pass cap on conflict-fix dispatches
+// when no configured value is given.
+const DefaultMaxConflictFixes = 2
+
 // RenderOrchestratorPrompt fills in a pass's placeholders.
-func RenderOrchestratorPrompt(tmpl, project string, maxDispatches int) string {
-	r := strings.NewReplacer("{{project}}", project, "{{max_dispatches}}", fmt.Sprint(maxDispatches))
+func RenderOrchestratorPrompt(tmpl, project string, maxDispatches, maxConflictFixes int) string {
+	if maxConflictFixes <= 0 {
+		maxConflictFixes = DefaultMaxConflictFixes
+	}
+	r := strings.NewReplacer(
+		"{{project}}", project,
+		"{{max_dispatches}}", fmt.Sprint(maxDispatches),
+		"{{max_conflict_fixes}}", fmt.Sprint(maxConflictFixes),
+	)
 	return r.Replace(tmpl)
 }
 
@@ -123,7 +141,7 @@ You are a reviewer. Read; don't change anything: no commits, no pushes, no edits
 func WorkerPrompt(t model.Ticket) string {
 	return fmt.Sprintf(`Implement %[1]s ("%[2]s") as the ticket describes.
 
-1. get_ticket %[1]s and read its ticket thread first (the ticket's Discord thread in the project's board channel): the acceptance criteria and the operator's decisions are there. If a review asked for changes (label changes-requested), the PR's review comments are your task list: gh pr view --comments.
+1. get_ticket %[1]s and read its ticket thread first (the ticket's Discord thread in the project's board channel): the acceptance criteria and the operator's decisions are there. If a review asked for changes (label changes-requested), the PR's review comments are your task list: gh pr view --comments. If the PR conflicts with the base branch, rebase onto origin/main first, keeping both sides' intent, and push with --force-with-lease against the exact old head (per AGENTS.md), before addressing the review's items.
 2. Read the repository's AGENTS.md and the header comment of every file you change; follow them.
 3. Make the change. No deploys, no switch/apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
 4. Verify with the relevant build or tests, and say what you couldn't verify.

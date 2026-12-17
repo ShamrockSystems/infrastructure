@@ -174,7 +174,7 @@ function SettingsForm(props: { project: Project }) {
               </details>
             }
           >
-            <Field label="Prompt" hint="{{project}} and {{max_dispatches}} are filled in for each pass. Name tools and tiers, not models.">
+            <Field label="Prompt" hint="{{project}}, {{max_dispatches}} and {{max_conflict_fixes}} are filled in for each pass. Name tools and tiers, not models.">
               <textarea class="mono" rows={18} value={prompt()} onInput={(e) => setPrompt(e.currentTarget.value)} />
             </Field>
             <div>

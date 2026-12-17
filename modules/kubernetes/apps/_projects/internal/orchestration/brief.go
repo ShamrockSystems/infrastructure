@@ -6,6 +6,8 @@ package orchestration
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +29,37 @@ const (
 	LabelSwarmEligible    = "swarm-eligible"
 )
 
+// Conflict is the block a conflicted or conflicts_manual item carries: what
+// the probe saw and why the brief put the PR where it did. A changes_requested
+// item only carries the short form, which marshals as `"conflict": true`.
+type Conflict struct {
+	PRNumber        int      `json:"pr_number"`
+	HeadSHA         string   `json:"head_sha"`
+	BaseSHA         string   `json:"base_sha"`
+	Files           []string `json:"files"`
+	HoursConflicted int      `json:"hours_conflicted"`
+	Attempts        int      `json:"attempts"`
+	Why             string   `json:"why"`
+
+	// flag marks the short changes_requested marker rather than a full block.
+	flag bool
+}
+
+// IsFlag reports whether c is the short changes_requested conflict marker.
+func (c *Conflict) IsFlag() bool { return c != nil && c.flag }
+
+// MarshalJSON writes true for the changes_requested marker and the full block
+// otherwise.
+func (c Conflict) MarshalJSON() ([]byte, error) {
+	if c.flag {
+		return []byte("true"), nil
+	}
+	type block Conflict
+	return json.Marshal(block(c))
+}
+
+func conflictFlag() *Conflict { return &Conflict{flag: true} }
+
 type Item struct {
 	Key         string             `json:"key"`
 	Title       string             `json:"title"`
@@ -37,8 +70,13 @@ type Item struct {
 	PRURL       string             `json:"pr_url,omitempty"`
 	BodyChars   int                `json:"body_chars"`
 	Foreign     bool               `json:"foreign,omitempty"`
+	Conflict    *Conflict          `json:"conflict,omitempty"`
 	LastMessage string             `json:"last_message,omitempty"`
 	Why         string             `json:"why,omitempty"`
+
+	// createdAt is the ticket's creation time, kept for ordering the conflict
+	// lists without exposing another JSON field.
+	createdAt time.Time
 }
 
 type RunItem struct {
@@ -59,6 +97,8 @@ type Brief struct {
 	Answered         []Item    `json:"answered"`
 	AwaitingOperator []Item    `json:"awaiting_operator"`
 	Triage           []Item    `json:"triage"`
+	Conflicted       []Item    `json:"conflicted"`
+	ConflictsManual  []Item    `json:"conflicts_manual"`
 	StaleReviews     []Item    `json:"stale_reviews"`
 	ChangesRequested []Item    `json:"changes_requested"`
 	Ready            []Item    `json:"ready"`
@@ -86,9 +126,114 @@ func clip(s string, n int) string {
 	return s
 }
 
+// DefaultConflictSettleAfter is how long a freshly detected conflict waits
+// for a burst of merges to settle before the brief offers it for an automatic
+// fix (INFRA-70 plan: 30 minutes).
+const DefaultConflictSettleAfter = 30 * time.Minute
+
+// BriefSource is the slice of the store the brief reads. It is an interface
+// so the filters and ordering can be tested without a database.
+type BriefSource interface {
+	GetProjectBySlug(ctx context.Context, slug string) (model.Project, error)
+	ListTickets(ctx context.Context, projectSlug, status, label, query string, includeClosed bool) ([]model.Ticket, error)
+	ListMessages(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string, limit int) ([]model.ChannelMessage, error)
+	LastTransitionTo(ctx context.Context, ticketID string, to model.TicketStatus) (*time.Time, error)
+	LastRunAt(ctx context.Context, ticketID, role string) (*time.Time, error)
+	GetPullRequestForTicket(ctx context.Context, ticketID string) (model.PullRequest, error)
+	LastConflictFixEndedAt(ctx context.Context, ticketID string) (*time.Time, error)
+	ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error)
+}
+
+type conflictPlacement int
+
+const (
+	conflictNone conflictPlacement = iota
+	conflictAuto
+	conflictManualList
+	conflictWait
+)
+
+// placeConflict decides whether ticket t's probed PR belongs in conflicted
+// (an automatic fix now), conflicts_manual (a human must resolve it), or
+// neither (not conflicting, or a later pass should look again). It reuses
+// CheckConflictFix for the eligibility and attempt rules and adds the brief's
+// own settle-time and probe-freshness gates. The returned block carries the
+// probed shape and the why, including for refusals a later pass may retry.
+func placeConflict(t model.Ticket, baseBranch string, pr *model.PullRequest, lastFixEnd *time.Time, now time.Time, settleAfter time.Duration) (Conflict, conflictPlacement) {
+	if pr == nil || pr.Mergeable != model.MergeableConflicting {
+		return Conflict{}, conflictNone
+	}
+	if settleAfter <= 0 {
+		settleAfter = DefaultConflictSettleAfter
+	}
+	block := Conflict{
+		PRNumber: pr.Number, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA,
+		Files: append([]string{}, pr.ConflictFiles...), Attempts: pr.Attempts,
+	}
+	if pr.ConflictSince != nil {
+		if h := int(now.Sub(*pr.ConflictSince).Hours()); h > 0 {
+			block.HoursConflicted = h
+		}
+	}
+	// A needs-info ticket is held back in answered/awaiting_operator; the
+	// operator's answer comes before any conflict decision.
+	if has(t.Labels, LabelNeedsInfo) {
+		block.Why = "waiting for the operator's answer"
+		return block, conflictNone
+	}
+	plan, err := CheckConflictFix(t, baseBranch, pr)
+	if err != nil {
+		var r *Refusal
+		if errors.As(err, &r) && r.Manual {
+			block.Why = r.Reason
+			return block, conflictManualList
+		}
+		block.Why = err.Error()
+		if lastFixEnd != nil && (pr.CheckedAt == nil || !pr.CheckedAt.After(*lastFixEnd)) {
+			block.Why = "resolution pushed; waiting for the next probe"
+		}
+		return block, conflictWait
+	}
+	if pr.ConflictSince == nil || now.Sub(*pr.ConflictSince) < settleAfter {
+		block.Why = "conflict is still settling; wait " + settleAfter.String()
+		return block, conflictWait
+	}
+	if lastFixEnd != nil && (pr.CheckedAt == nil || !pr.CheckedAt.After(*lastFixEnd)) {
+		block.Why = "resolution pushed; waiting for the next probe"
+		return block, conflictWait
+	}
+	block.Why = plan.Why
+	return block, conflictAuto
+}
+
+func sortConflictItems(items []Item) {
+	sort.SliceStable(items, func(i, j int) bool {
+		ai, aj := has(items[i].Labels, LabelReviewApproved), has(items[j].Labels, LabelReviewApproved)
+		if ai != aj {
+			return ai
+		}
+		pi, pj := priorityRank[items[i].Priority], priorityRank[items[j].Priority]
+		if pi != pj {
+			return pi < pj
+		}
+		return items[i].createdAt.Before(items[j].createdAt)
+	})
+}
+
 // BuildBrief sorts a project's open tickets for an orchestrator pass.
-func BuildBrief(ctx context.Context, st *store.Store, projectSlug string, reviewStaleAfter time.Duration, now time.Time) (Brief, error) {
+func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewStaleAfter, conflictSettleAfter time.Duration, now time.Time) (Brief, error) {
 	b := Brief{Project: projectSlug, GeneratedAt: now, ReviewStaleAfter: reviewStaleAfter.String()}
+	if conflictSettleAfter <= 0 {
+		conflictSettleAfter = DefaultConflictSettleAfter
+	}
+	baseBranch := "main"
+	if proj, err := st.GetProjectBySlug(ctx, projectSlug); err == nil {
+		if proj.BaseBranch != "" {
+			baseBranch = proj.BaseBranch
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return b, err
+	}
 	tickets, err := st.ListTickets(ctx, projectSlug, "", "", "", false)
 	if err != nil {
 		return b, err
@@ -105,11 +250,49 @@ func BuildBrief(ctx context.Context, st *store.Store, projectSlug string, review
 		it := Item{
 			Key: t.Key, Title: t.Title, Status: t.Status, Priority: t.Priority, Labels: t.Labels,
 			AgeHours: int(now.Sub(t.CreatedAt).Hours()), PRURL: t.PRURL, BodyChars: len(t.BodyMD),
-			Foreign: t.SourceTrust == model.TrustForeign,
+			Foreign: t.SourceTrust == model.TrustForeign, createdAt: t.CreatedAt,
 		}
 		if t.ActiveRunCount > 0 || t.Lease != nil {
 			continue // in flight; listed below
 		}
+
+		// In-review tickets are checked for a conflict before the generic
+		// foreign/needs-info branches: a conflicting PR that needs a human
+		// (foreign, off-limits files, manual label) belongs in
+		// conflicts_manual with that reason, while needs-info still falls
+		// through to answered/awaiting_operator and never stale_reviews.
+		if t.Status == model.StatusInReview {
+			pr, err := st.GetPullRequestForTicket(ctx, t.ID)
+			switch {
+			case err == nil && pr.Mergeable == model.MergeableConflicting:
+				lastFixEnd, err := st.LastConflictFixEndedAt(ctx, t.ID)
+				if err != nil {
+					return b, err
+				}
+				block, where := placeConflict(t, baseBranch, &pr, lastFixEnd, now, conflictSettleAfter)
+				if !has(t.Labels, LabelNeedsInfo) {
+					switch where {
+					case conflictAuto:
+						it.Conflict = &block
+						it.Why = block.Why
+						b.Conflicted = append(b.Conflicted, it)
+						continue
+					case conflictManualList:
+						it.Conflict = &block
+						it.Why = block.Why
+						b.ConflictsManual = append(b.ConflictsManual, it)
+						continue
+					case conflictWait:
+						// Conflicting, but not yet: a reviewer shouldn't
+						// spend a strong model on a PR that can't merge.
+						continue
+					}
+				}
+			case err != nil && !errors.Is(err, store.ErrNotFound):
+				return b, err
+			}
+		}
+
 		if it.Foreign && !has(t.Labels, LabelSwarmEligible) {
 			it.Why = "foreign ticket without " + LabelSwarmEligible
 			b.Skipped = append(b.Skipped, it)
@@ -137,6 +320,11 @@ func BuildBrief(ctx context.Context, st *store.Store, projectSlug string, review
 		case model.StatusReady:
 			if has(t.Labels, LabelChangesRequested) {
 				it.Why = "a review asked for changes"
+				if pr, err := st.GetPullRequestForTicket(ctx, t.ID); err == nil && pr.Mergeable == model.MergeableConflicting {
+					it.Conflict = conflictFlag()
+				} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return b, err
+				}
 				b.ChangesRequested = append(b.ChangesRequested, it)
 			} else {
 				b.Ready = append(b.Ready, it)
@@ -179,6 +367,9 @@ func BuildBrief(ctx context.Context, st *store.Store, projectSlug string, review
 			}
 		}
 	}
+
+	sortConflictItems(b.Conflicted)
+	sortConflictItems(b.ConflictsManual)
 
 	runs, err := st.ListRuns(ctx, projectSlug, true, 50)
 	if err != nil {

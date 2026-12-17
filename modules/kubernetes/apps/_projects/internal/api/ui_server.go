@@ -38,6 +38,8 @@ type UIServer struct {
 
 	// MaxDispatchesPerPass fills {{max_dispatches}} in orchestrator prompts.
 	MaxDispatchesPerPass int
+	// MaxConflictFixesPerPass fills {{max_conflict_fixes}} in orchestrator prompts.
+	MaxConflictFixesPerPass int
 
 	// GitHub webhook state (INFRA-37-E). The secret lives only in memory,
 	// loaded from PROJECTS_GITHUB_WEBHOOK_SECRET_FILE; empty means the
@@ -871,7 +873,7 @@ func (s *UIServer) handleOrchestrate(w http.ResponseWriter, r *http.Request, c a
 	if prompt == "" {
 		prompt = orchestration.DefaultOrchestratorPrompt
 	}
-	prompt = orchestration.RenderOrchestratorPrompt(prompt, proj.Slug, s.MaxDispatchesPerPass)
+	prompt = orchestration.RenderOrchestratorPrompt(prompt, proj.Slug, s.MaxDispatchesPerPass, s.MaxConflictFixesPerPass)
 	pid := c.Principal.ID
 	run, err := s.store.CreateRun(r.Context(), model.AgentRun{
 		ProjectID:              proj.ID,

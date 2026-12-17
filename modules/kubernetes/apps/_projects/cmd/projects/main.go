@@ -163,6 +163,7 @@ func runServe(ctx context.Context) {
 
 	sched := scheduler.New(st, dp)
 	sched.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
+	sched.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 
 	lc := lifecycle.New(st, bot)
 
@@ -181,10 +182,12 @@ func runServe(ctx context.Context) {
 
 	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
 	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter
+	mcpSrv.ConflictSettleAfter = cfg.ConflictSettleAfter
 	mcpSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp, bot)
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)
 	uiSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
+	uiSrv.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 	// The GitHub webhook secret is read from its mounted file; nothing about
 	// it (only the path on error) is logged, and an absent/empty file leaves
 	// POST /webhooks/github answering 404.

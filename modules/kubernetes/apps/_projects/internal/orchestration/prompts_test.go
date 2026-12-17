@@ -1,6 +1,8 @@
 package orchestration
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,11 +10,11 @@ import (
 )
 
 func TestOrchestratorPrompt(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3)
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
 	if strings.Contains(p, "{{") {
 		t.Fatal("unfilled placeholder")
 	}
-	for _, want := range []string{"get_capacity", "get_orchestration_brief infrastructure", "request_clarification", "dispatch_review", "queued 3 runs", "trivial=true", "finish_run"} {
+	for _, want := range []string{"get_capacity", "get_orchestration_brief infrastructure", "request_clarification", "dispatch_review", "dispatch_conflict_fix", "queued 3 runs", "trivial=true", "finish_run"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("orchestrator prompt lacks %q", want)
 		}
@@ -26,7 +28,7 @@ func TestOrchestratorPrompt(t *testing.T) {
 }
 
 func TestOrchestratorPromptCanCreateSubTickets(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3)
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
 	if strings.Contains(p, "Don't create the sub-tickets yourself") {
 		t.Fatal("orchestrator prompt still forbids creating sub-tickets")
 	}
@@ -42,16 +44,16 @@ func TestOrchestratorPromptCanCreateSubTickets(t *testing.T) {
 }
 
 func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3)
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
 	if strings.Contains(p, "only when idle") {
 		t.Fatal("backlog step must not be restricted to fully idle passes")
 	}
-	iBacklog := strings.Index(p, "G. backlog (when the brief leaves spare capacity)")
+	iBacklog := strings.Index(p, "H. backlog (when the brief leaves spare capacity)")
 	iFinish := strings.Index(p, "## 3. Finish")
 	if iBacklog < 0 || iFinish < 0 || iBacklog > iFinish {
 		t.Fatal("backlog step must sit after the brief steps and before Finish")
 	}
-	for _, earlier := range []string{"## 2. Work the brief", "A. answered:", "E. ready:", "F. unreported:"} {
+	for _, earlier := range []string{"## 2. Work the brief", "A. answered:", "C. conflicted:", "F. ready:", "G. unreported:"} {
 		if i := strings.Index(p, earlier); i < 0 || i > iBacklog {
 			t.Fatalf("%q must precede the backlog step", earlier)
 		}
@@ -59,10 +61,10 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 	section := p[iBacklog:iFinish]
 	for _, want := range []string{
 		"spare capacity",
-		"Never skip A-F to get here",
+		"Never skip A-G to get here",
 		"reported no budget at the tier they need",
 		"fits a tier that has budget",
-		"dispatch it now as step E would",
+		"dispatch it now as step F would",
 		"never lower tier_min to force it to fit",
 		"get_board infrastructure",
 		"columns.backlog",
@@ -93,7 +95,7 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 // through finish_run alone (it posts the summary to the project channel), and
 // no longer asks for a project post_message with the same summary first.
 func TestOrchestratorPromptReportsOnce(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3)
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
 	iFinish := strings.Index(p, "## 3. Finish")
 	iRules := strings.Index(p, "## Rules")
 	if iFinish < 0 || iRules < iFinish {
@@ -138,6 +140,83 @@ func TestWorkerPromptExplainsWaiting(t *testing.T) {
 	for _, want := range []string{"wait_for_event", "parked", "end your turn", "waiting", "wait.timeout", "cancel_wait"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("worker prompt lacks waiting explanation %q:\n%s", want, p)
+		}
+	}
+}
+
+// TestOrchestratorPromptGolden pins the orchestrator prompt, including the
+// INFRA-75 conflict step and its place in the lettering. Regenerate with
+// go test ./internal/orchestration -run OrchestratorPromptGolden -update.
+func TestOrchestratorPromptGolden(t *testing.T) {
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
+	golden := filepath.Join("testdata", "orchestrator_prompt.golden")
+	if *update {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(golden, []byte(p), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p != string(want) {
+		t.Fatalf("DefaultOrchestratorPrompt differs from %s (run with -update to accept):\n%s", golden, p)
+	}
+	if !strings.Contains(DefaultOrchestratorPrompt, "{{max_conflict_fixes}}") {
+		t.Fatal("default prompt lacks the max_conflict_fixes placeholder")
+	}
+	if strings.Contains(p, "{{") {
+		t.Fatal("unfilled placeholder")
+	}
+	iB := strings.Index(p, "B. triage:")
+	iC := strings.Index(p, "C. conflicted:")
+	iD := strings.Index(p, "D. stale_reviews:")
+	if iB < 0 || iC < 0 || iD < 0 || !(iB < iC && iC < iD) {
+		t.Fatalf("conflict step must sit between triage and stale reviews: B=%d C=%d D=%d", iB, iC, iD)
+	}
+	cStep := p[iC:iD]
+	for _, must := range []string{
+		"dispatch_conflict_fix",
+		"at most 2 per pass",
+		"conflicts_manual",
+	} {
+		if !strings.Contains(cStep, must) {
+			t.Errorf("conflict step lacks %q", must)
+		}
+	}
+	for _, must := range []string{
+		"rebase onto origin/main first",
+		"--force-with-lease",
+		"conflict:true",
+		"step F would",
+		"after A-G",
+		"Never skip A-G to get here",
+		"no answered, triage, conflicted, stale_reviews, changes_requested or unreported tickets",
+	} {
+		if !strings.Contains(p, must) {
+			t.Errorf("orchestrator prompt lacks %q", must)
+		}
+	}
+	if strings.Contains(p, "A-F") {
+		t.Error("orchestrator prompt still refers to A-F")
+	}
+	// The conflict-fix cap renders from the argument, and falls back to 2.
+	if got := RenderOrchestratorPrompt("{{max_conflict_fixes}}", "p", 3, 5); got != "5" {
+		t.Errorf("max_conflict_fixes = %q, want 5", got)
+	}
+	if got := RenderOrchestratorPrompt("{{max_conflict_fixes}}", "p", 3, 0); got != "2" {
+		t.Errorf("default max_conflict_fixes = %q, want 2", got)
+	}
+}
+
+func TestWorkerPromptRebasesConflictedPRFirst(t *testing.T) {
+	p := WorkerPrompt(model.Ticket{Key: "INFRA-9", Title: "x"})
+	for _, want := range []string{"rebase onto origin/main first", "--force-with-lease", "AGENTS.md"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("worker prompt lacks %q:\n%s", want, p)
 		}
 	}
 }

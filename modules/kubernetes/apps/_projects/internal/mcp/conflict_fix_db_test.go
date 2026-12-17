@@ -242,6 +242,9 @@ func TestDispatchConflictFixAgainstPostgres(t *testing.T) {
 	if text, isErr := callTool(t, srv, orchestrator, "dispatch_conflict_fix", map[string]string{"key": fix.Key}); !isErr || !strings.Contains(text, "(retry later)") {
 		t.Fatalf("second fix while one is queued: %v %q", isErr, text)
 	}
+	if at, err := st.LastConflictFixEndedAt(ctx, fix.ID); err != nil || at != nil {
+		t.Fatalf("active conflict fix counted as ended: %v %v", at, err)
+	}
 	finish := func(id string) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, `UPDATE agent_runs SET status = 'finished', finished_at = now() WHERE id = $1`, id); err != nil {
@@ -249,6 +252,9 @@ func TestDispatchConflictFixAgainstPostgres(t *testing.T) {
 		}
 	}
 	finish(run.ID)
+	if at, err := st.LastConflictFixEndedAt(ctx, fix.ID); err != nil || at == nil {
+		t.Fatalf("ended conflict fix not found: %v %v", at, err)
+	}
 	if text, isErr := callTool(t, srv, orchestrator, "dispatch_conflict_fix", map[string]string{"key": fix.Key}); !isErr || !strings.Contains(text, "already attempted at this head and base") {
 		t.Fatalf("same pair again: %v %q", isErr, text)
 	}
