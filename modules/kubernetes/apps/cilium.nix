@@ -13,7 +13,8 @@
 #               first starts, so this one only applies once the agent is up.
 #               nixidy has no types for them; they pass through as `yamls`.
 #
-# Design, briefly (the reasoning lives in ipam.kubernetes and AGENTS.md):
+# Design, briefly (the reasoning lives in ipam.kubernetes and
+# docs/kubernetes/cluster.md):
 #
 #   - Native routing, no tunnel. Every node sits on the node network's L2
 #     segment, so autoDirectNodeRoutes installs pod routes to each peer node

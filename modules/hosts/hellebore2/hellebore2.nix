@@ -36,7 +36,7 @@
 # needs (./secure-boot.nix); after it, `bootctl` reports "enabled (user)"
 # (2026-12-02). AMD fTPM is on.
 #
-# Installed with nixos-anywhere on 2026-12-02 (see AGENTS.md for the steps).
+# Installed with nixos-anywhere on 2026-12-02 (see docs/estate/hellebore.md for the steps).
 # Joins the hellebore Kubernetes cluster (./kubernetes,
 # ipam.kubernetes.clusters.hellebore) the same way hellebore1 did: an etcd
 # member add on a running member first, then `initialClusterState =

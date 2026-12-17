@@ -19,7 +19,7 @@
 # formed from ipam's node list (initialClusterState "new"). Adding a node to
 # a running cluster is an etcd membership change made by hand first
 # (`etcdctl member add`), with the new node started as "existing"; see
-# AGENTS.md.
+# docs/kubernetes/cluster.md.
 #
 # ACME: DNS-01 against Cloudflare, with a token scoped to editing DNS in
 # shamrock.systems (secrets/clusters/<cluster>.yaml, acme/cloudflare-dns-token).

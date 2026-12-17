@@ -1,0 +1,105 @@
+# Workflows
+
+Everything is a `just` recipe. Read the comment above a recipe before running
+it.
+
+| Task | Recipe |
+|---|---|
+| Evaluate everything | `just check` (`nix flake check`) |
+| Build / try / deploy a host (builds on the target) | `just build <h>`, `just test <h>` (a reboot reverts it), `just switch <h>` |
+| Deploy to a host with no internet | `just offline-test <h>`, `just offline-switch <h>` |
+| NUT Pis | `just pi-image <h>` (first flash), `just pi-switch <h>` |
+| Arista | `just arista diff`, then `just arista apply` (commit timer auto-reverts if verification fails); or CI's `deploy-arista` on merge, once approved at the `grants.shamrock.systems/r/<id>` link it posts (also "Run now", schedule `manual`) |
+| TL-SG1024DE | `just easysmart diff`, then `just easysmart apply`; or CI's `deploy-easysmart` on merge, once approved at the `grants.shamrock.systems/r/<id>` link it posts (also "Run now", schedule `manual`). Never `--cut-uplink` from CI |
+| CI's manual deploys (reruns of the approved ones) | A repository admin in nixbot: "Run now" on the repository's Effects page, schedule `manual`, effect `deploy-greennet`, `deploy-arista`, `deploy-easysmart` or `tofu-apply-cloudflare`, which then ask for approval as on merge; or `nbo schedule run manual deploy-<name> -f` with an admin API token. Deploys main's head, waits for any running deploy, and the outcome is in the run's log. Agents can't start them. |
+| OpenTofu (Cloudflare, OpenBao) | `just tofu plan <cloudflare\|openbao>`, then `just tofu apply <stack>` (openbao: after `bao login -method=oidc`, operator only). There is deliberately no destroy recipe. State: `s3://tofu-state/<stack>/terraform.tfstate` with S3 locking and OpenTofu encryption; keys and passphrase in `secrets/tofu.yaml` (`just tofu state-setup`, once; `just tofu migrate <stack>` moved each local state; `just tofu ci-setup` wires CI's read-only access into OpenBao). |
+| Secrets | `just secrets-edit <path>`, `secrets-show`, `secrets-host-keys`, `secrets-rekey` |
+| Home Assistant VM | `just ha-provision` (one time), `ha-shell`, `ha-console`, `ha-status` |
+| mTLS client certs | `just mtls key`, commit the CSR, `just tofu apply cloudflare`, `just mtls p12` |
+| Agent Tier 2 SSH grant | the agent runs `herdr-grant ssh <host>` and passes on a `grants.shamrock.systems/r/<id>` link: open it, log in, approve. Break-glass from hawthorn: `just agent-grant <host> [ttl=30m]`, `just agent-revoke <host>` |
+| Agent Kubernetes admin grant | the same with `herdr-grant k8s`. Break-glass: `just k8s agent-grant [ttl=30m] [cluster]`, `just k8s agent-revoke [cluster]` |
+| Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
+| OpenBao unseal shares, root token, operator login | `just bao init` (once), `just bao rekey` (then bump `unsealGeneration`), `just bao unseal`, `just bao root` (break-glass subshell), `just bao bootstrap`: operator workstation only |
+| Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect and open a PR; once merged, CI renders it into `manifests`. By hand: `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
+| Push day-2 Nix images to the cluster's cache | `just k8s cache-push [cluster]` |
+| CI (nixbot) | open a PR: nixbot posts a check run per `checks` attribute. Run the same set locally with `nix flake check`, or one with `nix build .#checks.x86_64-linux.<name>` |
+| Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#easysmart-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
+
+## Checklists
+
+- **New host:** add it to `modules/hosts.nix` (pick a platform aspect; set
+  `stateVersion` to the installer's release), add its aspect
+  `modules/hosts/<h>/<h>.nix` and its `_hardware-configuration.nix` beside it,
+  add it to `hosts` (or `pis`) in the `justfile`, then `just secrets-host-keys`, paste the key into `.sops.yaml`,
+  add a `secrets/hosts/<h>.yaml` creation rule, and run `just secrets-rekey`.
+- **New KubeVirt VM** (`modules/aspects/kubevirt-guest.nix`): a host in
+  `modules/hosts.nix` with a `kubevirt` attr (cluster, namespace, cores,
+  memory, disk, optional `identity`) and an aspect including
+  `den.aspects.kubevirt-guest` (and `agent-ro`); merge it (CI renders it;
+  its VirtualMachine waits for an upload), `just k8s vm-install <vm>`,
+  then `just k8s vm-host-key <vm>` into `.sops.yaml` and
+  `just secrets-rekey`. Changes after that: `just k8s vm-switch <vm>`.
+  Removing it from hosts.nix leaves the VM (and its disk) running: delete
+  it by hand.
+- **New NUT node:** all of the above, plus a `ups` attr in `hosts.nix`, a
+  `members` or `peers` entry in `ipam.networks.shamrock-power`, an SD image
+  output and a `pis` entry in the `justfile`. See `nut-node.nix`, which also
+  holds the SD image outputs.
+- **New secret:** `just secrets-edit hosts/<h>.yaml` (per-host is the default;
+  use `common.yaml` only if every host needs it), then declare it in the
+  aspect that uses it. See the header of `modules/aspects/sops.nix`.
+- **New service:** one file in `modules/aspects/services/` with its `nixos`,
+  `dns` and `cloudflare` parts, included from the host's aspect. Open any port
+  in that host's firewall, and in greennet's `router/firewall.nix` if traffic
+  crosses greennet.
+- **New address or device:** IPAM first. Never hard-code an address that IPAM
+  could provide.
+
+## herdr's own environment is in this repo
+
+`modules/aspects/services/herdr/`: `_guest.nix` is the VM (packages, git and
+gh as the GitHub App, fleet SSH with host keys pinned from
+`keys.hostKeys`), `_agents.nix` what the agents are told and configured
+with (the global guide, herdr-core templates, model providers, MCP
+servers, pi packages, Claude's auto-mode environment, the
+`herdr-subagents` skill in `_skills-herdr-subagents/`), and `_home.nix`
+how those land in `~`: `herdr-seed-config` rewrites them at every boot.
+Change them there, not in `~`: hand edits to managed files and the skill
+are overwritten, while keys the flake doesn't own in JSON settings files
+are kept. A host whose key changes (a reinstall) needs `keys.hostKeys`
+updated, or SSH from herdr refuses it.
+
+## Deploying hosts from `herdr`
+
+With the operator's OK (see the safety rules) and a live Tier 2 grant:
+
+- **Not `just build/test/switch <h>`:** they target the plain alias, which
+  from herdr is `agent-ro` (no sudo, not a trusted Nix user). Run the
+  recipe's command against the `-ops` alias instead:
+  `nixos-rebuild <build|test|switch> --flake .#<h> --target-host <h>-ops
+  --build-host <h>-ops --sudo --no-reexec`.
+- **NUT Pis can't be deployed from herdr:** `just pi-switch` builds on
+  `helianthus-oci-a1flex4-24-000`, which herdr has no alias or grant for.
+- **herdr itself** is a KubeVirt VM, deployed by CI on merge with the
+  safe switch (health checks in `modules/hosts/herdr/herdr.nix`); by hand,
+  `just k8s vm-switch herdr`. Neither restarts it or the agents' sessions.
+  A dandelion0 switch no longer touches herdr (it was a MicroVM there
+  until 2026-12).
+- **nixbot** deploys itself: `deploy-nixbot` schedules the switch, and
+  the VM makes it once no build or effect is pending or running
+  (`journalctl -u shamrock-self-switch`). A by-hand `just k8s vm-switch
+  nixbot` while effects run fails them for good.
+- **A detached switch** (when the switch would cut the session driving
+  it): realise the system on the host, then
+  `sudo systemd-run --unit=<name> --on-active=2min
+  --setenv=PATH=/run/current-system/sw/bin:/run/wrappers/bin bash -c
+  "nix-env -p /nix/var/nix/profiles/system --set <out> &&
+  <out>/bin/switch-to-configuration switch"`. Without the explicit `PATH`
+  the transient unit fails with `nix-env: command not found` (2026-12-02).
+  Check its result afterwards with `journalctl -u <name>`.
+
+## Hazards
+
+- **Restarting herdr ends every agent and terminal inside it**
+  (`virtctl restart herdr`, a reinstall, a node reboot that can't
+  live-migrate it). A drain live-migrates it instead.
