@@ -22,3 +22,12 @@ spec:
         - ports:
             - port: "8201"
               protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/instance: hellebore
+            app.kubernetes.io/name: vmagent
+            k8s:io.kubernetes.pod.namespace: monitoring
+      toPorts:
+        - ports:
+            - port: "8203"
+              protocol: TCP

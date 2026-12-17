@@ -1,0 +1,24 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: openbao
+  namespace: monitoring
+spec:
+  jobLabel: app.kubernetes.io/name
+  namespaceSelector:
+    matchNames:
+      - openbao
+  podMetricsEndpoints:
+    - interval: 30s
+      params:
+        format:
+          - prometheus
+      path: /v1/sys/metrics
+      port: metrics
+      scheme: https
+      scrapeTimeout: 10s
+      tlsConfig:
+        serverName: bao.lan.shamrock.systems
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openbao

@@ -16,7 +16,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: 201dd494326b3e508aeffcdc4cfd9cc463ddfbbe1b3ea4f60ab90e842b6db741
+        checksum/config: 10b9e6d8c2a389bacec79201ee3f1bde7f8d3faedc466f2fad0097fb4b7f1153
       labels:
         app.kubernetes.io/name: openbao
     spec:
@@ -65,6 +65,9 @@ spec:
               protocol: TCP
             - containerPort: 8201
               name: cluster
+              protocol: TCP
+            - containerPort: 8203
+              name: metrics
               protocol: TCP
           readinessProbe:
             httpGet:

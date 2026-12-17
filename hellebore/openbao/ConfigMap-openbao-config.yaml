@@ -7,11 +7,31 @@ data:
     # directory is in the image (SHAMROCK_OPENBAO_PLUGINS).
     plugin_directory = "/nix/store/6s7mi3niv5kl5pzs5097x6xvh15m218b-openbao-plugins"
 
+    telemetry {
+      prometheus_retention_time = "30s"
+      disable_hostname          = true
+    }
+
     listener "tcp" {
       address         = "[::]:8200"
       cluster_address = "[::]:8201"
       tls_cert_file   = "/tls/tls.crt"
       tls_key_file    = "/tls/tls.key"
+      telemetry {
+        disallow_metrics = true
+      }
+    }
+
+    # Metrics only and unauthenticated, for VMAgent only (the
+    # CiliumNetworkPolicy restricts it to the VMAgent pods).
+    listener "tcp" {
+      address       = "[::]:8203"
+      tls_cert_file = "/tls/tls.crt"
+      tls_key_file  = "/tls/tls.key"
+      telemetry {
+        metrics_only                   = true
+        unauthenticated_metrics_access = true
+      }
     }
 
     # Loopback only: reached by `kubectl port-forward` alone (the header).
