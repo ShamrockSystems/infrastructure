@@ -20,6 +20,7 @@ import (
 	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/redact"
+	"shamrock.systems/projects/internal/runner/observe"
 	"shamrock.systems/projects/internal/usage"
 	"shamrock.systems/projects/internal/workspace"
 )
@@ -244,6 +245,10 @@ type activeRun struct {
 
 	ws      workspace.Workspace
 	workDir string // the terminal's cwd: the sweep leaves it alone
+
+	observer     observe.Observer
+	activity     model.RunActivity
+	activityGate activityGate
 }
 
 type Runner struct {
@@ -256,6 +261,9 @@ type Runner struct {
 	tokMu     sync.Mutex
 	kcToken   string
 	kcTokenAt time.Time
+
+	// apiPostFn lets tests intercept runner API calls; nil uses the real one.
+	apiPostFn func(ctx context.Context, path string, payload any, dst any) (int, error)
 
 	mu            sync.Mutex
 	active        map[string]*activeRun
@@ -324,6 +332,9 @@ func (r *Runner) getKeycloakToken(ctx context.Context) (string, error) {
 }
 
 func (r *Runner) apiPost(ctx context.Context, path string, payload any, dst any) (int, error) {
+	if r.apiPostFn != nil {
+		return r.apiPostFn(ctx, path, payload, dst)
+	}
 	tok, err := r.getKeycloakToken(ctx)
 	if err != nil {
 		return 0, err
@@ -450,6 +461,8 @@ func (r *Runner) step(ctx context.Context) {
 		lane:      ClassifyLane(run.Backend),
 		state:     model.RunBooting,
 		tokenFile: r.tokenPath(run.ID),
+		observer:  observe.ForBackend(run.Backend, r.hc),
+		activity:  newRunActivity(run.Backend),
 	}
 	r.mu.Lock()
 	r.active[run.ID] = ar
@@ -563,12 +576,27 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	r.mu.Lock()
 	ar.ws = ws
 	ar.workDir = ws.Dir
+	observer := ar.observer
 	r.mu.Unlock()
+	if observer == nil {
+		observer = observe.ForBackend(run.Backend, r.hc)
+		r.mu.Lock()
+		ar.observer = observer
+		r.mu.Unlock()
+	}
+	// Prepare runs before launch: extra argv/env pin the CLI session so the
+	// observer can find it again on adoption after a runner restart.
+	extraArgv, extraEnv := observer.Prepare(run, ws)
+	argv = append(argv, extraArgv...)
 
 	envFile := filepath.Join(r.runtimeDir(), run.ID+".env")
-	envBody := fmt.Sprintf("PROJECT_MCP_TOKEN_FILE=%q\nPROJECT_RUN_ID=%q\nPROJECT_TICKET_KEY=%q\nPROJECT_ASSUME_ROLE=%q\n",
-		ar.tokenFile, run.ID, run.TicketKey, run.AssumedRole)
-	if err := os.WriteFile(envFile, []byte(envBody), 0o600); err != nil {
+	var envBody strings.Builder
+	fmt.Fprintf(&envBody, "PROJECT_MCP_TOKEN_FILE=%s\nPROJECT_RUN_ID=%s\nPROJECT_TICKET_KEY=%s\nPROJECT_ASSUME_ROLE=%s\n",
+		shellQuote(ar.tokenFile), shellQuote(run.ID), shellQuote(run.TicketKey), shellQuote(run.AssumedRole))
+	for _, k := range sortedEnvKeys(extraEnv) {
+		fmt.Fprintf(&envBody, "%s=%s\n", k, shellQuote(extraEnv[k]))
+	}
+	if err := os.WriteFile(envFile, []byte(envBody.String()), 0o600); err != nil {
 		fail(err.Error())
 		return
 	}
@@ -609,7 +637,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	// Wait for agent readiness (mirrors spawn.sh).
 	_ = r.hc.Wait(ctx, hcRes.Address, 90)
 	st0, _ := r.hc.Get(ctx, hcRes.Address)
-	if st0.State == "blocked" {
+	if st0.RunState() == "blocked" {
 		// Leave it to the watchdog: blocked past BlockedTimeout is closed.
 		slog.Warn("runner: agent blocked on a dialog at start", "run_id", run.ID)
 	}
@@ -622,7 +650,7 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 
 	for i := 1; i <= 15; i++ {
 		cur, _ := r.hc.Get(ctx, hcRes.Address)
-		if cur.State == "working" || cur.State == "error" || cur.Turn > st0.Turn {
+		if cur.RunState() == "working" || cur.RunState() == "error" || cur.Turn > st0.Turn {
 			break
 		}
 		if i == 5 || i == 10 {
@@ -819,7 +847,8 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 			st = model.RunLost
 		} else {
 			a.lostStreak = 0
-			st = mapHCState(hs.State)
+			st = mapHCState(hs.RunState())
+			r.pollActivity(ctx, a, hs)
 		}
 
 		switch st {
@@ -849,7 +878,7 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 			}, nil)
 		}
 
-		d := r.decide(a, st, hs.Msg, now)
+		d := r.decide(a, st, hs.Status.Msg, now)
 		a.adopted = false
 		switch d.act {
 		case actNudge:
@@ -864,6 +893,7 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 				"turn_count":  hs.Turn,
 				"nudge_count": a.nudges,
 			}, nil)
+			r.postActivity(ctx, a, true)
 		case actOvertime:
 			a.overtimeAt = now
 			limit := r.maxRuntime(a.run.AssumedRole)
@@ -871,8 +901,11 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 			_ = r.hc.Interrupt(ctx, a.hcAddr)
 			_ = r.hc.Wait(ctx, a.hcAddr, 15)
 			_ = r.hc.Send(ctx, a.hcAddr, overtimeMessage(limit, r.cfg.NudgeInterval))
+			r.postActivity(ctx, a, true)
 		case actAbandon:
 			r.abandon(ctx, a, d.status, d.reason)
+		case actNone:
+			r.postActivity(ctx, a, false)
 		}
 	}
 }
@@ -881,6 +914,13 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 // its terminal, and removes the terminal.
 func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStatus, reason string) {
 	slog.Info("runner: closing unreported run", "run_id", a.run.ID, "status", status, "reason", reason)
+	// Post the final snapshot before closing the run: the activity endpoint
+	// ignores snapshots for ended runs.
+	if a.activity.V == 0 {
+		a.activity = newRunActivity(a.run.Backend)
+		a.activity.State = model.ActivityExited
+	}
+	r.postActivity(ctx, a, true)
 	tail, _ := r.hc.Read(ctx, a.hcAddr, 80)
 	_, err := r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/abandon", map[string]any{
 		"status":          status,
@@ -978,6 +1018,11 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			launched:  true,
 			adopted:   true,
 			tokenFile: r.tokenPath(run.ID),
+			// Adoption starts with a fresh observer: session ids pinned at
+			// launch let adapters find files again and rebuild; the hc layer
+			// re-reads the terminal on the next sync tick.
+			observer: observe.ForBackend(run.Backend, r.hc),
+			activity: newRunActivity(run.Backend),
 		}
 		t, ok := byAddr[run.HCAddr]
 		if run.HCAddr == "" || !ok || (run.HCName != "" && t.Name != run.HCName) {
@@ -995,9 +1040,9 @@ func (r *Runner) reconcile(ctx context.Context) error {
 		owned[t.Address] = true
 		if hs, err := r.hc.Get(ctx, t.Address); err == nil {
 			a.workDir = hs.Cwd
-			st := mapHCState(hs.State)
-			if (st == model.RunIdle || st == model.RunBlocked) && !hs.StatusAt.IsZero() {
-				a.idleSince = hs.StatusAt
+			st := mapHCState(hs.RunState())
+			if (st == model.RunIdle || st == model.RunBlocked) && !hs.StatusTime().IsZero() {
+				a.idleSince = hs.StatusTime()
 			} else if st == model.RunIdle || st == model.RunBlocked {
 				a.idleSince = now
 			}

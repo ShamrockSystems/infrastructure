@@ -139,12 +139,12 @@ func TestParseHCGet(t *testing.T) {
 	// A real reading: pi at the end of its turn reports "done".
 	raw := `{"address":"t22","name":"proj-b9db94b8","state":"live","status":{"app":"pi","state":"done"},"status_ms":1797415085352,"turn":1}`
 	hs, err := parseHCGet([]byte(raw))
-	if err != nil || hs.State != "done" || hs.Turn != 1 || hs.Name != "proj-b9db94b8" || hs.StatusAt.UnixMilli() != 1797415085352 {
+	if err != nil || hs.RunState() != "done" || hs.Turn != 1 || hs.Name != "proj-b9db94b8" || hs.StatusTime().UnixMilli() != 1797415085352 {
 		t.Fatalf("parseHCGet = %+v, %v", hs, err)
 	}
 	hs, _ = parseHCGet([]byte(`{"state":"finished","status":{"state":"idle"},"turn":3}`))
-	if hs.State != "finished" {
-		t.Fatalf("finished terminal parsed as %q", hs.State)
+	if hs.RunState() != "finished" {
+		t.Fatalf("finished terminal parsed as %q", hs.RunState())
 	}
 }
 
