@@ -1,10 +1,11 @@
 # What the coding agents in herdr are told and configured with: the global
 # fleet guide (every agent's global rules file), herdr-core's agent
 # templates, the agents' model providers (the LiteLLM gateway), the NanoKVM
-# MCP servers, the subagents skill, and the settings that were once made by
-# hand in the VM (pi's packages, agy's trusted workspaces, Claude Code's
-# auto-mode environment). All of it lands in the home directory through
-# ./_home.nix. A plain NixOS module, imported by ./_guest.nix.
+# MCP servers, the subagents skill, the hand-made pi continuity extension
+# (./_extensions-continuity), and the settings that were once made by hand in
+# the VM (pi's packages, agy's trusted workspaces, Claude Code's auto-mode
+# environment). All of it lands in the home directory through ./_home.nix. A
+# plain NixOS module, imported by ./_guest.nix.
 #
 # Logins are not here and can't be: Claude Code's, agy's and the pi bridges'
 # OAuth tokens, and OpenCode Go's key, are made interactively once and live
@@ -582,6 +583,12 @@ let
     opencode = herdrTemplateOpencode;
   };
   skill = ./_skills-herdr-subagents;
+  # pi-local-continuity: turn continuity, rate-limit/quota cooldown recovery
+  # and credential-backed usage probing. Hand-made in the VM until 2026-12-17;
+  # pi auto-discovers ~/.pi/agent/extensions/continuity/ (index.ts, or
+  # package.json's pi.extensions), so no settings.json entry is needed. Its
+  # tests are the flake check herdr-continuity-extension-tests (ci.nix).
+  continuityExtension = ./_extensions-continuity;
 in
 {
   shamrock.herdr.home = {
@@ -600,6 +607,8 @@ in
         # replaced at boot.
         ".pi/agent/skills/herdr-subagents".source = skill;
         ".claude/skills/herdr-subagents".source = skill;
+        # Like the skill, replaced whole at boot: edit it here, not in ~.
+        ".pi/agent/extensions/continuity".source = continuityExtension;
       };
 
     json = {
