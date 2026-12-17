@@ -77,14 +77,55 @@ type Bot struct {
 	webhookMu  sync.Mutex
 	webhooks   map[string]*discordgo.Webhook // channelID -> webhook
 	webhookIDs map[string]bool               // webhookID -> true (ignore own echoes)
+
+	// presenceWake is a one-slot wake-up for the presence refresh loop; run
+	// changes, even bursts of them, collapse into one pending refresh.
+	presenceWake chan struct{}
 }
 
 func New(cfg config.Config, st *store.Store) *Bot {
 	return &Bot{
-		cfg:        cfg,
-		store:      st,
-		webhooks:   make(map[string]*discordgo.Webhook),
-		webhookIDs: make(map[string]bool),
+		cfg:          cfg,
+		store:        st,
+		webhooks:     make(map[string]*discordgo.Webhook),
+		webhookIDs:   make(map[string]bool),
+		presenceWake: make(chan struct{}, 1),
+	}
+}
+
+// PresenceStatus maps the current runs to the bot's Discord presence text:
+// "Orchestrating" while an orchestrator run is active (it takes precedence
+// over whatever agents it dispatched), "Running N agents" (singular for one)
+// when only agent runs are active, and "Idle" when nothing is running. Runs in
+// a terminal status are ignored, so callers may pass an unfiltered listing.
+func PresenceStatus(runs []model.AgentRun) string {
+	agents := 0
+	for _, r := range runs {
+		if !r.Status.IsActive() {
+			continue
+		}
+		if r.AssumedRole == "orchestrator" {
+			return "Orchestrating"
+		}
+		agents++
+	}
+	switch agents {
+	case 0:
+		return "Idle"
+	case 1:
+		return "Running 1 agent"
+	default:
+		return fmt.Sprintf("Running %d agents", agents)
+	}
+}
+
+// notifyPresenceChange wakes the presence refresh loop without blocking.
+// Extra notifications while one is already pending are dropped: the loop
+// re-reads live state when it wakes.
+func (b *Bot) notifyPresenceChange() {
+	select {
+	case b.presenceWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -147,8 +188,102 @@ func (b *Bot) connect(ctx context.Context, token string) error {
 	if err != nil {
 		return err
 	}
+	if b.store != nil {
+		b.store.SetRunsChangedHook(b.notifyPresenceChange)
+	}
 	go b.ensureProjectChannels(ctx)
+	go b.runPresenceLoop(ctx)
 	return nil
+}
+
+// Presence refresh timing. Discord accepts only a few gateway presence
+// updates per minute (clients are limited to about one per 15s, and excess
+// updates can get the gateway connection closed), so writes are spaced at
+// least presenceMinInterval apart; state changes in between coalesce and
+// the latest state is sent once the interval passes. A fallback ticker
+// re-reads run state even if no store hook fired, and an occasional resync
+// re-sends an unchanged status so a resumed gateway session can't keep a
+// stale activity.
+const (
+	presenceMinInterval    = 30 * time.Second
+	presenceMinCheck       = 5 * time.Second
+	presencePollInterval   = 60 * time.Second
+	presenceResyncInterval = 15 * time.Minute
+)
+
+func (b *Bot) runPresenceLoop(ctx context.Context) {
+	if b.store == nil {
+		return
+	}
+	ticker := time.NewTicker(presencePollInterval)
+	defer ticker.Stop()
+
+	var (
+		lastText  string
+		lastSent  time.Time
+		lastCheck time.Time
+	)
+	// wait sleeps for d, returning false if the context ends first. Wakes
+	// that arrive meanwhile are dropped: the caller re-reads live state.
+	wait := func(d time.Duration) bool {
+		if d <= 0 {
+			return ctx.Err() == nil
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			select {
+			case <-b.presenceWake:
+			default:
+			}
+			return true
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-b.presenceWake:
+		}
+		if !wait(presenceMinCheck - time.Since(lastCheck)) {
+			return
+		}
+		if !wait(presenceMinInterval - time.Since(lastSent)) {
+			return
+		}
+		lastCheck = time.Now()
+
+		runs, err := b.store.ListRunsFiltered(ctx, store.RunFilter{ActiveOnly: true, Limit: 200})
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("discord: presence state read failed", "err", err)
+			}
+			continue
+		}
+		text := PresenceStatus(runs)
+		if text == lastText && time.Since(lastSent) < presenceResyncInterval {
+			continue
+		}
+		s, err := b.sess()
+		if err != nil {
+			continue
+		}
+		// Bots can't show Discord's activity type 4 (custom status); the
+		// "Playing <text>" activity is the closest presence bots render.
+		if err := s.UpdateGameStatus(0, text); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("discord: presence update failed", "err", err)
+			}
+			continue
+		}
+		lastText = text
+		lastSent = time.Now()
+	}
 }
 
 // ensureProjectChannels reconciles Discord channels for active projects whose
@@ -208,6 +343,9 @@ func (b *Bot) openWithIntents(token string, intents discordgo.Intent) error {
 }
 
 func (b *Bot) close() {
+	if b.store != nil {
+		b.store.SetRunsChangedHook(nil)
+	}
 	b.mu.Lock()
 	s := b.session
 	b.session = nil
