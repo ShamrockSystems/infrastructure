@@ -89,6 +89,41 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 	}
 }
 
+// TestOrchestratorPromptReportsOnce covers INFRA-90: the Finish step reports
+// through finish_run alone (it posts the summary to the project channel), and
+// no longer asks for a project post_message with the same summary first.
+func TestOrchestratorPromptReportsOnce(t *testing.T) {
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3)
+	iFinish := strings.Index(p, "## 3. Finish")
+	iRules := strings.Index(p, "## Rules")
+	if iFinish < 0 || iRules < iFinish {
+		t.Fatal("Finish section not found")
+	}
+	finish := p[iFinish:iRules]
+	var steps []string
+	for _, line := range strings.Split(finish, "\n") {
+		if strings.HasPrefix(line, "- ") {
+			steps = append(steps, line)
+		}
+	}
+	for _, s := range steps {
+		if strings.HasPrefix(s, "- post_message") {
+			t.Fatalf("Finish still asks for a post_message: %q", s)
+		}
+	}
+	if len(steps) == 0 || !strings.HasPrefix(steps[0], "- finish_run with outcome done and a short summary in this shape:") {
+		t.Fatalf("Finish must start with finish_run carrying the summary: %q", steps)
+	}
+	for _, gone := range []string{"same summary", "post_message to the project (infrastructure)"} {
+		if strings.Contains(finish, gone) {
+			t.Fatalf("Finish still has the duplicate report: %q", gone)
+		}
+	}
+	if strings.Count(finish, "finish_run") != 2 || !strings.Contains(finish, "finish_run posts this summary to the project channel (infrastructure)") {
+		t.Fatalf("Finish must say finish_run is the pass's one report to the project channel:\n%s", finish)
+	}
+}
+
 func TestReviewPrompt(t *testing.T) {
 	p := ReviewPrompt(model.Ticket{Key: "INFRA-9", Title: "x", PRURL: "https://github.com/o/r/pull/12"}, "12")
 	for _, want := range []string{"gh pr diff 12", "gh pr review 12 --comment", "Never --approve", "verdict"} {

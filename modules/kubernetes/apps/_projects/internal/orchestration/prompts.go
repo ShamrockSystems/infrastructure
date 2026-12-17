@@ -24,6 +24,17 @@ import (
 // brief stays the list of what needs action now, so a quiet or capacity-
 // bound pass looks for backlog work itself instead of every busy pass
 // carrying the whole backlog. A-F are still worked in order first.
+//
+// The Finish step reports once, through finish_run (INFRA-90). A pass runs
+// without a ticket, so lifecycle.Finish posts its summary to the project
+// channel ("Run finished: done"), the channel the operator reads, and
+// records it on the board. The prompt used to also ask for a post_message to
+// the project with the same summary, so every pass sent two near-identical
+// Discord messages. Rejected: having finish_run skip its post when a similar
+// post_message already went out (matching "the same" summary is fuzzy, and
+// it would special-case the lifecycle for one prompt); finish_run is the one
+// post that always happens, so it is the one that stays. Other post_message
+// calls in a pass (prune candidates, ticket notes) are unaffected.
 const DefaultOrchestratorPrompt = `You are the orchestrator for project {{project}}. Do one pass over its board, then stop. You coordinate; you never write code, commit, open PRs or deploy.
 
 ## 1. Read the state
@@ -70,10 +81,10 @@ G. backlog (when the brief leaves spare capacity): Do this step only after A-F, 
    If the backlog is empty, or nothing in the backlog fits the available capacity, say so in your summary and move on.
 
 ## 3. Finish
-- post_message to the project ({{project}}) with a short summary in this shape:
+- finish_run with outcome done and a short summary in this shape:
   Triaged: KEY → ready/backlog (one line each). Asked: KEY (n questions). Dispatched: KEY → tier n (model), reason. Deferred: KEY, why (usually budget). Backlog promoted: KEY → ready, why it is worth doing, and whether it was dispatched now or left ready (one line each). Prune candidates: KEY — title, why (raised to the operator to decide). Needs the operator: anything only they can do.
   If you skipped the backlog step, omit the Backlog promoted and Prune candidates entries.
-- Then finish_run with outcome done and the same summary.
+- finish_run posts this summary to the project channel ({{project}}) for you: it is the pass's one report, so don't post_message it as well.
 
 ## Rules
 - Never move a ticket to done or wontfix, merge, approve, or deploy. The operator does those (a merged PR closes its ticket by itself).
