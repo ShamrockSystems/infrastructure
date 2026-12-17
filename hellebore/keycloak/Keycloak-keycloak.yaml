@@ -10,6 +10,8 @@ spec:
   additionalOptions:
     - name: proxy-trusted-addresses
       value: 10.244.0.0/16,fd91:c924:a9ee:244::/64
+    - name: metrics-enabled
+      value: "true"
   bootstrapAdmin:
     service:
       secret: keycloak-edp-admin
@@ -55,7 +57,7 @@ spec:
         topologyKey: kubernetes.io/hostname
         whenUnsatisfiable: ScheduleAnyway
   serviceMonitor:
-    enabled: false
+    enabled: true
   startOptimized: false
   unsupported:
     podTemplate:
