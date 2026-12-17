@@ -99,6 +99,18 @@ const (
 	OutcomeUnreported RunOutcome = "unreported"
 )
 
+// RunPurpose is what a run is for beside its role (agent_runs.purpose,
+// migration 012): "" for the role's ordinary work, or a special errand the
+// lifecycle and the brief treat apart.
+type RunPurpose string
+
+const (
+	PurposeDefault RunPurpose = ""
+	// PurposeConflictFix: a worker queued by dispatch_conflict_fix to rebase
+	// a ticket's conflicting PR onto its base branch (INFRA-74).
+	PurposeConflictFix RunPurpose = "conflict_fix"
+)
+
 // ReviewVerdict is what a review run concludes (finish_run's verdict).
 type ReviewVerdict string
 
@@ -580,6 +592,8 @@ type AgentRun struct {
 	ParentRunID *string `json:"parent_run_id,omitempty"`
 	// TicketPRURL is the ticket's PR, which a review run checks out.
 	TicketPRURL string `json:"ticket_pr_url,omitempty"`
+	// Purpose tells a conflict fix from the ticket's own work.
+	Purpose RunPurpose `json:"purpose,omitempty"`
 	// Activity is the run's latest activity snapshot (GET /api/v1/runs/{id}
 	// and MCP get_run); the list endpoints return only the projection below.
 	Activity *RunActivity `json:"activity,omitempty"`

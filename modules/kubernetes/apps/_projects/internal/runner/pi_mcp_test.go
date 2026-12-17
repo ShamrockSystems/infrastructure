@@ -42,9 +42,9 @@ func TestPiRoleTools(t *testing.T) {
 		"orchestrator": {
 			"orchestrator",
 			[]string{
-				"cancel_wait", "claim_ticket", "create_ticket", "dispatch_review",
-				"dispatch_run", "finish_run", "get_board", "get_capacity",
-				"get_orchestration_brief", "get_ticket", "page_operator",
+				"cancel_wait", "claim_ticket", "create_ticket", "dispatch_conflict_fix",
+				"dispatch_review", "dispatch_run", "finish_run", "get_board",
+				"get_capacity", "get_orchestration_brief", "get_ticket", "page_operator",
 				"post_message", "read_messages", "request_clarification",
 				"transition_ticket", "update_ticket", "wait_for_event", "whoami",
 			},

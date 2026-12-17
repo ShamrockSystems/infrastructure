@@ -935,6 +935,95 @@ func (s *Server) registerOrchestrationTools() {
 		}
 		return jsonResult(map[string]any{"run_id": run.ID, "ticket": t.Key, "pr": t.PRURL, "model": choice.ModelID, "tier": choice.Tier, "why": choice.Note})
 	})
+
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name: "dispatch_conflict_fix",
+		Description: "Queue a worker to rebase an in-review ticket's conflicting pull request onto the base branch and update the same PR. " +
+			"The server writes the brief and enforces the rules: the PR must be the agents' own (branch agent/<key>, same repository, " +
+			"against the project's base branch, opened by shamrock-agents), foreign tickets need swarm-eligible, no sops files and at most " +
+			"8 conflicting files, no run in flight, at most 2 attempts per PR and never twice on the same head and base. " +
+			"The model is chosen by tier (2, or 3 for a retry). A refusal says why; 'manual' ones need a human, the others may pass later.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args reviewArgs) (*sdkmcp.CallToolResult, any, error) {
+		c, err := requireCaller(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		t, err := s.store.GetTicketByKey(ctx, args.Key)
+		if err != nil {
+			return errResult("ticket not found")
+		}
+		if err := c.RequireCap(model.CapRunDispatch, t.ProjectSlug); err != nil {
+			return errResult(err.Error())
+		}
+		proj, err := s.store.GetProjectBySlug(ctx, t.ProjectSlug)
+		if err != nil {
+			return errResult("project not found")
+		}
+		var pr *model.PullRequest
+		if t.PRURL != "" {
+			got, err := s.store.GetPullRequestForTicket(ctx, t.ID)
+			switch {
+			case err == nil:
+				pr = &got
+			case !errors.Is(err, store.ErrNotFound):
+				return errResult(err.Error())
+			}
+		}
+		plan, err := orchestration.CheckConflictFix(t, proj.BaseBranch, pr)
+		if err != nil {
+			return conflictFixRefused(t.Key, err)
+		}
+		parent, err := s.checkPassBudget(ctx, c)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		choice, err := s.dispatch.Resolve(ctx, catalog.Request{Role: "worker", TierMin: plan.TierMin, TierPref: plan.TierPref})
+		if err != nil {
+			return errResult(err.Error())
+		}
+		pid := c.Principal.ID
+		note := plan.Why
+		if choice.Note != "" {
+			note += "; " + choice.Note
+		}
+		run, recorded, err := s.store.CreateConflictFixRun(ctx, model.AgentRun{
+			ProjectID:              proj.ID,
+			TicketID:               &t.ID,
+			RequestedByPrincipalID: &pid,
+			AssumedRole:            "worker",
+			Backend:                choice.Backend,
+			Prompt:                 orchestration.ConflictPrompt(t, *pr),
+			Status:                 model.RunQueued,
+			ModelNote:              note,
+			ParentRunID:            parent,
+		}, store.ConflictFixExpect{PRURL: pr.PRURL, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA, Attempts: pr.Attempts})
+		if errors.Is(err, store.ErrConflict) {
+			return errResult(fmt.Sprintf("refused %s (retry later): %v", t.Key, err))
+		}
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(map[string]any{
+			"run_id":  run.ID,
+			"ticket":  t.Key,
+			"pr":      recorded.PRURL,
+			"attempt": recorded.Attempts,
+			"files":   recorded.ConflictFiles,
+			"model":   choice.ModelID,
+			"tier":    choice.Tier,
+			"why":     note,
+		})
+	})
+}
+
+// conflictFixRefused reports a CheckConflictFix refusal, saying whether a
+// later pass may try again or the PR needs a human.
+func conflictFixRefused(key string, err error) (*sdkmcp.CallToolResult, any, error) {
+	var r *orchestration.Refusal
+	if errors.As(err, &r) && r.Manual {
+		return errResult(fmt.Sprintf("refused %s (manual: leave it for a human): %s", key, r.Reason))
+	}
+	return errResult(fmt.Sprintf("refused %s (retry later): %v", key, err))
 }
 
 func containsStr(xs []string, x string) bool {
