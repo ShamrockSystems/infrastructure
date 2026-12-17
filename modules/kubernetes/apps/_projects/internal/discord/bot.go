@@ -71,9 +71,14 @@ type Bot struct {
 	// Dispatch resolves /run's backend; set before Start.
 	Dispatch *dispatch.Dispatcher
 
-	mu         sync.RWMutex
-	session    *discordgo.Session
-	botUserID  string
+	mu        sync.RWMutex
+	session   *discordgo.Session
+	botUserID string
+
+	// api is the transport for channel, thread, webhook and message calls;
+	// it is set to session on connect so tests can substitute a fake.
+	api discordAPI
+
 	webhookMu  sync.Mutex
 	webhooks   map[string]*discordgo.Webhook // channelID -> webhook
 	webhookIDs map[string]bool               // webhookID -> true (ignore own echoes)
@@ -330,6 +335,7 @@ func (b *Bot) openWithIntents(token string, intents discordgo.Intent) error {
 
 	b.mu.Lock()
 	b.session = dg
+	b.api = dg
 	if dg.State != nil && dg.State.User != nil {
 		b.botUserID = dg.State.User.ID
 	}
@@ -349,6 +355,7 @@ func (b *Bot) close() {
 	b.mu.Lock()
 	s := b.session
 	b.session = nil
+	b.api = nil
 	b.mu.Unlock()
 	if s != nil {
 		_ = s.Close()
@@ -365,11 +372,28 @@ func (b *Bot) sess() (*discordgo.Session, error) {
 	return s, nil
 }
 
+// transport returns the Discord API transport for channel, thread, webhook
+// and message calls. In production it is the gateway session; tests may set
+// api to a recording fake instead.
+func (b *Bot) transport() (discordAPI, error) {
+	b.mu.RLock()
+	api := b.api
+	s := b.session
+	b.mu.RUnlock()
+	if api != nil {
+		return api, nil
+	}
+	if s == nil {
+		return nil, errors.New("discord bot is not connected")
+	}
+	return s, nil
+}
+
 func (b *Bot) EnsureChannel(ctx context.Context, ownerType model.ChannelOwnerType, ownerID, slug, topic string) (model.ChannelBinding, error) {
 	if existing, err := b.store.GetActiveBinding(ctx, ownerType, ownerID); err == nil {
 		return existing, nil
 	}
-	s, err := b.sess()
+	s, err := b.transport()
 	if err != nil {
 		return model.ChannelBinding{}, err
 	}
@@ -439,7 +463,7 @@ func (b *Bot) ArchiveChannel(ctx context.Context, ownerType model.ChannelOwnerTy
 	return nil
 }
 
-func (b *Bot) ensureWebhook(s *discordgo.Session, channelID string) (*discordgo.Webhook, error) {
+func (b *Bot) ensureWebhook(s discordAPI, channelID string) (*discordgo.Webhook, error) {
 	b.webhookMu.Lock()
 	if wh, ok := b.webhooks[channelID]; ok {
 		b.webhookMu.Unlock()
@@ -516,7 +540,7 @@ func (b *Bot) PostToChannel(
 	}
 
 	var discordMsgID *string
-	if s, err := b.sess(); err == nil && binding.DiscordChannelID != "" && binding.Managed {
+	if s, err := b.transport(); err == nil && binding.DiscordChannelID != "" && binding.Managed {
 		allowed := &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}
 		fullContent := content
 		if pingOperator {
