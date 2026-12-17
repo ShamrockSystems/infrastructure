@@ -53,8 +53,8 @@
 # ./grafana.nix. The CRD comes from grafana-operator, so the dashboard applies
 # once that app exists.
 #
-# Rules: a VMRule in monitoring (picked up by VMAlert once INFRA-14 deploys
-# it). Note the exporter reports a failure to reach upsd as a Prometheus
+# Rules: a VMRule in monitoring, evaluated by VMAlert (./alerting.nix).
+# Note the exporter reports a failure to reach upsd as a Prometheus
 # invalid metric (`network_ups_tools_error` is never a valid sample): the
 # scrape fails and vmagent records `up == 0`, which is what the unreachable
 # alert uses. Battery replacement is NUT's `ups.status` `RB` flag
@@ -230,33 +230,33 @@
               (mkAlert "UPSOnBattery" ''network_ups_tools_ups_status{job="${jobName}",flag="OB"} == 1'' "1m"
                 "warning"
                 "UPS {{ $labels.ups }} on {{ $labels.host }} is on battery"
-                "Mains power is out; the UPS is running from its battery. Check the remaining runtime and load."
+                "Mains power is out; the UPS is running from its battery. Check first: the UPS dashboard (Grafana > UPS) for remaining runtime and load, and whether other UPSes are on battery too (mains power)."
               )
               (mkAlert "UPSLowBattery" ''network_ups_tools_ups_status{job="${jobName}",flag="LB"} == 1'' "30s"
                 "critical"
                 "UPS {{ $labels.ups }} on {{ $labels.host }} has a low battery"
-                "The UPS reports its low-battery flag; shutdown is near."
+                "The UPS reports its low-battery flag; shutdown is near. Check first: the UPS dashboard for charge and runtime, whether upsmon has begun shutting hosts down, and mains power."
               )
               (mkAlert "UPSLowRuntime" ''network_ups_tools_battery_runtime{job="${jobName}"} < 300'' "1m"
                 "critical"
                 "UPS {{ $labels.ups }} on {{ $labels.host }} has under 5 minutes of runtime"
-                "The UPS's estimated battery runtime is below 300 seconds."
+                "The UPS's estimated battery runtime is below 300 seconds. Check first: the UPS dashboard for load and battery charge, and whether upsmon is already shutting hosts down; check mains power."
               )
               (mkAlert "UPSOverload" ''network_ups_tools_ups_status{job="${jobName}",flag="OVER"} == 1'' "1m"
                 "critical"
                 "UPS {{ $labels.ups }} on {{ $labels.host }} is overloaded"
-                "The UPS reports an overload; shed load before it cuts output."
+                "The UPS reports an overload; shed load before it cuts output. Check first: the UPS dashboard for load and input voltage, then shed non-critical load."
               )
               (mkAlert "UPSBatteryNeedsReplacement"
                 ''network_ups_tools_ups_status{job="${jobName}",flag="RB"} == 1''
                 "5m"
                 "warning"
                 "UPS {{ $labels.ups }} on {{ $labels.host }} needs a battery replacement"
-                "The UPS reports the replace-battery (RB) status flag."
+                "The UPS reports the replace-battery (RB) status flag. Check first: the UPS dashboard (battery voltage and charge) and the battery's age, then plan the replacement."
               )
               (mkAlert "UPSExporterUnreachable" ''up{job="${jobName}"} == 0'' "2m" "critical"
                 "nut_exporter cannot scrape UPS {{ $labels.ups }} on {{ $labels.host }}"
-                "The exporter's scrape of upsd failed. nut_exporter returns an invalid metric when it cannot connect, so the target is down (up == 0); check the exporter pod, the NUT node, and greennet's firewall path."
+                "The exporter's scrape of upsd failed. nut_exporter returns an invalid metric when it cannot connect, so the target is down (up == 0). Check first: the exporter pod (`kubectl -n monitoring get pods -l app.kubernetes.io/name=nut-exporter`), `ssh <host> systemctl status nut` on the NUT node, and greennet's firewall path."
               )
             ];
           }

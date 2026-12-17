@@ -62,8 +62,11 @@
 # grafana-db (CNPG, 3 instances, ceph-block), the AuthorizationPolicy lets
 # only Grafana, the instances and the CNPG operator reach it (as for
 # attic-db, ./nix-cache.nix), and a PDB keeps one pod through drains.
-# Grafana's own alerting is off ([unified_alerting] enabled=false): VMAlert
-# alerts (INFRA-14), so the pods need no gossip between them.
+# Grafana evaluates no alerts: VMAlert alerts (./alerting.nix). The alerting
+# UI is on only to browse the cluster's Alertmanager, a datasource here
+# ([unified_alerting] enabled with execute_alerts=false: Grafana runs no rule
+# and sends nothing, so the two pods need no alerting gossip between them;
+# with the UI off, Grafana hides an Alertmanager datasource altogether).
 #
 # SSO. Two gates: Cloudflare Access (operator policy, Keycloak IdP) in front
 # of the public name, then Grafana's own generic_oauth login against the
@@ -101,6 +104,11 @@
 # Datasources: GrafanaDatasource CRs for VictoriaMetrics (the VM plugin type,
 # the default) and VictoriaLogs (the logs plugin), at their in-cluster
 # Services. No `plugins` on them: that would make the operator download.
+# And the cluster's Alertmanager (./alerting.nix), Grafana's built-in
+# `alertmanager` type with the Prometheus implementation, read-only as the
+# others are (editable=false, provisioned by the operator): Alerting >
+# Alert rules / Silences, choose "Alertmanager". It is not an alert
+# destination for Grafana (handleGrafanaManagedAlerts off; there are none).
 #
 # Dashboards: GrafanaDashboard CRs with their JSON embedded at render time
 # from pkgs.fetchurl (pinned), never `url:`, `grafanaCom` or `oci`, which
@@ -120,11 +128,9 @@
 #   cAdvisor, told apart by `metrics_path`; `apiserver`), which
 #   ./victoria-metrics.nix uses, and the kubernetes-mixin recording rules
 #   (`node_namespace_pod_container:...`, `namespace_workload_pod:...`),
-#   which need VMAlert (INFRA-14): until then the Compute Resources
-#   dashboards are mostly empty, while kubelet, API server, Persistent
-#   Volumes and the VictoriaMetrics ones work. The node ones fill once
-#   node_exporter pushes (INFRA-9), the scheduler and controller-manager
-#   ones with INFRA-11.
+#   which VMAlert records from kube-prometheus' rules (./alerting.nix, the
+#   same release). The node ones need node_exporter's push (INFRA-9), the
+#   scheduler and controller-manager ones INFRA-11's.
 #
 # Argo CD: v3.6.3 ships health checks for Grafana, GrafanaDashboard,
 # GrafanaDatasource and GrafanaFolder (resource_customizations/
@@ -415,8 +421,12 @@ in
           allow_assign_grafana_admin = "true";
           skip_org_role_sync = "false";
         };
-        # VMAlert alerts (INFRA-14).
-        unified_alerting.enabled = "false";
+        # VMAlert alerts (./alerting.nix); the UI is on only to browse its
+        # Alertmanager (see the header).
+        unified_alerting = {
+          enabled = "true";
+          execute_alerts = "false";
+        };
         plugins = {
           preinstall_disabled = "true";
           plugin_admin_enabled = "false";
@@ -755,6 +765,34 @@ in
               url = "http://vlsingle-${cluster.name}.${namespace}.svc:9428";
               isDefault = false;
               editable = false;
+            };
+          };
+        }
+
+        {
+          apiVersion = "grafana.integreatly.org/v1beta1";
+          kind = "GrafanaDatasource";
+          metadata = {
+            name = "alertmanager";
+            inherit namespace;
+            annotations = wave 1;
+          };
+          spec = {
+            uid = "alertmanager";
+            instanceSelector.matchLabels = instanceLabels;
+            datasource = {
+              uid = "alertmanager";
+              name = "Alertmanager";
+              type = "alertmanager";
+              access = "proxy";
+              # The VMAlertmanager's Service (./alerting.nix).
+              url = "http://vmalertmanager-${cluster.name}.${namespace}.svc:9093";
+              isDefault = false;
+              editable = false;
+              jsonData = {
+                implementation = "prometheus";
+                handleGrafanaManagedAlerts = false;
+              };
             };
           };
         }

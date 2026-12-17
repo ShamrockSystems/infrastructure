@@ -67,6 +67,12 @@
 #   grants/grants-discord            the grants service's Discord webhook
 #                                    URL (../apps/grants.nix), off until it
 #                                    is in sops
+#   monitoring/alertmanager-discord  Alertmanager's Discord webhook URL
+#                                    (../apps/alerting.nix), off until it is
+#                                    in sops
+#   monitoring/alertmanager-heartbeat  Alertmanager's dead-man's switch URL
+#                                    (../apps/alerting.nix), off until it is
+#                                    in sops and the heartbeat host is live
 #
 # Argo's key is off until it exists: turning it on before would fail every
 # build's sops validation. To enable, as the operator:

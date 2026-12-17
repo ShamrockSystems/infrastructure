@@ -60,6 +60,10 @@ in
     # it (../kubernetes/apps/openbao.nix).
     den.aspects.openbao-node
     den.aspects.grants-node
+    # Alertmanager's Discord webhook and heartbeat URL
+    # (../kubernetes/apps/alerting.nix). Off until the secrets exist:
+    # shamrock.kubernetes.alerting.{discordWebhook,heartbeatUrl}.
+    den.aspects.alerting-node
     den.aspects.projects-node
     # nixbot's remote builder (./nix-builder.nix).
     den.aspects.nix-builder

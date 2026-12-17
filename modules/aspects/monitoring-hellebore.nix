@@ -147,7 +147,10 @@
           name = "etcd";
           namespace = "monitoring";
         };
-        spec.groups = etcdRules.groups;
+        spec.groups =
+          (import ../kubernetes/apps/_alert-rules.nix { inherit lib pkgs; }).withCheckFirst
+            "`ssh <node> systemctl status etcd` and its journal on the node in `instance`, then the etcd dashboard (Grafana > Kubernetes)."
+            etcdRules.groups;
       };
     in
     {

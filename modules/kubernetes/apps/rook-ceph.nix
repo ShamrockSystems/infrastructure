@@ -679,8 +679,9 @@ in
       # The Rook v1.21.3 local alert rules (prometheus/localrules.yaml from the
       # rook-ceph-cluster chart), where Rook moved them in v1.9. The operator
       # creates no rules on v1.21.3, so there is nothing to dedupe. They live
-      # in monitoring beside the cluster's other VMRules; VMAlert picks them
-      # up once INFRA-14 deploys.
+      # in monitoring beside the cluster's other VMRules; VMAlert
+      # (./alerting.nix) evaluates them. Each description gains what to
+      # check first (./_alert-rules.nix).
       rookRulesSource = pkgs.fetchurl {
         url = "https://raw.githubusercontent.com/rook/rook/${rookVersion}/deploy/charts/rook-ceph-cluster/prometheus/localrules.yaml";
         hash = "sha256-4niw5u7ngs9J9sZDfKH0B/uQmvRkpMUwPUdftVhMsjE=";
@@ -698,7 +699,10 @@ in
           namespace = "monitoring";
           annotations = crdKind;
         };
-        spec.groups = rookRulesGroups;
+        spec.groups =
+          (import ./_alert-rules.nix { inherit lib pkgs; }).withCheckFirst
+            "`ceph status` and `ceph health detail` (the Ceph dashboard: `kubectl -n rook-ceph port-forward svc/rook-ceph-mgr-dashboard 7000`), then the named daemon's pod logs in rook-ceph."
+            rookRulesGroups;
       };
 
       # ── Public: the store through the cluster's tunnel (./cloudflared.nix)

@@ -17,7 +17,8 @@ Hardware facts that aren't obvious from the config:
 - **P40 power brake:** the board asserts PCIe pin B30 (PWRBRK#), and all three
   P40s have Kapton tape over it. If P40 performance drops to about ¼, check
   `clocks_event_reasons` for 0x80 and check the tape. `nvidia-smi` clock
-  readings hide this.
+  readings hide this. The `GPUPowerBrake` alert watches for it
+  (`modules/aspects/monitoring-dandelion0.nix`).
 - **GPU P2P** works only between the P40s (all three pairs report OK), and
   only with `iommu=pt` (set in `dandelion0.nix`). Units opt in with `GGML_CUDA_P2P=1`. If `iommu=pt` is ever
   removed, P2P corrupts data or hangs.
