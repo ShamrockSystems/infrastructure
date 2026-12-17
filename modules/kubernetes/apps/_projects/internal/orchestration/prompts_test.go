@@ -220,3 +220,44 @@ func TestWorkerPromptRebasesConflictedPRFirst(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewPromptDelta(t *testing.T) {
+	tk := model.Ticket{Key: "INFRA-9", Title: "x", PRURL: "https://github.com/o/r/pull/12"}
+	base := ReviewPrompt(tk, "12")
+	if strings.Contains(base, "delta re-review") {
+		t.Fatal("plain review prompt is in delta mode")
+	}
+	d := &DeltaReview{
+		PreviousReview: "verdict changes_requested: 1. fix the header",
+		ReviewedHead:   "1111111111111111111111111111111111111111",
+		NewHead:        "2222222222222222222222222222222222222222",
+	}
+	p := ReviewPrompt(tk, "12", d)
+	for _, want := range []string{
+		"delta re-review",
+		"verdict changes_requested: 1. fix the header",
+		"2222222222222222222222222222222222222222",
+		"1111111111111111111111111111111111111111",
+		"git range-diff 1111111111111111111111111111111111111111...HEAD",
+		"every must-fix item from the previous review is addressed",
+		"kept both sides' intent",
+		"gh pr review 12 --comment",
+		"Never --approve",
+		"verdict",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("delta review prompt lacks %q:\n%s", want, p)
+		}
+	}
+	// Positional strings work too, and an unknown reviewed head asks the
+	// reviewer to find the previous review's commit.
+	p = ReviewPrompt(tk, "12", "previous review body", "", "")
+	for _, want := range []string{"previous review body", "git range-diff <reviewed-head>...HEAD", "--json reviews", "find the commit of the last review"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("delta prompt without reviewed head lacks %q:\n%s", want, p)
+		}
+	}
+	if p2 := DeltaReviewPrompt(tk, "12", "prev", "oldhead"); !strings.Contains(p2, "git range-diff oldhead...HEAD") {
+		t.Fatalf("DeltaReviewPrompt: %s", p2)
+	}
+}

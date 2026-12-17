@@ -905,6 +905,13 @@ func updateTicket(ctx context.Context, tx pgx.Tx, ticketID string, p UpdateTicke
 	`, cur.ID, actorID, assumedRole, string(ev)); err != nil {
 		return model.Ticket{}, err
 	}
+	// Removing merge-conflict-manual lets a later automatic attempt run; clear
+	// the stored reason with it, or the PR would still be refused as manual.
+	if slices.Contains(before.Labels, model.LabelMergeConflictManual) && !slices.Contains(cur.Labels, model.LabelMergeConflictManual) {
+		if _, err := tx.Exec(ctx, `UPDATE pull_requests SET manual_reason = '', updated_at = now() WHERE ticket_id = $1`, cur.ID); err != nil {
+			return model.Ticket{}, err
+		}
+	}
 
 	if _, err := events.Emit(ctx, tx, events.Event{
 		Type:             events.TypeTicketUpdated,
@@ -1379,7 +1386,7 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
 		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, ''),
-		       r.purpose, r.waited_seconds, r.wait_started_at`
+		       r.review_head_sha, r.purpose, r.waited_seconds, r.wait_started_at`
 
 func runScanTargets(r *model.AgentRun) []any {
 	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.ScheduleID,
@@ -1387,7 +1394,7 @@ func runScanTargets(r *model.AgentRun) []any {
 		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
 		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL,
-		&r.Purpose, &r.WaitedSeconds, &r.WaitStartedAt}
+		&r.ReviewHeadSHA, &r.Purpose, &r.WaitedSeconds, &r.WaitStartedAt}
 }
 
 // activeRunStatuses are the statuses of a run that is still alive. Keep in
@@ -1433,10 +1440,10 @@ func createRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun) (model.AgentR
 		r.Status = model.RunQueued
 	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id, purpose)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id, review_head_sha, purpose)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID, string(r.Purpose)).Scan(&r.ID, &r.CreatedAt); err != nil {
+	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID, r.ReviewHeadSHA, string(r.Purpose)).Scan(&r.ID, &r.CreatedAt); err != nil {
 		return model.AgentRun{}, err
 	}
 
@@ -2366,6 +2373,43 @@ func (s *Store) LastConflictFixEndedAt(ctx context.Context, ticketID string) (*t
 		WHERE ticket_id = $1 AND purpose = $2 AND status NOT IN `+activeRunStatusesSQL,
 		ticketID, string(model.PurposeConflictFix)).Scan(&t)
 	return t, err
+}
+
+// LastWorkEndedAt returns when the latest work that changes a ticket's PR
+// ended: a worker's pr_opened run, or a conflict-fix run (INFRA-70-D). The
+// brief compares it with the last reviewer run: work newer than the last
+// review needs a delta re-review without the usual stale-review wait. Active
+// runs are excluded.
+func (s *Store) LastWorkEndedAt(ctx context.Context, ticketID string) (*time.Time, error) {
+	var t *time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT max(COALESCE(finished_at, reported_at, created_at))
+		FROM agent_runs
+		WHERE ticket_id = $1 AND status NOT IN `+activeRunStatusesSQL+`
+		  AND ((assumed_role = 'worker' AND purpose = $2 AND outcome = 'pr_opened')
+		       OR purpose = $3)
+	`, ticketID, string(model.PurposeDefault), string(model.PurposeConflictFix)).Scan(&t)
+	return t, err
+}
+
+// LastReviewerRun returns the ticket's most recent reviewer run that ended,
+// with its summary and recorded PR head for a delta re-review's previous
+// review (INFRA-70-D). ErrNotFound if the ticket was never reviewed.
+func (s *Store) LastReviewerRun(ctx context.Context, ticketID string) (model.AgentRun, error) {
+	var r model.AgentRun
+	err := s.pool.QueryRow(ctx, `
+		SELECT `+runColumns+`
+		FROM agent_runs r
+		JOIN projects p ON p.id = r.project_id
+		LEFT JOIN tickets t ON t.id = r.ticket_id
+		WHERE r.ticket_id = $1 AND r.assumed_role = 'reviewer' AND r.status NOT IN `+activeRunStatusesSQL+`
+		ORDER BY r.created_at DESC
+		LIMIT 1
+	`, ticketID).Scan(runScanTargets(&r)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.AgentRun{}, ErrNotFound
+	}
+	return r, err
 }
 
 // LastTransitionTo returns when a ticket last moved into a status.

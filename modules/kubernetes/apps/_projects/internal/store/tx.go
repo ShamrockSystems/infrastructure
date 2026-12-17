@@ -66,3 +66,46 @@ func (tx *Tx) TransitionTicket(ctx context.Context, ticketID string, from, to mo
 	}
 	return t, err
 }
+
+// PRHeadForTicket returns the stored probe head of the ticket's current PR,
+// or ErrNotFound when the PR has no row (or its URL is another PR).
+func (tx *Tx) PRHeadForTicket(ctx context.Context, ticketID, prURL string) (string, error) {
+	url := model.CanonicalPRURL(prURL)
+	if url == "" {
+		return "", ErrNotFound
+	}
+	var sha string
+	err := tx.tx.QueryRow(ctx, `
+		SELECT head_sha FROM pull_requests WHERE ticket_id = $1 AND pr_url = $2
+	`, ticketID, url).Scan(&sha)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return sha, err
+}
+
+// SetRunReviewHead records the PR head a review run checked out, if it is
+// not already set (INFRA-70-D delta re-reviews).
+func (tx *Tx) SetRunReviewHead(ctx context.Context, runID, sha string) error {
+	if sha == "" {
+		return nil
+	}
+	_, err := tx.tx.Exec(ctx, `
+		UPDATE agent_runs SET review_head_sha = $2 WHERE id = $1 AND review_head_sha = ''
+	`, runID, sha)
+	return err
+}
+
+// SetPullRequestManualReason records why the ticket's current PR was set
+// aside for a human (a failed conflict fix), for the brief and the board.
+func (tx *Tx) SetPullRequestManualReason(ctx context.Context, ticketID, prURL, reason string) error {
+	url := model.CanonicalPRURL(prURL)
+	if url == "" {
+		return nil
+	}
+	_, err := tx.tx.Exec(ctx, `
+		UPDATE pull_requests SET manual_reason = $3, updated_at = now()
+		WHERE ticket_id = $1 AND pr_url = $2
+	`, ticketID, url, reason)
+	return err
+}

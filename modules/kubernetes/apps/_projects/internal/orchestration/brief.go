@@ -220,6 +220,127 @@ func sortConflictItems(items []Item) {
 	})
 }
 
+// lastWorkSource is the store method the brief uses for the timestamp of a
+// ticket's latest PR-changing work run (a pr_opened worker or conflict fix).
+// It is optional on BriefSource so older test doubles keep working; when a
+// source lacks it, BuildBrief falls back to scanning ListRuns.
+type lastWorkSource interface {
+	LastWorkEndedAt(ctx context.Context, ticketID string) (*time.Time, error)
+}
+
+// lastWorkEndedAt reads the ticket's latest work-run end from src, trying the
+// store's dedicated query first and otherwise scanning the project's runs.
+func lastWorkEndedAt(ctx context.Context, st BriefSource, projectSlug, ticketID, ticketKey string) (*time.Time, error) {
+	if src, ok := st.(lastWorkSource); ok {
+		return src.LastWorkEndedAt(ctx, ticketID)
+	}
+	var latest *time.Time
+	maxOf := func(at *time.Time) {
+		if at != nil && (latest == nil || at.After(*latest)) {
+			v := *at
+			latest = &v
+		}
+	}
+	combined := false
+	if src, ok := st.(interface {
+		LastDeliveryEndedAt(context.Context, string) (*time.Time, error)
+	}); ok {
+		at, err := src.LastDeliveryEndedAt(ctx, ticketID)
+		if err != nil {
+			return nil, err
+		}
+		maxOf(at)
+		combined = true
+	}
+	if src, ok := st.(interface {
+		LastDeliveryAt(context.Context, string) (*time.Time, error)
+	}); ok {
+		at, err := src.LastDeliveryAt(ctx, ticketID)
+		if err != nil {
+			return nil, err
+		}
+		maxOf(at)
+		combined = true
+	}
+	if src, ok := st.(interface {
+		LastWorkAt(context.Context, string) (*time.Time, error)
+	}); ok {
+		at, err := src.LastWorkAt(ctx, ticketID)
+		if err != nil {
+			return nil, err
+		}
+		maxOf(at)
+		combined = true
+	}
+	if src, ok := st.(interface {
+		LastPROpenedEndedAt(context.Context, string) (*time.Time, error)
+	}); ok {
+		at, err := src.LastPROpenedEndedAt(ctx, ticketID)
+		if err != nil {
+			return nil, err
+		}
+		maxOf(at)
+		combined = true
+	}
+	if src, ok := st.(interface {
+		LastPROpenedAt(context.Context, string) (*time.Time, error)
+	}); ok {
+		at, err := src.LastPROpenedAt(ctx, ticketID)
+		if err != nil {
+			return nil, err
+		}
+		maxOf(at)
+		combined = true
+	}
+	if combined {
+		if fix, err := st.LastConflictFixEndedAt(ctx, ticketID); err != nil {
+			return nil, err
+		} else {
+			maxOf(fix)
+		}
+		return latest, nil
+	}
+	// Fall back to the runs the source already exposes for in_flight.
+	runs, err := st.ListRuns(ctx, projectSlug, false, 200)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range runs {
+		if r.Status.IsActive() || !isWorkRun(r) {
+			continue
+		}
+		matches := (r.TicketID != nil && *r.TicketID == ticketID) || (r.TicketID == nil && r.TicketKey == ticketKey)
+		if !matches {
+			continue
+		}
+		at := runEndedAt(r)
+		maxOf(&at)
+	}
+	return latest, nil
+}
+
+// isWorkRun reports whether r is a PR-changing work run for delta re-review:
+// a worker's pr_opened delivery or any conflict-fix run.
+func isWorkRun(r model.AgentRun) bool {
+	if r.Purpose == model.PurposeConflictFix {
+		return true
+	}
+	return r.AssumedRole == "worker" && r.Purpose == model.PurposeDefault && r.Outcome == model.OutcomePROpened
+}
+
+func runEndedAt(r model.AgentRun) time.Time {
+	if r.FinishedAt != nil && !r.FinishedAt.IsZero() {
+		return *r.FinishedAt
+	}
+	if r.ReportedAt != nil && !r.ReportedAt.IsZero() {
+		return *r.ReportedAt
+	}
+	if r.CreatedAt.IsZero() {
+		return time.Time{}
+	}
+	return r.CreatedAt
+}
+
 // BuildBrief sorts a project's open tickets for an orchestrator pass.
 func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewStaleAfter, conflictSettleAfter time.Duration, now time.Time) (Brief, error) {
 	b := Brief{Project: projectSlug, GeneratedAt: now, ReviewStaleAfter: reviewStaleAfter.String()}
@@ -330,7 +451,23 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 				b.Ready = append(b.Ready, it)
 			}
 		case model.StatusInReview:
-			if t.PRURL == "" || has(t.Labels, LabelReviewApproved) {
+			if t.PRURL == "" {
+				continue
+			}
+			lastReview, reviewErr := st.LastRunAt(ctx, t.ID, "reviewer")
+			lastWork, err := lastWorkEndedAt(ctx, st, projectSlug, t.ID, t.Key)
+			if err != nil {
+				return b, err
+			}
+			// Work newer than the last review (a pr_opened worker fix-up or a
+			// conflict fix) needs a delta re-review at once, not after the
+			// normal wait (INFRA-70-D).
+			if lastWork != nil && lastReview != nil && lastWork.After(*lastReview) {
+				it.Why = "rebased since its last review"
+				b.StaleReviews = append(b.StaleReviews, it)
+				continue
+			}
+			if has(t.Labels, LabelReviewApproved) {
 				continue
 			}
 			since := t.UpdatedAt
@@ -340,7 +477,7 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 			if now.Sub(since) < reviewStaleAfter {
 				continue
 			}
-			if last, err := st.LastRunAt(ctx, t.ID, "reviewer"); err == nil && last != nil && last.After(since) {
+			if reviewErr == nil && lastReview != nil && lastReview.After(since) {
 				continue // reviewed since it last came into review
 			}
 			it.Why = "in review for " + now.Sub(since).Round(time.Hour).String() + " without a review"

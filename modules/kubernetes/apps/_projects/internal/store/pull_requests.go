@@ -105,14 +105,15 @@ func (s *Store) ListPRProbeTargets(ctx context.Context) ([]model.PRProbeProject,
 
 // PRChange is what a report changed for one ticket.
 type PRChange struct {
-	TicketKey    string          `json:"ticket_key"`
-	PRURL        string          `json:"pr_url"`
-	From         model.Mergeable `json:"from,omitempty"`
-	To           model.Mergeable `json:"to"`
-	FilesCount   int             `json:"files_count"`
-	Event        bool            `json:"event,omitempty"`
-	LabelAdded   bool            `json:"label_added,omitempty"`
-	LabelRemoved bool            `json:"label_removed,omitempty"`
+	TicketKey          string          `json:"ticket_key"`
+	PRURL              string          `json:"pr_url"`
+	From               model.Mergeable `json:"from,omitempty"`
+	To                 model.Mergeable `json:"to"`
+	FilesCount         int             `json:"files_count"`
+	Event              bool            `json:"event,omitempty"`
+	LabelAdded         bool            `json:"label_added,omitempty"`
+	LabelRemoved       bool            `json:"label_removed,omitempty"`
+	ManualLabelRemoved bool            `json:"manual_label_removed,omitempty"`
 }
 
 // PRReportResult summarizes RecordPullRequests.
@@ -145,7 +146,7 @@ func (s *Store) RecordPullRequests(ctx context.Context, r model.PRReport) (PRRep
 		}
 		res.Recorded++
 		done[ticketID] = true
-		if ch.Event || ch.LabelAdded || ch.LabelRemoved {
+		if ch.Event || ch.LabelAdded || ch.LabelRemoved || ch.ManualLabelRemoved {
 			res.Changes = append(res.Changes, ch)
 		}
 	}
@@ -156,7 +157,7 @@ func (s *Store) RecordPullRequests(ctx context.Context, r model.PRReport) (PRRep
 		}
 		if ok {
 			done[ticketID] = true
-			if ch.LabelRemoved {
+			if ch.LabelRemoved || ch.ManualLabelRemoved {
 				res.Changes = append(res.Changes, ch)
 			}
 		}
@@ -191,7 +192,7 @@ func (s *Store) RecordPullRequests(ctx context.Context, r model.PRReport) (PRRep
 		if err != nil {
 			return res, err
 		}
-		if ch.LabelAdded || ch.LabelRemoved {
+		if ch.LabelAdded || ch.LabelRemoved || ch.ManualLabelRemoved {
 			res.Changes = append(res.Changes, ch)
 		}
 	}
@@ -317,6 +318,11 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 			    WHEN EXCLUDED.mergeable <> 'CONFLICTING' THEN NULL
 			    WHEN pull_requests.mergeable = 'CONFLICTING' THEN COALESCE(pull_requests.conflict_since, now())
 			    ELSE now() END,
+			  attempts = CASE WHEN EXCLUDED.mergeable = 'MERGEABLE' THEN 0 ELSE pull_requests.attempts END,
+			  last_attempt_head = CASE WHEN EXCLUDED.mergeable = 'MERGEABLE' THEN '' ELSE pull_requests.last_attempt_head END,
+			  last_attempt_base = CASE WHEN EXCLUDED.mergeable = 'MERGEABLE' THEN '' ELSE pull_requests.last_attempt_base END,
+			  last_attempt_run_id = CASE WHEN EXCLUDED.mergeable = 'MERGEABLE' THEN NULL ELSE pull_requests.last_attempt_run_id END,
+			  manual_reason = CASE WHEN EXCLUDED.mergeable = 'MERGEABLE' THEN '' ELSE pull_requests.manual_reason END,
 			  checked_at = now(), updated_at = now()
 		`, url, t.ID, o.Number, o.HeadRef, o.HeadSHA, o.BaseRef, o.BaseSHA, o.CrossRepo, o.Author, o.Draft,
 			string(o.Mergeable), files); err != nil {
@@ -350,15 +356,15 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 		}
 	}
 
-	added, removed, err := reconcileLabelTx(ctx, tx, t)
+	added, removed, manualRemoved, err := reconcileLabelTx(ctx, tx, t)
 	if err != nil {
 		return PRChange{}, "", "", err
 	}
-	ch.LabelAdded, ch.LabelRemoved = added, removed
+	ch.LabelAdded, ch.LabelRemoved, ch.ManualLabelRemoved = added, removed, manualRemoved
 	if err := tx.Commit(ctx); err != nil {
 		return PRChange{}, "", "", err
 	}
-	if added || removed {
+	if added || removed || manualRemoved {
 		s.notifyTicketsChanged(t.ID)
 	}
 	return ch, t.ID, "", nil
@@ -395,17 +401,17 @@ func (s *Store) closePullRequest(ctx context.Context, projectID, raw string) (PR
 	if _, err := tx.Exec(ctx, `DELETE FROM pull_requests WHERE pr_url = $1`, url); err != nil {
 		return PRChange{}, "", false, err
 	}
-	added, removed, err := reconcileLabelTx(ctx, tx, t)
+	added, removed, manualRemoved, err := reconcileLabelTx(ctx, tx, t)
 	if err != nil {
 		return PRChange{}, "", false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return PRChange{}, "", false, err
 	}
-	if added || removed {
+	if added || removed || manualRemoved {
 		s.notifyTicketsChanged(t.ID)
 	}
-	return PRChange{TicketKey: t.Key, PRURL: url, LabelAdded: added, LabelRemoved: removed}, t.ID, true, nil
+	return PRChange{TicketKey: t.Key, PRURL: url, LabelAdded: added, LabelRemoved: removed, ManualLabelRemoved: manualRemoved}, t.ID, true, nil
 }
 
 // reconcileTicketLabel sets a ticket's merge-conflict label from the stored
@@ -423,47 +429,57 @@ func (s *Store) reconcileTicketLabel(ctx context.Context, ticketID string) (PRCh
 	if err != nil {
 		return PRChange{}, err
 	}
-	added, removed, err := reconcileLabelTx(ctx, tx, t)
+	added, removed, manualRemoved, err := reconcileLabelTx(ctx, tx, t)
 	if err != nil {
 		return PRChange{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return PRChange{}, err
 	}
-	if added || removed {
+	if added || removed || manualRemoved {
 		s.notifyTicketsChanged(t.ID)
 	}
-	return PRChange{TicketKey: t.Key, PRURL: model.CanonicalPRURL(t.PRURL), LabelAdded: added, LabelRemoved: removed}, nil
+	return PRChange{TicketKey: t.Key, PRURL: model.CanonicalPRURL(t.PRURL), LabelAdded: added, LabelRemoved: removed, ManualLabelRemoved: manualRemoved}, nil
 }
 
 // reconcileLabelTx gives the locked ticket t the merge-conflict label exactly
-// when it is open and the row for its current pr_url is CONFLICTING.
-func reconcileLabelTx(ctx context.Context, tx pgx.Tx, t lockedTicket) (added, removed bool, err error) {
-	want := false
-	if url := model.CanonicalPRURL(t.PRURL); url != "" && t.open() {
+// when it is open and the row for its current pr_url is CONFLICTING. It also
+// clears merge-conflict-manual once the PR is MERGEABLE (INFRA-70-D): a
+// conflict resolved by hand or by a later rebase clears the manual marker,
+// just as attempts reset in the row.
+func reconcileLabelTx(ctx context.Context, tx pgx.Tx, t lockedTicket) (added, removed, manualRemoved bool, err error) {
+	want, clearManual := false, false
+	if url := model.CanonicalPRURL(t.PRURL); url != "" {
 		pr, ok, err := getPullRequestTx(ctx, tx, url)
 		if err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
-		want = ok && pr.TicketID == t.ID && pr.Mergeable == model.MergeableConflicting
+		if ok && pr.TicketID == t.ID {
+			want = t.open() && pr.Mergeable == model.MergeableConflicting
+			clearManual = pr.Mergeable == model.MergeableMergeable && slices.Contains(t.Labels, model.LabelMergeConflictManual)
+		}
 	}
 	has := slices.Contains(t.Labels, model.LabelMergeConflict)
-	if want == has {
-		return false, false, nil
+	if want == has && !clearManual {
+		return false, false, false, nil
 	}
 	labels := []string{}
 	for _, l := range t.Labels {
-		if l != model.LabelMergeConflict {
-			labels = append(labels, l)
+		if l == model.LabelMergeConflict {
+			continue
 		}
+		if clearManual && l == model.LabelMergeConflictManual {
+			continue
+		}
+		labels = append(labels, l)
 	}
 	if want {
 		labels = append(labels, model.LabelMergeConflict)
 	}
 	if _, err := updateTicket(ctx, tx, t.ID, UpdateTicketParams{Labels: labels, HasLabels: true, ServerLabels: true}, nil, "system"); err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
-	return want, !want, nil
+	return want && !has, has && !want, clearManual, nil
 }
 
 // normalizeFiles trims, drops empties and duplicates, and sorts, so equal

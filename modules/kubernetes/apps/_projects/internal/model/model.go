@@ -592,6 +592,9 @@ type AgentRun struct {
 	ParentRunID *string `json:"parent_run_id,omitempty"`
 	// TicketPRURL is the ticket's PR, which a review run checks out.
 	TicketPRURL string `json:"ticket_pr_url,omitempty"`
+	// ReviewHeadSHA is the PR head a reviewer run checked out, recorded for a
+	// delta re-review's range-diff (INFRA-70-D). Empty for other roles.
+	ReviewHeadSHA string `json:"review_head_sha,omitempty"`
 	// Purpose tells a conflict fix from the ticket's own work.
 	Purpose RunPurpose `json:"purpose,omitempty"`
 	// Activity is the run's latest activity snapshot (GET /api/v1/runs/{id}

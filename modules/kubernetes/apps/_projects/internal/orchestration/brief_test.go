@@ -21,6 +21,7 @@ type fakeBriefStore struct {
 	reviewerRun map[string]time.Time
 	prs         map[string]model.PullRequest
 	fixEnds     map[string]time.Time
+	workEnds    map[string]time.Time
 	runs        []model.AgentRun
 }
 
@@ -87,6 +88,13 @@ func (f *fakeBriefStore) LastConflictFixEndedAt(_ context.Context, ticketID stri
 	return nil, nil
 }
 
+func (f *fakeBriefStore) LastWorkEndedAt(_ context.Context, ticketID string) (*time.Time, error) {
+	if at, ok := f.workEnds[ticketID]; ok {
+		return &at, nil
+	}
+	return nil, nil
+}
+
 func (f *fakeBriefStore) ListRuns(_ context.Context, _ string, activeOnly bool, _ int) ([]model.AgentRun, error) {
 	if !activeOnly {
 		return f.runs, nil
@@ -108,6 +116,7 @@ func newFakeBriefStore() *fakeBriefStore {
 		reviewerRun: map[string]time.Time{},
 		prs:         map[string]model.PullRequest{},
 		fixEnds:     map[string]time.Time{},
+		workEnds:    map[string]time.Time{},
 	}
 }
 
@@ -501,4 +510,57 @@ func TestBuildBriefStaleReviewsAndChangesRequested(t *testing.T) {
 	if ccl.Conflict != nil {
 		t.Fatalf("non-conflicting changes_requested item has conflict block: %+v", ccl.Conflict)
 	}
+}
+
+func TestBuildBriefStaleReviewsDeltaNoWait(t *testing.T) {
+	fs := newFakeBriefStore()
+	old := briefNow.Add(-2 * time.Hour)
+	prURL := "https://github.com/Example/Repo/pull/9"
+	mk := func(id, key string, labels ...string) model.Ticket {
+		tk := model.Ticket{
+			ID: id, ProjectID: "p-1", ProjectSlug: "infra", Key: key, Title: key,
+			Status: model.StatusInReview, Priority: "medium", Labels: labels, PRURL: prURL,
+			SourceTrust: model.TrustInternal, CreatedAt: old, UpdatedAt: old,
+		}
+		fs.tickets = append(fs.tickets, tk)
+		fs.transitions[tk.ID] = briefNow.Add(-time.Minute) // well inside the 24h wait
+		return tk
+	}
+	// A review ran two hours ago; work during the last minutes must list it at
+	// once, even though it just (re-)entered in_review.
+	deltaConflict := mk("dc", "DLT-1")
+	fs.reviewerRun[deltaConflict.ID] = old
+	fs.workEnds[deltaConflict.ID] = briefNow.Add(-5 * time.Minute)
+	// Even a stale review-approved label does not hide work done afterwards.
+	deltaApproved := mk("da", "DLT-2", LabelReviewApproved)
+	fs.reviewerRun[deltaApproved.ID] = old
+	fs.workEnds[deltaApproved.ID] = briefNow.Add(-5 * time.Minute)
+	// A newer review resets it: no delta, and the 24h wait applies.
+	reviewedAfter := mk("ra", "DLT-3")
+	fs.reviewerRun[reviewedAfter.ID] = briefNow.Add(-10 * time.Minute)
+	fs.workEnds[reviewedAfter.ID] = briefNow.Add(-20 * time.Minute)
+	// Never reviewed: work alone does not skip the first-review wait.
+	neverReviewed := mk("nr", "DLT-4")
+	fs.workEnds[neverReviewed.ID] = briefNow.Add(-5 * time.Minute)
+
+	b, err := BuildBrief(context.Background(), fs, fs.project.Slug, 24*time.Hour, DefaultConflictSettleAfter, briefNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{deltaConflict.Key, deltaApproved.Key} {
+		it := findItem(b.StaleReviews, key)
+		if it == nil {
+			t.Fatalf("delta ticket %s missing from stale_reviews: %+v", key, b.StaleReviews)
+		}
+		if !strings.Contains(it.Why, "rebased since its last review") {
+			t.Fatalf("delta ticket %s why = %q", key, it.Why)
+		}
+	}
+	for _, key := range []string{reviewedAfter.Key, neverReviewed.Key} {
+		if findItem(b.StaleReviews, key) != nil {
+			t.Fatalf("ticket %s wrongly listed in stale_reviews", key)
+		}
+	}
+	// A reviewed ticket whose last work is older than the review is not stale.
+	// (it would be under the normal 24h path only after the wait).
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -791,6 +792,7 @@ func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c aut
 		return
 	}
 	var ticketID *string
+	var reviewHead string
 	if req.TicketKey != "" {
 		t, err := s.store.GetTicketByKey(r.Context(), req.TicketKey)
 		if err != nil {
@@ -799,15 +801,20 @@ func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c aut
 		}
 		ticketID = &t.ID
 		if strings.TrimSpace(req.Prompt) == "" {
-			prompt, err := defaultBrief(t, req.AssumedRole)
+			prompt, head, err := s.promptForTicket(r.Context(), t, req.AssumedRole)
 			if err != nil {
 				apiErr(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			req.Prompt = prompt
+			req.Prompt, reviewHead = prompt, head
 		} else if req.AssumedRole == "reviewer" && workspace.PRNumber(t.PRURL) == "" {
 			apiErr(w, http.StatusBadRequest, t.Key+" has no pull request to review")
 			return
+		}
+		if req.AssumedRole == "reviewer" && reviewHead == "" {
+			if pr, err := s.store.GetPullRequestForTicket(r.Context(), t.ID); err == nil {
+				reviewHead = pr.HeadSHA
+			}
 		}
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
@@ -824,6 +831,7 @@ func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c aut
 		Prompt:                 req.Prompt,
 		Status:                 model.RunQueued,
 		ModelNote:              choice.Note,
+		ReviewHeadSHA:          reviewHead,
 	})
 	if err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())
@@ -1199,13 +1207,43 @@ func defaultBrief(t model.Ticket, role string) (string, error) {
 	return "", fmt.Errorf("no standard brief for role %q: write a prompt", role)
 }
 
+// promptForTicket is defaultBrief plus a delta re-review's context and the
+// PR head the reviewer will check out (INFRA-70-D).
+func (s *UIServer) promptForTicket(ctx context.Context, t model.Ticket, role string) (string, string, error) {
+	if role != "reviewer" {
+		p, err := defaultBrief(t, role)
+		return p, "", err
+	}
+	n := workspace.PRNumber(t.PRURL)
+	if n == "" {
+		return "", "", fmt.Errorf("%s has no pull request to review", t.Key)
+	}
+	var pr *model.PullRequest
+	if got, err := s.store.GetPullRequestForTicket(ctx, t.ID); err == nil {
+		pr = &got
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return "", "", err
+	}
+	prompt := orchestration.ReviewPrompt(t, n)
+	if delta, ok, err := orchestration.DeltaReviewFor(ctx, s.store, t, pr); err != nil {
+		return "", "", err
+	} else if ok {
+		prompt = orchestration.ReviewPrompt(t, n, delta)
+	}
+	head := ""
+	if pr != nil {
+		head = pr.HeadSHA
+	}
+	return prompt, head, nil
+}
+
 func (s *UIServer) handleTicketBrief(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
 	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
 	if err != nil {
 		apiErr(w, http.StatusNotFound, "ticket not found")
 		return
 	}
-	p, err := defaultBrief(t, r.URL.Query().Get("role"))
+	p, _, err := s.promptForTicket(r.Context(), t, r.URL.Query().Get("role"))
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
