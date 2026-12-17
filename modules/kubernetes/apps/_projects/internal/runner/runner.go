@@ -491,6 +491,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if r.cfg.PRProbes {
 		go r.prProbeLoop(ctx)
 	}
+	if r.cfg.WebhookRecovery {
+		go r.webhookRecoveryLoop(ctx)
+	}
 	for {
 		select {
 		case <-ctx.Done():
