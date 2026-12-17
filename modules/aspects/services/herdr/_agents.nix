@@ -28,6 +28,28 @@ let
   # the default from 2026-12-15 to 2026-12-16, but decoded at ~16 tok/s on
   # Pascal against Strata's ~50, so it is by hand again.
   strataModelId = "Qwen3.8-Flash-Next-UD-IQ4_XS-Strata";
+  # YaRN x2 over the trained 256K (strata-server.nix). One home for the
+  # number: the dandelion0 model declaration, opencode's limit, and pi's
+  # compaction trigger below all read it.
+  strataContextWindow = 524288;
+  # The 1M window pi's bridges declare for the two hosted models the
+  # operator compacts at 400k: pi-claude-bridge's ONE_M_CONTEXT
+  # (claude-opus-5-5 is in its measured-1M set) and
+  # pi-antigravity-bridge's contextWindow for every Antigravity model
+  # (gemini-4-hydrogen).
+  hostedOneMContextWindow = 1000000;
+  # Where pi should start auto-compacting on those three models
+  # (2026-12-17). pi triggers when contextTokens > contextWindow -
+  # reserveTokens (docs/compaction.md), so each model override asks for
+  # contextWindow - autoCompactAt. There is deliberately no global
+  # compaction.reserveTokens: the 200K models (claude-opus-4-5/4-6) keep
+  # pi's 16384 default, which a 600k reserve would push past their window.
+  autoCompactAt = 400000;
+  piCompactionModelOverrides = {
+    "claude-bridge/claude-opus-5-5".reserveTokens = hostedOneMContextWindow - autoCompactAt;
+    "antigravity/gemini-4-hydrogen".reserveTokens = hostedOneMContextWindow - autoCompactAt;
+    "dandelion0/${strataModelId}".reserveTokens = strataContextWindow - autoCompactAt;
+  };
   # The P4000's model since 2026-12-16: llama-qwen4-35b-p4000 at boot with
   # MTP, beside Strata (llama-server.nix). The 9B is by hand now.
   qwen4ModelId = "Qwen4-35B-A3B-UD-Q4_K_XL";
@@ -75,7 +97,7 @@ let
             name = "Qwen3.8 Flash Next (Strata 3xP40)";
             reasoning = true;
             # YaRN x2 over the trained 256K (strata-server.nix).
-            contextWindow = 524288;
+            contextWindow = strataContextWindow;
             maxTokens = 32768;
             compat = qwenCompat;
           }
@@ -173,7 +195,7 @@ let
           ${strataModelId} = {
             name = "Qwen3.8 Flash Next (Strata 3xP40)";
             limit = {
-              context = 524288;
+              context = strataContextWindow;
               output = 32768;
             };
             capabilities = reasoningCaps;
@@ -479,15 +501,32 @@ let
   '';
 
   # pi packages, which `pi install` added to settings.json by hand
-  # (2026-11-20 to 2026-11-24). pi installs whatever settings.json lists
-  # into ~/.pi/agent/npm, so listing them here is enough on a fresh home.
-  # A union: packages added later with `pi install` stay.
+  # (2026-11-20 to 2026-11-24, and pi-vcc 2026-12-10). pi installs whatever
+  # settings.json lists into ~/.pi/agent/npm, so listing them here is
+  # enough on a fresh home. A union: packages added later with `pi install`
+  # stay.
   piPackages = [
     "npm:pi-token-speed"
     "npm:pi-web-access"
     "npm:pi-claude-bridge"
     "npm:@estebanforge/pi-antigravity-bridge"
+    "npm:@sting8k/pi-vcc"
   ];
+
+  # pi-vcc handles /compact and auto-threshold compaction itself once pi
+  # core's trigger fires (overrideDefaultCompaction: true). The operator's
+  # working settings lived only in herdr's ~/.pi/agent/pi-vcc-config.json;
+  # managed here so a fresh home gets them. pi-vcc's scaffoldSettings() only
+  # fills missing keys, so these survive the extension loading too.
+  piVccConfig = {
+    overrideDefaultCompaction = true;
+    summarizeBranches = true;
+    smartKeepTail = true;
+    debug = false;
+    skipForProviders = [ ];
+    skipCustomTypes = [ ];
+    trackCommands = [ ];
+  };
 
   # Claude Code's auto mode classifies each tool call against a description
   # of the environment and a list of things to refuse without asking. It was
@@ -572,6 +611,7 @@ in
         defaults = {
           defaultProvider = "dandelion0";
           defaultModel = strataModelId;
+          compaction.modelOverrides = piCompactionModelOverrides;
         };
         unions = [
           {
@@ -580,6 +620,7 @@ in
           }
         ];
       };
+      ".pi/agent/pi-vcc-config.json".force = piVccConfig;
       # pi's user-level MCP config. Without it, pi agents fell back to
       # hand-rolled curl JSON-RPC against the proxy and had to save
       # screenshots to disk to look at them; native, they get the images
