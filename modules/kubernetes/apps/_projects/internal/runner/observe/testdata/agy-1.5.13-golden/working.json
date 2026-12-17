@@ -1,0 +1,66 @@
+{
+  "cwd": "/work/infrastructure/wt/INFRA-27",
+  "session_id": "0b5c7a1e-2f4d-4a6b-9c8e-7d1f3a5b6c8e",
+  "conversation_id": "0b5c7a1e-2f4d-4a6b-9c8e-7d1f3a5b6c8e",
+  "transcript_path": "/home/example/.gemini/antigravity/brain/0b5c7a1e-2f4d-4a6b-9c8e-7d1f3a5b6c8e/.system_generated/logs/transcript.jsonl",
+  "conversation_title": "INFRA-27 agy statusLine probe",
+  "model": {
+    "id": "Gemini 4 Hydrogen (High)",
+    "display_name": "Gemini 4 Hydrogen (High)",
+    "effort": "high"
+  },
+  "workspace": {
+    "current_dir": "/work/infrastructure/wt/INFRA-27",
+    "project_dir": "/work/infrastructure/wt/INFRA-27"
+  },
+  "version": "1.5.13",
+  "context_window": {
+    "total_input_tokens": 18687,
+    "total_output_tokens": 73,
+    "context_window_size": 1048576,
+    "used_percentage": 1.8948554992675781,
+    "remaining_percentage": 98.10514450073242,
+    "current_usage": {
+      "input_tokens": 14380,
+      "output_tokens": 73,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "exceeds_200k_tokens": false,
+  "product": "antigravity",
+  "quota": {
+    "gemini-5h": {
+      "remaining_fraction": 0.9669368,
+      "reset_time": "2026-12-17T09:32:50Z",
+      "reset_in_seconds": 17786
+    },
+    "gemini-weekly": {
+      "remaining_fraction": 0.53254074,
+      "reset_time": "2026-12-22T21:09:07Z",
+      "reset_in_seconds": 491563
+    }
+  },
+  "agent_state": "working",
+  "cycle_mode": "auto",
+  "sandbox": {
+    "enabled": false
+  },
+  "plan_tier": "Google AI Pro · Trial",
+  "email": "agent@example.invalid",
+  "terminal_width": 200,
+  "subagents": [
+    {
+      "name": "self",
+      "role": "[redacted subagent prompt: run a placeholder shell command]",
+      "model": "Gemini 4 Hydrogen (High)",
+      "status": "running"
+    },
+    {
+      "name": "reviewer",
+      "role": "[redacted subagent prompt: inspect a placeholder file]",
+      "model": "Gemini 4 Carbon (High)",
+      "status": "waiting"
+    }
+  ]
+}

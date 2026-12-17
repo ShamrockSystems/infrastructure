@@ -68,7 +68,9 @@ func CLIForBackend(backend string) string {
 // runs map to pi, so only the pi transcript is followed; the bridge's claude
 // process and its ~/.claude files are ignored. Plain claude runs get the
 // Claude Code adapter (transcript, subagent metadata and the live session
-// file), which leaves the hc layer in place as its status fallback.
+// file), which leaves the hc layer in place as its status fallback. agy runs
+// get the statusLine JSON adapter, which never reads agy's conversation
+// databases and leaves the hc layer in place as fallback.
 func ForBackend(run model.AgentRun, hc HCClient) Observer {
 	cli := CLIForBackend(run.Backend)
 	base := NewHCLayer(cli, hc)
@@ -77,6 +79,8 @@ func ForBackend(run model.AgentRun, hc HCClient) Observer {
 		return Compose(base, NewPiLayer(run))
 	case "claude":
 		return Compose(base, NewClaudeLayer(run))
+	case "agy":
+		return Compose(base, NewAgyLayer(run))
 	default:
 		return base
 	}

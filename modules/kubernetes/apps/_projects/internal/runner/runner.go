@@ -473,11 +473,7 @@ func (r *Runner) step(ctx context.Context) {
 }
 
 func (r *Runner) runtimeDir() string {
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = fmt.Sprintf("/tmp/projects-runner-%d", os.Getuid())
-	}
-	return filepath.Join(runtimeDir, "projects-runner")
+	return observe.RuntimeDir()
 }
 
 func (r *Runner) tokenPath(runID string) string {

@@ -1,0 +1,47 @@
+{
+  "cwd": "/work/infrastructure/wt/INFRA-27",
+  "session_id": "c35609ed-8d9c-4c7d-9386-f763ccd9a0e2",
+  "conversation_id": "c35609ed-8d9c-4c7d-9386-f763ccd9a0e2",
+  "transcript_path": "/home/example/.gemini/antigravity/brain/c35609ed-8d9c-4c7d-9386-f763ccd9a0e2/.system_generated/logs/transcript.jsonl",
+  "model": {
+    "id": "Gemini 4 Hydrogen (High)",
+    "display_name": "Gemini 4 Hydrogen (High)",
+    "effort": "high"
+  },
+  "workspace": {
+    "current_dir": "/work/infrastructure/wt/INFRA-27",
+    "project_dir": "/work/infrastructure/wt/INFRA-27"
+  },
+  "version": "1.5.13",
+  "context_window": {
+    "total_input_tokens": 18687,
+    "total_output_tokens": 73,
+    "context_window_size": 1048576,
+    "used_percentage": 1.7821311950683594,
+    "remaining_percentage": 98.21786880493164,
+    "current_usage": {
+      "input_tokens": 14380,
+      "output_tokens": 73,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "exceeds_200k_tokens": false,
+  "product": "antigravity",
+  "quota": {
+    "gemini-5h": {
+      "remaining_fraction": 0.9669368,
+      "reset_time": "2026-12-17T09:32:50Z",
+      "reset_in_seconds": 17786
+    }
+  },
+  "agent_state": "tool_use",
+  "cycle_mode": "accept-edits",
+  "sandbox": {
+    "enabled": false
+  },
+  "plan_tier": "Google AI Pro · Trial",
+  "email": "agent@example.invalid",
+  "tool_confirmation_pending": true,
+  "terminal_width": 200
+}
