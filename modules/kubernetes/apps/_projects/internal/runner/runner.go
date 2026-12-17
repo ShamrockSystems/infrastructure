@@ -249,6 +249,7 @@ type activeRun struct {
 	observer     observe.Observer
 	activity     model.RunActivity
 	activityGate activityGate
+	app          string // last hc status.app, selects the screen-chrome filter
 }
 
 type Runner struct {
@@ -844,6 +845,9 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 		} else {
 			a.lostStreak = 0
 			st = mapHCState(hs.RunState())
+			if hs.Status.App != "" {
+				a.app = hs.Status.App
+			}
 			r.pollActivity(ctx, a, hs)
 		}
 
@@ -880,6 +884,12 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 		case actNudge:
 			a.nudges++
 			a.lastNudge = now
+			addRecentEntry(a, model.ActivityRecent{
+				At:      now,
+				Kind:    model.RecentNudge,
+				Summary: fmt.Sprintf("nudge %d/%d: idle without finish_run", a.nudges, r.cfg.MaxNudges),
+				OK:      true,
+			})
 			slog.Info("runner: nudging idle run", "run_id", a.run.ID, "nudge", a.nudges)
 			if err := r.hc.Send(ctx, a.hcAddr, nudgeMessage(a.nudges, r.cfg.MaxNudges, r.cfg.NudgeInterval)); err != nil {
 				slog.Warn("runner: nudge failed", "run_id", a.run.ID, "err", err)
@@ -893,6 +903,12 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 		case actOvertime:
 			a.overtimeAt = now
 			limit := r.maxRuntime(a.run.AssumedRole)
+			addRecentEntry(a, model.ActivityRecent{
+				At:      now,
+				Kind:    model.RecentNudge,
+				Summary: fmt.Sprintf("overtime: past its %s limit", limit),
+				OK:      true,
+			})
 			slog.Info("runner: run over time", "run_id", a.run.ID, "limit", limit)
 			_ = r.hc.Interrupt(ctx, a.hcAddr)
 			_ = r.hc.Wait(ctx, a.hcAddr, 15)
@@ -906,8 +922,11 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 	}
 }
 
-// abandon closes a run its agent never reported on, posting the tail of
-// its terminal, and removes the terminal.
+// abandon closes a run its agent never reported on. It posts the final
+// activity snapshot, then closes the run with that snapshot (which the
+// server renders as the "Last activity" block) and a cleaned screen tail
+// (only a fallback when there is no activity or it came from the screen),
+// and removes the terminal.
 func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStatus, reason string) {
 	slog.Info("runner: closing unreported run", "run_id", a.run.ID, "status", status, "reason", reason)
 	// Post the final snapshot before closing the run: the activity endpoint
@@ -916,12 +935,25 @@ func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStat
 		a.activity = newRunActivity(a.run.Backend)
 		a.activity.State = model.ActivityExited
 	}
-	r.postActivity(ctx, a, true)
-	tail, _ := r.hc.Read(ctx, a.hcAddr, 80)
+	now := r.now()
+	snap := r.snapshot(a, now)
+	r.postSnapshot(ctx, a, snap, now, true)
+	cli := a.app
+	if cli == "" {
+		if hs, err := r.hc.Get(ctx, a.hcAddr); err == nil {
+			cli = hs.Status.App
+		}
+	}
+	if cli == "" {
+		cli = observe.CLIForBackend(a.run.Backend)
+	}
+	rawTail, _ := r.hc.Read(ctx, a.hcAddr, 80)
+	tail := redact.Redact(cleanScreenTail(rawTail, cli))
 	_, err := r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/abandon", map[string]any{
 		"status":          status,
 		"reason":          reason,
-		"transcript_tail": redact.Redact(lastLines(tail, 60)),
+		"transcript_tail": tail,
+		"activity":        snap,
 		"nudge_count":     a.nudges,
 	}, nil)
 	if err != nil {

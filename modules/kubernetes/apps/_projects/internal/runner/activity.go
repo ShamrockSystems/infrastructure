@@ -110,6 +110,7 @@ func normalizeActivity(a *model.RunActivity) {
 	redact.RedactActivity(a)
 	a.StatusMsg = truncateRunes(a.StatusMsg, 200)
 	a.LastText = truncateRunes(a.LastText, 400)
+	sort.SliceStable(a.Recent, func(i, j int) bool { return a.Recent[i].At.Before(a.Recent[j].At) })
 	if len(a.Recent) > 20 {
 		a.Recent = a.Recent[len(a.Recent)-20:]
 	}
@@ -182,12 +183,10 @@ func (r *Runner) pollActivity(ctx context.Context, a *activeRun, t observe.Termi
 	a.activity = snap
 }
 
-// postActivity posts the run's snapshot on change (at most every 5 s), or
-// when force is set (state changes, nudges and abandon). Redaction and the
-// schema caps happen before comparison so the gate compares what the server
-// would actually store.
-func (r *Runner) postActivity(ctx context.Context, a *activeRun, force bool) {
-	now := r.now()
+// snapshot copies the run's activity for posting: schema version, caps and
+// redaction applied, observed_at set to now. The abandon payload carries the
+// same normalized copy.
+func (r *Runner) snapshot(a *activeRun, now time.Time) model.RunActivity {
 	snap := a.activity
 	if snap.V == 0 {
 		snap = newRunActivity(a.run.Backend)
@@ -196,6 +195,19 @@ func (r *Runner) postActivity(ctx context.Context, a *activeRun, force bool) {
 	}
 	normalizeActivity(&snap)
 	snap.ObservedAt = now.UTC()
+	return snap
+}
+
+// postActivity posts the run's snapshot on change (at most every 5 s), or
+// when force is set (state changes, nudges and abandon). Redaction and the
+// schema caps happen before comparison so the gate compares what the server
+// would actually store.
+func (r *Runner) postActivity(ctx context.Context, a *activeRun, force bool) {
+	now := r.now()
+	r.postSnapshot(ctx, a, r.snapshot(a, now), now, force)
+}
+
+func (r *Runner) postSnapshot(ctx context.Context, a *activeRun, snap model.RunActivity, now time.Time, force bool) {
 	if !a.activityGate.shouldPost(snap, now, force) {
 		return
 	}
@@ -204,6 +216,26 @@ func (r *Runner) postActivity(ctx context.Context, a *activeRun, force bool) {
 		return
 	}
 	a.activityGate.postedActivity(snap, now)
+}
+
+// addRecentEntry appends a watchdog entry (a nudge or overtime reminder) to
+// the run's recent-activity ring, keeping it in time order and within the
+// schema's 20-entry cap. Observers keep nudge/steer rows across polls, so
+// the entry survives the next Poll and reaches the abandon block.
+func addRecentEntry(a *activeRun, e model.ActivityRecent) {
+	if a.activity.V == 0 {
+		a.activity = newRunActivity(a.run.Backend)
+	}
+	if e.At.IsZero() {
+		e.At = time.Now().UTC()
+	}
+	a.activity.Recent = append(a.activity.Recent, e)
+	sort.SliceStable(a.activity.Recent, func(i, j int) bool {
+		return a.activity.Recent[i].At.Before(a.activity.Recent[j].At)
+	})
+	if len(a.activity.Recent) > 20 {
+		a.activity.Recent = append([]model.ActivityRecent(nil), a.activity.Recent[len(a.activity.Recent)-20:]...)
+	}
 }
 
 // shellQuote quotes a value for assignment in the bash env file launchRun

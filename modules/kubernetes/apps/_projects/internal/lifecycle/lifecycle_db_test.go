@@ -116,7 +116,7 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 		t.Fatalf("lease not released: %v", err)
 	}
 	// A second closer (the watchdog racing finish_run) is refused.
-	if _, err := lc.Abandon(ctx, done, model.RunAbandoned, "late", ""); !errors.Is(err, lifecycle.ErrAlreadyClosed) {
+	if _, err := lc.Abandon(ctx, done, model.RunAbandoned, "late", "", nil); !errors.Is(err, lifecycle.ErrAlreadyClosed) {
 		t.Fatalf("second close: %v", err)
 	}
 	msgs, _ := st.ListMessages(ctx, model.OwnerTicket, t1.ID, 10)
@@ -156,7 +156,7 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	}
 	_ = st.SetRunNudges(ctx, r2.ID, 2)
 	r2, _ = st.GetRun(ctx, r2.ID)
-	ab, err := lc.Abandon(ctx, r2, model.RunAbandoned, "it went idle", "last line of output")
+	ab, err := lc.Abandon(ctx, r2, model.RunAbandoned, "it went idle", "last line of output", nil)
 	if err != nil || ab.Status != model.RunAbandoned || ab.Outcome != model.OutcomeUnreported || ab.LastError != "it went idle" {
 		t.Fatalf("abandon: %+v %v", ab, err)
 	}
@@ -441,7 +441,7 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 		t.Fatalf("oversize activity overwrote the stored snapshot: %+v", got.Activity)
 	}
 	// A snapshot for an ended run is ignored and keeps what it had.
-	if _, err := lc.Abandon(ctx, rAct, model.RunAbandoned, "went idle", ""); err != nil {
+	if _, err := lc.Abandon(ctx, rAct, model.RunAbandoned, "went idle", "", &act); err != nil {
 		t.Fatal(err)
 	}
 	late := act

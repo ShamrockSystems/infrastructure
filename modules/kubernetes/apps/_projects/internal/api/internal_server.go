@@ -404,14 +404,17 @@ func (s *InternalServer) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Re
 }
 
 // handleRunnerAbandon: the watchdog closes a run whose agent never called
-// finish_run.
+// finish_run. The payload carries the run's final activity snapshot, which
+// the lifecycle service renders as the "Last activity" block (redacted and
+// capped here again on ingest, like the activity endpoint does).
 func (s *InternalServer) handleRunnerAbandon(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Status model.RunStatus `json:"status"`
-		Reason string          `json:"reason"`
-		Tail   string          `json:"transcript_tail"`
-		Nudges int             `json:"nudge_count"`
+		Status   model.RunStatus    `json:"status"`
+		Reason   string             `json:"reason"`
+		Tail     string             `json:"transcript_tail"`
+		Nudges   int                `json:"nudge_count"`
+		Activity *model.RunActivity `json:"activity"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -419,6 +422,13 @@ func (s *InternalServer) handleRunnerAbandon(w http.ResponseWriter, r *http.Requ
 	}
 	if req.Status == "" {
 		req.Status = model.RunAbandoned
+	}
+	if req.Activity != nil {
+		if req.Activity.V == model.RunActivityVersion {
+			prepareActivity(req.Activity)
+		} else {
+			req.Activity = nil
+		}
 	}
 	if req.Nudges > 0 {
 		_ = s.store.SetRunNudges(r.Context(), id, req.Nudges)
@@ -428,7 +438,7 @@ func (s *InternalServer) handleRunnerAbandon(w http.ResponseWriter, r *http.Requ
 		apiErr(w, http.StatusNotFound, "run not found")
 		return
 	}
-	closed, err := s.lifecycle.Abandon(r.Context(), run, req.Status, req.Reason, req.Tail)
+	closed, err := s.lifecycle.Abandon(r.Context(), run, req.Status, req.Reason, req.Tail, req.Activity)
 	if errors.Is(err, lifecycle.ErrAlreadyClosed) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ended", "run_status": string(run.Status)})
 		return

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os/exec"
 	"strconv"
-	"strings"
 	"time"
 
 	"shamrock.systems/projects/internal/runner/observe"
@@ -106,13 +105,4 @@ func (h execHC) Kill(ctx context.Context, addr string) error {
 func (h execHC) Rm(ctx context.Context, addr string) error {
 	_, err := h.run(ctx, "rm", addr)
 	return err
-}
-
-// lastLines keeps the last n non-blank-trailing lines of s.
-func lastLines(s string, n int) string {
-	lines := strings.Split(strings.TrimRight(s, "\n "), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return strings.Join(lines, "\n")
 }
