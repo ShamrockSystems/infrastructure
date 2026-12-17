@@ -25,6 +25,25 @@ func TestEventRetentionFromEnv(t *testing.T) {
 	}
 }
 
+func TestLoadServerWebhookRecoveryMaxAttempts(t *testing.T) {
+	cases := []struct {
+		env  string
+		want int
+	}{
+		{"", 5},
+		{"3", 3},
+		{"0", 5},
+		{"-2", 5},
+		{"not-a-number", 5},
+	}
+	for _, tc := range cases {
+		t.Setenv("PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS", tc.env)
+		if got := LoadServer().WebhookRecoveryMaxAttempts; got != tc.want {
+			t.Errorf("PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS=%q: got %d, want %d", tc.env, got, tc.want)
+		}
+	}
+}
+
 func TestLoadServerConflictDefaults(t *testing.T) {
 	t.Setenv("PROJECTS_ORCHESTRATOR_MAX_CONFLICT_FIXES", "")
 	t.Setenv("PROJECTS_CONFLICT_SETTLE_AFTER", "")

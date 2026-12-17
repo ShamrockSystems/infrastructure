@@ -34,6 +34,13 @@ type InternalServer struct {
 	lifecycle  *lifecycle.Service
 	dispatch   *dispatch.Dispatcher
 	steerAcker SteeringAcker
+
+	// GitHub webhook delivery recovery (INFRA-93-A). configured is false
+	// until main confirms the webhook secret was loaded, in which case
+	// targets answers with no projects.
+	webhookRecoveryConfigured  bool
+	webhookRecoveryPublicURL   string
+	webhookRecoveryMaxAttempts int
 }
 
 func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *auth.TokenSigner, mcpSrv *mcp.Server, lc *lifecycle.Service, dp *dispatch.Dispatcher, ackers ...SteeringAcker) *InternalServer {
@@ -79,6 +86,9 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runner/tickets/{key}/note", s.withRunnerAuth(s.handleRunnerTicketNote))
 	mux.HandleFunc("POST /v1/runner/prs/targets", s.withRunnerAuth(s.handleRunnerPRTargets))
 	mux.HandleFunc("POST /v1/runner/prs", s.withRunnerAuth(s.handleRunnerPRs))
+	mux.HandleFunc("POST /v1/runner/webhook-deliveries/targets", s.withRunnerAuth(s.handleRunnerWebhookDeliveryTargets))
+	mux.HandleFunc("POST /v1/runner/webhook-deliveries/report", s.withRunnerAuth(s.handleRunnerWebhookDeliveryReport))
+	mux.HandleFunc("POST /v1/runner/webhook-deliveries/attempts", s.withRunnerAuth(s.handleRunnerWebhookDeliveryAttempt))
 	mux.HandleFunc("POST /v1/runner/steering/poll", s.withRunnerAuth(s.handleRunnerSteerPoll))
 	mux.HandleFunc("POST /v1/runner/steering/{id}/ack", s.withRunnerAuth(s.handleRunnerSteerAck))
 	return mux
