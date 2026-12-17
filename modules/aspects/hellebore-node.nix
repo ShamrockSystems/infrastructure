@@ -63,6 +63,9 @@ in
     den.aspects.projects-node
     # nixbot's remote builder (./nix-builder.nix).
     den.aspects.nix-builder
+    # Push host metrics and journald to the cluster's ingest endpoint
+    # (./monitoring-agent.nix); no inbound port is opened on the node.
+    den.aspects.monitoring-agent
     # CI deploys the nodes one at a time with the safe switch
     # (./deploy-target.nix, ../ci/effects.nix deployNode).
     den.aspects.deploy-target
