@@ -64,7 +64,6 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/projects/{slug}/epics", s.requireSession(false, s.handleListEpics))
 	mux.HandleFunc("POST /api/v1/projects/{slug}/epics", s.requireSession(true, s.handleCreateEpic))
 	mux.HandleFunc("POST /api/v1/epics/{id}/close", s.requireSession(true, s.handleCloseEpic))
-	mux.HandleFunc("POST /api/v1/epics/{id}/channel", s.requireSession(true, s.handleCreateEpicChannel))
 	mux.HandleFunc("GET /api/v1/projects/{slug}/tickets", s.requireSession(false, s.handleListTickets))
 	mux.HandleFunc("POST /api/v1/projects/{slug}/tickets", s.requireSession(true, s.handleCreateTicket))
 	mux.HandleFunc("POST /api/v1/projects/{slug}/orchestrate", s.requireSession(true, s.handleOrchestrate))
@@ -72,7 +71,6 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/tickets/{key}", s.requireSession(false, s.handleGetTicket))
 	mux.HandleFunc("PATCH /api/v1/tickets/{key}", s.requireSession(true, s.handleUpdateTicket))
 	mux.HandleFunc("POST /api/v1/tickets/{key}/transition", s.requireSession(true, s.handleTransitionTicket))
-	mux.HandleFunc("POST /api/v1/tickets/{key}/channel", s.requireSession(true, s.handleCreateTicketChannel))
 
 	mux.HandleFunc("GET /api/v1/messages", s.requireSession(false, s.handleListMessages))
 	mux.HandleFunc("POST /api/v1/messages", s.requireSession(true, s.handlePostMessage))
@@ -229,7 +227,6 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		KeyPrefix           string `json:"key_prefix"`
 		Name                string `json:"name"`
 		Description         string `json:"description"`
-		AutoCreateChannel   *bool  `json:"auto_create_channel"`
 		OrchestratorBackend string `json:"orchestrator_backend"`
 		OrchestratorPrompt  string `json:"orchestrator_prompt"`
 	}
@@ -246,18 +243,14 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		apiErr(w, http.StatusBadRequest, "invalid orchestrator_backend: "+err.Error())
 		return
 	}
-	autoChan := true
-	if req.AutoCreateChannel != nil {
-		autoChan = *req.AutoCreateChannel
-	}
 	pid := c.Principal.ID
-	proj, err := s.store.CreateProject(r.Context(), req.Slug, req.KeyPrefix, req.Name, req.Description, autoChan, &pid, orchBackend, req.OrchestratorPrompt)
+	proj, err := s.store.CreateProject(r.Context(), req.Slug, req.KeyPrefix, req.Name, req.Description, &pid, orchBackend, req.OrchestratorPrompt)
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if autoChan && s.discord != nil && s.discord.Enabled() {
-		if b, err := s.discord.EnsureChannel(r.Context(), model.OwnerProject, proj.ID, proj.Slug, s.publicURL+"/projects/"+proj.Slug); err == nil {
+	if s.discord != nil && s.discord.Enabled() {
+		if b, err := s.discord.EnsureBoardChannel(r.Context(), proj); err == nil {
 			proj.DiscordChannelID = b.DiscordChannelID
 		}
 	}
@@ -336,15 +329,12 @@ func (s *UIServer) handleArchiveProject(w http.ResponseWriter, r *http.Request, 
 		apiErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	if s.discord != nil && s.discord.Enabled() {
-		_ = s.discord.ArchiveChannel(r.Context(), model.OwnerProject, proj.ID)
-	}
 	writeJSON(w, http.StatusOK, proj)
 }
 
 func (s *UIServer) handleCreateProjectChannel(w http.ResponseWriter, r *http.Request, c auth.Caller) {
 	slug := r.PathValue("slug")
-	if err := c.RequireCap(model.CapDiscordCreateChan, slug); err != nil {
+	if err := c.RequireCap(model.CapProjectManage, slug); err != nil {
 		apiErr(w, http.StatusForbidden, err.Error())
 		return
 	}
@@ -357,7 +347,7 @@ func (s *UIServer) handleCreateProjectChannel(w http.ResponseWriter, r *http.Req
 		apiErr(w, http.StatusServiceUnavailable, "discord bot not connected")
 		return
 	}
-	b, err := s.discord.EnsureChannel(r.Context(), model.OwnerProject, proj.ID, proj.Slug, s.publicURL+"/projects/"+proj.Slug)
+	b, err := s.discord.EnsureBoardChannel(r.Context(), proj)
 	if err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -394,10 +384,9 @@ func (s *UIServer) handleCreateEpic(w http.ResponseWriter, r *http.Request, c au
 		return
 	}
 	var req struct {
-		Slug          string `json:"slug"`
-		Title         string `json:"title"`
-		Description   string `json:"description"`
-		CreateChannel bool   `json:"create_channel"`
+		Slug        string `json:"slug"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -408,11 +397,6 @@ func (s *UIServer) handleCreateEpic(w http.ResponseWriter, r *http.Request, c au
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	if req.CreateChannel && s.discord != nil && s.discord.Enabled() {
-		if b, err := s.discord.EnsureChannel(r.Context(), model.OwnerEpic, ep.ID, proj.Slug+"-"+ep.Slug, ep.Title); err == nil {
-			ep.DiscordChannelID = b.DiscordChannelID
-		}
 	}
 	writeJSON(w, http.StatusCreated, ep)
 }
@@ -427,32 +411,7 @@ func (s *UIServer) handleCloseEpic(w http.ResponseWriter, r *http.Request, c aut
 		apiErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	if s.discord != nil && s.discord.Enabled() {
-		_ = s.discord.ArchiveChannel(r.Context(), model.OwnerEpic, ep.ID)
-	}
 	writeJSON(w, http.StatusOK, ep)
-}
-
-func (s *UIServer) handleCreateEpicChannel(w http.ResponseWriter, r *http.Request, c auth.Caller) {
-	if err := c.RequireCap(model.CapDiscordCreateChan, ""); err != nil {
-		apiErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	ep, err := s.store.GetEpic(r.Context(), r.PathValue("id"))
-	if err != nil {
-		apiErr(w, http.StatusNotFound, "epic not found")
-		return
-	}
-	if s.discord == nil || !s.discord.Enabled() {
-		apiErr(w, http.StatusServiceUnavailable, "discord bot not connected")
-		return
-	}
-	b, err := s.discord.EnsureChannel(r.Context(), model.OwnerEpic, ep.ID, ep.Slug, ep.Title)
-	if err != nil {
-		apiErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, b)
 }
 
 func (s *UIServer) handleListTickets(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
@@ -471,13 +430,12 @@ func (s *UIServer) handleListTickets(w http.ResponseWriter, r *http.Request, _ a
 func (s *UIServer) handleCreateTicket(w http.ResponseWriter, r *http.Request, c auth.Caller) {
 	slug := r.PathValue("slug")
 	var req struct {
-		EpicID        *string  `json:"epic_id"`
-		Title         string   `json:"title"`
-		BodyMD        string   `json:"body_md"`
-		Status        string   `json:"status"`
-		Priority      string   `json:"priority"`
-		Labels        []string `json:"labels"`
-		CreateChannel bool     `json:"create_channel"`
+		EpicID   *string  `json:"epic_id"`
+		Title    string   `json:"title"`
+		BodyMD   string   `json:"body_md"`
+		Status   string   `json:"status"`
+		Priority string   `json:"priority"`
+		Labels   []string `json:"labels"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -513,9 +471,10 @@ func (s *UIServer) handleCreateTicket(w http.ResponseWriter, r *http.Request, c 
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.CreateChannel && s.discord != nil && s.discord.Enabled() {
-		if b, err := s.discord.EnsureChannel(r.Context(), model.OwnerTicket, t.ID, t.Key+"-"+t.Title, t.Title); err == nil {
-			t.DiscordChannelID = b.DiscordChannelID
+	if s.discord != nil && s.discord.Enabled() {
+		if b, err := s.discord.EnsureTicketThread(r.Context(), t); err == nil {
+			t.DiscordThreadID = b.DiscordChannelID
+			t.DiscordURL = model.DiscordChannelURL(b.DiscordGuildID, b.DiscordChannelID)
 		}
 	}
 	writeJSON(w, http.StatusCreated, t)
@@ -638,32 +597,10 @@ func (s *UIServer) handleTransitionTicket(w http.ResponseWriter, r *http.Request
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if (to == model.StatusDone || to == model.StatusWontFix) && s.discord != nil && s.discord.Enabled() {
-		_ = s.discord.ArchiveChannel(r.Context(), model.OwnerTicket, t.ID)
+	if s.discord != nil && s.discord.Enabled() {
+		_ = s.discord.SetTicketThreadState(r.Context(), updated)
 	}
 	writeJSON(w, http.StatusOK, updated)
-}
-
-func (s *UIServer) handleCreateTicketChannel(w http.ResponseWriter, r *http.Request, c auth.Caller) {
-	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
-	if err != nil {
-		apiErr(w, http.StatusNotFound, "ticket not found")
-		return
-	}
-	if err := c.RequireCap(model.CapDiscordCreateChan, t.ProjectSlug); err != nil {
-		apiErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	if s.discord == nil || !s.discord.Enabled() {
-		apiErr(w, http.StatusServiceUnavailable, "discord bot not connected")
-		return
-	}
-	b, err := s.discord.EnsureChannel(r.Context(), model.OwnerTicket, t.ID, t.Key+"-"+t.Title, t.Title)
-	if err != nil {
-		apiErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, b)
 }
 
 func (s *UIServer) handleListMessages(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
@@ -703,10 +640,9 @@ func (s *UIServer) handlePostMessage(w http.ResponseWriter, r *http.Request, c a
 		apiErr(w, http.StatusBadRequest, "content required")
 		return
 	}
-	b, _ := s.store.GetActiveBinding(r.Context(), req.OwnerType, req.OwnerID)
 	pid := c.Principal.ID
 	if s.discord != nil {
-		msg, err := s.discord.PostToChannel(r.Context(), b, req.OwnerType, req.OwnerID, &pid, c.Role.Name, "", c.Principal.DisplayName, c.Principal.TrustTier, req.Content, false, nil)
+		msg, err := s.discord.Post(r.Context(), discord.PostTarget{OwnerType: req.OwnerType, OwnerID: req.OwnerID}, &pid, c.Role.Name, "", c.Principal.DisplayName, c.Principal.TrustTier, req.Content, false, nil)
 		if err != nil {
 			apiErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -782,7 +718,7 @@ func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c aut
 		apiErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	var ticketID, bindingID *string
+	var ticketID *string
 	if req.TicketKey != "" {
 		t, err := s.store.GetTicketByKey(r.Context(), req.TicketKey)
 		if err != nil {
@@ -790,9 +726,6 @@ func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c aut
 			return
 		}
 		ticketID = &t.ID
-		if b, _, _, err := s.store.ResolveChannelForTicket(r.Context(), t); err == nil {
-			bindingID = &b.ID
-		}
 		if strings.TrimSpace(req.Prompt) == "" {
 			prompt, err := defaultBrief(t, req.AssumedRole)
 			if err != nil {
@@ -804,8 +737,6 @@ func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c aut
 			apiErr(w, http.StatusBadRequest, t.Key+" has no pull request to review")
 			return
 		}
-	} else if b, err := s.store.GetActiveBinding(r.Context(), model.OwnerProject, proj.ID); err == nil {
-		bindingID = &b.ID
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
 		apiErr(w, http.StatusBadRequest, "a run without a ticket needs a prompt")
@@ -815,7 +746,6 @@ func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c aut
 	run, err := s.store.CreateRun(r.Context(), model.AgentRun{
 		ProjectID:              proj.ID,
 		TicketID:               ticketID,
-		BindingID:              bindingID,
 		RequestedByPrincipalID: &pid,
 		AssumedRole:            req.AssumedRole,
 		Backend:                choice.Backend,
@@ -872,14 +802,9 @@ func (s *UIServer) handleOrchestrate(w http.ResponseWriter, r *http.Request, c a
 		prompt = orchestration.DefaultOrchestratorPrompt
 	}
 	prompt = orchestration.RenderOrchestratorPrompt(prompt, proj.Slug, s.MaxDispatchesPerPass)
-	var bindingID *string
-	if b, err := s.store.GetActiveBinding(r.Context(), model.OwnerProject, proj.ID); err == nil {
-		bindingID = &b.ID
-	}
 	pid := c.Principal.ID
 	run, err := s.store.CreateRun(r.Context(), model.AgentRun{
 		ProjectID:              proj.ID,
-		BindingID:              bindingID,
 		RequestedByPrincipalID: &pid,
 		AssumedRole:            "orchestrator",
 		Backend:                choice.Backend,

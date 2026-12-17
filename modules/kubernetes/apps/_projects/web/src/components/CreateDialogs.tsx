@@ -6,7 +6,7 @@ import { slugify } from '../lib/format';
 import { navigate } from '../lib/router';
 import { toast } from '../lib/toast';
 import { Button, Dialog, Field, Markdown, Segmented, action } from '../lib/ui';
-import { boardSlug, epics, loadBoard, loadProjects, me, projectBySlug, tickets } from '../state';
+import { boardSlug, epics, loadBoard, loadProjects, projectBySlug, tickets } from '../state';
 import { LabelsInput } from './bits';
 
 type Kind = 'ticket' | 'epic' | 'project';
@@ -85,7 +85,6 @@ function NewTicket(props: { slug: string; epicId?: string; onClose: () => void }
   const [priority, setPriority] = createSignal<Priority>('medium');
   const [epicId, setEpicId] = createSignal(props.epicId || '');
   const [labels, setLabels] = createSignal<string[]>([]);
-  const [channel, setChannel] = createSignal(false);
   const project = () => projectBySlug(props.slug);
   const allLabels = createMemo(() => [...new Set(tickets().flatMap((t) => t.labels))].sort());
 
@@ -98,7 +97,6 @@ function NewTicket(props: { slug: string; epicId?: string; onClose: () => void }
       priority: priority(),
       labels: labels(),
       epic_id: epicId() || null,
-      create_channel: channel(),
     });
     props.onClose();
     toast(`Created ${t.key}`);
@@ -154,12 +152,6 @@ function NewTicket(props: { slug: string; epicId?: string; onClose: () => void }
             <LabelsInput value={labels()} onChange={setLabels} suggestions={allLabels()} />
           </Field>
         </div>
-        <Show when={me()?.discord_enabled}>
-          <label class="check">
-            <input type="checkbox" checked={channel()} onChange={(e) => setChannel(e.currentTarget.checked)} />
-            Give it its own Discord channel (otherwise it posts in the project's)
-          </label>
-        </Show>
       </form>
     </Dialog>
   );
@@ -170,12 +162,11 @@ function NewEpic(props: { slug: string; onClose: () => void }) {
   const [slug, setSlug] = createSignal('');
   const [slugEdited, setSlugEdited] = createSignal(false);
   const [desc, setDesc] = createSignal('');
-  const [channel, setChannel] = createSignal(false);
   const effSlug = () => (slugEdited() ? slug() : slugify(title()));
 
   const [busy, submit] = action(async () => {
     if (!title().trim() || !effSlug()) throw new Error('Give the epic a title');
-    const ep = await api.createEpic(props.slug, { slug: effSlug(), title: title().trim(), description: desc(), create_channel: channel() });
+    const ep = await api.createEpic(props.slug, { slug: effSlug(), title: title().trim(), description: desc() });
     props.onClose();
     toast(`Created epic ${ep.title}`);
     await loadBoard(props.slug, true);
@@ -204,11 +195,11 @@ function NewEpic(props: { slug: string; onClose: () => void }) {
           void submit();
         }}
       >
-        <p class="muted">An epic groups tickets toward one larger goal, and can have its own Discord channel.</p>
+        <p class="muted">An epic groups tickets toward one larger goal.</p>
         <Field label="Title">
           <input value={title()} onInput={(e) => setTitle(e.currentTarget.value)} placeholder="Kubernetes v2" autofocus />
         </Field>
-        <Field label="Slug" hint="Short id, used for its channel name">
+        <Field label="Slug" hint="Short id for the epic">
           <input
             value={effSlug()}
             onInput={(e) => {
@@ -220,12 +211,6 @@ function NewEpic(props: { slug: string; onClose: () => void }) {
         <Field label="Description">
           <textarea rows={4} value={desc()} onInput={(e) => setDesc(e.currentTarget.value)} />
         </Field>
-        <Show when={me()?.discord_enabled}>
-          <label class="check">
-            <input type="checkbox" checked={channel()} onChange={(e) => setChannel(e.currentTarget.checked)} />
-            Create its Discord channel now
-          </label>
-        </Show>
       </form>
     </Dialog>
   );
@@ -239,7 +224,6 @@ function NewProject(props: { onClose: () => void }) {
   const [desc, setDesc] = createSignal('');
   const [repo, setRepo] = createSignal('');
   const [branch, setBranch] = createSignal('main');
-  const [channel, setChannel] = createSignal(true);
   const effSlug = () => (edited().slug ? slug() : slugify(name()));
   const effPrefix = () =>
     edited().prefix
@@ -260,7 +244,6 @@ function NewProject(props: { onClose: () => void }) {
       key_prefix: effPrefix(),
       name: name().trim(),
       description: desc(),
-      auto_create_channel: channel(),
     });
     if (repo().trim()) await api.updateProject(p.slug, { repo_url: repo().trim(), base_branch: branch().trim() || 'main' });
     props.onClose();
@@ -313,12 +296,6 @@ function NewProject(props: { onClose: () => void }) {
             <input value={branch()} onInput={(e) => setBranch(e.currentTarget.value)} />
           </Field>
         </div>
-        <Show when={me()?.discord_enabled}>
-          <label class="check">
-            <input type="checkbox" checked={channel()} onChange={(e) => setChannel(e.currentTarget.checked)} />
-            Create its Discord channel
-          </label>
-        </Show>
       </form>
     </Dialog>
   );

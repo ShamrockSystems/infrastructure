@@ -46,7 +46,7 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT id FROM principals WHERE azp = 'herdr'`).Scan(&herdrID); err != nil {
 		t.Fatal(err)
 	}
-	proj, err := st.CreateProject(ctx, "lc-test", "LCT", "LC test", "", false, nil, "qwen:high", "")
+	proj, err := st.CreateProject(ctx, "lc-test", "LCT", "LC test", "", nil, "qwen:high", "")
 	if err != nil {
 		t.Fatal(err)
 	}

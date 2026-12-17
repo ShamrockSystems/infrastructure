@@ -91,12 +91,6 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
     setDescDraft(null);
   });
 
-  const [, createChannel] = action(async () => {
-    await api.createTicketChannel(props.ticketKey);
-    toast('Discord channel created');
-    await load(true);
-  });
-
   const epicName = (id?: string) => epics().find((e) => e.id === id)?.title;
   const allLabels = createMemo(() => [...new Set(tickets().flatMap((t) => t.labels))].sort());
   const timeline = createMemo<Entry[]>(() =>
@@ -227,7 +221,7 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
               <section class="section">
                 <div class="section-head">
                   <h3>Activity</h3>
-                  <span class="muted small">{t().discord_channel_id ? 'Mirrored to its Discord channel' : me()?.discord_enabled ? "Mirrored to the project's Discord channel" : ''}</span>
+                  <span class="muted small">{t().discord_url ? 'Mirrored to its Discord thread' : me()?.discord_enabled ? 'Mirrored to the project board channel' : ''}</span>
                 </div>
                 <ol class="timeline">
                   <For each={timeline()} fallback={<li class="muted">Nothing yet.</li>}>
@@ -325,19 +319,12 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
                   </Prop>
                 )}
               </Show>
-              <Show when={me()?.discord_enabled}>
+              <Show when={t().discord_url || me()?.discord_enabled}>
                 <Prop label="Discord">
-                  <Show
-                    when={t().discord_channel_id}
-                    fallback={
-                      <Show when={can('discord:create_channel')} fallback={<span class="muted">Project channel</span>}>
-                        <Button size="sm" onClick={() => void createChannel()}>
-                          Give it a channel
-                        </Button>
-                      </Show>
-                    }
-                  >
-                    <span>Own channel</span>
+                  <Show when={t().discord_url} fallback={<span class="muted">Project board channel</span>}>
+                    <a href={t().discord_url} target="_blank" rel="noopener noreferrer">
+                      Open thread ↗
+                    </a>
                   </Show>
                 </Prop>
               </Show>

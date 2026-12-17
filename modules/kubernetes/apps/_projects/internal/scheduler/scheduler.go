@@ -127,11 +127,6 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 		prompt = orchestration.RenderOrchestratorPrompt(prompt, sc.ProjectSlug, s.MaxDispatchesPerPass)
 	}
 
-	var bindingID *string
-	if b, err := s.store.GetActiveBinding(ctx, model.OwnerProject, sc.ProjectID); err == nil {
-		bindingID = &b.ID
-	}
-
 	// A schedule's backend may be "auto" or a model id: resolve it now, so
 	// the run gets whatever has budget at the time it fires. With nothing
 	// at the tier, this firing is skipped.
@@ -142,7 +137,6 @@ func (s *Scheduler) Trigger(ctx context.Context, sc model.Schedule, requestedBy 
 
 	run, err := s.store.CreateRun(ctx, model.AgentRun{
 		ProjectID:              sc.ProjectID,
-		BindingID:              bindingID,
 		ScheduleID:             &sc.ID,
 		RequestedByPrincipalID: requestedBy,
 		AssumedRole:            sc.AssumedRole,

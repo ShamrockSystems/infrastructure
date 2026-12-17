@@ -133,20 +133,19 @@ const (
 )
 
 const (
-	CapProjectManage     = "project:manage"
-	CapScheduleManage    = "schedule:manage"
-	CapEpicManage        = "epic:manage"
-	CapTicketCreate      = "ticket:create"
-	CapTicketEdit        = "ticket:edit"
-	CapTicketTransition  = "ticket:transition"
-	CapTicketCloseDone   = "ticket:close_done"
-	CapTicketClaim       = "ticket:claim_lease"
-	CapRunDispatch       = "run:dispatch"
-	CapRunStop           = "run:stop"
-	CapDiscordPost       = "discord:post_message"
-	CapDiscordPing       = "discord:ping_operator"
-	CapDiscordCreateChan = "discord:create_channel"
-	CapHerdrSteer        = "herdr:steer"
+	CapProjectManage    = "project:manage"
+	CapScheduleManage   = "schedule:manage"
+	CapEpicManage       = "epic:manage"
+	CapTicketCreate     = "ticket:create"
+	CapTicketEdit       = "ticket:edit"
+	CapTicketTransition = "ticket:transition"
+	CapTicketCloseDone  = "ticket:close_done"
+	CapTicketClaim      = "ticket:claim_lease"
+	CapRunDispatch      = "run:dispatch"
+	CapRunStop          = "run:stop"
+	CapDiscordPost      = "discord:post_message"
+	CapDiscordPing      = "discord:ping_operator"
+	CapHerdrSteer       = "herdr:steer"
 )
 
 type Principal struct {
@@ -203,7 +202,6 @@ type Project struct {
 	KeyPrefix           string     `json:"key_prefix"`
 	Name                string     `json:"name"`
 	Description         string     `json:"description"`
-	AutoCreateChannel   bool       `json:"auto_create_channel"`
 	OrchestratorBackend string     `json:"orchestrator_backend"`
 	OrchestratorPrompt  string     `json:"orchestrator_prompt"`
 	RepoURL             string     `json:"repo_url"`
@@ -216,16 +214,15 @@ type Project struct {
 }
 
 type Epic struct {
-	ID               string     `json:"id"`
-	ProjectID        string     `json:"project_id"`
-	Slug             string     `json:"slug"`
-	Title            string     `json:"title"`
-	Description      string     `json:"description"`
-	Status           string     `json:"status"`
-	CreatedBy        *string    `json:"created_by,omitempty"`
-	ClosedAt         *time.Time `json:"closed_at,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	DiscordChannelID string     `json:"discord_channel_id,omitempty"`
+	ID          string     `json:"id"`
+	ProjectID   string     `json:"project_id"`
+	Slug        string     `json:"slug"`
+	Title       string     `json:"title"`
+	Description string     `json:"description"`
+	Status      string     `json:"status"`
+	CreatedBy   *string    `json:"created_by,omitempty"`
+	ClosedAt    *time.Time `json:"closed_at,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
 }
 
 type TicketLease struct {
@@ -260,7 +257,19 @@ type Ticket struct {
 	ClosedAt            *time.Time   `json:"closed_at,omitempty"`
 	Lease               *TicketLease `json:"lease,omitempty"`
 	ActiveRunCount      int          `json:"active_run_count,omitempty"`
-	DiscordChannelID    string       `json:"discord_channel_id,omitempty"`
+	DiscordThreadID     string       `json:"discord_thread_id,omitempty"`
+	DiscordURL          string       `json:"discord_url,omitempty"`
+}
+
+// DiscordChannelURL builds the discord.com link to a guild channel or thread.
+// It returns "" unless both ids are present.
+func DiscordChannelURL(guildID, channelID string) string {
+	guildID = strings.TrimSpace(guildID)
+	channelID = strings.TrimSpace(channelID)
+	if guildID == "" || channelID == "" {
+		return ""
+	}
+	return "https://discord.com/channels/" + guildID + "/" + channelID
 }
 
 type TicketSummary struct {
@@ -286,6 +295,11 @@ type TicketEvent struct {
 	CreatedAt        time.Time       `json:"created_at"`
 }
 
+const (
+	ChannelKindChannel = "channel"
+	ChannelKindThread  = "thread"
+)
+
 type ChannelBinding struct {
 	ID                string           `json:"id"`
 	OwnerType         ChannelOwnerType `json:"owner_type"`
@@ -293,6 +307,8 @@ type ChannelBinding struct {
 	DiscordGuildID    string           `json:"discord_guild_id"`
 	DiscordChannelID  string           `json:"discord_channel_id"`
 	DiscordCategoryID string           `json:"discord_category_id"`
+	Kind              string           `json:"kind"`
+	ParentChannelID   string           `json:"parent_channel_id,omitempty"`
 	State             string           `json:"state"`
 	Managed           bool             `json:"managed"`
 	Slug              string           `json:"slug"`
@@ -492,7 +508,6 @@ type AgentRun struct {
 	ProjectSlug            string     `json:"project_slug,omitempty"`
 	TicketID               *string    `json:"ticket_id,omitempty"`
 	TicketKey              string     `json:"ticket_key,omitempty"`
-	BindingID              *string    `json:"binding_id,omitempty"`
 	ScheduleID             *string    `json:"schedule_id,omitempty"`
 	RequestedByPrincipalID *string    `json:"requested_by_principal_id,omitempty"`
 	AssumedRole            string     `json:"assumed_role"`
