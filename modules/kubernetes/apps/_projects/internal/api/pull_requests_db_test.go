@@ -253,11 +253,23 @@ func TestPullRequestsAgainstPostgres(t *testing.T) {
 		t.Fatalf("agent edit added the server label: %v", l)
 	}
 
-	// 7. MERGEABLE: the label goes, an event, conflict_since cleared.
+	// 7. MERGEABLE: the label goes, an event, conflict_since cleared, attempts
+	// reset, and merge-conflict-manual cleared with its manual reason.
+	if _, err := pool.Exec(ctx, `
+		UPDATE pull_requests SET attempts=2, last_attempt_head='oldhead', last_attempt_base='oldbase',
+		  last_attempt_run_id='oldrun', manual_reason='fix failed' WHERE pr_url=$1
+	`, model.CanonicalPRURL(pr1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTicket(ctx, review.ID, store.UpdateTicketParams{Labels: []string{"review-approved", model.LabelMergeConflictManual}, HasLabels: true}, nil, "worker"); err != nil {
+		t.Fatal(err)
+	}
 	res = report(model.PRReport{Project: "prs", PRs: []model.PRObservation{obs(model.MergeableMergeable)}})
 	got, _ = st.GetPullRequest(ctx, pr1)
 	evs = mergeEvents()
-	if len(res.Changes) != 1 || !res.Changes[0].LabelRemoved || got.ConflictSince != nil || len(got.ConflictFiles) != 0 ||
+	if len(res.Changes) != 1 || !res.Changes[0].LabelRemoved || !res.Changes[0].ManualLabelRemoved ||
+		got.ConflictSince != nil || len(got.ConflictFiles) != 0 ||
+		got.Attempts != 0 || got.LastAttemptHead != "" || got.LastAttemptBase != "" || got.LastAttemptRunID != "" || got.ManualReason != "" ||
 		len(evs) != 3 || evs[2].Mergeable != "MERGEABLE" || evs[2].Previous != "CONFLICTING" || evs[2].FilesCount != 0 {
 		t.Fatalf("mergeable: %+v %+v %+v", res, got, evs)
 	}

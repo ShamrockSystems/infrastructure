@@ -1,0 +1,12 @@
+-- Delta re-reviews (INFRA-70-D): the PR head a review run checked out, so a
+-- review dispatched after a conflict fix (or a fix-up on an in_review ticket)
+-- can tell the reviewer which head the previous review saw and give it the
+-- git range-diff against the new head.
+--
+-- Empty for runs queued before this migration or without a recorded PR head;
+-- the delta prompt then falls back to the previous review's commit from
+-- GitHub. Written when the review run is queued (the probe's head for the
+-- ticket's PR), and filled at finish from the stored PR if it was still empty.
+--
+-- 013: 012 is run_purpose (INFRA-74); 020-025 are reserved by INFRA-37.
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS review_head_sha TEXT NOT NULL DEFAULT '';

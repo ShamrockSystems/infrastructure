@@ -55,6 +55,18 @@ type ticketEffect struct {
 	label string
 }
 
+// conflictFixFailure reports whether a conflict-fix run's outcome leaves its
+// PR for a human: failed, blocked, or a run that never reported. These add
+// merge-conflict-manual instead of the ordinary worker failure labels, since
+// the ticket stays in_review and the ticket's own work did not fail.
+func conflictFixFailure(o model.RunOutcome) bool {
+	switch o {
+	case model.OutcomeFailed, model.OutcomeBlocked, model.OutcomeUnreported:
+		return true
+	}
+	return false
+}
+
 func effectFor(o model.RunOutcome) ticketEffect {
 	switch o {
 	case model.OutcomePROpened, model.OutcomeDone, model.OutcomeNoChange:
@@ -113,7 +125,7 @@ func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, o
 	var ticketNote string
 	closed, err := s.store.CloseRunWithEffects(ctx, run.ID, model.RunFinished, outcome, summary, "", func(ctx context.Context, tx *store.Tx, closed model.AgentRun) error {
 		var err error
-		ticketNote, err = applyTicket(ctx, tx, closed, actor, outcome, prURL, verdict)
+		ticketNote, err = applyTicket(ctx, tx, closed, actor, outcome, summary, prURL, verdict)
 		return err
 	}, verdict)
 	if errors.Is(err, store.ErrConflict) {
@@ -135,7 +147,11 @@ func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, o
 	if ticketNote != "" {
 		fmt.Fprintf(&b, "\n%s", ticketNote)
 	}
-	s.post(ctx, closed, actor, b.String(), outcome == model.OutcomeNeedsInfo)
+	ping := outcome == model.OutcomeNeedsInfo
+	if closed.Purpose == model.PurposeConflictFix && conflictFixFailure(outcome) && s.pageConflictManualOnce(ctx, closed) {
+		ping = true
+	}
+	s.post(ctx, closed, actor, b.String(), ping)
 	return closed, ticketNote, nil
 }
 
@@ -150,7 +166,7 @@ func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.
 	var ticketNote string
 	closed, err := s.store.CloseRunWithEffects(ctx, run.ID, status, model.OutcomeUnreported, "", reason, func(ctx context.Context, tx *store.Tx, closed model.AgentRun) error {
 		var err error
-		ticketNote, err = applyTicket(ctx, tx, closed, systemActor, model.OutcomeUnreported, "", "")
+		ticketNote, err = applyTicket(ctx, tx, closed, systemActor, model.OutcomeUnreported, reason, "", "")
 		return err
 	})
 	if errors.Is(err, store.ErrConflict) {
@@ -159,8 +175,35 @@ func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.
 	if err != nil {
 		return model.AgentRun{}, err
 	}
-	s.post(ctx, closed, systemActor, abandonMessage(closed, status, reason, ticketNote, tail, activity), false)
+	ping := closed.Purpose == model.PurposeConflictFix && s.pageConflictManualOnce(ctx, closed)
+	s.post(ctx, closed, systemActor, abandonMessage(closed, status, reason, ticketNote, tail, activity), ping)
 	return closed, nil
+}
+
+// conflictManualPingCooldown is effectively forever for the existing
+// ping-cooldown table: a ticket/PR pages the operator once when a conflict
+// fix goes manual, however many retries follow (INFRA-70 decision 6). The
+// PR URL is part of the key so a later PR on the same ticket pages again.
+const conflictManualPingCooldown = 100 * 365 * 24 * time.Hour
+
+// pageConflictManualOnce reports whether this failure may page the operator:
+// true the first time for a ticket/PR, false after that. A store error is
+// logged and allowed through, so a failed cooldown write never swallows the
+// page.
+func (s *Service) pageConflictManualOnce(ctx context.Context, run model.AgentRun) bool {
+	if run.TicketID == nil || *run.TicketID == "" {
+		return true
+	}
+	key := "conflict-fix-manual"
+	if url := model.CanonicalPRURL(run.TicketPRURL); url != "" {
+		key += ":" + url
+	}
+	ok, err := s.store.CheckAndTouchPingCooldown(ctx, *run.TicketID, key, conflictManualPingCooldown)
+	if err != nil {
+		slog.Warn("lifecycle: conflict manual ping cooldown failed", "ticket", run.TicketKey, "err", err)
+		return true
+	}
+	return ok
 }
 
 // abandonMessage renders the thread message for a run the watchdog closed:
@@ -198,7 +241,14 @@ func abandonMessage(run model.AgentRun, status model.RunStatus, reason, ticketNo
 // run's lease, inside the close transaction. It returns a line for the
 // message, or "". A missing ticket is a no-op (the close still commits); any
 // other failure aborts the transaction so the close can be retried whole.
-func applyTicket(ctx context.Context, tx *store.Tx, run model.AgentRun, actor Actor, outcome model.RunOutcome, prURL string, verdict model.ReviewVerdict) (string, error) {
+//
+// A conflict-fix run (run.Purpose conflict_fix, INFRA-70-D) never moves its
+// ticket out of in_review: the PR's own review state decides that. On
+// success it drops review-approved/changes-requested so the PR gets a delta
+// review; on failed/blocked/unreported it labels merge-conflict-manual and
+// records the reason on the PR instead of adding agent-failed/agent-blocked;
+// needs_info stays as for any worker.
+func applyTicket(ctx context.Context, tx *store.Tx, run model.AgentRun, actor Actor, outcome model.RunOutcome, detail, prURL string, verdict model.ReviewVerdict) (string, error) {
 	if run.TicketID == nil || run.TicketKey == "" {
 		return "", nil
 	}
@@ -228,35 +278,68 @@ func applyTicket(ctx context.Context, tx *store.Tx, run model.AgentRun, actor Ac
 		add    []string
 		remove []string
 	)
-	switch run.AssumedRole {
-	case "worker":
-		eff := effectFor(outcome)
-		if movableFrom(t.Status) {
-			to = eff.to
-		}
-		if eff.label != "" {
-			add = append(add, eff.label)
-		}
-		if eff.to == model.StatusInReview {
-			// Delivered: whatever stopped it before no longer applies, and
-			// the new work needs a new review.
+	if run.Purpose == model.PurposeConflictFix {
+		switch {
+		case conflictFixFailure(outcome):
+			add = append(add, model.LabelMergeConflictManual)
+			reason := strings.TrimSpace(detail)
+			if reason == "" {
+				reason = "conflict-fix run " + string(outcome)
+			}
+			if err := tx.SetPullRequestManualReason(ctx, t.ID, t.PRURL, reason); err != nil {
+				return "", err
+			}
+		case outcome == model.OutcomeNeedsInfo:
+			add = append(add, "needs-info")
+		default:
+			// Delivered (pr_opened/done/no_change): the conflict fix changed
+			// the PR, so an old approval no longer stands and a delta review
+			// must run. The ticket stays in_review; the brief lists it in
+			// stale_reviews without waiting.
 			remove = append(remove, "changes-requested", "review-approved", "needs-triage", "agent-failed", "agent-blocked")
 		}
-	case "reviewer":
-		if outcome != model.OutcomeDone {
-			break
-		}
-		switch verdict {
-		case model.VerdictChangesRequested:
-			add, remove = []string{"changes-requested"}, []string{"review-approved"}
-			if t.Status == model.StatusInReview {
-				to = model.StatusReady // the orchestrator dispatches the fix-up
+	} else {
+		switch run.AssumedRole {
+		case "worker":
+			eff := effectFor(outcome)
+			if movableFrom(t.Status) {
+				to = eff.to
 			}
-		case model.VerdictApprove:
-			add, remove = []string{"review-approved"}, []string{"changes-requested"}
+			if eff.label != "" {
+				add = append(add, eff.label)
+			}
+			if eff.to == model.StatusInReview {
+				// Delivered: whatever stopped it before no longer applies, and
+				// the new work needs a new review.
+				remove = append(remove, "changes-requested", "review-approved", "needs-triage", "agent-failed", "agent-blocked")
+			}
+		case "reviewer":
+			if outcome != model.OutcomeDone {
+				break
+			}
+			// Remember the PR head this review saw, if the run was not
+			// queued with one, so a later delta review can range-diff it.
+			if run.ReviewHeadSHA == "" {
+				if head, err := tx.PRHeadForTicket(ctx, t.ID, t.PRURL); err == nil {
+					if err := tx.SetRunReviewHead(ctx, run.ID, head); err != nil {
+						return "", err
+					}
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return "", err
+				}
+			}
+			switch verdict {
+			case model.VerdictChangesRequested:
+				add, remove = []string{"changes-requested"}, []string{"review-approved"}
+				if t.Status == model.StatusInReview {
+					to = model.StatusReady // the orchestrator dispatches the fix-up
+				}
+			case model.VerdictApprove:
+				add, remove = []string{"review-approved"}, []string{"changes-requested"}
+			}
+		default:
+			return "", nil
 		}
-	default:
-		return "", nil
 	}
 
 	var notes []string

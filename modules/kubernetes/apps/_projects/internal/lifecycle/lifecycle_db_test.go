@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -815,6 +816,257 @@ func TestCloseAtomicAndRetryIdempotentAgainstPostgres(t *testing.T) {
 	}
 }
 
+// TestConflictFixLifecycleAndDeltaReviewAgainstPostgres covers INFRA-70-D:
+// a conflict-fix run never leaves in_review; failures go manual (label, PR
+// reason, one page per ticket/PR); success drops the approval and makes the
+// PR a delta stale_review at once; and a fix-up worker on an in_review ticket
+// does the same.
+func TestConflictFixLifecycleAndDeltaReviewAgainstPostgres(t *testing.T) {
+	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SeedDefaults(ctx, pool, db.SeedConfig{Issuer: "https://id.example/realms/x", OperatorSub: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	dc := &recordingChannels{st: st}
+	lc := lifecycle.New(st, dc)
+	var herdrID string
+	if err := pool.QueryRow(ctx, `SELECT id FROM principals WHERE azp = 'herdr'`).Scan(&herdrID); err != nil {
+		t.Fatal(err)
+	}
+	suffix := fmt.Sprintf("%06d", time.Now().UnixNano()%1_000_000)
+	slug := "lc-cfd-" + suffix
+	proj, err := st.CreateProject(ctx, slug, "C"+suffix, "Conflict fix lifecycle", "", nil, "qwen4:high", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := lifecycle.Actor{PrincipalID: &herdrID, Role: "worker", Display: "herdr VM", Trust: model.TrustInternal}
+	mkTicket := func(title string, labels ...string) model.Ticket {
+		t.Helper()
+		tk, err := st.CreateTicket(ctx, store.CreateTicketParams{
+			ProjectID: proj.ID, Title: title, Status: model.StatusInReview, Labels: labels, SourceTrust: model.TrustInternal,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pr := fmt.Sprintf("https://github.com/ShamrockSystems/infrastructure/pull/%d", tk.Number)
+		tk, err = st.UpdateTicket(ctx, tk.ID, store.UpdateTicketParams{PRURL: &pr}, nil, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	cfRun := func(tk model.Ticket) model.AgentRun {
+		t.Helper()
+		r, err := st.CreateRun(ctx, model.AgentRun{
+			ProjectID: proj.ID, TicketID: &tk.ID, AssumedRole: "worker",
+			Purpose: model.PurposeConflictFix, Backend: "conflictfix-test:cfd", Prompt: "resolve conflicts",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	lastPost := func() (string, bool) {
+		t.Helper()
+		if len(dc.posts) == 0 {
+			t.Fatal("no Discord/system post recorded")
+		}
+		return dc.texts[len(dc.texts)-1], dc.pings[len(dc.pings)-1]
+	}
+	truePings := func(from int) int {
+		n := 0
+		for _, p := range dc.pings[from:] {
+			if p {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Success: stays in_review, drops review-approved/changes-requested, no ping.
+	t1 := mkTicket("conflict fix succeeds", "review-approved", "changes-requested")
+	r1 := cfRun(t1)
+	if _, _, err := lc.Finish(ctx, r1, actor, model.OutcomePROpened, "rebased onto origin/main; resolved AGENTS.md", t1.PRURL, ""); err != nil {
+		t.Fatal(err)
+	}
+	g1, _ := st.GetTicketByKey(ctx, t1.Key)
+	if g1.Status != model.StatusInReview || containsKey(g1.Labels, "review-approved") || containsKey(g1.Labels, "changes-requested") {
+		t.Fatalf("success ticket: %s %v", g1.Status, g1.Labels)
+	}
+	if msg, ping := lastPost(); !strings.Contains(msg, "resolved AGENTS.md") || ping {
+		t.Fatalf("success post/ping: ping=%v msg=%q", ping, msg)
+	}
+
+	// Failure (failed, then blocked on a second run): stays in_review, labels
+	// merge-conflict-manual only, records the reason, and pages once per PR.
+	t2 := mkTicket("conflict fix fails", "review-approved")
+	obs := model.PRObservation{
+		TicketKey: t2.Key, URL: t2.PRURL, Number: t2.Number,
+		HeadRef: "agent/" + strings.ToLower(t2.Key), HeadSHA: "head1",
+		BaseRef: "main", BaseSHA: "base1", Author: "app/shamrock-agents",
+		Mergeable: model.MergeableConflicting, ConflictFiles: []string{"AGENTS.md"},
+	}
+	if res, err := st.RecordPullRequests(ctx, model.PRReport{Project: proj.Slug, PRs: []model.PRObservation{obs}}); err != nil || res.Recorded != 1 {
+		t.Fatalf("probe t2: %+v %v", res, err)
+	}
+	pingBase := len(dc.posts)
+	r2 := cfRun(t2)
+	if _, _, err := lc.Finish(ctx, r2, actor, model.OutcomeFailed, "both sides changed the same logic", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	g2, _ := st.GetTicketByKey(ctx, t2.Key)
+	if g2.Status != model.StatusInReview || !containsKey(g2.Labels, model.LabelMergeConflictManual) ||
+		containsKey(g2.Labels, "agent-failed") || containsKey(g2.Labels, "agent-blocked") || containsKey(g2.Labels, "needs-triage") {
+		t.Fatalf("failed ticket: %s %v", g2.Status, g2.Labels)
+	}
+	if msg, ping := lastPost(); !strings.Contains(msg, "both sides changed the same logic") || !ping {
+		t.Fatalf("failed post/ping: ping=%v msg=%q", ping, msg)
+	}
+	if pr, err := st.GetPullRequestForTicket(ctx, t2.ID); err != nil || pr.ManualReason != "both sides changed the same logic" {
+		t.Fatalf("manual reason: %+v %v", pr, err)
+	}
+	// A second failure on the same ticket/PR does not page again.
+	r2b := cfRun(t2)
+	if _, _, err := lc.Finish(ctx, r2b, actor, model.OutcomeBlocked, "blocked on another PR", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	g2b, _ := st.GetTicketByKey(ctx, t2.Key)
+	if g2b.Status != model.StatusInReview || containsKey(g2b.Labels, "agent-blocked") || !containsKey(g2b.Labels, model.LabelMergeConflictManual) {
+		t.Fatalf("blocked ticket: %s %v", g2b.Status, g2b.Labels)
+	}
+	if msg, ping := lastPost(); !strings.Contains(msg, "blocked on another PR") || ping {
+		t.Fatalf("second failure post/ping: ping=%v msg=%q", ping, msg)
+	}
+	if n := truePings(pingBase); n != 1 {
+		t.Fatalf("operator paged %d times for one ticket/PR, want 1", n)
+	}
+
+	// Unreported (watchdog abandon): also manual, no needs-triage, one page.
+	t3 := mkTicket("conflict fix goes quiet")
+	r3 := cfRun(t3)
+	if _, err := lc.Abandon(ctx, r3, model.RunAbandoned, "it went idle", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	g3, _ := st.GetTicketByKey(ctx, t3.Key)
+	if g3.Status != model.StatusInReview || !containsKey(g3.Labels, model.LabelMergeConflictManual) || containsKey(g3.Labels, "needs-triage") {
+		t.Fatalf("unreported ticket: %s %v", g3.Status, g3.Labels)
+	}
+	if msg, ping := lastPost(); !strings.Contains(msg, "it went idle") || !ping {
+		t.Fatalf("unreported post/ping: ping=%v msg=%q", ping, msg)
+	}
+
+	// needs_info stays as today: needs-info label, no manual label.
+	t4 := mkTicket("conflict fix asks")
+	r4 := cfRun(t4)
+	if _, _, err := lc.Finish(ctx, r4, actor, model.OutcomeNeedsInfo, "which side should win?", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	g4, _ := st.GetTicketByKey(ctx, t4.Key)
+	if g4.Status != model.StatusInReview || !containsKey(g4.Labels, "needs-info") || containsKey(g4.Labels, model.LabelMergeConflictManual) {
+		t.Fatalf("needs-info ticket: %s %v", g4.Status, g4.Labels)
+	}
+
+	// A successful conflict fix after an older review is a delta stale review
+	// at once, with the previous review and reviewed head available.
+	t6 := mkTicket("rebased PR needs delta review", "review-approved")
+	rv, err := st.CreateRun(ctx, model.AgentRun{
+		ProjectID: proj.ID, TicketID: &t6.ID, AssumedRole: "reviewer",
+		Backend: "pi:claude", Prompt: "review", ReviewHeadSHA: "oldreviewedhead",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE agent_runs SET status='finished', outcome='done', outcome_summary='verdict approve: looks good',
+		  finished_at=now()-interval '2 hours', reported_at=now()-interval '2 hours', created_at=now()-interval '2 hours'
+		WHERE id=$1`, rv.ID); err != nil {
+		t.Fatal(err)
+	}
+	rf := cfRun(t6)
+	if _, _, err := lc.Finish(ctx, rf, actor, model.OutcomePROpened, "rebased onto origin/main", t6.PRURL, ""); err != nil {
+		t.Fatal(err)
+	}
+	g6, _ := st.GetTicketByKey(ctx, t6.Key)
+	if g6.Status != model.StatusInReview || containsKey(g6.Labels, "review-approved") {
+		t.Fatalf("delta ticket: %s %v", g6.Status, g6.Labels)
+	}
+	b, err := orchestration.BuildBrief(ctx, st, proj.Slug, 24*time.Hour, orchestration.DefaultConflictSettleAfter, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deltaItem *orchestration.Item
+	for i := range b.StaleReviews {
+		if b.StaleReviews[i].Key == t6.Key {
+			deltaItem = &b.StaleReviews[i]
+		}
+	}
+	if deltaItem == nil || !strings.Contains(deltaItem.Why, "rebased since its last review") {
+		t.Fatalf("conflict fix not a delta stale review: %+v", b.StaleReviews)
+	}
+	delta, ok, err := orchestration.DeltaReviewFor(ctx, st, g6, nil)
+	if err != nil || !ok || delta.PreviousReview != "verdict approve: looks good" || delta.ReviewedHead != "oldreviewedhead" {
+		t.Fatalf("delta context: %+v ok=%v err=%v", delta, ok, err)
+	}
+	prompt := orchestration.ReviewPrompt(g6, fmt.Sprint(t6.Number), delta)
+	for _, want := range []string{"verdict approve: looks good", "git range-diff oldreviewedhead...HEAD", "delta re-review"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("delta prompt lacks %q:\n%s", want, prompt)
+		}
+	}
+
+	// A fix-up worker that reports pr_opened on an in_review ticket is also a
+	// delta stale review with no 24h wait (today's gap).
+	t7 := mkTicket("fix-up on in review")
+	rv7, err := st.CreateRun(ctx, model.AgentRun{
+		ProjectID: proj.ID, TicketID: &t7.ID, AssumedRole: "reviewer",
+		Backend: "pi:claude", Prompt: "review",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE agent_runs SET status='finished', outcome='done', outcome_summary='verdict changes_requested: fix it',
+		  finished_at=now()-interval '2 hours', reported_at=now()-interval '2 hours', created_at=now()-interval '2 hours'
+		WHERE id=$1`, rv7.ID); err != nil {
+		t.Fatal(err)
+	}
+	rw, err := st.CreateRun(ctx, model.AgentRun{
+		ProjectID: proj.ID, TicketID: &t7.ID, AssumedRole: "worker",
+		Backend: "conflictfix-test:cfd", Prompt: "fix review",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := lc.Finish(ctx, rw, actor, model.OutcomePROpened, "addressed the review", t7.PRURL, ""); err != nil {
+		t.Fatal(err)
+	}
+	b, err = orchestration.BuildBrief(ctx, st, proj.Slug, 24*time.Hour, orchestration.DefaultConflictSettleAfter, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, it := range b.StaleReviews {
+		if it.Key == t7.Key {
+			found = strings.Contains(it.Why, "rebased since its last review")
+		}
+	}
+	if !found {
+		t.Fatalf("fix-up worker not a delta stale review: %+v", b.StaleReviews)
+	}
+}
+
 type testWorkloadVerifier struct{ issuer, subject, azp string }
 
 func (v testWorkloadVerifier) VerifyWorkload(context.Context, string) (string, string, string, error) {
@@ -867,6 +1119,7 @@ type recordingChannels struct {
 	st    *store.Store
 	posts []discord.PostTarget
 	texts []string
+	pings []bool
 }
 
 func (r *recordingChannels) Enabled() bool { return true }
@@ -876,9 +1129,10 @@ func (r *recordingChannels) EnsureBoardChannel(context.Context, model.Project) (
 func (r *recordingChannels) EnsureTicketThread(context.Context, model.Ticket) (model.ChannelBinding, error) {
 	return model.ChannelBinding{}, nil
 }
-func (r *recordingChannels) Post(ctx context.Context, target discord.PostTarget, actorID *string, assumedRole, sessionID, authorDisplay string, trust model.TrustTier, content string, _ bool, _ *discord.MessageEmbed) (model.ChannelMessage, error) {
+func (r *recordingChannels) Post(ctx context.Context, target discord.PostTarget, actorID *string, assumedRole, sessionID, authorDisplay string, trust model.TrustTier, content string, ping bool, _ *discord.MessageEmbed) (model.ChannelMessage, error) {
 	r.posts = append(r.posts, target)
 	r.texts = append(r.texts, content)
+	r.pings = append(r.pings, ping)
 	var sid *string
 	if sessionID != "" {
 		sid = &sessionID

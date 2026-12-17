@@ -810,7 +810,7 @@ func (s *Server) registerOrchestrationTools() {
 		Description: "The board sorted for an orchestrator pass: answered (the operator replied to questions), awaiting_operator (leave these), " +
 			"triage, conflicted (in-review PRs ready for an automatic conflict fix, each with a conflict block: number, head/base SHA, files, " +
 			"hours conflicted, attempts, why), conflicts_manual (conflicting PRs that need a human, with the reason), stale_reviews (PRs waiting " +
-			"too long for a review; conflicted tickets are left out), changes_requested (a review asked for changes; conflict:true when its PR " +
+			"too long for a review, plus in-review PRs changed since their last review for a delta re-review; conflicted tickets are left out), changes_requested (a review asked for changes; conflict:true when its PR " +
 			"conflicts), ready (free to dispatch), unreported (runs that ended without reporting or failed), in_flight (active runs). " +
 			"Leased tickets and tickets with active runs are left out.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args projectArgs) (*sdkmcp.CallToolResult, any, error) {
@@ -897,7 +897,9 @@ func (s *Server) registerOrchestrationTools() {
 		Name: "dispatch_review",
 		Description: "Queue a review of a ticket's pull request by the strongest model with budget at or above the reviewer tier. " +
 			"The reviewer reads the PR in a checkout of its head, comments on it with gh (never approving or merging), and reports a verdict, " +
-			"which labels the ticket (review-approved) or sends it back to ready (changes-requested).",
+			"which labels the ticket (review-approved) or sends it back to ready (changes-requested). When the ticket's last pr_opened " +
+			"worker or conflict-fix run is newer than its last review, the reviewer gets a delta-review brief: the previous review and " +
+			"the git range-diff of the new head against the reviewed head.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args reviewArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -929,6 +931,22 @@ func (s *Server) registerOrchestrationTools() {
 		if err != nil {
 			return errResult(err.Error())
 		}
+		var pr *model.PullRequest
+		if got, err := s.store.GetPullRequestForTicket(ctx, t.ID); err == nil {
+			pr = &got
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return errResult(err.Error())
+		}
+		prompt := orchestration.ReviewPrompt(t, n)
+		if delta, ok, err := orchestration.DeltaReviewFor(ctx, s.store, t, pr); err != nil {
+			return errResult(err.Error())
+		} else if ok {
+			prompt = orchestration.ReviewPrompt(t, n, delta)
+		}
+		var reviewHead string
+		if pr != nil {
+			reviewHead = pr.HeadSHA
+		}
 		pid := c.Principal.ID
 		run, err := s.store.CreateRun(ctx, model.AgentRun{
 			ProjectID:              proj.ID,
@@ -936,10 +954,11 @@ func (s *Server) registerOrchestrationTools() {
 			RequestedByPrincipalID: &pid,
 			AssumedRole:            "reviewer",
 			Backend:                choice.Backend,
-			Prompt:                 orchestration.ReviewPrompt(t, n),
+			Prompt:                 prompt,
 			Status:                 model.RunQueued,
 			ModelNote:              choice.Note,
 			ParentRunID:            parent,
+			ReviewHeadSHA:          reviewHead,
 		})
 		if err != nil {
 			return errResult(err.Error())

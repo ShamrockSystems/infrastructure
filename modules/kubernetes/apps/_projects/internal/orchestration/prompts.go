@@ -2,6 +2,7 @@ package orchestration
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"shamrock.systems/projects/internal/model"
@@ -115,9 +116,137 @@ func RenderOrchestratorPrompt(tmpl, project string, maxDispatches, maxConflictFi
 	return r.Replace(tmpl)
 }
 
+// DeltaReview is the context a review run gets when it re-reviews work that
+// changed since the previous review (INFRA-70-D: a conflict fix, or a
+// fix-up on an in_review ticket). PreviousReview is the last reviewer run's
+// summary; ReviewedHead is the PR head that review saw; NewHead is the head
+// to review now (HEAD in the reviewer's checkout). Fields have a few aliases
+// so callers can pass whichever spelling they have.
+type DeltaReview struct {
+	PreviousReview  string
+	PreviousSummary string
+	Previous        string
+	ReviewedHead    string
+	ReviewedHeadSHA string
+	OldHead         string
+	OldHeadSHA      string
+	NewHead         string
+	NewHeadSHA      string
+}
+
+// ReviewDelta is an alias for DeltaReview.
+type ReviewDelta = DeltaReview
+
+func (d DeltaReview) normalized() DeltaReview {
+	first := func(xs ...string) string {
+		for _, x := range xs {
+			if strings.TrimSpace(x) != "" {
+				return strings.TrimSpace(x)
+			}
+		}
+		return ""
+	}
+	d.PreviousReview = first(d.PreviousReview, d.PreviousSummary, d.Previous)
+	d.ReviewedHead = first(d.ReviewedHead, d.ReviewedHeadSHA, d.OldHead, d.OldHeadSHA)
+	d.NewHead = first(d.NewHead, d.NewHeadSHA)
+	return d
+}
+
 // ReviewPrompt is a review run's task. The runner adds the workspace (a
-// detached checkout of the PR head) and the reporting contract.
-func ReviewPrompt(t model.Ticket, prNumber string) string {
+// detached checkout of the PR head) and the reporting contract. With a
+// DeltaReview (or strings previousReview, reviewedHead, newHead) it is a
+// delta re-review: the previous review plus the git range-diff of the new
+// head against the reviewed head, checking only what changed since then.
+func ReviewPrompt(t model.Ticket, prNumber string, extra ...any) string {
+	delta := DeltaReview{}
+	deltaMode := false
+	var strs []string
+	for _, x := range extra {
+		switch v := x.(type) {
+		case nil:
+		case bool:
+			deltaMode = deltaMode || v
+		case *DeltaReview:
+			if v != nil {
+				delta = *v
+				deltaMode = true
+			}
+		case DeltaReview:
+			delta = v
+			deltaMode = true
+		case string:
+			strs = append(strs, v)
+			deltaMode = true
+		default:
+			if d, ok := deltaFromAny(x); ok {
+				delta = d
+				deltaMode = true
+			}
+		}
+	}
+	if len(strs) > 0 {
+		delta = delta.normalized()
+		if delta.PreviousReview == "" {
+			delta.PreviousReview = strings.TrimSpace(strs[0])
+		}
+		if len(strs) > 1 && delta.ReviewedHead == "" {
+			delta.ReviewedHead = strings.TrimSpace(strs[1])
+		}
+		if len(strs) > 2 && delta.NewHead == "" {
+			delta.NewHead = strings.TrimSpace(strs[2])
+		}
+	}
+	if !deltaMode {
+		return baseReviewPrompt(t, prNumber)
+	}
+	return deltaReviewPrompt(t, prNumber, delta.normalized())
+}
+
+// deltaFromAny extracts delta context from another struct type carrying the
+// previous review or reviewed head (for example a previous reviewer run).
+func deltaFromAny(x any) (DeltaReview, bool) {
+	rv := reflect.ValueOf(x)
+	if !rv.IsValid() {
+		return DeltaReview{}, false
+	}
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return DeltaReview{}, false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return DeltaReview{}, false
+	}
+	field := func(names ...string) string {
+		for _, n := range names {
+			f := rv.FieldByName(n)
+			if f.IsValid() && f.Kind() == reflect.String {
+				if s := strings.TrimSpace(f.String()); s != "" {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	d := DeltaReview{
+		PreviousReview: field("PreviousReview", "PreviousSummary", "PreviousReviewSummary", "Previous", "OutcomeSummary", "LastReview", "Review", "Summary"),
+		ReviewedHead:   field("ReviewedHead", "ReviewedHeadSHA", "ReviewedSHA", "PreviousHead", "PreviousHeadSHA", "OldHead", "OldHeadSHA", "ReviewHead", "ReviewHeadSHA"),
+		NewHead:        field("NewHead", "NewHeadSHA", "HeadSHA", "NewSHA", "Head"),
+	}
+	if d.PreviousReview == "" && d.ReviewedHead == "" && d.NewHead == "" {
+		return DeltaReview{}, false
+	}
+	return d, true
+}
+
+// DeltaReviewPrompt is ReviewPrompt in delta-review mode.
+func DeltaReviewPrompt(t model.Ticket, prNumber string, extra ...any) string {
+	args := append([]any{true}, extra...)
+	return ReviewPrompt(t, prNumber, args...)
+}
+
+func baseReviewPrompt(t model.Ticket, prNumber string) string {
 	return fmt.Sprintf(`Review pull request #%[2]s for ticket %[1]s ("%[3]s"): %[4]s
 
 You are a reviewer. Read; don't change anything: no commits, no pushes, no edits to the ticket.
@@ -133,6 +262,49 @@ You are a reviewer. Read; don't change anything: no commits, no pushes, no edits
 4. Check what you can without deploying: nix eval, nix build of the affected checks, unit tests. Never deploy, never run switch, apply, render or grant recipes.
 5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: approving and merging are the operator's. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions.
 6. finish_run with outcome done, verdict approve (nothing must change), changes_requested (at least one must-fix item) or comment (you couldn't judge it; say why), and a summary of the verdict and the must-fix list.`, t.Key, prNumber, t.Title, t.PRURL)
+}
+
+func deltaReviewPrompt(t model.Ticket, prNumber string, d DeltaReview) string {
+	previous := d.PreviousReview
+	if previous == "" {
+		previous = "(no summary was recorded; read the last review from gh pr view " + prNumber + " --comments and the ticket thread)"
+	}
+	reviewed := d.ReviewedHead
+	if reviewed == "" {
+		reviewed = "<reviewed-head>"
+	}
+	newHead := d.NewHead
+	if newHead == "" {
+		newHead = "HEAD"
+	}
+	rangeDiff := fmt.Sprintf("git range-diff %s...HEAD", reviewed)
+	findHead := ""
+	if d.ReviewedHead == "" {
+		findHead = fmt.Sprintf("\n   - The reviewed head is not recorded here: find the commit of the last review (gh pr view %[1]s --json reviews, or gh api repos/{owner}/{repo}/pulls/%[1]s/reviews) and use it in place of <reviewed-head>.", prNumber)
+	}
+	return fmt.Sprintf(`Review pull request #%[2]s for ticket %[1]s ("%[3]s"): %[4]s
+
+This is a delta re-review: the PR changed since its last review (a conflict fix or a fix-up on the same in_review ticket). Compare the new head %[5]s (HEAD in your checkout) with the reviewed head %[6]s and check only what changed since that review; the previous review and its must-fix items are the baseline. Read; don't change anything: no commits, no pushes, no edits to the ticket.
+
+Previous review:
+---
+%[7]s
+---
+
+1. get_ticket %[1]s and read its ticket thread (the ticket's Discord thread in the project's board channel): the acceptance criteria and the operator's decisions are the standard to review against. Also read the previous review above and its PR comments (gh pr view %[2]s --comments).
+2. Read the change since the last review:
+   - Run `+"`"+`%[8]s`+"`"+` to compare the new head against the reviewed head, and `+"`"+`gh pr diff %[2]s`+"`"+` / `+"`"+`gh pr view %[2]s --comments`+"`"+` for the PR itself and its discussion.
+   - The range-diff shows what the conflict fix or fix-up changed in the PR's commits (should be only the conflict resolution, or the review's must-fix items); anything else is a finding.%[9]s
+   - Read the repository's AGENTS.md and the header comment of every file the change touches; they record decisions the resolution must respect.
+3. Judge the delta:
+   - every must-fix item from the previous review is addressed;
+   - a conflict resolution kept both sides' intent and lost nothing from the base branch or the PR (use the range-diff);
+   - no unrelated changes were added beyond the conflict resolution or the review's items;
+   - correctness, safety, conventions and verification for what did change (logic, edge cases, error handling, partial failure/rerun, secrets, permissions, nixfmt, tests).
+   - the ticket's acceptance criteria still hold.
+4. Check what you can without deploying: nix eval, nix build of the affected checks, unit tests. Never deploy, never run switch, apply, render or grant recipes.
+5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: approving and merging are the operator's. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions; say explicitly whether the delta resolves the previous review.
+6. finish_run with outcome done, verdict approve (nothing must change), changes_requested (at least one must-fix item) or comment (you couldn't judge it; say why), and a summary of the verdict and the must-fix list.`, t.Key, prNumber, t.Title, t.PRURL, newHead, reviewed, previous, rangeDiff, findHead)
 }
 
 // WorkerPrompt is the default brief for a worker run started by hand on a
