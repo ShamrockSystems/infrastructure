@@ -92,7 +92,7 @@ let
         tier = 2;
         backend = "go:deepseek-v4.1-flash:high";
         quota = "opencode-go";
-        max_concurrent = 3;
+        max_concurrent = 6;
         notes = "OpenCode Go";
       }
       {
