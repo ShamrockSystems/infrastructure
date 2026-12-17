@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,17 +20,24 @@ import (
 	"shamrock.systems/projects/internal/store"
 )
 
-type InternalServer struct {
-	store     *store.Store
-	verifier  auth.WorkloadVerifier
-	signer    *auth.TokenSigner
-	mcp       *mcp.Server
-	lifecycle *lifecycle.Service
-	dispatch  *dispatch.Dispatcher
+// SteeringAcker is told when the runner acknowledges a steering message, so
+// the Discord bot can mark the operator's original message (✅ on delivery).
+type SteeringAcker interface {
+	SteerAcked(ctx context.Context, steeringID, status string)
 }
 
-func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *auth.TokenSigner, mcpSrv *mcp.Server, lc *lifecycle.Service, dp *dispatch.Dispatcher) *InternalServer {
-	return &InternalServer{
+type InternalServer struct {
+	store      *store.Store
+	verifier   auth.WorkloadVerifier
+	signer     *auth.TokenSigner
+	mcp        *mcp.Server
+	lifecycle  *lifecycle.Service
+	dispatch   *dispatch.Dispatcher
+	steerAcker SteeringAcker
+}
+
+func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *auth.TokenSigner, mcpSrv *mcp.Server, lc *lifecycle.Service, dp *dispatch.Dispatcher, ackers ...SteeringAcker) *InternalServer {
+	s := &InternalServer{
 		dispatch:  dp,
 		store:     st,
 		verifier:  verifier,
@@ -37,6 +45,10 @@ func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *
 		mcp:       mcpSrv,
 		lifecycle: lc,
 	}
+	if len(ackers) > 0 {
+		s.steerAcker = ackers[0]
+	}
+	return s
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -489,6 +501,9 @@ func (s *InternalServer) handleRunnerSteerAck(w http.ResponseWriter, r *http.Req
 	if err := s.store.MarkSteeringDone(r.Context(), id, req.Status, req.Error); err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.steerAcker != nil {
+		s.steerAcker.SteerAcked(r.Context(), id, req.Status)
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

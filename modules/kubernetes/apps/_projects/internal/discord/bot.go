@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -136,6 +137,19 @@ type Bot struct {
 	// presenceWake is a one-slot wake-up for the presence refresh loop; run
 	// changes, even bursts of them, collapse into one pending refresh.
 	presenceWake chan struct{}
+
+	// steerMu guards steerAcks, the mapping from a queued steering row to
+	// the operator's Discord message it came from, so the runner's ack can
+	// mark that message with ✅. It is in-memory only: after a restart the
+	// message is still recorded and the steering still delivered, just
+	// without the ack reaction.
+	steerMu   sync.Mutex
+	steerAcks map[string]steerAckTarget
+}
+
+type steerAckTarget struct {
+	channelID string
+	messageID string
 }
 
 func New(cfg config.Config, st *store.Store) *Bot {
@@ -144,6 +158,7 @@ func New(cfg config.Config, st *store.Store) *Bot {
 		webhooks:     make(map[string]*discordgo.Webhook),
 		webhookIDs:   make(map[string]bool),
 		presenceWake: make(chan struct{}, 1),
+		steerAcks:    make(map[string]steerAckTarget),
 	}
 	if st != nil {
 		b.store = st
@@ -840,10 +855,22 @@ func (b *Bot) Post(
 // ── Gateway Event Handlers ───────────────────────────────────────────────────
 
 func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
-	if m.Author == nil || m.GuildID != b.cfg.DiscordGuildID {
+	if m == nil || m.Message == nil || m.Author == nil || m.GuildID != b.cfg.DiscordGuildID {
+		return
+	}
+	// Only human chat messages are ingested. Thread-created/thread-starter
+	// cards, pins, joins and other system events carry no operator text and
+	// must never be stored or steered.
+	if m.Type != discordgo.MessageTypeDefault && m.Type != discordgo.MessageTypeReply {
 		return
 	}
 	if m.Author.ID == b.botUserID {
+		return
+	}
+	// Webhooks are the bot's own mirrors (or another integration's): never
+	// treat them as an operator speaking, even if a webhook id is not in
+	// our cache yet after a restart.
+	if m.WebhookID != "" {
 		return
 	}
 	b.webhookMu.Lock()
@@ -857,38 +884,228 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 	defer cancel()
 
 	binding, err := b.store.GetBindingByChannelID(ctx, m.ChannelID)
-	if err != nil || !binding.Managed {
+	if err != nil {
+		slog.Info("discord: ignoring message in unknown channel", "channel_id", m.ChannelID, "author_id", m.Author.ID, "err", err)
 		return
 	}
-	trust := model.TrustForeign
-	var actorID *string
-	display := m.Author.Username
+	ownerType, ownerID, ok := bindingScope(binding)
+	if !ok {
+		slog.Info("discord: ignoring message in unsupported or unmanaged channel", "channel_id", m.ChannelID, "kind", binding.Kind, "owner_type", binding.OwnerType, "state", binding.State, "author_id", m.Author.ID)
+		return
+	}
+
+	var principal *model.Principal
+	if p, err := b.store.GetPrincipalByDiscordID(ctx, m.Author.ID); err == nil {
+		principal = &p
+	}
 	var memberRoles []string
 	if m.Member != nil {
 		memberRoles = m.Member.Roles
 	}
-	if b.isOperatorActor(m.Author.ID, memberRoles) {
-		trust = model.TrustOperator
-	}
-	if p, err := b.store.GetPrincipalByDiscordID(ctx, m.Author.ID); err == nil {
-		actorID = &p.ID
-		trust = p.TrustTier
-		if p.DisplayName != "" {
-			display = p.DisplayName
+	trust := b.inboundTrust(m.Author.ID, memberRoles, principal)
+	display := m.Author.Username
+	var actorID *string
+	if principal != nil {
+		actorID = &principal.ID
+		if principal.DisplayName != "" {
+			display = principal.DisplayName
 		}
 	}
+	assumedRole := ""
+	if trust == model.TrustOperator {
+		assumedRole = "operator"
+	}
 	msgID := m.ID
-	_, _ = b.store.AppendMessage(ctx, model.ChannelMessage{
+	if _, err := b.store.AppendMessage(ctx, model.ChannelMessage{
 		BindingID:        &binding.ID,
-		OwnerType:        binding.OwnerType,
-		OwnerID:          binding.OwnerID,
+		OwnerType:        ownerType,
+		OwnerID:          ownerID,
 		Source:           "discord",
 		DiscordMessageID: &msgID,
 		ActorPrincipalID: actorID,
+		AssumedRole:      assumedRole,
 		AuthorDisplay:    display,
 		TrustTier:        trust,
 		Content:          m.Content,
-	})
+		Attachments:      attachmentURLs(m.Attachments),
+	}); err != nil {
+		slog.Warn("discord: failed to record inbound message", "channel_id", m.ChannelID, "message_id", m.ID, "err", err)
+		return
+	}
+
+	// Only operator-trust messages are ever steered: foreign or internal
+	// senders are recorded for history, but cannot inject text into a run's
+	// terminal.
+	if trust == model.TrustOperator {
+		b.steerOperatorMessage(ctx, ownerType, ownerID, m.Message)
+	}
+}
+
+// bindingScope resolves a binding that may receive inbound chat and slash
+// commands: a managed active ticket thread, or a managed active project
+// board channel. Legacy, archived, deleted, epic and hand-made thread
+// bindings are not valid scopes.
+func bindingScope(b model.ChannelBinding) (model.ChannelOwnerType, string, bool) {
+	if !b.Managed || b.State != "active" {
+		return "", "", false
+	}
+	switch b.Kind {
+	case model.ChannelKindThread:
+		if b.OwnerType == model.OwnerTicket {
+			return model.OwnerTicket, b.OwnerID, true
+		}
+	case model.ChannelKindChannel:
+		if b.OwnerType == model.OwnerProject {
+			return model.OwnerProject, b.OwnerID, true
+		}
+	}
+	return "", "", false
+}
+
+// trustRank orders trust tiers so a mapped principal can raise a sender's
+// trust but never lower operator role/ID trust.
+func trustRank(t model.TrustTier) int {
+	switch t {
+	case model.TrustOperator:
+		return 3
+	case model.TrustInternal:
+		return 2
+	case model.TrustForeign:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// inboundTrust is the trust of an inbound Discord message: operator role or
+// IDs give operator trust; a mapped principal may only raise it.
+func (b *Bot) inboundTrust(authorID string, roles []string, principal *model.Principal) model.TrustTier {
+	trust := model.TrustForeign
+	if b.isOperatorActor(authorID, roles) {
+		trust = model.TrustOperator
+	}
+	if principal != nil && trustRank(principal.TrustTier) > trustRank(trust) {
+		trust = principal.TrustTier
+	}
+	return trust
+}
+
+// attachmentURLs encodes Discord attachment URLs for channel_messages.
+func attachmentURLs(atts []*discordgo.MessageAttachment) json.RawMessage {
+	if len(atts) == 0 {
+		return nil
+	}
+	urls := make([]string, 0, len(atts))
+	for _, a := range atts {
+		if a != nil && a.URL != "" {
+			urls = append(urls, a.URL)
+		}
+	}
+	if len(urls) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(urls)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+// steerOperatorMessage queues an operator-trust Discord message for the run
+// that should see it: a ticket thread's active run(s), or a board channel's
+// active no-ticket orchestrator run(s). It frames thread replies with the
+// ticket key so the agent knows where the text came from. It also adds the
+// 👀 reaction once at least one steering row is queued.
+func (b *Bot) steerOperatorMessage(ctx context.Context, ownerType model.ChannelOwnerType, ownerID string, m *discordgo.Message) {
+	var (
+		runs    []model.AgentRun
+		message string
+	)
+	switch ownerType {
+	case model.OwnerTicket:
+		ticket, err := b.store.GetTicketByID(ctx, ownerID)
+		if err != nil {
+			slog.Warn("discord: operator reply for unknown ticket", "ticket_id", ownerID, "err", err)
+			return
+		}
+		runs, err = b.store.ListActiveRunsForTicket(ctx, ticket.ID)
+		if err != nil {
+			slog.Warn("discord: failed to list ticket runs for operator reply", "ticket", ticket.Key, "err", err)
+			return
+		}
+		message = fmt.Sprintf("[Operator reply in %s's Discord thread] %s", ticket.Key, m.Content)
+	case model.OwnerProject:
+		active, err := b.store.ListActiveRunsForProject(ctx, ownerID, true)
+		if err != nil {
+			slog.Warn("discord: failed to list project runs for operator message", "project_id", ownerID, "err", err)
+			return
+		}
+		for _, r := range active {
+			if r.AssumedRole == "orchestrator" {
+				runs = append(runs, r)
+			}
+		}
+		message = m.Content
+	default:
+		return
+	}
+	if len(runs) == 0 {
+		return
+	}
+	queued := false
+	for _, run := range runs {
+		sm, err := b.store.EnqueueSteering(ctx, run.ID, m.Author.ID, model.SteerQueue, message)
+		if err != nil {
+			slog.Warn("discord: failed to queue operator steering", "run_id", run.ID, "err", err)
+			continue
+		}
+		b.rememberSteerAck(sm.ID, m.ChannelID, m.ID)
+		queued = true
+	}
+	if !queued {
+		return
+	}
+	api, err := b.transport()
+	if err != nil {
+		return
+	}
+	if err := api.MessageReactionAdd(m.ChannelID, m.ID, "👀"); err != nil {
+		slog.Warn("discord: failed to add queued reaction", "channel_id", m.ChannelID, "message_id", m.ID, "err", err)
+	}
+}
+
+func (b *Bot) rememberSteerAck(steeringID, channelID, messageID string) {
+	if steeringID == "" {
+		return
+	}
+	b.steerMu.Lock()
+	if b.steerAcks == nil {
+		b.steerAcks = make(map[string]steerAckTarget)
+	}
+	b.steerAcks[steeringID] = steerAckTarget{channelID: channelID, messageID: messageID}
+	b.steerMu.Unlock()
+}
+
+// SteerAcked is called when the runner acknowledges a steering message. A
+// delivered steering row marks the operator's Discord message with ✅; the
+// pending mapping is dropped either way.
+func (b *Bot) SteerAcked(ctx context.Context, steeringID, status string) {
+	b.steerMu.Lock()
+	target, ok := b.steerAcks[steeringID]
+	if ok {
+		delete(b.steerAcks, steeringID)
+	}
+	b.steerMu.Unlock()
+	if !ok || status != "delivered" {
+		return
+	}
+	api, err := b.transport()
+	if err != nil {
+		return
+	}
+	if err := api.MessageReactionAdd(target.channelID, target.messageID, "✅"); err != nil {
+		slog.Warn("discord: failed to add ack reaction", "channel_id", target.channelID, "message_id", target.messageID, "err", err)
+	}
 }
 
 func (b *Bot) onMessageUpdate(s *discordgo.Session, m *discordgo.MessageUpdate) {
@@ -925,6 +1142,9 @@ func (b *Bot) registerCommands(s *discordgo.Session) error {
 		{
 			Name:        "sessions",
 			Description: "List active herdr sessions attached to this channel",
+			Options: []*discordgo.ApplicationCommandOption{
+				{Type: discordgo.ApplicationCommandOptionBoolean, Name: "all", Description: "In a board channel, include runs attached to tickets (default: project runs without a ticket)"},
+			},
 		},
 		{
 			Name:        "run",
@@ -952,6 +1172,7 @@ func (b *Bot) registerCommands(s *discordgo.Session) error {
 						{Name: "immediate (send right now)", Value: "immediate"},
 					},
 				},
+				{Type: discordgo.ApplicationCommandOptionBoolean, Name: "all", Description: "In a board channel, include runs attached to tickets (default: project runs without a ticket)"},
 			},
 		},
 		{
@@ -969,6 +1190,7 @@ func (b *Bot) registerCommands(s *discordgo.Session) error {
 						{Name: "immediate", Value: "immediate"},
 					},
 				},
+				{Type: discordgo.ApplicationCommandOptionBoolean, Name: "all", Description: "In a board channel, include runs attached to tickets (default: project runs without a ticket)"},
 			},
 		},
 		{
@@ -977,6 +1199,7 @@ func (b *Bot) registerCommands(s *discordgo.Session) error {
 			Options: []*discordgo.ApplicationCommandOption{
 				{Type: discordgo.ApplicationCommandOptionString, Name: "session", Description: "Target session (required when multiple sessions are attached)", Autocomplete: true},
 				{Type: discordgo.ApplicationCommandOptionBoolean, Name: "kill", Description: "Kill the session instead of just interrupting"},
+				{Type: discordgo.ApplicationCommandOptionBoolean, Name: "all", Description: "In a board channel, include runs attached to tickets (default: project runs without a ticket)"},
 			},
 		},
 	}
@@ -1026,7 +1249,7 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 	}
 
 	binding, err := b.store.GetBindingByChannelID(ctx, i.ChannelID)
-	if err != nil || !binding.Managed {
+	if _, _, ok := bindingScope(binding); err != nil || !ok {
 		respondEphemeral(s, i, "This thread or board channel is not managed by Projects.")
 		return
 	}
@@ -1049,6 +1272,13 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 // activeRunsForBinding lists the active runs attached to a thread (its
 // ticket's runs) or to a board channel (the project's runs without a ticket).
 func (b *Bot) activeRunsForBinding(ctx context.Context, binding model.ChannelBinding) ([]model.AgentRun, error) {
+	return b.activeRunsForBindingScope(ctx, binding, false)
+}
+
+// activeRunsForBindingScope lists the active runs the slash commands act on:
+// a ticket thread's ticket runs; a board channel's project runs without a
+// ticket normally, or every active project run when all is true.
+func (b *Bot) activeRunsForBindingScope(ctx context.Context, binding model.ChannelBinding, all bool) ([]model.AgentRun, error) {
 	if binding.Kind == model.ChannelKindThread || binding.OwnerType == model.OwnerTicket {
 		return b.store.ListActiveRunsForTicket(ctx, binding.OwnerID)
 	}
@@ -1057,17 +1287,18 @@ func (b *Bot) activeRunsForBinding(ctx context.Context, binding model.ChannelBin
 		if err != nil {
 			return nil, err
 		}
-		return b.store.ListActiveRunsForProject(ctx, ep.ProjectID, true)
+		return b.store.ListActiveRunsForProject(ctx, ep.ProjectID, !all)
 	}
-	return b.store.ListActiveRunsForProject(ctx, binding.OwnerID, true)
+	return b.store.ListActiveRunsForProject(ctx, binding.OwnerID, !all)
 }
 
 func (b *Bot) handleAutocomplete(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate) {
 	binding, err := b.store.GetBindingByChannelID(ctx, i.ChannelID)
-	if err != nil {
+	if _, _, ok := bindingScope(binding); err != nil || !ok {
 		return
 	}
-	runs, _ := b.activeRunsForBinding(ctx, binding)
+	all := optBool(i.ApplicationCommandData().Options, "all")
+	runs, _ := b.activeRunsForBindingScope(ctx, binding, all)
 	var choices []*discordgo.ApplicationCommandOptionChoice
 	for _, r := range runs {
 		addr := r.HCAddr
@@ -1134,7 +1365,8 @@ func ResolveTargetRun(runs []model.AgentRun, selector string) (model.AgentRun, e
 }
 
 func (b *Bot) cmdSessions(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding) {
-	runs, err := b.activeRunsForBinding(ctx, binding)
+	all := optBool(i.ApplicationCommandData().Options, "all")
+	runs, err := b.activeRunsForBindingScope(ctx, binding, all)
 	if err != nil {
 		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
 		return
@@ -1158,6 +1390,32 @@ func (b *Bot) cmdSessions(ctx context.Context, s *discordgo.Session, i *discordg
 	respondEphemeral(s, i, strings.Join(lines, "\n"))
 }
 
+// runScopeForBinding resolves the project and optional ticket a /run in
+// this binding attaches to. A ticket thread defaults to its ticket; the
+// board channel makes a project run without a ticket unless a ticket key is
+// given explicitly.
+func (b *Bot) runScopeForBinding(ctx context.Context, binding model.ChannelBinding) (string, *string, error) {
+	switch {
+	case binding.Kind == model.ChannelKindThread || binding.OwnerType == model.OwnerTicket:
+		t, err := b.store.GetTicketByID(ctx, binding.OwnerID)
+		if err != nil {
+			return "", nil, err
+		}
+		id := t.ID
+		return t.ProjectID, &id, nil
+	case binding.OwnerType == model.OwnerEpic:
+		ep, err := b.store.GetEpic(ctx, binding.OwnerID)
+		if err != nil {
+			return "", nil, err
+		}
+		return ep.ProjectID, nil, nil
+	case binding.OwnerType == model.OwnerProject:
+		return binding.OwnerID, nil, nil
+	default:
+		return "", nil, errors.New("unsupported binding")
+	}
+}
+
 func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
 	opts := i.ApplicationCommandData().Options
 	prompt := optString(opts, "prompt")
@@ -1174,26 +1432,10 @@ func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	}
 	backend = choice.Backend
 
-	var projectID string
-	var ticketID *string
-	switch {
-	case binding.Kind == model.ChannelKindThread || binding.OwnerType == model.OwnerTicket:
-		t, err := b.store.GetTicketByID(ctx, binding.OwnerID)
-		if err != nil {
-			respondEphemeral(s, i, "Failed to resolve ticket.")
-			return
-		}
-		projectID = t.ProjectID
-		ticketID = &t.ID
-	case binding.OwnerType == model.OwnerEpic:
-		ep, err := b.store.GetEpic(ctx, binding.OwnerID)
-		if err != nil {
-			respondEphemeral(s, i, "Failed to resolve epic project.")
-			return
-		}
-		projectID = ep.ProjectID
-	default:
-		projectID = binding.OwnerID
+	projectID, ticketID, err := b.runScopeForBinding(ctx, binding)
+	if err != nil {
+		respondEphemeral(s, i, "Failed to resolve this thread or board channel.")
+		return
 	}
 	if ticketKey != "" {
 		t, err := b.store.GetTicketByKey(ctx, ticketKey)
@@ -1234,7 +1476,8 @@ func (b *Bot) cmdSteer(ctx context.Context, s *discordgo.Session, i *discordgo.I
 	if mode == "" {
 		mode = model.SteerQueue
 	}
-	runs, err := b.activeRunsForBinding(ctx, binding)
+	all := optBool(opts, "all")
+	runs, err := b.activeRunsForBindingScope(ctx, binding, all)
 	if err != nil {
 		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
 		return
@@ -1268,7 +1511,8 @@ func (b *Bot) cmdBroadcast(ctx context.Context, s *discordgo.Session, i *discord
 	if mode == "" {
 		mode = model.SteerQueue
 	}
-	runs, err := b.activeRunsForBinding(ctx, binding)
+	all := optBool(opts, "all")
+	runs, err := b.activeRunsForBindingScope(ctx, binding, all)
 	if err != nil {
 		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
 		return
@@ -1288,7 +1532,8 @@ func (b *Bot) cmdStop(ctx context.Context, s *discordgo.Session, i *discordgo.In
 	selector := optString(opts, "session")
 	kill := optBool(opts, "kill")
 
-	runs, err := b.activeRunsForBinding(ctx, binding)
+	all := optBool(opts, "all")
+	runs, err := b.activeRunsForBindingScope(ctx, binding, all)
 	if err != nil {
 		respondEphemeral(s, i, "Failed to query sessions: "+err.Error())
 		return
