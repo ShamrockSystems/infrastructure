@@ -33,6 +33,10 @@ type Server struct {
 	// ReviewStaleAfter: a PR in review this long without a review run is
 	// listed for one in the orchestration brief.
 	ReviewStaleAfter time.Duration
+	// ConflictSettleAfter: a detected conflict younger than this is left
+	// out of the brief's conflicted list so a merge wave can settle
+	// (default 30 minutes).
+	ConflictSettleAfter time.Duration
 	// MaxDispatchesPerPass caps the runs one orchestrator pass may queue.
 	MaxDispatchesPerPass int
 }
@@ -804,8 +808,11 @@ func (s *Server) registerOrchestrationTools() {
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name: "get_orchestration_brief",
 		Description: "The board sorted for an orchestrator pass: answered (the operator replied to questions), awaiting_operator (leave these), " +
-			"triage, stale_reviews (PRs waiting too long for a review), changes_requested (a review asked for changes), ready (free to dispatch), " +
-			"unreported (runs that ended without reporting or failed), in_flight (active runs). Leased tickets and tickets with active runs are left out.",
+			"triage, conflicted (in-review PRs ready for an automatic conflict fix, each with a conflict block: number, head/base SHA, files, " +
+			"hours conflicted, attempts, why), conflicts_manual (conflicting PRs that need a human, with the reason), stale_reviews (PRs waiting " +
+			"too long for a review; conflicted tickets are left out), changes_requested (a review asked for changes; conflict:true when its PR " +
+			"conflicts), ready (free to dispatch), unreported (runs that ended without reporting or failed), in_flight (active runs). " +
+			"Leased tickets and tickets with active runs are left out.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args projectArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -814,7 +821,11 @@ func (s *Server) registerOrchestrationTools() {
 		if stale <= 0 {
 			stale = 24 * time.Hour
 		}
-		b, err := orchestration.BuildBrief(ctx, s.store, args.Project, stale, time.Now())
+		settle := s.ConflictSettleAfter
+		if settle <= 0 {
+			settle = orchestration.DefaultConflictSettleAfter
+		}
+		b, err := orchestration.BuildBrief(ctx, s.store, args.Project, stale, settle, time.Now())
 		if err != nil {
 			return errResult(err.Error())
 		}

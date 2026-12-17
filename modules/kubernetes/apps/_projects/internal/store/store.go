@@ -2353,6 +2353,21 @@ func (s *Store) LastRunAt(ctx context.Context, ticketID, role string) (*time.Tim
 	return t, err
 }
 
+// LastConflictFixEndedAt returns when the latest conflict-fix run on a
+// ticket ended, or nil if none has ended. The brief uses it to require a
+// probe newer than the last resolver run before offering another fix
+// (INFRA-75): otherwise the old conflicting row is just "resolution pushed;
+// waiting for the next probe". Active runs are excluded by status.
+func (s *Store) LastConflictFixEndedAt(ctx context.Context, ticketID string) (*time.Time, error) {
+	var t *time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT max(COALESCE(finished_at, reported_at, created_at))
+		FROM agent_runs
+		WHERE ticket_id = $1 AND purpose = $2 AND status NOT IN `+activeRunStatusesSQL,
+		ticketID, string(model.PurposeConflictFix)).Scan(&t)
+	return t, err
+}
+
 // LastTransitionTo returns when a ticket last moved into a status.
 func (s *Store) LastTransitionTo(ctx context.Context, ticketID string, to model.TicketStatus) (*time.Time, error) {
 	var t *time.Time
