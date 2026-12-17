@@ -61,6 +61,46 @@
 # do not need sharding. `selectAllByDefault: true` picks up every VM*Scrape
 # in the cluster, and external label `cluster=hellebore` marks every sample.
 #
+# Pod logs: one VLAgent (`vlagent-hellebore`) runs on every node as a
+# DaemonSet (the operator switches VLAgent to DaemonSet mode when
+# `spec.k8sCollector.enabled` is true and adds the cluster-wide read RBAC on
+# pods, namespaces and nodes plus the `/var/log` (read-only) and `/var/lib`
+# (read-only) hostPath mounts). It follows `/var/log/pods`, enriches each
+# line with the pod metadata it reads from the API and remote-writes native
+# VictoriaLogs format to
+# `http://vlsingle-hellebore.monitoring.svc:9428/insert/native`.
+#   - Stream fields are the four low-cardinality join keys every query uses:
+#     `kubernetes.pod_namespace`, `kubernetes.pod_name`,
+#     `kubernetes.container_name` and `kubernetes.pod_node_name`. Pod labels
+#     are attached as ordinary fields (`kubernetes.pod_labels.*`), not as
+#     stream fields: they are cheap to carry for this many pods and useful
+#     for filtering, but values such as `pod-template-hash` change on every
+#     rollout, and VictoriaLogs indexes every stream field.
+#   - The remote-write queue and the collector's read checkpoints live on our
+#     own hostPath volume `/vlagent-data` (`type: DirectoryOrCreate`): the
+#     queue is `/vlagent-data/remotewrite`, capped at 1 GiB by
+#     `remoteWriteSettings.maxDiskUsagePerURL`, and the checkpoints are
+#     `/vlagent-data/checkpoints.json`. So a pod restart while VLSingle is
+#     down neither drops queued logs nor re-reads the node's log files from
+#     the start. We set `spec.tmpDataPath` to the mount point so the operator
+#     skips its own untyped collector-mode hostPath volume and uses ours
+#     instead.
+#   - No namespace is filtered out (`excludeFilter`): a read-only 15-second
+#     sample of every running pod's logs on 2026-12-17 (139 pods,
+#     `kubectl logs --since=15s`, message text only) came to roughly 0.6 GB a
+#     day raw (rook-ceph ~40%, istio-system ~25%, kubevirt and argocd ~13%
+#     each; CRI headers and metadata fields add a few hundred MB before
+#     VictoriaLogs' compression). That is small enough that nothing is noisy
+#     enough to exclude; `excludeFilter` stays off. vlagent's own few log
+#     lines per node are collected as well.
+#   - Tolerations: one `operator: Exists` toleration, so the collector also
+#     runs on any node tainted later (there are none today). Requests are
+#     50m / 128Mi and the memory limit 512Mi, on top of each node's 4 GiB /
+#     2 CPU system reserve and 2 GiB per OSD.
+#   - Kubernetes Events are not collected: VLAgent has no Kubernetes Events
+#     collector. A separate Events watcher (for example kube-eventer) that
+#     posts to VictoriaLogs' HTTP ingestion is a later ticket if wanted.
+#
 # Scrapes:
 #   - kubelet and cAdvisor: two VMNodeScrape objects over HTTPS on port
 #     10250, verified against the ServiceAccount CA (no insecureSkipVerify),
@@ -267,6 +307,71 @@
               storageClassName = "ceph-block";
               accessModes = [ "ReadWriteOnce" ];
               resources.requests.storage = "50Gi";
+            };
+          };
+        }
+
+        # VLAgent: every node's pod logs into VLSingle. See the header for the
+        # stream fields, the hostPath queue and why nothing is filtered.
+        {
+          apiVersion = "operator.victoriametrics.com/v1";
+          kind = "VLAgent";
+          metadata = {
+            inherit name namespace;
+          };
+          spec = {
+            k8sCollector = {
+              enabled = true;
+              streamFields = [
+                "kubernetes.pod_namespace"
+                "kubernetes.pod_name"
+                "kubernetes.container_name"
+                "kubernetes.pod_node_name"
+              ];
+              # Labels are ordinary fields, not stream fields (see header).
+              includePodLabels = true;
+              checkpointsPath = "/vlagent-data/checkpoints.json";
+            };
+            # Our own hostPath mount, so the directory is created on the node
+            # and both the checkpoints and the remote-write queue live in it.
+            tmpDataPath = "/vlagent-data";
+            volumes = [
+              {
+                name = "vlagent-data";
+                hostPath = {
+                  path = "/var/lib/vlagent-data";
+                  type = "DirectoryOrCreate";
+                };
+              }
+            ];
+            volumeMounts = [
+              {
+                name = "vlagent-data";
+                mountPath = "/vlagent-data";
+              }
+            ];
+            remoteWriteSettings = {
+              tmpDataPath = "/vlagent-data/remotewrite";
+              maxDiskUsagePerURL = "1GiB";
+            };
+            remoteWrite = [
+              {
+                # vlagent remote-writes native VictoriaLogs format.
+                url = "http://vlsingle-${name}.${namespace}.svc:9428/insert/native";
+              }
+            ];
+            tolerations = [
+              {
+                operator = "Exists";
+              }
+            ];
+            useDefaultResources = false;
+            resources = {
+              requests = {
+                cpu = "50m";
+                memory = "128Mi";
+              };
+              limits.memory = "512Mi";
             };
           };
         }
