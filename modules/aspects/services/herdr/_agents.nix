@@ -522,50 +522,50 @@ in
       # it. Claude Code, agy and opencode have no nanokvm-* entries at all
       # (`remove` on their files below); how to add one back for a session:
       # ~/.config/herdr/docs/nanokvm.md (repo docs/herdr/nanokvm.md).
-      # shamrock-projects stays enabled.
+      # shamrock-projects stays enabled and is `deferred` by default
+      # (INFRA-34-D / INFRA-49): an interactive pi session pays one
+      # mcp_servers listing line and declares none of its 10.6 KB of tool
+      # schemas; tool_search can still load any server tool on demand.
+      # Dispatched runs need their role's tools without a search, so the
+      # runner gives each pi run its own PI_CODING_AGENT_DIR with an mcp.json
+      # that sets `exposure = "hidden"` and lists just that role's tools as
+      # `direct` (worker 9, reviewer 6, orchestrator 16; see
+      # modules/kubernetes/apps/_projects/internal/runner/pi_mcp.go).
+      # On 2026-12-16 a worker on claude-bridge (INFRA-2) loaded deferred
+      # tools with tool_search, called the names tool_search printed
+      # (`mcp__shamrock_projects__...`), and got "No such tool available"
+      # every time (through the bridge they are declared under another
+      # prefix), then wrote its report into its own terminal, which nobody
+      # reads; per-backend verification of direct tools is the gate.
+      # Claude Code, agy and opencode have no run-role override here: their
+      # own configs declare all shamrock-projects tools and the server's
+      # virtual-role RBAC limits what a role may do.
       #
-      # shamrock-projects' reporting tools are `direct`: a dispatched run
-      # must be able to call them without a search. On 2026-12-16 a worker
-      # on claude-bridge (INFRA-2) loaded them with tool_search, called the
-      # names tool_search printed (`mcp__shamrock_projects__...`), got "No
-      # such tool available" every time (through the bridge they are
-      # declared under another prefix), gave up, and wrote its report into
-      # its own terminal, which nobody reads. The rest stay deferred.
-      ".pi/agent/mcp.json".force.mcpServers =
-        (lib.mapAttrs (name: url: {
-          inherit url;
-          enabled = false;
-          exposure = "deferred";
-          description = "NanoKVM console (screenshot, keyboard, mouse) of ${lib.removePrefix "nanokvm-" name}";
-        }) nanokvmMcpServers)
-        // lib.optionalAttrs hasProjects {
-          shamrock-projects = {
-            command = "project-mcp";
+      # `remove` deletes the toolExposure map an older seed wrote: a deep
+      # merge never drops a key, so without it every tool would stay direct.
+      ".pi/agent/mcp.json" = {
+        remove = [
+          [
+            "mcpServers"
+            "shamrock-projects"
+            "toolExposure"
+          ]
+        ];
+        force.mcpServers =
+          (lib.mapAttrs (name: url: {
+            inherit url;
+            enabled = false;
             exposure = "deferred";
-            toolExposure = lib.genAttrs [
-              "whoami"
-              "get_board"
-              "get_ticket"
-              "claim_ticket"
-              "post_message"
-              "read_messages"
-              "transition_ticket"
-              "page_operator"
-              "finish_run"
-              # An orchestrator pass's tools. create_ticket is direct too:
-              # a pass files sub-tickets from a refinement plan without a
-              # tool_search detour.
-              "get_capacity"
-              "get_orchestration_brief"
-              "request_clarification"
-              "update_ticket"
-              "dispatch_run"
-              "dispatch_review"
-              "create_ticket"
-            ] (_: "direct");
-            description = "Shamrock Projects Kanban boards, tickets, leases, orchestration, and Discord chat";
+            description = "NanoKVM console (screenshot, keyboard, mouse) of ${lib.removePrefix "nanokvm-" name}";
+          }) nanokvmMcpServers)
+          // lib.optionalAttrs hasProjects {
+            shamrock-projects = {
+              command = "project-mcp";
+              exposure = "deferred";
+              description = "Shamrock Projects Kanban boards, tickets, leases, orchestration, and Discord chat";
+            };
           };
-        };
+      };
 
       # A deep merge never drops a key an older seed wrote, so the
       # nanokvm-* entries are deleted by path before `force` (pi keeps them
