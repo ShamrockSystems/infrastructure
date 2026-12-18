@@ -158,6 +158,7 @@ in
             ./nixbot-effects-iets.patch
             ./nixbot-notify.patch
             ./nixbot-ignore-fork-prs.patch
+            ./nixbot-base-refresh.patch
           ];
         };
         iets = inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.default;
