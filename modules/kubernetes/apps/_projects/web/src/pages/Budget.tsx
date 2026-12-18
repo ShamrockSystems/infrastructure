@@ -1,9 +1,10 @@
 // Model budget: the Nix catalog defaults beside the live overrides the
 // dispatcher lays over them on every call. Policy knobs and each model's
-// tier and max_concurrent are editable with budget:manage; quota, label
-// and backend stay Nix-only. Saving writes the whole override document and
-// refreshes capacity, because the next dispatch, capacity check and runner
-// claim see it immediately.
+// tier, max_concurrent and enabled state are editable with budget:manage;
+// quota, label and backend stay Nix-only. Saving writes the whole override
+// document and refreshes capacity, because the next dispatch, capacity
+// check and runner claim see it immediately. A disabled model stays listed
+// but automatic selection skips it and explicit requests are refused.
 import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
 import { CatalogModel, CatalogOverrides, CatalogResponse, ModelOverride, PolicyOverride, api } from '../api';
 import { fullDate } from '../lib/format';
@@ -28,6 +29,7 @@ interface PolicyDraft {
 interface ModelDraft {
   tier: Field<number>;
   max_concurrent: Field<string>;
+  disabled: Field<boolean>;
 }
 
 interface Draft {
@@ -69,6 +71,7 @@ function draftFrom(c: CatalogResponse): Draft {
         value: om?.max_concurrent != null ? String(om.max_concurrent) : m.max_concurrent ? String(m.max_concurrent) : '',
         overridden: om?.max_concurrent != null,
       },
+      disabled: { value: om?.disabled ?? m.disabled ?? false, overridden: om?.disabled != null },
     };
   }
   return {
@@ -125,7 +128,8 @@ function buildOverrides(d: Draft): CatalogOverrides {
       const n = parseNum(m.max_concurrent.value);
       if (n !== null) mo.max_concurrent = n;
     }
-    if (mo.tier !== undefined || mo.max_concurrent !== undefined) models[id] = mo;
+    if (m.disabled.overridden) mo.disabled = m.disabled.value;
+    if (mo.tier !== undefined || mo.max_concurrent !== undefined || mo.disabled !== undefined) models[id] = mo;
   }
   return Object.keys(models).length ? { policy, models } : { policy };
 }
@@ -246,6 +250,8 @@ export function BudgetPage() {
   const resetModelTier = (m: CatalogModel) => updateModel(m.id, { tier: { value: m.tier, overridden: false } });
   const resetModelMax = (m: CatalogModel) =>
     updateModel(m.id, { max_concurrent: { value: m.max_concurrent ? String(m.max_concurrent) : '', overridden: false } });
+  const resetModelDisabled = (m: CatalogModel) =>
+    updateModel(m.id, { disabled: { value: m.disabled ?? false, overridden: false } });
 
   const tierOptions = createMemo(() => {
     const c = cat();
@@ -295,7 +301,7 @@ export function BudgetPage() {
       </div>
       <p class="muted">
         Nix holds the catalog defaults; these overrides live in the database and beat them on every dispatch, capacity check and runner claim without a
-        restart. Policy knobs and each model's tier and max concurrent runs are editable; a model's quota, label and backend stay in Nix.
+        restart. Policy knobs and each model's tier, max concurrent runs and enabled state are editable; a model's quota, label and backend stay in Nix.
       </p>
       <Show when={cat() && !editable()}>
         <p class="muted small">
@@ -517,14 +523,15 @@ export function BudgetPage() {
             <section class="card-section">
               <h2>Models</h2>
               <p class="muted small">
-                Model ids, labels, quotas and backends are read-only from Nix. Override a model's tier or concurrency limit; leaving a field at its default
-                uses Nix.
+                Model ids, labels, quotas and backends are read-only from Nix. Override a model's tier, concurrency limit or enabled state; leaving a field
+                at its default uses Nix. A disabled model stays in the catalog but is never dispatched (automatically or by name).
               </p>
               <div class="table-wrap">
                 <table class="table budget-table budget-models">
                   <thead>
                     <tr>
                       <th>Model</th>
+                      <th>Enabled</th>
                       <th>Quota</th>
                       <th>Tier</th>
                       <th>Max concurrent</th>
@@ -533,19 +540,60 @@ export function BudgetPage() {
                   <tbody>
                     <For each={c().defaults.models}>
                       {(m) => {
-                        const md = () => draft().models[m.id] || { tier: { value: m.tier, overridden: false }, max_concurrent: { value: '', overridden: false } };
+                        const md = () =>
+                          draft().models[m.id] || {
+                            tier: { value: m.tier, overridden: false },
+                            max_concurrent: { value: '', overridden: false },
+                            disabled: { value: m.disabled ?? false, overridden: false },
+                          };
                         const defaultMax = m.max_concurrent || 0;
                         const tierOverridden = () => md().tier.overridden;
                         const maxOverridden = () => md().max_concurrent.overridden;
+                        const disabledOverridden = () => md().disabled.overridden;
+                        const disabledNow = () => md().disabled.value;
                         const meta = () => metaTitle(c().overrides?.models?.[m.id]);
                         return (
-                          <tr>
+                          <tr classList={{ 'budget-disabled': disabledNow() }}>
                             <td>
                               <strong>{m.label}</strong>
+                              <Show when={disabledNow()}>
+                                <Badge tone="warn">disabled</Badge>
+                              </Show>
                               <div class="muted small mono">{m.id}</div>
                               <Show when={m.notes}>
                                 <div class="muted small">{m.notes}</div>
                               </Show>
+                            </td>
+                            <td>
+                              <div class="budget-cell">
+                                <label class="row" title={disabledNow() ? 'Disabled: allow dispatching again' : 'Enabled: stop automatic and explicit dispatch'}>
+                                  <span class="switch">
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`Enabled for ${m.id}`}
+                                      checked={!disabledNow()}
+                                      disabled={!editable()}
+                                      onChange={(e) =>
+                                        updateModel(m.id, { disabled: { value: !e.currentTarget.checked, overridden: true } })
+                                      }
+                                    />
+                                    <span />
+                                  </span>
+                                  <span>{disabledNow() ? 'Disabled' : 'Enabled'}</span>
+                                </label>
+                                <div class="row small">
+                                  <span class="muted">Default: enabled</span>
+                                  <OverrideTag
+                                    overridden={disabledOverridden()}
+                                    editable={editable()}
+                                    meta={meta()}
+                                    onReset={() => resetModelDisabled(m)}
+                                  />
+                                </div>
+                                <Show when={disabledNow()}>
+                                  <span class="warn-text small">Selection skips this model and explicit requests for it are refused.</span>
+                                </Show>
+                              </div>
                             </td>
                             <td>
                               <Show when={m.quota} fallback={<span class="muted">none</span>}>

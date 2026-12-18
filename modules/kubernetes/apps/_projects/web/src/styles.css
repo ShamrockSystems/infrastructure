@@ -584,6 +584,7 @@ kbd { font-family: var(--mono); font-size: 11px; color: var(--muted); border: 1p
 .budget-table select { width: 100%; max-width: 260px; }
 .budget-table input[type='number'] { width: 110px; }
 .budget-cell { display: flex; flex-direction: column; gap: 4px; min-width: 160px; }
+.budget-models tr.budget-disabled td { background: var(--warn-soft); }
 details summary { cursor: pointer; }
 .roles { display: flex; flex-direction: column; gap: 6px; }
 .role-card { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 12px; background: var(--bg-2); }

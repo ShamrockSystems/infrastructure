@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -244,6 +245,8 @@ func TestValidate(t *testing.T) {
 			"helium":      {MaxConcurrent: ptr(5)}, // above the Nix default is allowed
 			"opus":        {Tier: ptr(1)},
 			"deepseek-cc": {MaxConcurrent: ptr(3)},
+			"flash-next":  {Disabled: ptr(true)},
+			"deepseek":    {Disabled: ptr(false)},
 		},
 	}
 	if err := c.Validate(good); err != nil {
@@ -253,18 +256,19 @@ func TestValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, o := range map[string]Overrides{
-		"unknown model":        {Models: map[string]ModelOverride{"sonnet": {Tier: ptr(2)}}},
-		"unknown orchestrator": {Policy: PolicyOverride{Orchestrator: ptr("sonnet")}},
-		"empty orchestrator":   {Policy: PolicyOverride{Orchestrator: ptr("")}},
-		"tier 0":               {Models: map[string]ModelOverride{"opus": {Tier: ptr(0)}}},
-		"tier 5":               {Models: map[string]ModelOverride{"opus": {Tier: ptr(5)}}},
-		"max_concurrent 0":     {Models: map[string]ModelOverride{"opus": {MaxConcurrent: ptr(0)}}},
-		"reviewer tier 5":      {Policy: PolicyOverride{ReviewerMinTier: ptr(5)}},
-		"trivial tier 0":       {Policy: PolicyOverride{TrivialMaxTier: ptr(0)}},
-		"reserve 0":            {Policy: PolicyOverride{Reserve5hPct: ptr(0.0)}},
-		"reserve 101":          {Policy: PolicyOverride{Reserve5hPct: ptr(101.0)}},
-		"pace slack -1":        {Policy: PolicyOverride{PaceSlackPct: ptr(-1.0)}},
-		"pace slack 150":       {Policy: PolicyOverride{PaceSlackPct: ptr(150.0)}},
+		"unknown model":          {Models: map[string]ModelOverride{"sonnet": {Tier: ptr(2)}}},
+		"unknown disabled model": {Models: map[string]ModelOverride{"sonnet": {Disabled: ptr(true)}}},
+		"unknown orchestrator":   {Policy: PolicyOverride{Orchestrator: ptr("sonnet")}},
+		"empty orchestrator":     {Policy: PolicyOverride{Orchestrator: ptr("")}},
+		"tier 0":                 {Models: map[string]ModelOverride{"opus": {Tier: ptr(0)}}},
+		"tier 5":                 {Models: map[string]ModelOverride{"opus": {Tier: ptr(5)}}},
+		"max_concurrent 0":       {Models: map[string]ModelOverride{"opus": {MaxConcurrent: ptr(0)}}},
+		"reviewer tier 5":        {Policy: PolicyOverride{ReviewerMinTier: ptr(5)}},
+		"trivial tier 0":         {Policy: PolicyOverride{TrivialMaxTier: ptr(0)}},
+		"reserve 0":              {Policy: PolicyOverride{Reserve5hPct: ptr(0.0)}},
+		"reserve 101":            {Policy: PolicyOverride{Reserve5hPct: ptr(101.0)}},
+		"pace slack -1":          {Policy: PolicyOverride{PaceSlackPct: ptr(-1.0)}},
+		"pace slack 150":         {Policy: PolicyOverride{PaceSlackPct: ptr(150.0)}},
 	} {
 		if err := c.Validate(o); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -291,5 +295,181 @@ func TestValidateWithoutTierNames(t *testing.T) {
 	got, _ := c.Apply(Overrides{Models: map[string]ModelOverride{"b": {Tier: ptr(2)}}})
 	if !slices.Equal(ids(got), []string{"a", "b"}) {
 		t.Fatalf("tie must keep catalog order: %v", ids(got))
+	}
+}
+
+func TestApplyDisabledOverride(t *testing.T) {
+	c := mustParse(t)
+	st := healthy()
+	got, warnings := c.Apply(Overrides{Models: map[string]ModelOverride{
+		"opus":       {Disabled: ptr(true)},
+		"flash-next": {Disabled: ptr(false)},
+	}})
+	if len(warnings) > 0 {
+		t.Fatalf("disabled overrides: %v", warnings)
+	}
+	if m, ok := c.ByID("opus"); !ok || m.Disabled {
+		t.Fatalf("base catalog changed: %+v ok=%v", m, ok)
+	}
+	if m, ok := got.ByID("opus"); !ok || !m.Disabled {
+		t.Fatalf("opus not disabled: %+v ok=%v", m, ok)
+	}
+	if m, ok := got.ByID("flash-next"); !ok || m.Disabled {
+		t.Fatalf("explicit disabled false must stay enabled: %+v ok=%v", m, ok)
+	}
+	// Disabled models stay in the catalog/All but report unavailable with
+	// a clear reason.
+	if len(got.Models) != len(c.Models) {
+		t.Fatalf("disabled model dropped from catalog: %d vs %d", len(got.Models), len(c.Models))
+	}
+	all := got.All(st)
+	if len(all) != len(c.Models) {
+		t.Fatalf("disabled model dropped from All: %d vs %d", len(all), len(c.Models))
+	}
+	var opusAvail Availability
+	for _, a := range all {
+		if a.ID == "opus" {
+			opusAvail = a
+		}
+	}
+	if opusAvail.ID != "opus" || opusAvail.Available || !strings.Contains(opusAvail.Why, "disabled by operator") {
+		t.Fatalf("disabled availability: %+v", opusAvail)
+	}
+	// Automatic selection skips disabled models and picks the next one.
+	if ch, err := got.Resolve(Request{Role: "worker"}, st); err != nil || ch.ModelID != "helium" || !strings.Contains(ch.Note, "opus: disabled by operator") {
+		t.Fatalf("automatic selection with opus disabled: %+v %v", ch, err)
+	}
+	// An explicit catalog id is refused, not dispatched.
+	if ch, err := got.Resolve(Request{Backend: "opus"}, st); err == nil || !strings.Contains(err.Error(), "disabled by operator") {
+		t.Fatalf("explicit disabled id: %+v %v", ch, err)
+	}
+	// A raw backend spec matching the disabled model is refused too.
+	if ch, err := got.Resolve(Request{Backend: "pi:claude-bridge/claude-opus-5-5:high"}, st); err == nil || !strings.Contains(err.Error(), "disabled by operator") {
+		t.Fatalf("explicit disabled spec: %+v %v", ch, err)
+	}
+	// A raw spec outside the catalog still works as before.
+	if ch, err := got.Resolve(Request{Backend: "qwen4:low"}, st); err != nil || ch.Backend != "qwen4:low" || ch.ModelID != "" {
+		t.Fatalf("raw spec: %+v %v", ch, err)
+	}
+
+	// All models at the requested tier disabled: automatic selection
+	// reports no capacity and names the disabled models.
+	nothing, warnings := c.Apply(Overrides{Models: map[string]ModelOverride{
+		"opus":            {Disabled: ptr(true)},
+		"helium":          {Disabled: ptr(true)},
+		"deepseek-cc-max": {Disabled: ptr(true)},
+	}})
+	if len(warnings) > 0 {
+		t.Fatal(warnings)
+	}
+	if _, err := nothing.Resolve(Request{Role: "worker", TierMin: 3}, st); !errors.Is(err, ErrNoCapacity) || !strings.Contains(err.Error(), "disabled by operator") {
+		t.Fatalf("all tier >= 3 disabled: %v", err)
+	}
+}
+
+func TestResolveDisabledDefaultOrchestrator(t *testing.T) {
+	c := mustParse(t)
+	st := healthy()
+	// policy.orchestrator points at deepseek by default. With it disabled,
+	// a default orchestrator request is refused (not silently switched).
+	disabled, warnings := c.Apply(Overrides{Models: map[string]ModelOverride{
+		"deepseek": {Disabled: ptr(true)},
+	}})
+	if len(warnings) > 0 {
+		t.Fatal(warnings)
+	}
+	if ch, err := disabled.Resolve(Request{Role: "orchestrator"}, st); err == nil || !strings.Contains(err.Error(), "deepseek") || !strings.Contains(err.Error(), "disabled by operator") {
+		t.Fatalf("disabled default orchestrator: %+v %v", ch, err)
+	}
+	if ch, err := disabled.Resolve(Request{Backend: "go:deepseek-v4.1-flash:high"}, st); err == nil || !strings.Contains(err.Error(), "disabled by operator") {
+		t.Fatalf("disabled default orchestrator spec: %+v %v", ch, err)
+	}
+
+	// An overridden orchestrator naming another disabled model is refused
+	// the same way.
+	overridden, warnings := c.Apply(Overrides{
+		Policy: PolicyOverride{Orchestrator: ptr("opus")},
+		Models: map[string]ModelOverride{"opus": {Disabled: ptr(true)}},
+	})
+	if len(warnings) > 0 {
+		t.Fatal(warnings)
+	}
+	if ch, err := overridden.Resolve(Request{Role: "orchestrator"}, st); err == nil || !strings.Contains(err.Error(), "opus") || !strings.Contains(err.Error(), "disabled by operator") {
+		t.Fatalf("disabled overridden orchestrator: %+v %v", ch, err)
+	}
+}
+
+func TestTiersWithBudgetExcludesDisabled(t *testing.T) {
+	c := mustParse(t)
+	st := healthy()
+	if got := c.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2, 3, 4}) {
+		t.Fatalf("healthy tiers: %v", got)
+	}
+	disabled, warnings := c.Apply(Overrides{Models: map[string]ModelOverride{
+		"opus": {Disabled: ptr(true)},
+	}})
+	if len(warnings) > 0 {
+		t.Fatal(warnings)
+	}
+	if got := disabled.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2, 3}) {
+		t.Fatalf("opus disabled: %v", got)
+	}
+	// Tier 3 has two models: disabling one keeps the tier while the other
+	// has budget; disabling both drops it.
+	one, _ := c.Apply(Overrides{Models: map[string]ModelOverride{
+		"helium": {Disabled: ptr(true)},
+	}})
+	if got := one.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2, 3, 4}) {
+		t.Fatalf("helium disabled, Command Code max stays: %v", got)
+	}
+	both, _ := c.Apply(Overrides{Models: map[string]ModelOverride{
+		"opus":            {Disabled: ptr(true)},
+		"helium":          {Disabled: ptr(true)},
+		"deepseek-cc-max": {Disabled: ptr(true)},
+	}})
+	if got := both.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("tiers 3 and 4 all disabled: %v", got)
+	}
+	// Re-enabling an explicitly disabled model restores its tier.
+	reenabled, _ := both.Apply(Overrides{Models: map[string]ModelOverride{
+		"opus": {Disabled: ptr(false)},
+	}})
+	if got := reenabled.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2, 4}) {
+		t.Fatalf("opus re-enabled: %v", got)
+	}
+}
+
+func TestDisabledOverrideIsSetAndJSONRoundTrips(t *testing.T) {
+	for _, v := range []bool{true, false} {
+		o := Overrides{Models: map[string]ModelOverride{"opus": {Disabled: ptr(v)}}}
+		if o.IsZero() {
+			t.Fatalf("disabled=%v override reported zero", v)
+		}
+		raw, err := json.Marshal(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back Overrides
+		if err := json.Unmarshal(raw, &back); err != nil {
+			t.Fatal(err)
+		}
+		got := back.Models["opus"].Disabled
+		if got == nil || *got != v {
+			t.Fatalf("disabled=%v JSON round-trip = %v (raw %s)", v, got, raw)
+		}
+	}
+	// Absent/nil is still the zero document.
+	var back Overrides
+	if err := json.Unmarshal([]byte(`{"models":{"opus":{"disabled":null}}}`), &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Models["opus"].Disabled != nil || !back.IsZero() {
+		t.Fatalf("null disabled must be unset/zero: %+v", back)
+	}
+	// Apply skips and warns about a disabled override for an unknown model.
+	c := mustParse(t)
+	got, warnings := c.Apply(Overrides{Models: map[string]ModelOverride{"gone": {Disabled: ptr(true)}}})
+	if len(warnings) != 1 || !strings.Contains(warnings[0], `model "gone" ignored`) || !reflect.DeepEqual(got, c) {
+		t.Fatalf("unknown disabled override: warnings=%v got=%+v", warnings, got)
 	}
 }

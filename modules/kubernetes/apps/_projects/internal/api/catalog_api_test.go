@@ -110,6 +110,7 @@ func TestCatalogAPIGet(t *testing.T) {
 		},
 		Models: map[string]catalog.ModelOverride{
 			"alpha":   {Tier: ptr(2), UpdatedBy: "p-budget", UpdatedAt: &updated},
+			"beta":    {Disabled: ptr(true)},
 			"orphan":  {Tier: ptr(3)},
 			"gamma":   {MaxConcurrent: ptr(4)},
 			"missing": {MaxConcurrent: ptr(1)},
@@ -146,6 +147,15 @@ func TestCatalogAPIGet(t *testing.T) {
 	}
 	if a, ok := effectiveModel(view.Effective.Models, "alpha"); !ok || a.Tier != 2 {
 		t.Fatalf("effective alpha = %+v ok=%v", a, ok)
+	}
+	if b := view.Overrides.Models["beta"]; b.Disabled == nil || !*b.Disabled {
+		t.Fatalf("beta disabled override = %+v", b)
+	}
+	if b, ok := effectiveModel(view.Effective.Models, "beta"); !ok || !b.Disabled {
+		t.Fatalf("effective beta should be disabled: %+v ok=%v", b, ok)
+	}
+	if !strings.Contains(rec.Body.String(), `"disabled":false`) {
+		t.Fatalf("GET must expose disabled state on defaults/effective models: %s", rec.Body.String())
 	}
 	if len(view.Tiers) != 4 || view.Tiers[4] != "strong" {
 		t.Fatalf("tiers = %+v", view.Tiers)
@@ -190,7 +200,7 @@ func TestCatalogAPIPut(t *testing.T) {
 	s := catalogAPIServer(t, fs)
 	reader, manager := catalogAPICallers()
 
-	body := `{"policy":{"pace_slack_pct":0},"models":{"alpha":{"tier":2}}}`
+	body := `{"policy":{"pace_slack_pct":0},"models":{"alpha":{"tier":2},"beta":{"disabled":true}}}`
 	rec := callJSON(t, s.handlePutCatalogOverrides, http.MethodPut, "/api/v1/catalog/overrides", body, reader)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("PUT without budget:manage = %d %s, want 403", rec.Code, rec.Body.String())
@@ -215,12 +225,35 @@ func TestCatalogAPIPut(t *testing.T) {
 	if m := fs.overrides.Models["alpha"]; m.Tier == nil || *m.Tier != 2 || m.MaxConcurrent != nil {
 		t.Fatalf("alpha override = %+v", m)
 	}
+	if m := fs.overrides.Models["beta"]; m.Disabled == nil || !*m.Disabled {
+		t.Fatalf("beta disabled override = %+v", m)
+	}
 	var view CatalogView
 	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
 		t.Fatal(err)
 	}
 	if !view.CanEdit || view.Effective.Policy.PaceSlackPct != 0 {
 		t.Fatalf("PUT response = %+v", view)
+	}
+	if b, ok := effectiveModel(view.Effective.Models, "beta"); !ok || !b.Disabled {
+		t.Fatalf("PUT effective beta = %+v ok=%v", b, ok)
+	}
+
+	// Explicit false round-trips as an override (pointer non-nil, false).
+	fs.replaced = false
+	rec = callJSON(t, s.handlePutCatalogOverrides, http.MethodPut, "/api/v1/catalog/overrides", `{"models":{"beta":{"disabled":false}}}`, manager)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT disabled false = %d %s", rec.Code, rec.Body.String())
+	}
+	if m := fs.overrides.Models["beta"]; m.Disabled == nil || *m.Disabled {
+		t.Fatalf("beta explicit enabled override = %+v", m)
+	}
+	view = CatalogView{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := effectiveModel(view.Effective.Models, "beta"); !ok || b.Disabled {
+		t.Fatalf("PUT disabled false effective beta = %+v ok=%v", b, ok)
 	}
 
 	// Null explicitly clears a field too, and the base catalog's Validate
@@ -232,12 +265,14 @@ func TestCatalogAPIPut(t *testing.T) {
 	}
 
 	for name, bad := range map[string]string{
-		"unknown model":        `{"models":{"nope":{"tier":2}}}`,
-		"unknown orchestrator": `{"policy":{"orchestrator":"nope"}}`,
-		"tier out of range":    `{"models":{"alpha":{"tier":7}}}`,
-		"max_concurrent 0":     `{"models":{"alpha":{"max_concurrent":0}}}`,
-		"reserve 0":            `{"policy":{"reserve_5h_pct":0}}`,
-		"malformed json":       `{"policy":`,
+		"unknown model":          `{"models":{"nope":{"tier":2}}}`,
+		"unknown disabled model": `{"models":{"nope":{"disabled":true}}}`,
+		"disabled not bool":      `{"models":{"alpha":{"disabled":"yes"}}}`,
+		"unknown orchestrator":   `{"policy":{"orchestrator":"nope"}}`,
+		"tier out of range":      `{"models":{"alpha":{"tier":7}}}`,
+		"max_concurrent 0":       `{"models":{"alpha":{"max_concurrent":0}}}`,
+		"reserve 0":              `{"policy":{"reserve_5h_pct":0}}`,
+		"malformed json":         `{"policy":`,
 	} {
 		fs.replaced = false
 		rec = callJSON(t, s.handlePutCatalogOverrides, http.MethodPut, "/api/v1/catalog/overrides", bad, manager)

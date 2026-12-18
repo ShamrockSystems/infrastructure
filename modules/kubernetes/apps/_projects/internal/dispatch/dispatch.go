@@ -165,14 +165,15 @@ func (d *Dispatcher) DefaultOrchestrator(ctx context.Context) string {
 }
 
 // AtCapacity reports whether a launched-run count has filled a model's
-// concurrency, for the runner's claims (queued runs don't count there).
-// Pin the catalog with WithEffective first when checking many runs.
+// concurrency (or the model is disabled), for the runner's claims (queued
+// runs don't count there). Pin the catalog with WithEffective first when
+// checking many runs.
 func (d *Dispatcher) AtCapacity(ctx context.Context, backend string, launched int) bool {
 	if d.base == nil {
 		return false
 	}
 	m, ok := d.effectiveOrBase(ctx).ByBackend(backend)
-	return ok && m.MaxConcurrent > 0 && launched >= m.MaxConcurrent
+	return ok && (m.Disabled || (m.MaxConcurrent > 0 && launched >= m.MaxConcurrent))
 }
 
 // TiersWithBudget is the tiers that have a model with budget now, from the
