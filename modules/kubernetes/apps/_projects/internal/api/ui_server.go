@@ -53,6 +53,10 @@ type UIServer struct {
 	// ciReducer derives main-branch CI state from push/check webhooks
 	// (INFRA-134); nil disables it.
 	ciReducer *ci.Reducer
+	// ciNotes posts server-generated CI state notes to open ci-main ticket
+	// threads on canonical ci.main.changed transitions (INFRA-136); nil uses
+	// a lifecycle.Service over store+discord.
+	ciNotes ci.ChangeNotifier
 	// Test overrides for the store/lifecycle dependencies.
 	githubStore  githubEventStore
 	githubMerger githubTicketMerger

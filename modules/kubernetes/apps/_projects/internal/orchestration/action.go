@@ -182,11 +182,13 @@ func (a *TriggerAction) Deliver(ctx context.Context, tx pgx.Tx, sub subscription
 		if ev.TrustTier != model.TrustInternal && ev.TrustTier != model.TrustOperator {
 			return nil
 		}
-	case TriggerDefaultBranchPush:
-		// Only a push to the default branch wakes a pass; queue builds
-		// (gh-readonly-queue/*), tags and other branches never do.
-		var d events.PushData
-		if !decodeEventData(ev, &d) || strings.TrimSpace(d.Ref) != "refs/heads/main" {
+	case TriggerCIChanged:
+		// Only canonical actionable transitions wake a pass: into failing,
+		// effects_failing or stuck, or into green from a non-green state.
+		// Keep a Go check so an outdated stored filter cannot wake for
+		// running/unknown transitions or a green->green echo.
+		var d events.CIMainChangedData
+		if !decodeEventData(ev, &d) || !ciTransitionActionable(d) {
 			return nil
 		}
 	case TriggerReviewLabel:
@@ -234,6 +236,16 @@ func (a *TriggerAction) operatorMessageQualifies(ctx context.Context, tx pgx.Tx,
 	default:
 		return false, nil
 	}
+}
+
+func ciTransitionActionable(d events.CIMainChangedData) bool {
+	switch d.To {
+	case "failing", "effects_failing", "stuck":
+		return true
+	case "green":
+		return d.From != "green"
+	}
+	return false
 }
 
 func capacityGained(ev events.Event) bool {

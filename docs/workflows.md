@@ -58,6 +58,27 @@ one `ci.main.changed` event with stable `ci:<owner/repo>:<branch>:<kind>:<name>`
 fingerprints; the thresholds and their rationale are in the header of
 `modules/kubernetes/apps/projects.nix`.
 
+An actionable canonical transition (into `failing`, `effects_failing`, `stuck`,
+or into `green` from a non-green state) wakes a reactive orchestrator pass
+through a `ci.main.changed` trigger; raw check and push events never trigger
+passes. The trigger starts at the current event tail when installed, and the
+agenda renders a compact line (`main: green -> failing at <sha7>, 3 uncovered`)
+without event free text. The brief carries a read-only `ci` section with the
+branch state, why, head age, red/stuck/last-green/last-finished SHAs and only
+confirmed actionable items (a provisional failure shows only as `why`), each
+with `covered_by` from the open or recent-wontfix `ci-main` ticket covering its
+fingerprint; no check output enters it, and with no push yet it reports
+`unknown` with `unknown_reason` (no backfill). Tickets labelled `ci-main` show a
+read-only derived `ci` section in `get_ticket` (branch state, why, head SHA,
+red/stuck/last-green SHAs, unknown reason, and each `CI-Fingerprint:` line's
+status: `failing`, `covered` or `cleared`, current head SHA and age), while the
+ticket body keeps the static evidence. On those canonical transitions the
+server posts minimal state notes to the threads of open `ci-main` tickets (a
+new failure joining the set, `main green at <sha7>; please close` when cleared,
+`stuck`, and `effects_failing` noting a possible grants failure), tied to the
+state-change event so duplicate deliveries and ticks do not repeat them; the
+notes are internal system messages and do not wake another pass.
+
 ### PR builds and base refresh
 
 nixbot builds a same-repository PR when GitHub sends `opened`,

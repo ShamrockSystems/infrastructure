@@ -279,3 +279,199 @@ func TestCITicketsToolsAgainstPostgres(t *testing.T) {
 	mustCreate(c3, map[string]any{"project": p3.Slug, "title": "pass one", "labels": []string{"ci-main"}, "body_md": body(fp("pass-1"))})
 	refused(c3, "create_ticket", map[string]any{"project": p3.Slug, "title": "pass two", "labels": []string{"ci-main"}, "body_md": body(fp("pass-2"))}, "per pass", "1")
 }
+
+func TestGetTicketCISummaryAgainstPostgres(t *testing.T) {
+	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool := ownConflictFixTestDatabase(t, ctx, url)
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SeedDefaults(ctx, pool, db.SeedConfig{Issuer: "https://id.example/realms/x", OperatorSub: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	var opID string
+	if err := pool.QueryRow(ctx, `SELECT id FROM principals WHERE subject = 'op'`).Scan(&opID); err != nil {
+		t.Fatal(err)
+	}
+	slug := fmt.Sprintf("ciget%d", time.Now().UnixNano()%1_000_000)
+	proj, err := st.CreateProject(ctx, slug, "CIG", "CI get test", "", nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoURL := "https://github.com/ShamrockSystems/infrastructure.git"
+	if _, err := st.UpdateProject(ctx, proj.Slug, store.UpdateProjectParams{RepoURL: &repoURL}); err != nil {
+		t.Fatal(err)
+	}
+	caller := auth.Caller{
+		Principal:    model.Principal{ID: opID, DisplayName: "herdr VM", TrustTier: model.TrustInternal},
+		Role:         model.VirtualRole{Name: "worker"},
+		ProjectScope: []string{proj.Slug},
+	}
+	f1 := "ci:ShamrockSystems/infrastructure:main:build:nixbot/nix-build github:ShamrockSystems/infrastructure#checks.x86_64-linux.foo"
+	f2 := "ci:ShamrockSystems/infrastructure:main:eval:nixbot/nix-eval"
+	f3 := "ci:ShamrockSystems/infrastructure:main:effect:nixbot/effect github:ShamrockSystems/infrastructure#default.deploy-greennet"
+	body := func(fps ...string) string {
+		var b strings.Builder
+		b.WriteString("## Goal\nmain CI\n\n")
+		for _, fp := range fps {
+			b.WriteString("CI-Fingerprint: " + fp + "\n")
+		}
+		return b.String()
+	}
+	t1, err := st.CreateTicket(ctx, store.CreateTicketParams{
+		ProjectID: proj.ID, Title: "open ci-main", Status: model.StatusReady,
+		SourceTrust: model.TrustInternal, Labels: []string{model.LabelCIMain}, BodyMD: body(f1, f2),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := st.CreateTicket(ctx, store.CreateTicketParams{
+		ProjectID: proj.ID, Title: "done ci-main", Status: model.StatusReady,
+		SourceTrust: model.TrustInternal, Labels: []string{model.LabelCIMain}, BodyMD: body(f3),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE tickets SET status = 'done', closed_at = now() WHERE id = $1`, t2.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	const head = "abcdef0123456789abcdef0123456789abcdef01"
+	now := time.Now().UTC()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO ci_status (project_id, branch, repo, head_sha, head_at, state, why,
+			red_since, last_green_sha, unknown_reason, fingerprints, updated_at)
+		VALUES ($1, 'main', 'ShamrockSystems/infrastructure', $2, $3, 'failing',
+			'eval/build failing on abcdef0 (2 item(s))', $4, 'oldgreen', '', ARRAY[$5, $6], $7)
+	`, proj.ID, head, now.Add(-30*time.Minute), now.Add(-20*time.Minute), f1, f3, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO ci_failures (project_id, branch, fingerprint, kind, name, conclusion, head_sha,
+			first_bad_sha, first_seen_at, confirmed_at, updated_at)
+		VALUES ($1, 'main', $2, 'build', 'nixbot/nix-build github:ShamrockSystems/infrastructure#checks.x86_64-linux.foo',
+			'failure', $3, $3, $4, $5, $5)
+	`, proj.ID, f1, head, now.Add(-25*time.Minute), now.Add(-15*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO ci_failures (project_id, branch, fingerprint, kind, name, conclusion, head_sha,
+			first_bad_sha, first_seen_at, cleared_at, updated_at)
+		VALUES ($1, 'main', $2, 'eval', 'nixbot/nix-eval', 'failure', $3, $3, $4, $5, $5)
+	`, proj.ID, f2, head, now.Add(-2*time.Hour), now.Add(-5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO ci_failures (project_id, branch, fingerprint, kind, name, conclusion, head_sha,
+			first_bad_sha, first_seen_at, confirmed_at, updated_at)
+		VALUES ($1, 'main', $2, 'effect', 'nixbot/effect github:ShamrockSystems/infrastructure#default.deploy-greennet',
+			'failure', $3, $3, $4, $5, $5)
+	`, proj.ID, f3, head, now.Add(-25*time.Minute), now.Add(-15*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(st, nil, nil, nil, "https://project.example")
+
+	get := func(key string) map[string]any {
+		t.Helper()
+		text, isErr := callTool(t, srv, caller, "get_ticket", map[string]string{"key": key})
+		if isErr {
+			t.Fatalf("get_ticket %s refused: %s", key, text)
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(text), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	out := get(t1.Key)
+	rawCI, ok := out["ci"].(map[string]any)
+	if !ok {
+		t.Fatalf("get_ticket %s lacks ci section: %v", t1.Key, out)
+	}
+	if rawCI["state"] != "failing" || rawCI["head_sha"] != head || rawCI["last_green_sha"] != "oldgreen" ||
+		rawCI["red_since"] == nil || rawCI["unknown_reason"] != "" {
+		t.Fatalf("ci summary = %v", rawCI)
+	}
+	var ciOut struct {
+		TicketCI struct {
+			State        string `json:"state"`
+			HeadSHA      string `json:"head_sha"`
+			RedSince     string `json:"red_since"`
+			LastGreenSHA string `json:"last_green_sha"`
+			StuckSince   string `json:"stuck_since"`
+			Unknown      string `json:"unknown_reason"`
+			Fingerprints []struct {
+				Fingerprint string `json:"fingerprint"`
+				Status      string `json:"status"`
+				HeadSHA     string `json:"head_sha"`
+				AgeMin      int    `json:"age_min"`
+				CoveredBy   string `json:"covered_by"`
+				ClearedAt   string `json:"cleared_at"`
+			} `json:"fingerprints"`
+		} `json:"ci"`
+	}
+	if err := json.Unmarshal([]byte(mustCallText(t, srv, caller, "get_ticket", map[string]string{"key": t1.Key})), &ciOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(ciOut.TicketCI.Fingerprints) != 2 {
+		t.Fatalf("fingerprints = %+v", ciOut.TicketCI.Fingerprints)
+	}
+	by := map[string]int{}
+	for i, fp := range ciOut.TicketCI.Fingerprints {
+		by[fp.Fingerprint] = i
+	}
+	fp1 := ciOut.TicketCI.Fingerprints[by[f1]]
+	if fp1.Status != "covered" || fp1.CoveredBy != t1.Key || fp1.HeadSHA != head || fp1.AgeMin < 20 {
+		t.Fatalf("covered fingerprint = %+v", fp1)
+	}
+	fp2 := ciOut.TicketCI.Fingerprints[by[f2]]
+	if fp2.Status != "cleared" || fp2.ClearedAt == "" || fp2.AgeMin < 4 {
+		t.Fatalf("cleared fingerprint = %+v", fp2)
+	}
+
+	out2 := get(t2.Key)
+	rawCI2, _ := out2["ci"].(map[string]any)
+	fps2, _ := rawCI2["fingerprints"].([]any)
+	if len(fps2) != 1 {
+		t.Fatalf("done ticket ci = %v", rawCI2)
+	}
+	fp3 := fps2[0].(map[string]any)
+	if fp3["status"] != "failing" || fp3["covered_by"] != nil {
+		t.Fatalf("done ticket active fingerprint = %v", fp3)
+	}
+
+	// A ci-main ticket with no ci_status row shows unknown with the no-backfill reason.
+	slug2 := slug + "u"
+	p2, err := st.CreateProject(ctx, slug2, "CIU", "CI unknown", "", nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t3, err := st.CreateTicket(ctx, store.CreateTicketParams{
+		ProjectID: p2.ID, Title: "unknown ci-main", Status: model.StatusReady,
+		SourceTrust: model.TrustInternal, Labels: []string{model.LabelCIMain}, BodyMD: body(f1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller.ProjectScope = []string{p2.Slug}
+	out3 := get(t3.Key)
+	rawCI3, _ := out3["ci"].(map[string]any)
+	if rawCI3["state"] != "unknown" || !strings.Contains(fmt.Sprint(rawCI3["unknown_reason"]), "no push to main") {
+		t.Fatalf("unknown ci section = %v", rawCI3)
+	}
+}
+
+func mustCallText(t *testing.T, srv *Server, caller auth.Caller, name string, args any) string {
+	t.Helper()
+	text, isErr := callTool(t, srv, caller, name, args)
+	if isErr {
+		t.Fatalf("%s refused: %s", name, text)
+	}
+	return text
+}

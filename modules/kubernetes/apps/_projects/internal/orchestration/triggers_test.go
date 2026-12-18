@@ -41,26 +41,58 @@ func TestTriggerSpecFilters(t *testing.T) {
 		return ok
 	}
 
-	push := triggerSpecByNote(t, TriggerDefaultBranchPush)
+	// Raw check and push events are not trigger specs at all (INFRA-136).
+	for _, spec := range TriggerSpecs("infrastructure") {
+		for _, typ := range spec.Filter.Types {
+			if typ == events.TypeGithubPush || typ == events.TypeGithubCheckRunCreated ||
+				typ == events.TypeGithubCheckRunCompleted || typ == events.TypeGithubCheckSuiteRequested ||
+				typ == events.TypeGithubCheckSuiteCompleted {
+				t.Fatalf("raw event %q is still a trigger spec (%s)", typ, spec.Note)
+			}
+		}
+	}
+
+	ciChanged := triggerSpecByNote(t, TriggerCIChanged)
 	for _, tc := range []struct {
 		name string
-		ref  string
+		from string
+		to   string
 		want bool
 	}{
-		{"main", "refs/heads/main", true},
-		{"merge queue", "refs/heads/gh-readonly-queue/main/pr-12-abc123", false},
-		{"tag", "refs/tags/v1.2.3", false},
-		{"other branch", "refs/heads/agent/infra-12", false},
+		{"into failing", "running", "failing", true},
+		{"into effects_failing", "running", "effects_failing", true},
+		{"into stuck", "running", "stuck", true},
+		{"failing set grows", "failing", "failing", true},
+		{"green after failing", "failing", "green", true},
+		{"green after running", "running", "green", true},
+		{"green after unknown", "unknown", "green", true},
+		{"green after green is ignored", "green", "green", false},
+		{"into running is ignored", "green", "running", false},
+		{"into unknown is ignored", "running", "unknown", false},
 	} {
-		t.Run("push/"+tc.name, func(t *testing.T) {
+		t.Run("ci.main.changed/"+tc.name, func(t *testing.T) {
 			ev := events.Event{
-				Type: events.TypeGithubPush, Source: events.SourceGitHub, TrustTier: model.TrustInternal,
-				Data: events.PushData{Ref: tc.ref, After: "abcdef"},
+				Type: events.TypeCIMainChanged, Source: events.SourceProjects, TrustTier: model.TrustInternal,
+				Data: events.CIMainChangedData{From: tc.from, To: tc.to, State: tc.to, Branch: "main"},
 			}
-			if got := eval(t, push, ev); got != tc.want {
-				t.Fatalf("push %q matched = %v, want %v", tc.ref, got, tc.want)
+			if got := eval(t, ciChanged, ev); got != tc.want {
+				t.Fatalf("ci.main.changed %s -> %s matched = %v, want %v", tc.from, tc.to, got, tc.want)
 			}
 		})
+	}
+	rawCheck := events.Event{
+		Type: events.TypeGithubCheckRunCompleted, Source: events.SourceGitHub, TrustTier: model.TrustInternal,
+		Data: events.CheckData{Name: "nixbot/nix-build", Conclusion: "failure"},
+	}
+	if eval(t, ciChanged, rawCheck) {
+		t.Fatal("raw github.check_run.completed matched the CI trigger")
+	}
+	rawPush := events.Event{
+		Type: events.TypeGithubPush, Source: events.SourceGitHub, TrustTier: model.TrustInternal,
+		Data: events.PushData{Ref: "refs/heads/main", After: "abcdef"},
+	}
+	if eval(t, ciChanged, rawPush) {
+		t.Fatal("raw github.push matched the CI trigger")
 	}
 
 	label := triggerSpecByNote(t, TriggerReviewLabel)

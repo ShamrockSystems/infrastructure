@@ -171,7 +171,7 @@ func TestOrchestratorPromptNearMergeRefresh(t *testing.T) {
 		"shamrock-agents",
 		"changes-requested",
 		"gh pr edit <n> --repo ShamrockSystems/infrastructure --remove-label ci:ready",
-		"github.push agenda for refs/heads/main",
+		"ci.main.changed reaching green on the default branch",
 		"automatic near-merge refresh",
 		`mode "near"`,
 		"Never fan out /refresh over all open PRs",

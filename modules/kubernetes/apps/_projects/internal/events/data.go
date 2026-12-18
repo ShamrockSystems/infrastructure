@@ -229,12 +229,14 @@ type PushData struct {
 // (confirmed failures plus the stuck phase,
 // ci:<owner/repo>:<branch>:<kind>:<name>), Added/Removed the change.
 // Why is a short server-written line; no check output (text, summary or
-// title) is ever carried. FirstBadSHA is the head where the red episode
-// began; CulpritPR/CulpritTicket are its merged PR and that PR's ticket when
-// the merge_commit_sha is known (best effort, else empty). Trigger is what
-// caused the change: push, check_run, check_suite or tick (the 60s
-// reconciler). Reconciled is true when the triggering webhook was a
-// reconciler-requested redelivery (INFRA-93).
+// title) is ever carried. Uncovered is how many of Fingerprints have no open
+// or recent-wontfix ci-main ticket covering them (computed when the event is
+// emitted; used by the compact agenda line, INFRA-136). FirstBadSHA is the
+// head where the red episode began; CulpritPR/CulpritTicket are its merged PR
+// and that PR's ticket when the merge_commit_sha is known (best effort, else
+// empty). Trigger is what caused the change: push, check_run, check_suite or
+// tick (the 60s reconciler). Reconciled is true when the triggering webhook
+// was a reconciler-requested redelivery (INFRA-93).
 type CIMainChangedData struct {
 	Repo            string     `json:"repo"`
 	Branch          string     `json:"branch"`
@@ -250,6 +252,7 @@ type CIMainChangedData struct {
 	LastGreenSHA    string     `json:"last_green_sha,omitempty"`
 	LastFinishedSHA string     `json:"last_finished_sha,omitempty"`
 	FirstBadSHA     string     `json:"first_bad_sha,omitempty"`
+	Uncovered       int        `json:"uncovered"`
 	CulpritPR       int        `json:"culprit_pr,omitempty"`
 	CulpritTicket   string     `json:"culprit_ticket,omitempty"`
 	Fingerprints    []string   `json:"fingerprints"`
