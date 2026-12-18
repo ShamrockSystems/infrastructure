@@ -237,6 +237,12 @@ func TestProbePRsPostsPerProjectReports(t *testing.T) {
 				return 200, json.Unmarshal(raw, dst)
 			}
 			return 200, nil
+		case "/v1/runner/stacks/link-targets":
+			raw, _ := json.Marshal(map[string]any{"projects": []model.StackLinkTargetProject{}})
+			if dst != nil {
+				return 200, json.Unmarshal(raw, dst)
+			}
+			return 200, nil
 		case "/v1/runner/prs":
 			rep, ok := payload.(model.PRReport)
 			if !ok {

@@ -169,3 +169,80 @@ func StackSummaryFor(groups []StackGroup, pr PullRequest) *PRStackSummary {
 	}
 	return s
 }
+
+// MaxStackChainLength caps the open stacked-PR chain depth (INFRA-140 /
+// INFRA-143): at most this many open PRs in one linear stack.
+const MaxStackChainLength = 3
+
+// Stack link outcome methods and per-edge attempt cap (INFRA-151, sub-ticket
+// 4 of INFRA-143). The runner links PRs on GitHub with `gh stack link` (or
+// the REST stacks API when the extension is unavailable); the server
+// records the outcome on the ticket_dependencies row and stops retrying a
+// failed link after MaxStackLinkAttempts reports so the thread is not
+// spammed forever.
+const (
+	StackLinkMethodGhStack = "gh-stack"
+	StackLinkMethodREST    = "rest"
+	MaxStackLinkAttempts   = 3
+)
+
+// StackLinkTarget is one stacked dependency edge whose PRs the runner may
+// link into a native GitHub stack (POST /v1/runner/stacks/link-targets,
+// INFRA-151). Key is the dependent ticket; BlockerKey is the lower ticket
+// whose PR is the direct base. BasePRURL/BaseNumber identify the blocker
+// PR and BaseRef/HeadRef are the expected head/base refs the runner
+// re-checks live before mutating GitHub.
+type StackLinkTarget struct {
+	Key         string `json:"key"`
+	BlockerKey  string `json:"blocker_key"`
+	PRURL       string `json:"pr_url"`
+	Number      int    `json:"number"`
+	BasePRURL   string `json:"base_pr_url"`
+	BaseNumber  int    `json:"base_number"`
+	BaseRef     string `json:"base_ref,omitempty"`
+	HeadRef     string `json:"head_ref,omitempty"`
+	StackNumber int    `json:"stack_number,omitempty"`
+	// StackLinkStatus is the edge's current status ("" or "pending") and
+	// Attempts its failed-link attempt count so far.
+	StackLinkStatus string `json:"stack_link_status,omitempty"`
+	Attempts        int    `json:"attempts,omitempty"`
+}
+
+// StackLinkTargetProject is a project with a repository and the stacked
+// dependency edges the runner may link into native GitHub stacks.
+type StackLinkTargetProject struct {
+	Slug       string            `json:"slug"`
+	RepoURL    string            `json:"repo_url"`
+	BaseBranch string            `json:"base_branch"`
+	Targets    []StackLinkTarget `json:"targets"`
+}
+
+// StackLinkReport is the runner's report for one stacked edge's link attempt
+// (POST /v1/runner/stacks/linked): Linked true with StackNumber and Method
+// ("gh-stack" or "rest") records success; Linked false with Error counts a
+// failed attempt and, after MaxStackLinkAttempts, marks the edge failed and
+// posts a thread note.
+type StackLinkReport struct {
+	Project     string `json:"project"`
+	TicketKey   string `json:"ticket_key"`
+	BlockerKey  string `json:"blocker_key,omitempty"`
+	PRURL       string `json:"pr_url"`
+	BasePRURL   string `json:"base_pr_url,omitempty"`
+	Linked      bool   `json:"linked"`
+	StackNumber int    `json:"stack_number,omitempty"`
+	Method      string `json:"method,omitempty"`
+	Error       string `json:"error,omitempty"`
+	// Status is accepted as an alternate success spelling ("linked") for
+	// callers that report the recorded status rather than Linked.
+	Status string `json:"status,omitempty"`
+}
+
+// StackLinkResult is what RecordStackLink reports back to the runner.
+type StackLinkResult struct {
+	Linked      bool   `json:"linked"`
+	Changed     bool   `json:"changed"`
+	Status      string `json:"status"`
+	Attempts    int    `json:"attempts"`
+	StackNumber int    `json:"stack_number,omitempty"`
+	Method      string `json:"method,omitempty"`
+}
