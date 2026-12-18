@@ -455,6 +455,24 @@ kbd { font-family: var(--mono); font-size: 11px; color: var(--muted); border: 1p
 .section h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
 .section-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 
+/* Subtasks and dependencies (INFRA-96-F) */
+.parent-crumb { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.parent-link { color: var(--text); font-weight: 500; }
+.parent-link .mono { color: var(--info); }
+.parent-preset { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-2); }
+.tag.parent { color: var(--info); border-color: rgba(88, 166, 255, 0.35); }
+.tag.subtasks { color: var(--accent); border-color: rgba(63, 185, 80, 0.35); }
+.badge.dep-blocked { background: transparent; border: 1px dashed var(--warn); color: var(--warn); }
+.dep-blocked-note { font-size: 12px; }
+.rel-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.rel-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-2); }
+.rel-row.dim { opacity: 0.6; }
+.rel-key { font-family: var(--mono); font-size: 12px; flex: none; }
+.rel-title { flex: 1; min-width: 140px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rel-group { display: flex; flex-direction: column; gap: 6px; }
+.rel-group-title { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.rel-add select { width: 100%; }
+
 .labels-input { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 4px; min-height: 34px; }
 .labels-input:focus-within { border-color: var(--info); box-shadow: 0 0 0 3px var(--info-soft); }
 .labels-input input { border: 0; background: transparent; padding: 3px 4px; flex: 1; min-width: 80px; box-shadow: none; }

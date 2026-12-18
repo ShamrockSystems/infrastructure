@@ -97,6 +97,25 @@ export interface TicketLease {
   expires_at: string;
 }
 
+// TicketRef is the light reference to a related ticket (a direct parent or
+// subtask), enough for links, breadcrumbs and progress.
+export interface TicketRef {
+  key: string;
+  title: string;
+  status: TicketStatus;
+}
+
+// TicketDependency is a ticket on one side of a blocking dependency edge:
+// blocked_by for something this ticket waits on, blocks for something that
+// waits on it. in_flight marks an active run; resolved is done/wontfix only.
+export interface TicketDependency {
+  key: string;
+  title: string;
+  status: TicketStatus;
+  in_flight: boolean;
+  resolved: boolean;
+}
+
 export interface Ticket {
   id: string;
   project_id: string;
@@ -122,6 +141,20 @@ export interface Ticket {
   // The earliest open wait of an active run on the ticket (INFRA-37-C).
   waiting_on?: string;
   wait_until?: string;
+  // Relationships (INFRA-96): detail reads fill parent, subtasks,
+  // blocked_by and blocks; list reads fill only the summary fields
+  // (parent_key, subtask progress, dependency_blocked, blocker keys).
+  // normTicket supplies empty lists and zero counts when the API omits them.
+  parent?: TicketRef;
+  parent_key: string;
+  subtasks: TicketRef[];
+  subtask_total: number;
+  subtask_done: number;
+  blocked_by: TicketDependency[];
+  blocks: TicketDependency[];
+  dependency_blocked: boolean;
+  blocked_by_keys: string[];
+  blocked_by_count: number;
 }
 
 export interface TicketEvent {
@@ -483,6 +516,12 @@ export const api = {
   getTicket: (key: string) => req<{ ticket: Ticket; events: TicketEvent[]; messages: ChannelMessage[] }>(`/api/v1/tickets/${key}`),
   updateTicket: (key: string, body: Record<string, unknown>) =>
     req<Ticket>(`/api/v1/tickets/${key}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  setParent: (key: string, parentKey: string | null) =>
+    req<Ticket>(`/api/v1/tickets/${encodeURIComponent(key)}`, { method: 'PATCH', body: JSON.stringify({ parent_key: parentKey }) }),
+  addDependency: (key: string, blockerKey: string) =>
+    req<Ticket>(`/api/v1/tickets/${encodeURIComponent(key)}/dependencies`, { method: 'POST', body: JSON.stringify({ blocker_key: blockerKey }) }),
+  removeDependency: (key: string, blockerKey: string) =>
+    req<Ticket>(`/api/v1/tickets/${encodeURIComponent(key)}/dependencies/${encodeURIComponent(blockerKey)}`, { method: 'DELETE' }),
   transitionTicket: (key: string, to_status: TicketStatus, pr_url = '') =>
     req<Ticket>(`/api/v1/tickets/${key}/transition`, { method: 'POST', body: JSON.stringify({ to_status, pr_url }) }),
   listMessages: (owner_type: string, owner_id: string) =>

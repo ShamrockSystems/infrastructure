@@ -1,6 +1,6 @@
 // Small domain components shared by the pages.
 import { For, Show, createMemo, createSignal } from 'solid-js';
-import { AgentRun, Priority, RunActivityConfidence, RunActivitySource, Ticket } from '../api';
+import { AgentRun, Priority, RunActivityConfidence, RunActivitySource, Ticket, statusLabel } from '../api';
 import { until } from '../lib/format';
 import { Badge, now } from '../lib/ui';
 import { modelLabel } from '../models';
@@ -59,6 +59,55 @@ export function WaitingBadge(props: { on?: string; until?: string; class?: strin
         <Show when={deadline()}>
           <span class="waiting-until"> · {deadline()}</span>
         </Show>
+      </Badge>
+    </Show>
+  );
+}
+
+const STATUS_TONE: Record<string, Tone> = {
+  triage: 'info',
+  backlog: 'muted',
+  ready: 'ok',
+  in_progress: 'accent',
+  in_review: 'info',
+  blocked: 'bad',
+  done: 'ok',
+  wontfix: 'muted',
+};
+
+export function TicketStatusBadge(props: { status: string }) {
+  return <Badge tone={STATUS_TONE[props.status] || 'muted'}>{statusLabel(props.status)}</Badge>;
+}
+
+// describeBlockers names a ticket's unfinished blockers for badge titles and
+// blocked-dispatch explanations. Detail tickets carry blocked_by (with status
+// and in-flight flags); board summaries carry blocker keys plus a status
+// lookup over the board's tickets.
+export function describeBlockers(t: Ticket, statusOf?: (key: string) => string | undefined): string {
+  const unresolved = (t.blocked_by || []).filter((b) => !b.resolved && b.status !== 'done' && b.status !== 'wontfix');
+  if (unresolved.length) {
+    return unresolved.map((b) => `${b.key} (${b.status}${b.in_flight ? ', in flight' : ''})`).join(', ');
+  }
+  return (t.blocked_by_keys || [])
+    .map((k) => {
+      const s = statusOf?.(k);
+      return s ? `${k} (${s})` : k;
+    })
+    .join(', ');
+}
+
+// DependencyBlockedBadge marks a ticket with unfinished blockers. Its warn,
+// dashed style is deliberately distinct from the ticket's own blocked-status
+// styling.
+export function DependencyBlockedBadge(props: { ticket: Ticket; statusOf?: (key: string) => string | undefined }) {
+  const title = () => {
+    const names = describeBlockers(props.ticket, props.statusOf);
+    return names ? `Blocked by ${names}` : 'Blocked by unfinished dependencies';
+  };
+  return (
+    <Show when={props.ticket.dependency_blocked}>
+      <Badge tone="warn" class="dep-blocked" title={title()}>
+        Blocked by deps
       </Badge>
     </Show>
   );
