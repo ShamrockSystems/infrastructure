@@ -6,4 +6,8 @@
 # The defaults are what we want: build `checks` on main and on every pull
 # request, run effects (modules/ci/effects.nix) on main only, and never on a
 # pull request, whose author might be an agent.
+#
+# Pull requests from forks don't build at all: the service ignores them
+# (NIXBOT_IGNORE_FORK_PRS, modules/hosts/nixbot/nixbot.nix), not a setting
+# here, so a PR can't turn it off by editing this file.
 effects_on_pull_requests = false

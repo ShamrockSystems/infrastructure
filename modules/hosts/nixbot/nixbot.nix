@@ -11,6 +11,19 @@
 # flake's effects (../../ci/effects.nix, P5 of the plan): the day-2 render
 # into the `manifests` branch and the hosts' deploys, its own included.
 #
+# Pull requests from forks are ignored outright since 2026-12-18
+# (./nixbot-ignore-fork-prs.patch, NIXBOT_IGNORE_FORK_PRS below; INFRA-120):
+# the repository is public, and nothing a stranger pushes should evaluate
+# or build on hosts that hold deploy rights. A fork PR (GitHub's head repo
+# id differs from the base's) gets no check run, no eval, no build, and so
+# no PR event effects either (the deploy-plan comment, ../../ci/effects.nix,
+# needs the PR's green build, so it never reads OpenBao or nixbot's API for
+# one). Same-repository PRs, the operator's and shamrock-agents[bot]'s,
+# build as before with no approval click: `prApproval` stays off, as its
+# gate would only hold forks behind a button (an `action_required` check),
+# not ignore them. The patch drops them on webhook submit, on dispatch
+# (work queued before) and in the reconcile sweep after restarts.
+#
 #   GitHub --webhook--> Cloudflare (Access bypass, /webhooks/github only)
 #     -> hellebore tunnel -> Istio Gateway -> HTTPRoute nixbot.shamrock.systems
 #     -> Service nixbot-http (ClusterIP) -> VM :80 nginx -> nixbot (unix socket)
@@ -137,6 +150,7 @@ in
             ./nixbot-eval-jobs.patch
             ./nixbot-effects-iets.patch
             ./nixbot-notify.patch
+            ./nixbot-ignore-fork-prs.patch
           ];
         };
         iets = inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.default;
@@ -514,13 +528,14 @@ in
           # evaluations at once, with iets and the build's cache; and no
           # effect checks from nixbot, as the flake's checks build every
           # effect's dependencies (effect-* in ../../ci/ci.nix), evaluated
-          # with the rest of the build.
+          # with the rest of the build; and no builds of fork PRs (header).
           {
             environment = {
               NIXBOT_EFFECTS_EVAL_JOBS = "3";
               NIXBOT_EFFECTS_IETS = lib.getExe iets;
               IETS_CACHE_DIR = ietsEvalCache;
               NIXBOT_EFFECT_CHECKS = "0";
+              NIXBOT_IGNORE_FORK_PRS = "1";
             };
           }
           (lib.mkIf (haveSecrets && discordWebhookEnabled) {
