@@ -61,7 +61,7 @@ spec:
               value: :8080
             - name: PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS
               value: "5"
-          image: nix:0/nix/store/0qxm5ysrjynjkyzk0rgfzv8ym1wc74mh-nix-image-projects.tar
+          image: nix:0/nix/store/in4j8md43p6y1mzj439q55kg3f3wllm9-nix-image-projects.tar
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
