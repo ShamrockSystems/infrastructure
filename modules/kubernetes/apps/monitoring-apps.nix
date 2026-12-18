@@ -1,8 +1,10 @@
 # Day-2 scrape objects for targets whose own apps cannot carry them:
 # CoreDNS, Istio and Argo CD (bootstrap), metrics-server and cloudflared
 # (day-2, without a scrape object of their own), and OpenBao's dedicated
-# metrics-only listener (day-2; the scrape lives here with the others). One
-# Argo app,
+# metrics-only listener (day-2; the scrape lives here with the others), plus
+# the pinned GrafanaDashboard CRs for the two bootstrap apps (CoreDNS from
+# dotdc/grafana-dashboards-kubernetes v3.3.0, since CoreDNS ships no dashboard;
+# Argo CD from argoproj/argo-cd v3.6.3 examples/dashboard.json). One Argo app,
 # `monitoring-apps`, in
 # namespace `monitoring`. VMAgent's `selectAllByDefault: true`
 # (./victoria-metrics.nix) picks these objects up from there.
@@ -102,9 +104,10 @@
 { ... }:
 {
   den.aspects.monitoring-apps.k8s =
-    { ... }:
+    { pkgs, ... }:
     let
       namespace = "monitoring";
+      mkDashboard = import ./_grafana-dashboard.nix { inherit pkgs; };
 
       retry = {
         limit = 10;
@@ -367,6 +370,26 @@
           };
         }
       ];
+
+      # The bootstrap apps' dashboards live here with their scrapes; their
+      # GrafanaDashboards resolve the same way as the other app dashboards
+      # (./grafana.nix), and `retry` waits for the grafana-operator CRD on a
+      # fresh cluster.
+      dashboards = [
+        (mkDashboard {
+          name = "coredns";
+          folder = "Apps";
+          url = "https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/v3.3.0/dashboards/k8s-system-coredns.json";
+          hash = "sha256-BTjqViRsPjKzuRRK2wmIi/gg2M1bjpZMLVn+SvVBCUk=";
+          inputNames = [ "DS_PROMETHEUS" ];
+        })
+        (mkDashboard {
+          name = "argocd";
+          folder = "Apps";
+          url = "https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.3/examples/dashboard.json";
+          hash = "sha256-0lzFqffRx0Ce1VtdYVpbOXdbxuBziaALaanLeMHou9Y=";
+        })
+      ];
     in
     {
       applications.monitoring-apps = {
@@ -374,7 +397,7 @@
         syncPolicy = {
           inherit retry;
         };
-        yamls = map builtins.toJSON objects;
+        yamls = map builtins.toJSON (objects ++ dashboards);
       };
     };
 }

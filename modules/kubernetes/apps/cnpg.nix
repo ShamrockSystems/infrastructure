@@ -26,6 +26,13 @@
 # Cluster gets its own PodMonitor from ./_monitoring.nix next to its
 # AuthorizationPolicy, which admits VMAgent on 9187.
 #
+# Dashboard (GrafanaDashboard `cnpg` in `monitoring`, for ./grafana.nix):
+# CloudNativePG's own `cloudnative-pg/grafana-dashboards` chart JSON
+# (cluster-v0.0.6), pinned with fetchurl. It is built through
+# ./_grafana-dashboard.nix: its `DS_PROMETHEUS` input maps to VictoriaMetrics,
+# the stale `{"uid": "prometheus"}` row-panel references become the same input,
+# and its one server-side expression uses Grafana's `__expr__` datasource.
+#
 # Alerts (VMRule `cnpg` in `monitoring`, for ./alerting.nix):
 #   - the operator release's own sample rules
 #     (docs/src/samples/monitoring/prometheusrule.yaml at v1.30.2, pinned):
@@ -54,6 +61,7 @@
       chartVersion = "0.29.2";
       operatorVersion = "1.30.2";
       rules = import ./_alert-rules.nix { inherit lib pkgs; };
+      mkDashboard = import ./_grafana-dashboard.nix { inherit pkgs; };
       checkFirst = "`kubectl -n {{ $labels.namespace }} get clusters.postgresql.cnpg.io` and `describe` the Cluster (its status names the primary and each instance's state), then the instance pod's logs and the operator's (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace=\"cnpg-system\"}).";
       vmRule = rules.vmRule "cnpg" (
         rules.pinnedGroups {
@@ -95,6 +103,13 @@
           }
         ]
       );
+      dashboard = mkDashboard {
+        name = "cnpg";
+        folder = "Apps";
+        url = "https://raw.githubusercontent.com/cloudnative-pg/grafana-dashboards/cluster-v0.0.6/charts/cluster/grafana-dashboard.json";
+        hash = "sha256-FJOkB3GQaTRHOG/p9Lp4aGv+eT+1nbGlYmaNmbZniMM=";
+        inputNames = [ "DS_PROMETHEUS" ];
+      };
       namespace = "cnpg-system";
       multiNode = builtins.length cluster.nodes > 1;
       retry = {
@@ -144,7 +159,10 @@
           };
         };
 
-        yamls = [ (builtins.toJSON vmRule) ];
+        yamls = [
+          (builtins.toJSON vmRule)
+          (builtins.toJSON dashboard)
+        ];
       };
     };
 }

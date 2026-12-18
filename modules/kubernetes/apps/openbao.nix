@@ -47,6 +47,13 @@
 # the scrape verifies the certificate with `tlsConfig.serverName` and no
 # extra CA mount.
 #
+# Dashboard (GrafanaDashboard `openbao` in `monitoring`, for ./grafana.nix):
+# the OpenBao chart's dashboard JSON from openbao-helm openbao-0.30.9
+# (Grafana dashboard 23725), pinned with fetchurl and built through
+# ./_grafana-dashboard.nix; its DS_PROMXY input maps to VictoriaMetrics.
+# The chart's PrometheusRule template only renders user-supplied rules (the
+# default is empty), so the custom OpenBao alerts below are the only rules.
+#
 # Alerts (VMRule `openbao` in `monitoring`, for ./alerting.nix): OpenBaoSealed
 # when a server reports `vault_core_unsealed` 0 (OpenBao keeps Vault's
 # metric names; the gauge is refreshed while sealed, so a sealed server is
@@ -161,6 +168,14 @@ in
       inherit (import ./_nix-image.nix { inherit pkgs nix-snapshotter; }) buildNixImage;
       monitoring = import ./_monitoring.nix;
       rules = import ./_alert-rules.nix { inherit lib pkgs; };
+      mkDashboard = import ./_grafana-dashboard.nix { inherit pkgs; };
+      dashboard = mkDashboard {
+        name = "openbao";
+        folder = "Apps";
+        url = "https://raw.githubusercontent.com/openbao/openbao-helm/openbao-0.30.9/charts/openbao/grafana/dashboards/dashboard.json";
+        hash = "sha256-btMkYCA4I46lPlsbsUWpmIvldaEKjLJt8k3P8ULS+Po=";
+        inputNames = [ "DS_PROMXY" ];
+      };
       unsealCheck = "`kubectl -n openbao get pods` and that pod's log, then `systemctl status openbao-unseal` and its journal on the hellebore nodes (a node whose TPM share stops decrypting needs `just bao rekey`, docs/kubernetes/identity-and-secrets.md).";
       vmRule = rules.vmRule "openbao" [
         {
@@ -761,6 +776,7 @@ in
 
         yamls = map builtins.toJSON [
           vmRule
+          dashboard
           {
             apiVersion = "objectbucket.io/v1alpha1";
             kind = "ObjectBucketClaim";

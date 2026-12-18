@@ -10,7 +10,9 @@
   `PodMonitor` per Cluster from `modules/kubernetes/apps/_monitoring.nix`,
   selector `cnpg.io/cluster: <name>`, port `metrics` 9187, path `/metrics`,
   30s/15s); each database's ambient ALLOW `AuthorizationPolicy` admits the
-  VMAgent principal on 9187 alongside its 5432/8000 rules.
+  VMAgent principal on 9187 alongside its 5432/8000 rules. Dashboard:
+  GrafanaDashboard `cnpg` in the Apps folder, pinned from CloudNativePG's
+  `cloudnative-pg/grafana-dashboards` cluster-v0.0.6 JSON via `fetchurl`.
 
 - **Nix binary cache** (`modules/kubernetes/apps/nix-cache.nix`): attic in
   namespace `nix-cache`, so nodes can start day-2 Nix images (bootstrap
@@ -65,6 +67,8 @@
   Secret `cdi-metrics-reader-token`) and `cdi/prometheus-cdi-rules`, converted
   to VMServiceScrape and VMRule in `cdi`. Both namespaces stay unmeshed with
   no policies, and no repo scrape objects duplicate the operators'.
+  Dashboard `kubevirt-control-plane` in the Apps folder is pinned from
+  `kubevirt/monitoring` at commit ec9f2bca; CDI ships no Grafana dashboard.
 
 - **Monitoring core** (`modules/kubernetes/apps/victoria-metrics.nix`):
   namespace `monitoring` (ambient mesh), two Argo apps:
@@ -151,7 +155,10 @@
   metrics: hosts stopped reporting (generated from the hosts with the
   `monitoring-agent` aspect), SMART and the P40 power brake, etcd and
   node-exporter (`host-metrics`), Rook/Ceph, NUT, cert-manager, OpenBao,
-  CNPG (with a LogsQL failover rule). `modules/kubernetes/apps/_alert-rules.nix`
+  CNPG (with a LogsQL failover rule). KubeVirt's and CDI's are operator-created
+  (converted in place); CoreDNS, Argo CD, Kyverno and Keycloak ship no
+  maintained PrometheusRule objects, and OpenBao's chart rules are commented
+  examples, so no duplicate VMRules are added. `modules/kubernetes/apps/_alert-rules.nix`
   holds the builders; every alerting rule's description ends with what to
   check first. Check `alert-rules-hellebore` runs `vmalert -dryRun` and
   `amtool check-config` on the render. Grafana shows the Alertmanager as a
@@ -216,7 +223,16 @@
   Datasources `VictoriaMetrics` (VM plugin, default) and `VictoriaLogs`;
   dashboards are GrafanaDashboard CRs with JSON pinned by `fetchurl`
   (VictoriaMetrics' and VictoriaLogs' own, kube-prometheus v0.19.0's
-  Kubernetes ones rewritten to the VM datasource type). The kube-prometheus
+  Kubernetes ones rewritten to the VM datasource type). The Apps folder
+  carries the app dashboards pinned and built through
+  `_grafana-dashboard.nix`: CNPG, Rook/Ceph's three example dashboards
+  (`rook-ceph-cluster`, `rook-ceph-osd`, `rook-ceph-pools`), KubeVirt control
+  plane, CoreDNS (`dotdc/grafana-dashboards-kubernetes` v3.3.0, since CoreDNS
+  ships none), Argo CD (v3.6.3 examples), Kyverno (v1.20.0 chart), Keycloak
+  troubleshooting and capacity planning (`keycloak-grafana-dashboard`), and
+  OpenBao (`openbao-helm` 0.30.9); cert-manager is skipped (no
+  upstream-maintained dashboard; its docs link a community mixin) and CDI has
+  none. The kube-prometheus
   Compute Resources panels read the kubernetes-mixin recording rules that
   VMAlert records (`alerting.nix`). Grafana evaluates no alerts; its
   alerting UI is on (`execute_alerts=false`) only to browse the
