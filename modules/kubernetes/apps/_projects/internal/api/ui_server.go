@@ -103,6 +103,8 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/tickets/{key}", s.requireSession(false, s.handleGetTicket))
 	mux.HandleFunc("PATCH /api/v1/tickets/{key}", s.requireSession(true, s.handleUpdateTicket))
 	mux.HandleFunc("POST /api/v1/tickets/{key}/transition", s.requireSession(true, s.handleTransitionTicket))
+	mux.HandleFunc("POST /api/v1/tickets/{key}/dependencies", s.requireSession(true, s.handleAddTicketDependency))
+	mux.HandleFunc("DELETE /api/v1/tickets/{key}/dependencies/{blocker_key}", s.requireSession(true, s.handleRemoveTicketDependency))
 
 	mux.HandleFunc("GET /api/v1/messages", s.requireSession(false, s.handleListMessages))
 	mux.HandleFunc("POST /api/v1/messages", s.requireSession(true, s.handlePostMessage))
@@ -511,15 +513,39 @@ func (s *UIServer) handleListTickets(w http.ResponseWriter, r *http.Request, _ a
 	writeJSON(w, http.StatusOK, list)
 }
 
+// writeStoreError maps the store's typed relation and dependency errors onto
+// HTTP statuses: blocked dispatch/transition and closed/cyclic/conflicting
+// state are 409, invalid self or cross-project links are 400, missing
+// referents are 404, and anything unrecognised uses fallback (500 for an
+// existing resource, 400 for create).
+func writeStoreError(w http.ResponseWriter, err error, fallback int) {
+	code := fallback
+	switch {
+	case errors.Is(err, store.ErrDependencyBlocked),
+		errors.Is(err, store.ErrConflict),
+		errors.Is(err, store.ErrTicketClosed),
+		errors.Is(err, store.ErrRelationCycle):
+		code = http.StatusConflict
+	case errors.Is(err, store.ErrSelfRelation),
+		errors.Is(err, store.ErrCrossProject):
+		code = http.StatusBadRequest
+	case errors.Is(err, store.ErrNotFound):
+		code = http.StatusNotFound
+	}
+	apiErr(w, code, err.Error())
+}
+
 func (s *UIServer) handleCreateTicket(w http.ResponseWriter, r *http.Request, c auth.Caller) {
 	slug := r.PathValue("slug")
 	var req struct {
-		EpicID   *string  `json:"epic_id"`
-		Title    string   `json:"title"`
-		BodyMD   string   `json:"body_md"`
-		Status   string   `json:"status"`
-		Priority string   `json:"priority"`
-		Labels   []string `json:"labels"`
+		EpicID    *string  `json:"epic_id"`
+		Title     string   `json:"title"`
+		BodyMD    string   `json:"body_md"`
+		Status    string   `json:"status"`
+		Priority  string   `json:"priority"`
+		Labels    []string `json:"labels"`
+		ParentKey string   `json:"parent_key"`
+		DependsOn []string `json:"depends_on"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -550,9 +576,11 @@ func (s *UIServer) handleCreateTicket(w http.ResponseWriter, r *http.Request, c 
 		SourceTrust: c.Principal.TrustTier,
 		CreatedBy:   &pid,
 		AssumedRole: c.Role.Name,
+		ParentKey:   req.ParentKey,
+		DependsOn:   req.DependsOn,
 	})
 	if err != nil {
-		apiErr(w, http.StatusBadRequest, err.Error())
+		writeStoreError(w, err, http.StatusBadRequest)
 		return
 	}
 	// A ticket created done or wontfix gets no thread, like the sweep.
@@ -601,6 +629,8 @@ func (s *UIServer) handleUpdateTicket(w http.ResponseWriter, r *http.Request, c 
 		AssigneeRole *string  `json:"assignee_role"`
 		// EpicID: absent leaves it, "" or null clears it.
 		EpicID json.RawMessage `json:"epic_id"`
+		// ParentKey: absent leaves it, "" or null clears it.
+		ParentKey json.RawMessage `json:"parent_key"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -633,21 +663,105 @@ func (s *UIServer) handleUpdateTicket(w http.ResponseWriter, r *http.Request, c 
 		apiErr(w, http.StatusBadRequest, "title can't be empty")
 		return
 	}
+	parentPresent := len(req.ParentKey) > 0
+	parentKey := ""
+	if parentPresent {
+		var p *string
+		if err := json.Unmarshal(req.ParentKey, &p); err != nil {
+			apiErr(w, http.StatusBadRequest, "parent_key: a string or null")
+			return
+		}
+		if p != nil {
+			parentKey = strings.TrimSpace(*p)
+		}
+	}
 	pid := c.Principal.ID
-	updated, err := s.store.UpdateTicket(r.Context(), t.ID, store.UpdateTicketParams{
-		EpicID:      epicID,
-		ClearEpic:   clearEpic,
-		Title:       req.Title,
-		BodyMD:      req.BodyMD,
-		Priority:    req.Priority,
-		Labels:      req.Labels,
-		HasLabels:   req.HasLabels || req.Labels != nil,
-		PRURL:       req.PRURL,
-		CommitSHA:   req.CommitSHA,
-		AssigneeRol: req.AssigneeRole,
-	}, &pid, c.Role.Name)
+	hasScalar := req.Title != nil || req.BodyMD != nil || req.Priority != nil || req.Labels != nil ||
+		req.HasLabels || req.PRURL != nil || req.CommitSHA != nil || req.AssigneeRole != nil || len(req.EpicID) > 0
+	var updated model.Ticket
+	if parentPresent {
+		updated, err = s.store.SetTicketParent(r.Context(), t.ID, parentKey, &pid, c.Role.Name)
+		if err != nil {
+			writeStoreError(w, err, http.StatusInternalServerError)
+			return
+		}
+	}
+	if hasScalar || !parentPresent {
+		updated, err = s.store.UpdateTicket(r.Context(), t.ID, store.UpdateTicketParams{
+			EpicID:      epicID,
+			ClearEpic:   clearEpic,
+			Title:       req.Title,
+			BodyMD:      req.BodyMD,
+			Priority:    req.Priority,
+			Labels:      req.Labels,
+			HasLabels:   req.HasLabels || req.Labels != nil,
+			PRURL:       req.PRURL,
+			CommitSHA:   req.CommitSHA,
+			AssigneeRol: req.AssigneeRole,
+		}, &pid, c.Role.Name)
+		if err != nil {
+			writeStoreError(w, err, http.StatusInternalServerError)
+			return
+		}
+	}
+	// Reload so the response carries relations too, whether this PATCH changed
+	// the parent or only scalar fields.
+	if detail, err := s.store.GetTicketByID(r.Context(), t.ID); err == nil {
+		updated = detail
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *UIServer) handleAddTicketDependency(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
 	if err != nil {
-		apiErr(w, http.StatusInternalServerError, err.Error())
+		apiErr(w, http.StatusNotFound, "ticket not found")
+		return
+	}
+	if err := c.ValidateEditTicket(t.ProjectSlug, t); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		BlockerKey string `json:"blocker_key"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	blockerKey := strings.TrimSpace(req.BlockerKey)
+	if blockerKey == "" {
+		apiErr(w, http.StatusBadRequest, "blocker_key required")
+		return
+	}
+	pid := c.Principal.ID
+	updated, err := s.store.AddTicketDependency(r.Context(), t.ID, blockerKey, &pid, c.Role.Name)
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *UIServer) handleRemoveTicketDependency(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	t, err := s.store.GetTicketByKey(r.Context(), r.PathValue("key"))
+	if err != nil {
+		apiErr(w, http.StatusNotFound, "ticket not found")
+		return
+	}
+	if err := c.ValidateEditTicket(t.ProjectSlug, t); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	blockerKey := strings.TrimSpace(r.PathValue("blocker_key"))
+	if blockerKey == "" {
+		apiErr(w, http.StatusBadRequest, "blocker_key required")
+		return
+	}
+	pid := c.Principal.ID
+	updated, err := s.store.RemoveTicketDependency(r.Context(), t.ID, blockerKey, &pid, c.Role.Name)
+	if err != nil {
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -679,7 +793,7 @@ func (s *UIServer) handleTransitionTicket(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err != nil {
-		apiErr(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	// The Discord bot reconciles the ticket's thread from the store's
@@ -845,7 +959,7 @@ func (s *UIServer) handleCreateRun(w http.ResponseWriter, r *http.Request, c aut
 		ReviewHeadSHA:          reviewHead,
 	})
 	if err != nil {
-		apiErr(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err, http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusCreated, run)
