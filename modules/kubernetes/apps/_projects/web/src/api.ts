@@ -189,6 +189,43 @@ export interface ChannelMessage {
   created_at: string;
 }
 
+// A structured request_clarification question set (INFRA-61). The operator
+// answers every question by picking an option or typing a custom answer; the
+// server posts the answer to the ticket thread and wakes the waiting run.
+export interface ClarificationQuestion {
+  id: string;
+  question: string;
+  options?: string[];
+}
+
+export interface ClarificationAnswer {
+  question_id: string;
+  question?: string;
+  answer: string;
+}
+
+export interface Clarification {
+  id: string;
+  project_id?: string;
+  project_slug?: string;
+  ticket_id: string;
+  ticket_key?: string;
+  run_id?: string;
+  subscription_id?: string;
+  message_id?: string;
+  status: 'open' | 'answered' | 'cancelled' | 'expired';
+  questions: ClarificationQuestion[];
+  answers?: ClarificationAnswer[];
+  answer_md?: string;
+  answer_message_id?: string;
+  answer_source?: string;
+  created_by?: string;
+  created_at: string;
+  answered_at?: string;
+  answered_by?: string;
+  answered_by_display?: string;
+}
+
 export type RunActivityConfidence = 'transcript' | 'status' | 'screen';
 export type RunActivityState = 'working' | 'idle' | 'done' | 'blocked' | 'error' | 'exited';
 export type RunActivityBlockedKind = 'permission' | 'question' | 'auth';
@@ -529,7 +566,13 @@ export const api = {
   ticketBrief: (key: string, role: string) => req<{ prompt: string }>(`/api/v1/tickets/${key}/brief?role=${encodeURIComponent(role)}`),
   createTicket: (slug: string, body: Record<string, unknown>) =>
     req<Ticket>(`/api/v1/projects/${slug}/tickets`, { method: 'POST', body: JSON.stringify(body) }),
-  getTicket: (key: string) => req<{ ticket: Ticket; events: TicketEvent[]; messages: ChannelMessage[] }>(`/api/v1/tickets/${key}`),
+  getTicket: (key: string) =>
+    req<{ ticket: Ticket; events: TicketEvent[]; messages: ChannelMessage[]; clarifications?: Clarification[] }>(`/api/v1/tickets/${key}`),
+  answerClarification: (id: string, answers: ClarificationAnswer[]) =>
+    req<{ clarification: Clarification; message: ChannelMessage }>(`/api/v1/clarifications/${encodeURIComponent(id)}/answer`, {
+      method: 'POST',
+      body: JSON.stringify({ answers }),
+    }),
   updateTicket: (key: string, body: Record<string, unknown>) =>
     req<Ticket>(`/api/v1/tickets/${key}`, { method: 'PATCH', body: JSON.stringify(body) }),
   setParent: (key: string, parentKey: string | null) =>

@@ -262,6 +262,12 @@ func (s *Store) CancelSubscriptionAsOperator(ctx context.Context, id, principalI
 	if _, err := tx.Exec(ctx, `UPDATE event_subscriptions SET status = $2 WHERE id = $1`, sub.ID, subscriptions.StatusCancelled); err != nil {
 		return subscriptions.Subscription{}, err
 	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE clarifications SET status = $2
+		WHERE subscription_id = $1 AND status = 'open'
+	`, sub.ID, model.ClarificationCancelled); err != nil {
+		return subscriptions.Subscription{}, err
+	}
 	sub.Status = subscriptions.StatusCancelled
 
 	ticketID, subject := sub.TicketID, sub.TicketKey

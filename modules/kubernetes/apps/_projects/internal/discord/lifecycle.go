@@ -681,7 +681,7 @@ func (b *Bot) postThreadNote(ctx context.Context, api discordAPI, ticket model.T
 	if boardID == "" {
 		return
 	}
-	msgID := b.deliver(api, boardID, binding.DiscordChannelID, noteAuthor, "", content, false, nil)
+	msgID := b.deliver(api, boardID, binding.DiscordChannelID, noteAuthor, "", content, false, nil, nil)
 	bindingID := binding.ID
 	if _, err := b.store.AppendMessage(ctx, model.ChannelMessage{
 		BindingID:        &bindingID,

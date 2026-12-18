@@ -28,6 +28,18 @@ func (WakeAction) Deliver(ctx context.Context, tx pgx.Tx, sub Subscription, ev e
 			"subscription_id", sub.ID, "event_seq", ev.Seq, "event_type", ev.Type, "run_id", sub.RunID)
 		return nil
 	}
+	if ev.Type == events.TypeWaitTimeout || ev.Type == events.TypeWaitCancelled {
+		status := model.ClarificationExpired
+		if ev.Type == events.TypeWaitCancelled {
+			status = model.ClarificationCancelled
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE clarifications SET status = $2
+			WHERE subscription_id = $1 AND status = 'open'
+		`, sub.ID, status); err != nil {
+			return fmt.Errorf("wake: close clarification for subscription %s: %w", sub.ID, err)
+		}
+	}
 	var (
 		status    model.RunStatus
 		projectID string
@@ -136,6 +148,16 @@ func wakeText(ctx context.Context, tx pgx.Tx, sub Subscription, ev events.Event,
 		return redact.Redact(b.String() + ". Continue your task or finish_run."), nil
 	}
 	fields := eventFields(ev)
+	if ev.Type == events.TypeClarificationAnswered {
+		if id := stringField(fields, "clarification_id"); id != "" {
+			var answer string
+			if err := tx.QueryRow(ctx, `SELECT answer_md FROM clarifications WHERE id = $1`, id).Scan(&answer); err == nil && strings.TrimSpace(answer) != "" {
+				content := clipWake(redact.Redact(strings.TrimSpace(answer)), 800)
+				fmt.Fprintf(&b, " (operator answer): %q", content)
+				return redact.Redact(b.String() + ". Continue your task."), nil
+			}
+		}
+	}
 	if ev.Type == events.TypeMessagePosted && ev.TrustTier != model.TrustForeign {
 		if id := stringField(fields, "message_id"); id != "" {
 			var content string

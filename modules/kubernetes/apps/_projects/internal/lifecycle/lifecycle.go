@@ -310,7 +310,7 @@ func applyTicket(ctx context.Context, tx *store.Tx, run model.AgentRun, actor Ac
 			// the PR, so an old approval no longer stands and a delta review
 			// must run. The ticket stays in_review; the brief lists it in
 			// stale_reviews without waiting.
-			remove = append(remove, "changes-requested", "review-approved", "needs-triage", "agent-failed", "agent-blocked")
+			remove = append(remove, "changes-requested", "review-approved", "needs-triage", "agent-failed", "agent-blocked", "needs-info")
 		}
 	} else {
 		switch run.AssumedRole {
@@ -323,9 +323,10 @@ func applyTicket(ctx context.Context, tx *store.Tx, run model.AgentRun, actor Ac
 				add = append(add, eff.label)
 			}
 			if eff.to == model.StatusInReview {
-				// Delivered: whatever stopped it before no longer applies, and
-				// the new work needs a new review.
-				remove = append(remove, "changes-requested", "review-approved", "needs-triage", "agent-failed", "agent-blocked")
+				// Delivered: whatever stopped it before no longer applies
+				// (including an answered clarification), and the new work
+				// needs a new review.
+				remove = append(remove, "changes-requested", "review-approved", "needs-triage", "agent-failed", "agent-blocked", "needs-info")
 			}
 		case "reviewer":
 			if outcome != model.OutcomeDone {

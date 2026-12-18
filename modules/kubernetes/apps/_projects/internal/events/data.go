@@ -21,6 +21,10 @@ const (
 	TypeRunAbandoned = "run.abandoned"
 
 	TypeMessagePosted = "message.posted"
+	// TypeClarificationAnswered: the operator answered a request_clarification
+	// question set through the interactive flow (INFRA-61). The answer text
+	// lives in the answer message and clarifications.answer_md, not here.
+	TypeClarificationAnswered = "clarification.answered"
 
 	TypeGithubPullRequestOpened            = "github.pull_request.opened"
 	TypeGithubPullRequestClosed            = "github.pull_request.closed"
@@ -143,6 +147,14 @@ type MessagePostedData struct {
 	Source    string          `json:"source"`
 	Trust     model.TrustTier `json:"trust"`
 	MessageID string          `json:"message_id"`
+}
+
+// ClarificationAnsweredData is the payload of clarification.answered.
+// ClarificationID identifies the clarifications row; MessageID is the answer
+// channel_messages row whose text the wake action quotes.
+type ClarificationAnsweredData struct {
+	ClarificationID string `json:"clarification_id"`
+	MessageID       string `json:"message_id,omitempty"`
 }
 
 // PullRequestData is the payload of github.pull_request.*. MergeSHA is the

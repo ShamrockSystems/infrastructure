@@ -125,6 +125,7 @@ func (s *UIServer) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/messages", s.requireSession(false, s.handleListMessages))
 	mux.HandleFunc("POST /api/v1/messages", s.requireSession(true, s.handlePostMessage))
+	mux.HandleFunc("POST /api/v1/clarifications/{id}/answer", s.requireSession(true, s.handleAnswerClarification))
 
 	mux.HandleFunc("GET /api/v1/events", s.requireSession(false, s.handleListEvents))
 	mux.HandleFunc("GET /api/v1/events/stream", s.requireSession(false, s.handleEventStream))
@@ -634,10 +635,15 @@ func (s *UIServer) handleGetTicket(w http.ResponseWriter, r *http.Request, _ aut
 	}
 	events, _ := s.store.ListTicketEvents(r.Context(), t.ID)
 	msgs, _ := s.store.ListMessages(r.Context(), model.OwnerTicket, t.ID, 100)
+	clarifications, _ := s.store.ListClarificationsForTicket(r.Context(), t.ID, 50)
+	if clarifications == nil {
+		clarifications = []model.Clarification{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ticket":   t,
-		"events":   events,
-		"messages": msgs,
+		"ticket":         t,
+		"events":         events,
+		"messages":       msgs,
+		"clarifications": clarifications,
 	})
 }
 
@@ -896,6 +902,77 @@ func (s *UIServer) handlePostMessage(w http.ResponseWriter, r *http.Request, c a
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
+}
+
+// handleAnswerClarification serves POST /api/v1/clarifications/{id}/answer:
+// the operator answers a request_clarification question set interactively.
+// It posts the answer as an operator message in the ticket thread (mirroring
+// it to Discord when connected), marks the clarification answered, and wakes
+// the run parked on its wait. It only records the operator's answer; nothing
+// is approved, merged, enqueued or armed.
+func (s *UIServer) handleAnswerClarification(w http.ResponseWriter, r *http.Request, c auth.Caller) {
+	cl, err := s.store.GetClarification(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		apiErr(w, http.StatusNotFound, "clarification not found")
+		return
+	}
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := c.RequireCap(model.CapDiscordPost, cl.ProjectSlug); err != nil {
+		apiErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	var req struct {
+		Answers []model.ClarificationAnswer `json:"answers"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
+		apiErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if cl.Status != model.ClarificationOpen {
+		apiErr(w, http.StatusConflict, "the clarification is already "+cl.Status)
+		return
+	}
+	answers, err := model.NormalizeClarificationAnswers(cl.Questions, req.Answers)
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pid := c.Principal.ID
+	params := store.CompleteClarificationParams{
+		ClarificationID:  cl.ID,
+		Answers:          answers,
+		ActorPrincipalID: pid,
+		AssumedRole:      c.Role.Name,
+		AuthorDisplay:    c.Principal.DisplayName,
+		Trust:            c.Principal.TrustTier,
+		Source:           "web",
+	}
+	if s.discord != nil {
+		content := model.FormatClarificationAnswer(cl.TicketKey, answers)
+		posted, err := s.discord.Post(r.Context(), discord.PostTarget{OwnerType: model.OwnerTicket, OwnerID: cl.TicketID}, &pid, c.Role.Name, "", c.Principal.DisplayName, c.Principal.TrustTier, content, false, nil)
+		if err != nil {
+			apiErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		params.AnswerMessageID = posted.ID
+	}
+	updated, msg, err := s.store.CompleteClarificationAnswer(r.Context(), params)
+	if errors.Is(err, store.ErrConflict) {
+		apiErr(w, http.StatusConflict, "the clarification is already answered")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		apiErr(w, http.StatusNotFound, "clarification not found")
+		return
+	}
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"clarification": updated, "message": msg})
 }
 
 func (s *UIServer) handleListRuns(w http.ResponseWriter, r *http.Request, _ auth.Caller) {

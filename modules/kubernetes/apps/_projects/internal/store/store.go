@@ -1530,17 +1530,30 @@ func (s *Store) ListLegacyBindings(ctx context.Context) ([]model.ChannelBinding,
 }
 
 func (s *Store) AppendMessage(ctx context.Context, m model.ChannelMessage) (model.ChannelMessage, error) {
-	if len(m.Attachments) == 0 {
-		m.Attachments = json.RawMessage(`[]`)
-	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.ChannelMessage{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	msg, _, err := appendMessageTx(ctx, tx, m)
+	if err != nil {
+		return model.ChannelMessage{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.ChannelMessage{}, err
+	}
+	return msg, nil
+}
 
+// appendMessageTx stores one channel message and emits message.posted for a
+// new row inside tx. It returns the message and the emitted event's seq (0
+// when a duplicate Discord delivery only updated the existing row).
+func appendMessageTx(ctx context.Context, tx pgx.Tx, m model.ChannelMessage) (model.ChannelMessage, int64, error) {
+	if len(m.Attachments) == 0 {
+		m.Attachments = json.RawMessage(`[]`)
+	}
 	var inserted bool
-	err = tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		INSERT INTO channel_messages (
 			binding_id, owner_type, owner_id, source, discord_message_id,
 			actor_principal_id, assumed_role, session_id, author_display, trust_tier, content, attachments
@@ -1550,18 +1563,19 @@ func (s *Store) AppendMessage(ctx context.Context, m model.ChannelMessage) (mode
 	`, m.BindingID, string(m.OwnerType), m.OwnerID, m.Source, m.DiscordMessageID,
 		m.ActorPrincipalID, m.AssumedRole, m.SessionID, m.AuthorDisplay, string(m.TrustTier), m.Content, string(m.Attachments)).Scan(&m.ID, &m.CreatedAt, &inserted)
 	if err != nil {
-		return model.ChannelMessage{}, err
+		return model.ChannelMessage{}, 0, err
 	}
 
 	// A duplicate Discord message delivery upserts the existing row; only a
 	// new message is a message.posted event.
+	var seq int64
 	if inserted {
 		projectID, ticketID, subject := messageEventTarget(ctx, tx, m)
 		trust := m.TrustTier
 		if trust == "" {
 			trust = eventTrust(ctx, model.TrustInternal)
 		}
-		if _, err := events.Emit(ctx, tx, events.Event{
+		ev, err := events.Emit(ctx, tx, events.Event{
 			Type:             events.TypeMessagePosted,
 			Source:           events.SourceProjects,
 			ProjectID:        projectID,
@@ -1578,14 +1592,13 @@ func (s *Store) AppendMessage(ctx context.Context, m model.ChannelMessage) (mode
 				Trust:     trust,
 				MessageID: m.ID,
 			},
-		}); err != nil {
-			return model.ChannelMessage{}, err
+		})
+		if err != nil {
+			return model.ChannelMessage{}, 0, err
 		}
+		seq = ev.Seq
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return model.ChannelMessage{}, err
-	}
-	return m, nil
+	return m, seq, nil
 }
 
 func (s *Store) UpdateMessageByDiscordID(ctx context.Context, discordMsgID, content string) error {
@@ -2480,6 +2493,12 @@ func (s *Store) closeRunInTx(ctx context.Context, tx pgx.Tx, runID string, statu
 	if _, err := tx.Exec(ctx, `
 		UPDATE event_subscriptions SET status = 'cancelled'
 		WHERE owner_kind = 'run' AND run_id = $1 AND status = 'open'
+	`, runID); err != nil {
+		return model.AgentRun{}, nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE clarifications SET status = 'cancelled'
+		WHERE run_id = $1 AND status = 'open'
 	`, runID); err != nil {
 		return model.AgentRun{}, nil, err
 	}
