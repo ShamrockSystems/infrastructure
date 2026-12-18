@@ -35,6 +35,13 @@ type Store struct {
 
 	projectsChangedMu sync.RWMutex
 	projectsChanged   func(projectID string)
+
+	// CI-main ticket caps (INFRA-71-C); zero uses the defaults in
+	// ci_tickets.go (3 per rolling 24h, 7-day wontfix coverage, 1 per
+	// orchestrator pass).
+	MaxCIMainPer24h       int
+	CIMainWontfixCoverage time.Duration
+	MaxCIPerPass          int
 }
 
 // querier is what the shared query helpers need from *pgxpool.Pool and pgx.Tx,
@@ -625,6 +632,10 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 	// Server-managed labels are set by the server's reconcilers only, never
 	// at creation.
 	p.Labels = keepServerLabels(nil, p.Labels)
+	ciFingerprints, err := ciTicketFingerprints(p.Labels, p.BodyMD)
+	if err != nil {
+		return model.Ticket{}, err
+	}
 	labelsJSON, _ := json.Marshal(p.Labels)
 
 	tx, err := s.pool.Begin(ctx)
@@ -647,6 +658,12 @@ func (s *Store) CreateTicket(ctx context.Context, p CreateTicketParams) (model.T
 		return model.Ticket{}, err
 	}
 	key := fmt.Sprintf("%s-%d", prefix, num)
+
+	// The project row lock above serializes ci-main coverage/cap checks with
+	// other creates and relabels in this project.
+	if err := checkCITicketRules(ctx, tx, s.ciSettings(), p.ProjectID, slug, ciFingerprints, "", time.Now().UTC(), true); err != nil {
+		return model.Ticket{}, err
+	}
 
 	plan, err := planCreateTicketLinks(ctx, tx, p.ProjectID, p.Status, p.ParentKey, p.DependsOn)
 	if err != nil {
@@ -898,7 +915,7 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 		return model.Ticket{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	cur, err := updateTicket(ctx, tx, ticketID, p, actorID, assumedRole)
+	cur, err := updateTicket(ctx, tx, ticketID, p, actorID, assumedRole, s.ciSettings())
 	if err != nil {
 		return model.Ticket{}, err
 	}
@@ -909,7 +926,11 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 	return cur, nil
 }
 
-func updateTicket(ctx context.Context, tx pgx.Tx, ticketID string, p UpdateTicketParams, actorID *string, assumedRole string) (model.Ticket, error) {
+func updateTicket(ctx context.Context, tx pgx.Tx, ticketID string, p UpdateTicketParams, actorID *string, assumedRole string, cis ...CISettings) (model.Ticket, error) {
+	settings := defaultCISettings()
+	if len(cis) > 0 {
+		settings = cis[0]
+	}
 	var cur model.Ticket
 	var curLabels []byte
 	var err error
@@ -962,6 +983,38 @@ func updateTicket(ctx context.Context, tx pgx.Tx, ticketID string, p UpdateTicke
 	}
 	if p.AssigneeRol != nil {
 		cur.AssigneeRole = *p.AssigneeRol
+	}
+
+	// ci-main is reserved: updates cannot strip the label or a fingerprint,
+	// and adding the label (or editing a ci-main ticket) goes through the
+	// same fingerprint/coverage/cap rules as create_ticket (INFRA-71-C).
+	wasCIMain := containsLabel(before.Labels, model.LabelCIMain)
+	nowCIMain := containsLabel(cur.Labels, model.LabelCIMain)
+	if wasCIMain || nowCIMain {
+		if wasCIMain && !nowCIMain {
+			return model.Ticket{}, fmt.Errorf("label %q is reserved: update_ticket cannot remove it from %s", model.LabelCIMain, cur.Key)
+		}
+		fps, err := ciTicketFingerprints(cur.Labels, cur.BodyMD)
+		if err != nil {
+			return model.Ticket{}, err
+		}
+		if wasCIMain {
+			nowSet := make(map[string]bool, len(fps))
+			for _, fp := range fps {
+				nowSet[fp.Raw] = true
+			}
+			for _, old := range model.ExtractCIFingerprints(before.BodyMD) {
+				if !nowSet[old.Raw] {
+					return model.Ticket{}, fmt.Errorf("update cannot remove CI fingerprint %s from ci-main ticket %s; close the ticket instead", old.Raw, cur.Key)
+				}
+			}
+		}
+		if err := lockProjectForCITicket(ctx, tx, cur.ProjectID); err != nil {
+			return model.Ticket{}, err
+		}
+		if err := checkCITicketRules(ctx, tx, settings, cur.ProjectID, cur.ProjectSlug, fps, cur.ID, time.Now().UTC(), !wasCIMain); err != nil {
+			return model.Ticket{}, err
+		}
 	}
 
 	lblBytes, _ := json.Marshal(cur.Labels)

@@ -31,6 +31,10 @@ const (
 	// queue for a failure (INFRA-124). The store constant is the one home;
 	// the orchestrator brief and prompt use this name.
 	LabelQueueFailed = model.LabelQueueFailed
+	// LabelCIMain marks main-CI tickets; its reserved-label rules live in the
+	// store and its fingerprint parser/coverage helper in model/store
+	// (INFRA-71-C), shared with the brief and get_ticket (INFRA-136).
+	LabelCIMain = model.LabelCIMain
 )
 
 // Conflict is the block a conflicted or conflicts_manual item carries: what
