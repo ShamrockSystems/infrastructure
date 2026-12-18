@@ -1391,9 +1391,15 @@ func (r *Runner) ackSteering(ctx context.Context, id string, err error) {
 }
 
 // sweepWorkspaces removes worktrees nobody needs any more: their ticket is
-// done or gone, their PR merged (which closes the ticket) or was closed, or
-// they sat untouched for workspace.StaleAfter. Scratch directories without a
-// run go too. Worktrees with a run on them, or queued for one, stay.
+// done, wontfix or gone, their PR was closed without merging, or they sat
+// untouched for workspace.StaleAfter. Scratch directories without a run go
+// too. Worktrees with a run on them, or queued for one, stay.
+//
+// It does not reconcile merged PRs: a merged PR's ticket is closed by the
+// server's MarkMerged path (the GitHub webhook, with failed deliveries
+// recovered by webhook_deliveries.go; INFRA-95), and its worktree goes on
+// a later sweep once the ticket is done. The sweep only reads ticket and PR state
+// and removes worktrees; the one API write it makes is the salvage note.
 func (r *Runner) sweepWorkspaces(ctx context.Context) {
 	worktrees, scratch := r.ws.List()
 	busy := map[string]bool{}
@@ -1422,12 +1428,7 @@ func (r *Runner) sweepWorkspaces(ctx context.Context) {
 			keys = append(keys, wt.TicketKey)
 		}
 	}
-	type ticketState struct {
-		Status     model.TicketStatus `json:"status"`
-		PRURL      string             `json:"pr_url"`
-		ActiveRuns int                `json:"active_runs"`
-	}
-	states := map[string]ticketState{}
+	states := map[string]sweepTicket{}
 	if len(keys) > 0 {
 		if _, err := r.apiPost(ctx, "/v1/runner/tickets/state", map[string]any{"keys": keys}, &states); err != nil {
 			slog.Warn("runner: worktree sweep: ticket state failed", "err", err)
@@ -1439,44 +1440,16 @@ func (r *Runner) sweepWorkspaces(ctx context.Context) {
 		if busy[wt.Dir] {
 			continue
 		}
-		stale := now.Sub(wt.Touched) > workspace.StaleAfter
-		reason := ""
-		merged := false
-		if wt.TicketKey == "" {
-			if now.Sub(wt.Touched) > 24*time.Hour {
-				reason = "its run ended a day ago"
-			}
-		} else if st, ok := states[wt.TicketKey]; !ok {
-			reason = "its ticket no longer exists"
-		} else if st.ActiveRuns > 0 {
-			continue
-		} else {
-			switch st.Status {
-			case model.StatusDone, model.StatusWontFix:
-				reason = "its ticket is " + string(st.Status)
-			case model.StatusInReview:
-				if st.PRURL == "" {
-					break
-				}
-				switch prState(ctx, st.PRURL) {
-				case "MERGED":
-					if _, err := r.apiPost(ctx, "/v1/runner/tickets/"+wt.TicketKey+"/merged", map[string]any{"pr_url": st.PRURL}, nil); err != nil {
-						slog.Warn("runner: marking merged failed", "ticket", wt.TicketKey, "err", err)
-						continue
-					}
-					reason, merged = "its PR merged", true
-				case "CLOSED":
-					reason = "its PR was closed without merging"
-				}
-			}
-			if reason == "" && stale {
-				reason = fmt.Sprintf("it was untouched for %s", workspace.StaleAfter)
-			}
-		}
+		st, known := states[wt.TicketKey]
+		reason := sweepReason(wt, st, known, now, func(prURL string) string { return r.prState(ctx, prURL) })
 		if reason == "" {
 			continue
 		}
-		salvage, err := r.ws.Remove(ctx, wt, merged)
+		// merged is always false here: the sweep no longer learns that a PR
+		// merged, so Remove salvages any commits no remote branch holds, as it
+		// always did for done, closed and stale worktrees. Remove keeps the
+		// parameter for a caller that does know (its test covers both).
+		salvage, err := r.ws.Remove(ctx, wt, false)
 		if err != nil {
 			slog.Warn("runner: removing worktree failed", "dir", wt.Dir, "err", err)
 			continue
@@ -1490,12 +1463,51 @@ func (r *Runner) sweepWorkspaces(ctx context.Context) {
 	}
 }
 
+// sweepTicket is a ticket's state as /v1/runner/tickets/state reports it.
+type sweepTicket struct {
+	Status     model.TicketStatus `json:"status"`
+	PRURL      string             `json:"pr_url"`
+	ActiveRuns int                `json:"active_runs"`
+}
+
+// sweepReason says why the sweep should remove a worktree, or "" to keep
+// it. st is its ticket's state, known false if the server doesn't know the
+// ticket. prState looks up an in_review ticket's PR (OPEN, MERGED, CLOSED);
+// only CLOSED (closed without merging) removes the worktree: a MERGED PR's
+// ticket is left to MarkMerged, and its worktree goes once the ticket is done.
+func sweepReason(wt workspace.Worktree, st sweepTicket, known bool, now time.Time, prState func(prURL string) string) string {
+	stale := now.Sub(wt.Touched) > workspace.StaleAfter
+	switch {
+	case wt.TicketKey == "":
+		if now.Sub(wt.Touched) > 24*time.Hour {
+			return "its run ended a day ago"
+		}
+		return ""
+	case !known:
+		return "its ticket no longer exists"
+	case st.ActiveRuns > 0:
+		return ""
+	}
+	switch st.Status {
+	case model.StatusDone, model.StatusWontFix:
+		return "its ticket is " + string(st.Status)
+	case model.StatusInReview:
+		if st.PRURL != "" && prState(st.PRURL) == "CLOSED" {
+			return "its PR was closed without merging"
+		}
+	}
+	if stale {
+		return fmt.Sprintf("it was untouched for %s", workspace.StaleAfter)
+	}
+	return ""
+}
+
 // prState asks GitHub for a PR's state (OPEN, MERGED, CLOSED), "" if gh
 // can't tell.
-func prState(ctx context.Context, prURL string) string {
+func (r *Runner) prState(ctx context.Context, prURL string) string {
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, "gh", "pr", "view", prURL, "--json", "state", "--jq", ".state").Output()
+	out, err := r.gh(cctx, "pr", "view", prURL, "--json", "state", "--jq", ".state")
 	if err != nil {
 		return ""
 	}
