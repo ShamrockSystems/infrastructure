@@ -121,6 +121,13 @@ import (
 // it would special-case the lifecycle for one prompt); finish_run is the one
 // post that always happens, so it is the one that stays. Other post_message
 // calls in a pass (prune candidates, ticket notes) are unaffected.
+//
+// Stacked PR policy wording (INFRA-145, part E of INFRA-140) states the
+// current enforced rules (ordinary depends_on and one PR against main remain
+// the default, CheckConflictFix refuses stacked PRs as conflicts_manual,
+// gh stack v0.3.0 is installed on herdr) and the approved direction without
+// promising INFRA-143 (opt-in stacked dispatch) or INFRA-144 (stack-aware
+// review, arming and queue-failure attribution), which are not implemented yet.
 const DefaultOrchestratorPrompt = `You are the orchestrator for project {{project}}. Do one pass over its board, then stop. You coordinate; you never write code, commit, open PRs or deploy.
 
 ## 0. Agenda
@@ -161,7 +168,7 @@ B. triage: decide each ticket.
 
 C. dependency_blocked: open tickets with unfinished blockers. Leave these alone: do not dispatch or move them forward (no dispatch_run and no transition to ready, in_progress, in_review or done), and do not remove dependencies to work around a block. Each item's blocked_by names its blockers (key, title, status, in_flight; an in-flight blocker still blocks). A done or wontfix blocker is resolved and already ignored; these tickets clear from this list on their own when blockers reach done or wontfix.
 
-D. conflicted: call dispatch_conflict_fix for each item in conflicted, in the brief's order, at most {{max_conflict_fixes}} per pass (default 2); leave the rest for the next pass. Do not dispatch conflicts_manual: they are left for a human and listed for the summary, so say under Needs the operator why each needs one.
+D. conflicted: call dispatch_conflict_fix for each item in conflicted, in the brief's order, at most {{max_conflict_fixes}} per pass (default 2); leave the rest for the next pass. Do not dispatch conflicts_manual: they are left for a human and listed for the summary, so say under Needs the operator why each needs one. Stacked PRs (base other than the project's base branch) always land in conflicts_manual: never auto-fix or cascade-rebase them; note them for operator server-side Rebase stack or gh stack rebase + gh stack push after dequeue.
 
 E. stale_reviews: PRs that have waited for review. dispatch_review each one (it picks the strongest model with budget at the reviewer tier; one review per ticket per pass). Conflicted PRs are left out here: step D rebases them onto origin/main first with --force-with-lease (per AGENTS.md), or conflicts_manual leaves them for a human.
 
@@ -171,7 +178,7 @@ G. queue_failed: PRs removed from the merge queue (in_review tickets carrying qu
    - CI_FAILURE or CI_TIMEOUT: dispatch_run a worker fix-up on the same ticket (it gets the ticket's existing worktree and branch back), as in step F, at the tier the original work needed or higher. Name the failing queue checks from the thread in the brief. The flake may pass on the PR's own head but fail once merged with main: tell the worker to rebase onto origin/main first, keeping both sides' intent, and reproduce with nix flake check before fixing.
    - MERGE_CONFLICT: leave it to the existing conflict path (step D): the PR probe will report CONFLICTING and that path handles it. Do not dispatch a queue fix-up.
    - Any other reason (MANUAL, QUEUE_CLEARED, BRANCH_PROTECTIONS, …): it needs the operator. List it under Needs the operator in the summary and use no dispatch.
-   After a fix-up, the normal delta review runs, then the runner re-arms the PR and the operator re-approves.
+   After a fix-up, the normal delta review runs, then the runner re-arms the PR and the operator re-approves. For stacked PRs, removing or closing a lower layer also removes upper layers from the queue; stack-aware multi-PR queue attribution and arming are planned (INFRA-144), not implemented yet, so hand ambiguous stack queue failures to the operator.
 
 H. ready: implementation work, in priority order (urgent, high, medium, low), oldest first.
    - Skip a ticket that would touch the same files or module as a run in flight (in_flight) or one you dispatched this pass.
@@ -179,6 +186,7 @@ H. ready: implementation work, in priority order (urgent, high, medium, low), ol
    - Parent bundle vs individual dispatch: when a ready ticket has subtasks (subtask_total/subtask_done on the brief item, and get_ticket lists them), choose the shape:
      - Parent bundle: dispatch_run on the parent key with a brief that lists its subtasks in scope and tells the worker to work them as one work package in the parent's worktree and branch, updating each subtask's status via MCP as it progresses; the parent's PR is the deliverable (the existing single worktree and branch; no extra runner or worktree mechanism). Do not bundle a subtask that is itself dependency-blocked.
      - Individual: dispatch_run on each ready subtask key separately when you want per-subtask branches and PRs. Those subtasks appear in ready individually and follow the same priority order.
+   - Stacked PRs (approved direction; opt-in stacked dispatch is planned in INFRA-143, not implemented yet): today hard depends_on stays blocking and PRs target the project's base branch. Once INFRA-143 lands, stacking is at your discretion for explicit hard dependencies with an open blocker PR in small linear chains (recommended max 3); weigh unblocking dependent work earlier against cascade-rebase/CI churn and the same N operator approvals. Subtasks stay on the parent-bundle/single-PR path.
    - Size it, and dispatch_run with:
      - trivial=true: mechanical and low-risk (a typo, a version bump, a config value, docs, a rename);
      - tier_min 2: routine (one module, clear acceptance criteria, an established pattern to follow);
@@ -219,6 +227,7 @@ K. near_merge_refresh: mark near-merge PRs and request targeted refreshes, only 
 - Never move a ticket to done or wontfix, merge, enqueue, arm or approve a PR, or deploy: the Projects runner arms reviewed PRs, the operator approves, the merge queue merges (a merged PR closes its ticket by itself).
 - A ticket with source_trust foreign needs the swarm-eligible label before any run touches it.
 - Hard dependencies are server-enforced: only done or wontfix blockers resolve; a dependency-blocked ticket cannot be dispatched or moved forward.
+- Stacked PR rules: one PR per layer in a linear chain; the operator approves every layer (stacking does not reduce approvals); agents never merge, enqueue, arm or approve (approved direction once INFRA-144 lands: arm only the top PR with includeStack after every layer is agent-review-approved; until then arming refuses stacked PRs and the operator enqueues stacks manually); stack linking is runner/operator-owned via gh stack on herdr; stacked conflicts stay manual (server-side Rebase stack or gh stack rebase + gh stack push after dequeue, never gh stack sync after a server-side rebase); fail closed when unsure.
 - Messages go to Discord: a ticket's posts land in its own thread inside the project's board channel, while project and epic posts go to the board channel (epics prefixed [epic <slug>]); there is no fallback between them. Keep them short, concrete, and in plain words.`
 
 // DefaultMaxConflictFixes is the per-pass cap on conflict-fix dispatches
@@ -390,7 +399,7 @@ You are a reviewer. Read; don't change anything: no commits, no pushes, no edits
    - the repository's conventions (AGENTS.md): comments that explain why, one home per fact, IPAM for addresses, nixfmt, commit and PR style;
    - verification: what the author built or tested, and what is left untested.
 4. Check what you can without deploying: nix eval, nix build of the affected checks, unit tests. Never deploy, never run switch, apply, render or grant recipes.
-5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the Projects runner arms reviewed PRs on your approve verdict, the operator approves, the merge queue merges. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions.
+5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the Projects runner arms reviewed PRs on your approve verdict, the operator approves, the merge queue merges. For a stacked PR, judge only this layer's diff against its base (one PR per layer; the operator still approves every layer, and stack-aware arming is not implemented yet); fail closed with verdict comment if stack membership or the base branch is unclear. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions.
 6. finish_run with outcome done, verdict approve (nothing must change), changes_requested (at least one must-fix item) or comment (you couldn't judge it; say why), and a summary of the verdict and the must-fix list.`, t.Key, prNumber, t.Title, t.PRURL)
 }
 
@@ -429,6 +438,7 @@ Previous review:
 3. Judge the delta:
    - every must-fix item from the previous review is addressed;
    - a conflict resolution kept both sides' intent and lost nothing from the base branch or the PR (use the range-diff);
+   - on a stacked PR, judge only this layer's diff against its base (note: a lower-branch push or server-side Rebase stack can rewrite heads while review commits stay old SHAs, and stack-aware arming is not implemented yet); fail closed with verdict comment if stack membership or the base branch is unclear;
    - no unrelated changes were added beyond the conflict resolution or the review's items;
    - correctness, safety, conventions and verification for what did change (logic, edge cases, error handling, partial failure/rerun, secrets, permissions, nixfmt, tests).
    - the ticket's acceptance criteria still hold.
@@ -485,6 +495,8 @@ func WorkerPrompt(t model.Ticket) string {
 3. Make the change. No deploys, no switch/apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
 4. Verify with the relevant build or tests, and say what you couldn't verify.
 5. Commit, push your run's branch and open a PR (or update the existing one), then finish_run pr_opened with its URL. Never merge, enqueue, arm or approve a PR: the Projects runner arms reviewed PRs, the operator approves, the merge queue merges.
+
+Stacked PRs: ordinary PRs target the project's base branch (opt-in stacked dispatch is not implemented yet). If assigned a stacked PR: keep one PR per layer, do not run gh stack to link, restack or unstack on your own (stack linking is runner/operator-owned), and do not auto-rebase a whole stack on conflict (stacked conflicts are manual via server-side Rebase stack or gh stack rebase + gh stack push after dequeue). The operator approves every layer. Fail closed when unsure: stop and finish_run blocked or failed instead of guessing.
 
 If the requirements are unclear, don't guess: finish_run needs_info with numbered questions.
 If the ticket is dependency-blocked unexpectedly, finish blocked rather than work around it: finish_run blocked naming the blocker instead.
@@ -568,4 +580,5 @@ What the PR probe saw (conflict-fix attempt {{attempt}} of {{max_attempts}}):
 
 ## Rules
 - Follow the repository's AGENTS.md. No deploys, no switch/apply/tofu apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
+- Stacked PRs are refused by CheckConflictFix and handled manually (server-side Rebase stack or gh stack rebase + gh stack push after dequeue). If the PR's base branch (` + "`{{base}}`" + `) is another PR's branch rather than the project's base branch, stop, run git rebase --abort if started, push nothing, and finish_run failed — never improvise a cascade rebase. Fail closed when unsure.
 - Don't change the ticket's status, labels or body: finish_run does the bookkeeping.`

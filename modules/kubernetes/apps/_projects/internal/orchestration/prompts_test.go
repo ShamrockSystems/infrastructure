@@ -589,3 +589,78 @@ func TestReviewPromptDelta(t *testing.T) {
 		t.Fatalf("DeltaReviewPrompt: %s", p2)
 	}
 }
+
+// TestStackedPRRulesInPrompts covers INFRA-145: orchestrator, worker,
+// reviewer (base and delta) and conflict prompts all state the stacked-PR
+// policy without promising unimplemented INFRA-143/144 behaviour.
+func TestStackedPRRulesInPrompts(t *testing.T) {
+	orch := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
+	for _, want := range []string{
+		"Stacked PRs (base other than the project's base branch) always land in conflicts_manual",
+		"server-side Rebase stack or gh stack rebase + gh stack push after dequeue",
+		"INFRA-144), not implemented yet",
+		"INFRA-143, not implemented yet",
+		"discretion for explicit hard dependencies with an open blocker PR in small linear chains (recommended max 3)",
+		"one PR per layer in a linear chain",
+		"the operator approves every layer",
+		"agents never merge, enqueue, arm or approve",
+		"stack linking is runner/operator-owned via gh stack on herdr",
+		"never gh stack sync after a server-side rebase",
+		"fail closed when unsure",
+	} {
+		if !strings.Contains(orch, want) {
+			t.Errorf("orchestrator prompt lacks stacked-PR rule %q", want)
+		}
+	}
+
+	worker := WorkerPrompt(model.Ticket{Key: "INFRA-9", Title: "x"})
+	for _, want := range []string{
+		"Stacked PRs: ordinary PRs target the project's base branch",
+		"keep one PR per layer",
+		"stack linking is runner/operator-owned",
+		"stacked conflicts are manual via server-side Rebase stack or gh stack rebase + gh stack push after dequeue",
+		"The operator approves every layer",
+		"Fail closed when unsure",
+	} {
+		if !strings.Contains(worker, want) {
+			t.Errorf("worker prompt lacks stacked-PR rule %q", want)
+		}
+	}
+
+	tk := model.Ticket{Key: "INFRA-9", Title: "x", PRURL: "https://github.com/o/r/pull/12"}
+	baseRev := ReviewPrompt(tk, "12")
+	for _, want := range []string{
+		"For a stacked PR, judge only this layer's diff against its base",
+		"the operator still approves every layer",
+		"stack-aware arming is not implemented yet",
+		"fail closed with verdict comment",
+	} {
+		if !strings.Contains(baseRev, want) {
+			t.Errorf("base review prompt lacks stacked-PR rule %q", want)
+		}
+	}
+	deltaRev := ReviewPrompt(tk, "12", &DeltaReview{PreviousReview: "prev", ReviewedHead: "aaa", NewHead: "bbb"})
+	for _, want := range []string{
+		"on a stacked PR, judge only this layer's diff against its base",
+		"server-side Rebase stack can rewrite heads while review commits stay old SHAs",
+		"stack-aware arming is not implemented yet",
+		"fail closed with verdict comment",
+	} {
+		if !strings.Contains(deltaRev, want) {
+			t.Errorf("delta review prompt lacks stacked-PR rule %q", want)
+		}
+	}
+
+	tkC, prC := conflictFixture()
+	conflict := ConflictPrompt(tkC, *prC)
+	for _, want := range []string{
+		"Stacked PRs are refused by CheckConflictFix and handled manually",
+		"server-side Rebase stack or gh stack rebase + gh stack push after dequeue",
+		"never improvise a cascade rebase",
+		"Fail closed when unsure",
+	} {
+		if !strings.Contains(conflict, want) {
+			t.Errorf("conflict prompt lacks stacked-PR rule %q", want)
+		}
+	}
+}

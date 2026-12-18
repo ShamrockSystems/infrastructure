@@ -93,3 +93,28 @@ the worktree sweep no longer closes merged tickets, legacy
 legacy `/v1/runner/tickets/{key}/merged` route is retired. The reconciler
 never reads the webhook secret: the runner decodes only hook id, active flag,
 events and config URL, never `config.secret`.
+
+## Stacked PRs and `gh stack`
+
+Ordinary PRs target `main` with hard `depends_on` gating. `gh stack` (v0.3.0)
+is installed on `herdr` for stack operations (verified in the INFRA-141 pilot;
+see `docs/workflows.md` for the full runbook and pilot findings).
+
+- **One PR per layer**, linear chain (recommended max 3). Subtasks keep the
+  parent-bundle/single-PR path.
+- **The operator approves every layer:** the `main` ruleset evaluates each
+  layer against `main`, so stacking does not reduce required reviews.
+- **Agents never merge, enqueue, arm or approve.** Today `CheckConflictFix` and
+  arming both refuse stacked PRs (operator enqueues manually). Opt-in stacked
+  dispatch (INFRA-143) and stack-aware review/arming/queue handling (INFRA-144:
+  arm only the top PR with `includeStack:true` after every layer is
+  agent-review-approved) are planned, not implemented yet.
+- **Linking is runner/operator-owned** via `gh stack` (REST `POST /stacks` as
+  runner fallback). Workers do not unilaterally link, restack or unstack PRs.
+- **Conflicts are manual (`conflicts_manual`):** never auto-fix or
+  cascade-rebase a stacked PR. Dequeue first (`GH006` blocks pushing to a
+  queued branch), then use GitHub's server-side **Rebase stack** *or* local
+  `gh stack rebase` + `gh stack push` — do **not** run `gh stack sync` after a
+  server-side Rebase stack (it re-rewrites all layer heads and re-runs CI).
+- **Fail closed when unsure:** if stack membership, base branch, queue state or
+  conflict scope is unclear, abort, push nothing, and escalate to the operator.
