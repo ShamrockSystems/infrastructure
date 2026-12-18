@@ -20,6 +20,14 @@ spec:
     - config:
         access.token.claim: "true"
         id.token.claim: "false"
+        included.custom.audience: monitoring
+        introspection.token.claim: "true"
+      name: audience-monitoring
+      protocol: openid-connect
+      protocolMapper: oidc-audience-mapper
+    - config:
+        access.token.claim: "true"
+        id.token.claim: "false"
         included.custom.audience: openbao
         introspection.token.claim: "true"
       name: audience-openbao

@@ -1,0 +1,28 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMUser
+metadata:
+  labels:
+    shamrock.systems/vmauth: query
+  name: herdr-monitoring
+  namespace: monitoring
+spec:
+  disable_secret_creation: true
+  jwt:
+    defaultVMAccessClaim: {}
+    matchClaims:
+      aud: ^monitoring$
+      azp: ^herdr$
+      iss: ^https://id\.shamrock\.systems/realms/shamrock$
+    oidc:
+      issuer: https://id.shamrock.systems/realms/shamrock
+  targetRefs:
+    - paths:
+        - ^/api/v1/query.*$
+        - ^/api/v1/series$
+        - ^/api/v1/labels$
+      static:
+        url: http://vmsingle-hellebore.monitoring.svc:8428
+    - paths:
+        - ^/select/logsql/.*$
+      static:
+        url: http://vlsingle-hellebore.monitoring.svc:9428

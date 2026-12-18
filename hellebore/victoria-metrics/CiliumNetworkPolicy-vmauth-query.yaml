@@ -1,0 +1,39 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: vmauth-query
+  namespace: monitoring
+spec:
+  description: Who may query the read-only agent VMAuth (modules/kubernetes/apps/victoria-metrics.nix)
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/component: monitoring
+      app.kubernetes.io/instance: query
+      app.kubernetes.io/name: vmauth
+      managed-by: vm-operator
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: agents
+            kubevirt.io/vm: herdr
+      toPorts:
+        - ports:
+            - port: "9427"
+              protocol: TCP
+    - fromCIDR:
+        - 169.254.7.127/32
+      toPorts:
+        - ports:
+            - port: "9427"
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/instance: hellebore
+            app.kubernetes.io/name: vmagent
+            k8s:io.kubernetes.pod.namespace: monitoring
+      toPorts:
+        - ports:
+            - port: "15008"
+              protocol: TCP
+            - port: "9427"
+              protocol: TCP

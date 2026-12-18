@@ -1,0 +1,31 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAuth
+metadata:
+  name: query
+  namespace: monitoring
+spec:
+  disableSelfServiceScrape: true
+  podDisruptionBudget:
+    minAvailable: 1
+  port: "9427"
+  replicaCount: 2
+  resources:
+    limits:
+      memory: 256Mi
+    requests:
+      cpu: 50m
+      memory: 64Mi
+  topologySpreadConstraints:
+    - labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: monitoring
+          app.kubernetes.io/instance: query
+          app.kubernetes.io/name: vmauth
+          managed-by: vm-operator
+      maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+  useDefaultResources: false
+  userSelector:
+    matchLabels:
+      shamrock.systems/vmauth: query
