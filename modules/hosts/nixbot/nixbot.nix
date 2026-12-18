@@ -121,6 +121,8 @@ in
       den.aspects.kubevirt-guest
       den.aspects.agent-ro
       den.aspects.deploy-target
+      # Host metrics and journal (../../aspects/monitoring-agent.nix).
+      den.aspects.monitoring-agent
     ];
     nixos =
       {

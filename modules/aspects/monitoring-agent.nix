@@ -62,8 +62,10 @@
 # is short, so it restarts on failure and never holds up boot or a switch.
 #
 # Opt-in per host: greennet, dandelion0 and the hellebores (through
-# hellebore-node.nix) include this aspect now; the NUT Pis, cloud VMs and
-# KubeVirt VMs are separate tickets (INFRA-16 / INFRA-15).
+# hellebore-node.nix), and the KubeVirt VMs nixbot, vm-canary and herdr
+# (INFRA-15). herdr sets `agent.journal = false` (metrics only: agent
+# sessions may log prompt text). The NUT Pis and cloud VMs are a separate
+# ticket (INFRA-16).
 # `config.shamrock.monitoring.agent.enable` is exposed per host, and the
 # aspect is visible on
 # the den host entity (`host.hasAspect den.aspects.monitoring-agent`, like
@@ -107,6 +109,17 @@ in
               Push this host's metrics and systemd journal to the cluster's
               ingest endpoint. Inbound ports stay closed.
             '';
+
+            agent.journal = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = ''
+                Push this host's systemd journal to VictoriaLogs while
+                `agent.enable` is on. Turn off where journal lines may
+                contain sensitive text (herdr: agent sessions may log prompt
+                text; metrics only).
+              '';
+            };
 
             scrapes = lib.mkOption {
               type = lib.types.attrsOf (
@@ -279,12 +292,14 @@ in
             ];
           };
 
-          # The cloud VMs have 1 GB; keep vmagent well under that if it ever
-          # misbehaves. Its scrape targets are localhost and tiny.
+          # The VMs have as little as 1 GB; keep vmagent well under that if
+          # it ever misbehaves. Its scrape targets are localhost and tiny.
           systemd.services.vmagent.serviceConfig = {
             MemoryMax = "256M";
           };
+        })
 
+        (lib.mkIf (cfg.agent.enable && cfg.agent.journal) {
           # ── Journal ──────────────────────────────────────────────────────
           services.journald.upload = {
             enable = true;

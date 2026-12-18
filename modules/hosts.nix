@@ -120,7 +120,8 @@
   # (install, switch, live migration, Keycloak identity in the guest), and
   # that every optional part does: a data disk, a load-balancer Service
   # (ssh, at whatever address is free), and a network policy (internet,
-  # the cluster's Nix cache by namespace, and inbound ssh only).
+  # the cluster's Nix cache by namespace, the telemetry ingest VMAuth, and
+  # inbound ssh only).
   den.hosts.x86_64-linux.vm-canary = {
     stateVersion = "26.05";
     users.shamrock = { };
@@ -139,6 +140,7 @@
       network = {
         internet = true;
         nixCache = true;
+        monitoring = true;
         ingress.tcp = [ 22 ];
       };
     };
@@ -153,7 +155,9 @@
   # internet, the wg-herdr overlay to greennet (which carries all fleet
   # access: agent-ro, Tier 2, the NanoKVM proxy, the Kubernetes API
   # forward), and the LLM gateway; inbound ssh only. DNS is the cluster's.
-  # Since 2026-12-06 also the cluster's Nix cache, to substitute from.
+  # Since 2026-12-06 also the cluster's Nix cache, to substitute from;
+  # since INFRA-15 the telemetry ingest VMAuth, for host metrics only (its
+  # journal is not shipped: agent sessions may log prompt text).
   den.hosts.x86_64-linux.herdr =
     let
       dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
@@ -184,6 +188,8 @@
           internet = true;
           # Pull only: herdr never gets a push token (../aspects/kubevirt-guest.nix).
           nixCache = true;
+          # Host metrics only: herdr's journal may contain prompt text.
+          monitoring = true;
           egress = [
             {
               cidr = "${ipam.transit.greennet}/32";
@@ -226,9 +232,9 @@
   # through the ingress Gateway (a ClusterIP Service; the HTTPRoute is
   # modules/kubernetes/apps/nixbot.nix). Egress: the internet (GitHub,
   # Keycloak's public name, cache.nixos.org, the cloud VMs it deploys), the
-  # cluster's Nix cache, which it pushes to, ssh to the nodes, its remote
-  # builders, and ssh to the VMs it deploys (vm-canary in `vms`, herdr in
-  # `agents`).
+  # cluster's Nix cache, which it pushes to, the telemetry ingest VMAuth,
+  # ssh to the nodes, its remote builders, and ssh to the VMs it deploys
+  # (vm-canary in `vms`, herdr in `agents`).
   den.hosts.x86_64-linux.nixbot =
     let
       dandelion0 = ipam.staticByName ipam.networks.shamrock-internet "dandelion0";
@@ -255,6 +261,8 @@
         network = {
           internet = true;
           nixCache = true;
+          # Metrics and journal to the monitoring stack.
+          monitoring = true;
           egress = [
             {
               nodes = true;

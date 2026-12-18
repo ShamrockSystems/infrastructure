@@ -69,6 +69,8 @@ in
       den.aspects.kubevirt-guest
       den.aspects.agent-ro
       den.aspects.deploy-target
+      # Host metrics only: the journal may contain prompt text (INFRA-15).
+      den.aspects.monitoring-agent
     ];
     nixos =
       {
@@ -79,6 +81,9 @@ in
       }:
       {
         imports = [ guest ];
+
+        # Metrics only: agent sessions may log prompt text (INFRA-15).
+        shamrock.monitoring.agent.journal = false;
 
         # CI's safe switch (see the header). Each check prints ok or FAIL
         # with why; any FAIL fails the lot.

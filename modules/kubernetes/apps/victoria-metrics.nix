@@ -162,7 +162,7 @@
 # hard-coded: allowed in on vmauth's port 8427 are greennet's transit address
 # (IPv4 and ULA), dandelion0's VLAN-30 static, the hellebore nodes (entities
 # host and remote-node, which covers their host sockets and kubelet), the VM
-# pods in namespaces `agents` and `ci` (for INFRA-15), and kubelet probes
+# pods in namespaces `agents`, `ci` and `vms` (for INFRA-15), and kubelet probes
 # (SNATed to 169.254.7.127 by ambient, also cluster-wide allowed in
 # ./istio.nix). To add a source: give it an IPAM address/static and add that
 # CIDR to the CIDR rule below (or, for a cluster namespace's VM pods, add the
@@ -185,7 +185,8 @@
       ...
     }:
     let
-      namespace = "monitoring";
+      monitoring = import ./_monitoring.nix;
+      namespace = monitoring.namespace;
       vmOperatorChartVersion = "0.69.0";
       prometheusOperatorVersion = "v0.96.0";
       kubeStateMetricsChartVersion = "9.2.0";
@@ -222,15 +223,13 @@
       multiNode = builtins.length cluster.nodes > 1;
 
       # The host ingest VMAuth (see the header) and its fixed address.
-      ingestName = "ingest";
+      ingestName = monitoring.ingestName;
       ingestAddress = cluster.loadBalancers.addresses.ingest;
-      vmauthPort = 8427;
+      vmauthPort = monitoring.ingestPort;
       # ztunnel's HBONE port in an ambient namespace (./istio.nix).
       hbonePort = 15008;
       # What the operator puts on the VMAuth pods and Service.
-      vmauthLabels = {
-        "app.kubernetes.io/name" = "vmauth";
-        "app.kubernetes.io/instance" = ingestName;
+      vmauthLabels = monitoring.ingestLabels // {
         "app.kubernetes.io/component" = "monitoring";
         "managed-by" = "vm-operator";
       };
@@ -241,6 +240,7 @@
       vmIngestNamespaces = [
         "agents"
         "ci"
+        "vms"
       ];
       tcpPorts = ps: [
         {
@@ -733,8 +733,9 @@
                 ];
                 toPorts = tcpPorts [ vmauthPort ];
               }
-              # VM pods in namespaces agents (herdr) and ci (nixbot), for
-              # INFRA-15; unmeshed, so they arrive on the app port.
+              # VM pods in namespaces agents (herdr), ci (nixbot) and vms
+              # (vm-canary), for INFRA-15; unmeshed, so they arrive on the app
+              # port.
               {
                 fromEndpoints = map (ns: {
                   matchLabels."k8s:io.kubernetes.pod.namespace" = ns;

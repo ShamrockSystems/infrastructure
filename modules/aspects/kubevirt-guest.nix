@@ -12,7 +12,7 @@
 #     kubernetesApi = true;    # its ServiceAccount's API token at /run/kubernetes, optional
 #     dataDisks.home = { size = "50Gi"; mountPoint = "/home/x"; };  # optional
 #     services.ssh = { tcp = [ 22 ]; address = null; };            # optional
-#     network = { internet = true; nixCache = true; egress = [ ]; ingress.tcp = [ 22 ]; };
+#     network = { internet = true; nixCache = true; monitoring = true; egress = [ ]; ingress.tcp = [ 22 ]; };
 #   };
 #
 # dataDisks, services and network are described in
