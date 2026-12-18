@@ -151,16 +151,19 @@ func (s *UIServer) webhookQueue() githubQueueHandler {
 // X-GitHub-Delivery; the webhook secret never appears in env, logs or events.
 func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	if len(s.githubWebhookSecret) == 0 {
+		s.metrics.RecordGitHubWebhook("unverified", "not_configured")
 		apiErr(w, http.StatusNotFound, "github webhook not configured")
 		return
 	}
 	sig := strings.TrimSpace(r.Header.Get("X-Hub-Signature-256"))
 	if sig == "" {
+		s.metrics.RecordGitHubWebhook("unverified", "invalid_signature")
 		apiErr(w, http.StatusUnauthorized, "missing signature")
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxGitHubWebhookBody))
 	if err != nil {
+		s.metrics.RecordGitHubWebhook("unverified", "bad_request")
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			apiErr(w, http.StatusRequestEntityTooLarge, "payload too large")
@@ -171,6 +174,7 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	if !verifyGitHubSignature(sig, raw, s.githubWebhookSecret) {
 		slog.Warn("github webhook: signature rejected")
+		s.metrics.RecordGitHubWebhook("unverified", "invalid_signature")
 		apiErr(w, http.StatusUnauthorized, "invalid signature")
 		return
 	}
@@ -178,30 +182,36 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	eventName := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
 	normalized, handled, err := github.Normalize(eventName, raw, s.githubOperatorLogin)
 	if err != nil {
+		s.metrics.RecordGitHubWebhook("unknown", "bad_request")
 		apiErr(w, http.StatusBadRequest, "invalid payload")
 		return
 	}
 	if !handled {
+		s.metrics.RecordGitHubWebhook("other", "ignored")
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "ignored"})
 		return
 	}
 	if normalized.Type == github.EventPing {
+		s.metrics.RecordGitHubWebhook(normalized.Type, "ping")
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "ok"})
 		return
 	}
 
 	st := s.webhookStore()
 	if st == nil {
+		s.metrics.RecordGitHubWebhook(normalized.Type, "error")
 		apiErr(w, http.StatusInternalServerError, "event store unavailable")
 		return
 	}
 	proj, ok, err := st.FindGitHubProject(r.Context(), normalized.RepoKey)
 	if err != nil {
 		slog.Error("github webhook: project lookup failed", "type", normalized.Type, "err", err)
+		s.metrics.RecordGitHubWebhook(normalized.Type, "error")
 		apiErr(w, http.StatusInternalServerError, "could not resolve repository")
 		return
 	}
 	if !ok {
+		s.metrics.RecordGitHubWebhook(normalized.Type, "ignored")
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "ignored"})
 		return
 	}
@@ -227,6 +237,7 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	ticket, hasTicket, err := st.FindGitHubTicket(r.Context(), proj.ID, normalized.PRURL, normalized.Branch)
 	if err != nil {
 		slog.Error("github webhook: ticket lookup failed", "type", normalized.Type, "project", proj.Slug, "err", err)
+		s.metrics.RecordGitHubWebhook(normalized.Type, "error")
 		apiErr(w, http.StatusInternalServerError, "could not resolve ticket")
 		return
 	}
@@ -276,6 +287,7 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.Error("github webhook: event insert failed", "type", normalized.Type, "project", proj.Slug, "err", err)
+		s.metrics.RecordGitHubWebhook(normalized.Type, "error")
 		apiErr(w, http.StatusInternalServerError, "could not record event")
 		return
 	}
@@ -320,12 +332,18 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		if merger := s.webhookMerger(); merger != nil {
 			if _, err := merger.MarkMerged(r.Context(), ticket.Key, normalized.PRURL); err != nil {
 				slog.Warn("github webhook: mark merged failed", "ticket", ticket.Key, "err", err)
+				s.metrics.RecordGitHubWebhook(normalized.Type, "error")
 				apiErr(w, http.StatusInternalServerError, "could not close ticket")
 				return
 			}
 		}
 	}
 
+	if inserted {
+		s.metrics.RecordGitHubWebhook(normalized.Type, "accepted")
+	} else {
+		s.metrics.RecordGitHubWebhook(normalized.Type, "duplicate")
+	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
 }
 

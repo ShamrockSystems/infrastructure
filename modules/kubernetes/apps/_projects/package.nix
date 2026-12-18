@@ -61,7 +61,7 @@ pkgs.buildGoModule {
   version = "0.1.0";
   src = goSrc;
   subPackages = [ "cmd/projects" ];
-  vendorHash = "sha256-kB0ws6Vp6MKQOKGPaCHUSoW7WsuXD0h96nApTkoGxbE=";
+  vendorHash = "sha256-A+uHLR1YA2b35K6p7PJqTZxbypApSwim+ktz4YiK7MQ=";
   env.CGO_ENABLED = "0";
 
   preBuild =

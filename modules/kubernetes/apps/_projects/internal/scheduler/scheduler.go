@@ -12,6 +12,7 @@ import (
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/dispatch"
+	"shamrock.systems/projects/internal/metrics"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/store"
@@ -69,6 +70,7 @@ type Scheduler struct {
 	dispatch *dispatch.Dispatcher
 	acquire  func(context.Context) (lockConn, error)
 	now      func() time.Time
+	metrics  *metrics.Metrics
 
 	// MaxDispatchesPerPass fills {{max_dispatches}} in orchestrator prompts.
 	MaxDispatchesPerPass int
@@ -78,6 +80,9 @@ type Scheduler struct {
 	// reads PROJECTS_EVENT_RETENTION (default 30 days).
 	EventRetention time.Duration
 }
+
+// SetMetrics attaches Prometheus metrics to the scheduler.
+func (s *Scheduler) SetMetrics(m *metrics.Metrics) { s.metrics = m }
 
 func New(st *store.Store, dp *dispatch.Dispatcher) *Scheduler {
 	s := &Scheduler{dispatch: dp, now: time.Now}
@@ -153,6 +158,7 @@ func (s *Scheduler) tick(ctx context.Context) {
 	conn, err := s.acquire(ctx)
 	if err != nil {
 		slog.Warn("scheduler: acquire connection for advisory lock failed", "err", err)
+		s.metrics.RecordSchedulerTick("error")
 		return
 	}
 	defer conn.Release()
@@ -160,9 +166,11 @@ func (s *Scheduler) tick(ctx context.Context) {
 	acquired, err := conn.tryLock(ctx, advisoryLockID)
 	if err != nil {
 		slog.Warn("scheduler: advisory lock error", "err", err)
+		s.metrics.RecordSchedulerTick("error")
 		return
 	}
 	if !acquired {
+		s.metrics.RecordSchedulerTick("skipped_locked")
 		return
 	}
 	defer func() {
@@ -178,8 +186,10 @@ func (s *Scheduler) tick(ctx context.Context) {
 	schedules, err := s.store.ListSchedules(ctx, "")
 	if err != nil {
 		slog.Warn("scheduler: list schedules failed", "err", err)
+		s.metrics.RecordSchedulerTick("error")
 		return
 	}
+	s.metrics.RecordSchedulerTick("ok")
 	now := s.currentTime().UTC()
 	for _, sc := range schedules {
 		if !sc.Enabled {

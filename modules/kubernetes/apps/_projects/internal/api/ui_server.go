@@ -19,6 +19,7 @@ import (
 	"shamrock.systems/projects/internal/discord"
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/events"
+	"shamrock.systems/projects/internal/metrics"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/scheduler"
@@ -67,10 +68,16 @@ type UIServer struct {
 	// tails against maxEventStreams.
 	eventHub *events.Hub
 	streams  atomic.Int32
+	metrics  *metrics.Metrics
 }
 
 // SetEventHub enables the Events page's live tail.
 func (s *UIServer) SetEventHub(h *events.Hub) { s.eventHub = h }
+
+// SetMetrics enables HTTP and GitHub webhook metrics collection on the UI
+// listener. It does not expose /metrics publicly (that lives on the internal
+// API listener only).
+func (s *UIServer) SetMetrics(m *metrics.Metrics) { s.metrics = m }
 
 func NewUIServer(st *store.Store, oidcWeb *auth.OIDCWeb, dc discord.ChannelManager, sched *scheduler.Scheduler, dp *dispatch.Dispatcher, issuer, publicURL string) *UIServer {
 	return &UIServer{
@@ -174,7 +181,7 @@ func (s *UIServer) Handler() http.Handler {
 			_, _ = w.Write(b)
 		})
 	}
-	return mux
+	return s.metrics.InstrumentMux("ui", mux, nil, []string{"GET /api/v1/events/stream"})
 }
 
 func (s *UIServer) handleCallback(w http.ResponseWriter, r *http.Request) {

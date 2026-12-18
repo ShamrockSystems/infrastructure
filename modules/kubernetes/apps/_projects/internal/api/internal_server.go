@@ -15,6 +15,7 @@ import (
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
+	"shamrock.systems/projects/internal/metrics"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/redact"
 	"shamrock.systems/projects/internal/runner"
@@ -35,6 +36,7 @@ type InternalServer struct {
 	lifecycle  *lifecycle.Service
 	dispatch   *dispatch.Dispatcher
 	steerAcker SteeringAcker
+	metrics    *metrics.Metrics
 
 	// GitHub webhook delivery recovery (INFRA-93-A). configured is false
 	// until main confirms the webhook secret was loaded, in which case
@@ -71,6 +73,12 @@ func (s *InternalServer) ConfigureAutoMergeArming(enabled bool) {
 	s.armAutoMerge = enabled
 }
 
+// SetMetrics exposes GET /metrics on the cluster-internal API listener and
+// enables HTTP/runner metrics collection.
+func (s *InternalServer) SetMetrics(m *metrics.Metrics) {
+	s.metrics = m
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -86,6 +94,9 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	if s.metrics != nil {
+		mux.Handle("GET /metrics", s.metrics.Handler())
+	}
 	mux.HandleFunc("POST /v1/sts/assume", s.handleSTSAssume)
 	mux.Handle("/mcp", s.withSTSCaller(s.mcp.HTTPHandler()))
 	mux.HandleFunc("POST /v1/runner/claim", s.withRunnerAuth(s.handleRunnerClaim))
@@ -105,7 +116,7 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runner/webhook-deliveries/attempts", s.withRunnerAuth(s.handleRunnerWebhookDeliveryAttempt))
 	mux.HandleFunc("POST /v1/runner/steering/poll", s.withRunnerAuth(s.handleRunnerSteerPoll))
 	mux.HandleFunc("POST /v1/runner/steering/{id}/ack", s.withRunnerAuth(s.handleRunnerSteerAck))
-	return mux
+	return s.metrics.InstrumentMux("api", mux, []string{"GET /metrics"}, nil)
 }
 
 func (s *InternalServer) authenticateWorkload(r *http.Request) (model.Principal, error) {
@@ -315,6 +326,7 @@ func (s *InternalServer) handleRunnerClaim(w http.ResponseWriter, r *http.Reques
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.metrics.RecordRunClaimed()
 	s.withCacheTTL(&run)
 	writeJSON(w, http.StatusOK, run)
 }
