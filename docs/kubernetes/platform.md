@@ -174,10 +174,11 @@
   `/insert/journald/.*` to VLSingle (no read paths, no `/insert/jsonline`,
   no admin). A CiliumNetworkPolicy built from IPAM admits writes only from
   greennet's transit address, dandelion0's VLAN-30 static, the hellebore
-  nodes (entities `host` and `remote-node`), the `agents` and `ci` VM pods
-  and kubelet probes (plus the VMAgent that scrapes its `/metrics`, which
-  arrives on HBONE 15008 in the ambient namespace); greennet serves the name
-  with an A/AAAA record. Hosts use the IP from IPAM, not the name.
+  nodes (entities `host` and `remote-node`), the `agents`, `ci` and `vms` VM
+  pods (herdr, nixbot, vm-canary; INFRA-15) and kubelet probes (plus the
+  VMAgent that scrapes its `/metrics`, which arrives on HBONE 15008 in the
+  ambient namespace); greennet serves the name with an A/AAAA record. Hosts
+  use the IP from IPAM, not the name.
 
 - **Host service exporters and host dashboards** (`modules/aspects/monitoring-router.nix`,
   `monitoring-dandelion0.nix`, `monitoring-hellebore.nix`, INFRA-11): every

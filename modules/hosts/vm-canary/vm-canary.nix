@@ -12,5 +12,7 @@
     den.aspects.agent-ro
     # The first host CI deploys (../../aspects/deploy-target.nix).
     den.aspects.deploy-target
+    # Host metrics and journal (../../aspects/monitoring-agent.nix).
+    den.aspects.monitoring-agent
   ];
 }

@@ -48,7 +48,7 @@
 #       it inside the cluster, for a VM published only through the ingress
 #       Gateway by an HTTPRoute (nixbot).
 #
-#   network = { internet; egress; ingress; };
+#   network = { internet; monitoring; egress; ingress; };
 #       A CiliumNetworkPolicy on the VM's pod, which is where the guest's
 #       traffic appears: the masquerade NAT runs inside the pod's network
 #       namespace, so Cilium sees the pod, not the guest. Without it a VM
@@ -61,9 +61,15 @@
 #           and RGW on the nodes, where attic redirects NAR downloads;
 #           the guest (../../aspects/kubevirt-guest.nix) then substitutes
 #           from the cache. The ports are in ./_nix-cache-client.nix.
+#         - `monitoring = true`: the host telemetry ingest VMAuth
+#           (./victoria-metrics.nix): its pod labels in namespace
+#           `monitoring` on its container port 8427 (what Cilium sees after
+#           translating the load balancer's port 80 to the pod). The guest
+#           includes `monitoring-agent`, which pushes metrics (and journal,
+#           unless disabled) there.
 #         - `egress`, a list of `{ cidr; tcp ? [ ]; udp ? [ ]; }` (outside
-#           the cluster), `{ namespace; tcp ? [ ]; udp ? [ ]; }` (pods in
-#           the cluster, also when reached through their Service or load
+#           the cluster), `{ namespace; labels ? { }; tcp ? [ ]; udp ? [ ]; }`
+#           (pods in the cluster, also when reached through their Service or load
 #           balancer address: Cilium applies policy after translating the
 #           service address to a pod, so a CIDR rule for a load balancer
 #           would never match) or `{ nodes = true; tcp ? [ ]; udp ? [ ]; }`
@@ -89,6 +95,7 @@
 let
   denHosts = config.den.hosts.x86_64-linux;
   nixCache = import ./_nix-cache-client.nix { inherit keys; };
+  monitoring = import ./_monitoring.nix;
   identityLabel = "shamrock.systems/keycloak-token";
   # The guest mounts this virtiofs tag (../../aspects/kubevirt-guest.nix).
   identityTag = "keycloak-token";
@@ -346,7 +353,14 @@ in
                 }
               else
                 {
-                  toEndpoints = [ { matchLabels."k8s:io.kubernetes.pod.namespace" = r.namespace; } ];
+                  toEndpoints = [
+                    {
+                      matchLabels = {
+                        "k8s:io.kubernetes.pod.namespace" = r.namespace;
+                      }
+                      // (r.labels or { });
+                    }
+                  ];
                 }
             )
             // toPorts r;
@@ -358,6 +372,13 @@ in
             {
               nodes = true;
               tcp = [ nixCache.ports.objectStore ];
+            }
+          ];
+          monitoringRules = lib.optionals (net.monitoring or false) [
+            {
+              namespace = monitoring.namespace;
+              labels = monitoring.ingestLabels;
+              tcp = [ monitoring.ingestPort ];
             }
           ];
           ingress = net.ingress or null;
@@ -376,7 +397,7 @@ in
               dns
             ]
             ++ lib.optional (net.internet or false) internet
-            ++ map rule (cacheRules ++ net.egress or [ ]);
+            ++ map rule (cacheRules ++ monitoringRules ++ net.egress or [ ]);
           }
           // lib.optionalAttrs (ingress != null) {
             ingress = [
