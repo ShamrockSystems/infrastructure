@@ -586,3 +586,190 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 		t.Fatalf("webhook secret found in %d event row(s)", secretHits)
 	}
 }
+
+func TestGitHubWebhookQueueAgainstPostgres(t *testing.T) {
+	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool := ownGitHubWebhookTestDatabase(t, ctx, url)
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	proj, err := st.CreateProject(ctx, "queue-test", "Q", "Merge queue webhook test", "", nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoURL := "https://github.com/ShamrockSystems/infrastructure.git"
+	if _, err := st.UpdateProject(ctx, proj.Slug, store.UpdateProjectParams{RepoURL: &repoURL}); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTicket(ctx, store.CreateTicketParams{
+		ProjectID: proj.ID, Title: "Queued PR", Status: model.StatusReady, SourceTrust: model.TrustInternal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prURL = "https://github.com/ShamrockSystems/infrastructure/pull/135"
+	if _, err := st.TransitionTicket(ctx, tk.ID, model.StatusReady, model.StatusInReview, prURL, nil, "system"); err != nil {
+		t.Fatal(err)
+	}
+
+	const secret = "db-test-queue-webhook-secret"
+	ui := &UIServer{store: st}
+	ui.ConfigureGitHubWebhook([]byte(secret), "GreenCappuccino")
+	post := func(event, delivery string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-GitHub-Event", event)
+		req.Header.Set("X-GitHub-Delivery", delivery)
+		req.Header.Set("X-Hub-Signature-256", signWebhook(body, secret))
+		rec := httptest.NewRecorder()
+		ui.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	labels := func() []string {
+		t.Helper()
+		got, err := st.GetTicketByKey(ctx, tk.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Labels
+	}
+	messages := func() []model.ChannelMessage {
+		t.Helper()
+		msgs, err := st.ListMessages(ctx, model.OwnerTicket, tk.ID, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return msgs
+	}
+	containsLabel := func(l string) bool {
+		for _, x := range labels() {
+			if x == l {
+				return true
+			}
+		}
+		return false
+	}
+
+	// A queue check_run on the merge-group branch attaches to PR 135 and the
+	// ticket, so the failure name is available when the dequeue arrives.
+	checkBody := webhookFixture(t, "check_run_queue_failed.json")
+	if rec := post("check_run", "db-queue-check", checkBody); rec.Code != http.StatusAccepted {
+		t.Fatalf("queue check status = %d %s", rec.Code, rec.Body.String())
+	}
+	var checkTicketID string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(ticket_id,'') FROM events WHERE dedupe_key = $1`, "db-queue-check").Scan(&checkTicketID); err != nil {
+		t.Fatal(err)
+	}
+	if checkTicketID != tk.ID {
+		t.Fatalf("queue check event ticket = %q, want %q", checkTicketID, tk.ID)
+	}
+
+	// A failed dequeue labels the ticket, posts the reason/checks/nixbot link,
+	// and leaves it in in_review; replay adds no message and no event.
+	dequeueBody := webhookFixture(t, "pull_request_dequeued.json")
+	for i := 0; i < 2; i++ {
+		if rec := post("pull_request", "db-queue-dequeued", dequeueBody); rec.Code != http.StatusAccepted {
+			t.Fatalf("dequeue attempt %d status = %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	got, err := st.GetTicketByKey(ctx, tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.StatusInReview || !containsLabel(model.LabelQueueFailed) {
+		t.Fatalf("ticket after dequeue = %s labels=%v, want in_review + queue-failed", got.Status, got.Labels)
+	}
+	var dequeuedCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE dedupe_key = $1`, "db-queue-dequeued").Scan(&dequeuedCount); err != nil {
+		t.Fatal(err)
+	}
+	if dequeuedCount != 1 {
+		t.Fatalf("dequeue event count = %d, want 1", dequeuedCount)
+	}
+	msgs := messages()
+	if len(msgs) != 1 {
+		t.Fatalf("queue messages = %d, want 1: %+v", len(msgs), msgs)
+	}
+	for _, want := range []string{"PR #135 removed from merge queue", "CI_FAILURE", "nixbot/nix-build", "https://nixbot.shamrock.systems/repos/github/ShamrockSystems/infrastructure/builds"} {
+		if !strings.Contains(msgs[0].Content, want) {
+			t.Fatalf("queue message lacks %q:\n%s", want, msgs[0].Content)
+		}
+	}
+
+	// A new head clears the label and leaves the ticket in review.
+	syncBody := webhookFixture(t, "pull_request_synchronize.json")
+	if rec := post("pull_request", "db-queue-sync", syncBody); rec.Code != http.StatusAccepted {
+		t.Fatalf("synchronize status = %d %s", rec.Code, rec.Body.String())
+	}
+	if containsLabel(model.LabelQueueFailed) {
+		t.Fatalf("synchronize left queue-failed: %v", labels())
+	}
+
+	// Enqueue clears it too.
+	dequeueBody2 := bytes.Replace(dequeueBody, []byte("CI_FAILURE"), []byte("CI_TIMEOUT"), 1)
+	if rec := post("pull_request", "db-queue-dequeued-timeout", dequeueBody2); rec.Code != http.StatusAccepted {
+		t.Fatalf("dequeue timeout status = %d %s", rec.Code, rec.Body.String())
+	}
+	if !containsLabel(model.LabelQueueFailed) {
+		t.Fatalf("timeout dequeue did not set queue-failed: %v", labels())
+	}
+	enqueueBody := webhookFixture(t, "pull_request_enqueued.json")
+	if rec := post("pull_request", "db-queue-enqueued", enqueueBody); rec.Code != http.StatusAccepted {
+		t.Fatalf("enqueue status = %d %s", rec.Code, rec.Body.String())
+	}
+	if containsLabel(model.LabelQueueFailed) {
+		t.Fatalf("enqueue left queue-failed: %v", labels())
+	}
+
+	// A merged close clears the label and closes the ticket through MarkMerged.
+	if rec := post("pull_request", "db-queue-dequeued-before-merge", dequeueBody); rec.Code != http.StatusAccepted {
+		t.Fatalf("dequeue before merge status = %d %s", rec.Code, rec.Body.String())
+	}
+	if !containsLabel(model.LabelQueueFailed) {
+		t.Fatalf("dequeue before merge did not set queue-failed: %v", labels())
+	}
+	closedBody := webhookFixture(t, "pull_request_closed_merged.json")
+	if rec := post("pull_request", "db-queue-closed", closedBody); rec.Code != http.StatusAccepted {
+		t.Fatalf("merged close status = %d %s", rec.Code, rec.Body.String())
+	}
+	got, err = st.GetTicketByKey(ctx, tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.StatusDone || containsLabel(model.LabelQueueFailed) {
+		t.Fatalf("ticket after merged close = %s labels=%v, want done without queue-failed", got.Status, got.Labels)
+	}
+
+	// A merged or ALREADY_MERGED dequeue reason does not label the ticket.
+	tk2, err := st.CreateTicket(ctx, store.CreateTicketParams{
+		ProjectID: proj.ID, Title: "Already merged", Status: model.StatusReady, SourceTrust: model.TrustInternal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pr2URL = "https://github.com/ShamrockSystems/infrastructure/pull/136"
+	if _, err := st.TransitionTicket(ctx, tk2.ID, model.StatusReady, model.StatusInReview, pr2URL, nil, "system"); err != nil {
+		t.Fatal(err)
+	}
+	alreadyMerged := bytes.Replace(dequeueBody, []byte("CI_FAILURE"), []byte("ALREADY_MERGED"), 1)
+	alreadyMerged = bytes.Replace(alreadyMerged, []byte("/pull/135"), []byte("/pull/136"), 1)
+	for _, field := range [][]byte{[]byte(`"number": 135`), []byte(`"number":135`)} {
+		alreadyMerged = bytes.ReplaceAll(alreadyMerged, field, []byte(`"number": 136`))
+	}
+	alreadyMerged = bytes.Replace(alreadyMerged, []byte(`"html_url": "https://github.com/ShamrockSystems/infrastructure/pull/136"`), []byte(`"html_url": "https://github.com/ShamrockSystems/infrastructure/pull/136"`), 1)
+	if rec := post("pull_request", "db-queue-already-merged", alreadyMerged); rec.Code != http.StatusAccepted {
+		t.Fatalf("already merged status = %d %s", rec.Code, rec.Body.String())
+	}
+	got2, err := st.GetTicketByKey(ctx, tk2.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Status != model.StatusInReview || strings.Contains(strings.Join(got2.Labels, ","), model.LabelQueueFailed) {
+		t.Fatalf("ALREADY_MERGED ticket = %s labels=%v, want unlabeled in_review", got2.Status, got2.Labels)
+	}
+}

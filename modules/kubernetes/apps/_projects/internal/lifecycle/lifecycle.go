@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -389,6 +391,108 @@ func relabel(labels, add, remove []string) ([]string, bool) {
 		}
 	}
 	return out, changed
+}
+
+// NixbotPublicURL is where nixbot's build pages live. The ticket message for
+// a merge-queue ejection links the repository's build list there; the check
+// run events don't carry a build number.
+const NixbotPublicURL = "https://nixbot.shamrock.systems"
+
+// QueueFailedMessage renders the ticket-thread message for a PR removed from
+// the merge queue: the PR number, the reason, the failing queue check names
+// (when the queue check_run events recorded any) and a nixbot builds link.
+func QueueFailedMessage(prNumber int, reason string, checks []string, repo string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "UNKNOWN"
+	}
+	pr := "PR"
+	if prNumber > 0 {
+		pr = fmt.Sprintf("PR #%d", prNumber)
+	}
+	checksText := "none recorded"
+	if len(checks) > 0 {
+		checksText = strings.Join(checks, ", ")
+	}
+	link := NixbotPublicURL
+	if repo = strings.Trim(strings.TrimSpace(repo), "/"); repo != "" {
+		link = NixbotPublicURL + "/repos/github/" + repo + "/builds"
+	}
+	return fmt.Sprintf("**%s removed from merge queue:** %s\n- Failing queue checks: %s\n- Build: %s", pr, reason, checksText, link)
+}
+
+// MarkQueueFailed labels a ticket queue-failed and posts the dequeue reason
+// to its thread, leaving the ticket in in_review. The webhook handler calls
+// it once per new delivery (EmitEventOnce dedupes replays by GUID), so a
+// replayed dequeue does not post twice; the label write itself is idempotent.
+func (s *Service) MarkQueueFailed(ctx context.Context, key, prURL, repo string, prNumber int, reason string, checks []string) (bool, error) {
+	t, err := s.store.GetTicketByKey(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	if t.Status == model.StatusDone || t.Status == model.StatusWontFix {
+		return false, nil
+	}
+	_, changed, err := s.store.SetQueueFailedLabel(ctx, t.ID, true)
+	if err != nil {
+		return false, err
+	}
+	if prNumber <= 0 {
+		prNumber = prNumberFromPRURL(firstNonEmptyString(prURL, t.PRURL))
+	}
+	if repo == "" {
+		repo = repoFromPRURL(firstNonEmptyString(prURL, t.PRURL))
+	}
+	s.Note(ctx, t, QueueFailedMessage(prNumber, reason, checks, repo))
+	return changed, nil
+}
+
+// ClearQueueFailed removes the queue-failed label from a ticket (a new head,
+// an enqueue, or a merged close). It is a no-op when the label is absent.
+func (s *Service) ClearQueueFailed(ctx context.Context, key string) (bool, error) {
+	t, err := s.store.GetTicketByKey(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	_, changed, err := s.store.SetQueueFailedLabel(ctx, t.ID, false)
+	return changed, err
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func prNumberFromPRURL(raw string) int {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return 0
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[2] != "pull" {
+		return 0
+	}
+	n, err := strconv.Atoi(parts[3])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func repoFromPRURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return parts[0] + "/" + strings.TrimSuffix(parts[1], ".git")
 }
 
 // MarkMerged closes a ticket in review whose PR merged. It is driven by a

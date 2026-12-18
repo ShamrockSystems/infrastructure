@@ -48,12 +48,12 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 	if strings.Contains(p, "only when idle") {
 		t.Fatal("backlog step must not be restricted to fully idle passes")
 	}
-	iBacklog := strings.Index(p, "H. backlog (whenever the pass has spare capacity)")
+	iBacklog := strings.Index(p, "I. backlog (whenever the pass has spare capacity)")
 	iFinish := strings.Index(p, "## 3. Finish")
 	if iBacklog < 0 || iFinish < 0 || iBacklog > iFinish {
 		t.Fatal("backlog step must sit after the brief steps and before Finish")
 	}
-	for _, earlier := range []string{"## 2. Work the brief", "A. answered:", "C. conflicted:", "F. ready:", "G. unreported:"} {
+	for _, earlier := range []string{"## 2. Work the brief", "A. answered:", "C. conflicted:", "E. changes_requested:", "F. queue_failed:", "G. ready:", "H. unreported:"} {
 		if i := strings.Index(p, earlier); i < 0 || i > iBacklog {
 			t.Fatalf("%q must precede the backlog step", earlier)
 		}
@@ -67,11 +67,11 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 		"is not a reason to skip this step while slots remain",
 		"a tier with budget: get_capacity shows at least one tier with budget that a backlog ticket could fit",
 		"Skip this step only when the dispatch limit is used or no tier has budget",
-		"Never skip A-G to get here",
+		"Never skip A-H to get here",
 		"never leave a dispatchable ready ticket behind for a backlog one",
 		"reported no budget at the tier they need",
 		"fits a tier that has budget",
-		"dispatch it now as step F would",
+		"dispatch it now as step G would",
 		"never lower tier_min to force it to fit",
 		"get_board infrastructure",
 		"columns.backlog",
@@ -163,6 +163,42 @@ func TestWorkerPromptExplainsWaiting(t *testing.T) {
 // It renders with the production defaults (6 dispatches, 2 conflict fixes)
 // so the golden reads like the live prompt; the prompt itself only says
 // {{max_dispatches}}, never a fixed number (INFRA-118).
+func TestOrchestratorPromptQueueFailedStep(t *testing.T) {
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
+	iE := strings.Index(p, "E. changes_requested:")
+	iF := strings.Index(p, "F. queue_failed:")
+	iG := strings.Index(p, "G. ready:")
+	if iE < 0 || iF < 0 || iG < 0 || !(iE < iF && iF < iG) {
+		t.Fatalf("queue_failed step must sit between changes_requested and ready: E=%d F=%d G=%d", iE, iF, iG)
+	}
+	section := p[iF:iG]
+	for _, want := range []string{
+		"in_review tickets carrying queue-failed",
+		"CI_FAILURE", "CI_TIMEOUT",
+		"dispatch_run a worker fix-up on the same ticket",
+		"as in step E",
+		"rebase onto origin/main first",
+		"nix flake check",
+		"failing queue checks",
+		"MERGE_CONFLICT",
+		"existing conflict path",
+		"Do not dispatch a queue fix-up",
+		"Needs the operator",
+		"no dispatch",
+		"MANUAL", "QUEUE_CLEARED", "BRANCH_PROTECTIONS",
+		"normal delta review runs",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("queue_failed step lacks %q:\n%s", want, section)
+		}
+	}
+	for _, want := range []string{"Queue failed:", "needs the operator"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("finish summary lacks %q", want)
+		}
+	}
+}
+
 func TestOrchestratorPromptGolden(t *testing.T) {
 	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
 	golden := filepath.Join("testdata", "orchestrator_prompt.golden")
@@ -207,12 +243,13 @@ func TestOrchestratorPromptGolden(t *testing.T) {
 		"rebase onto origin/main first",
 		"--force-with-lease",
 		"conflict:true",
-		"step F would",
-		"after A-G",
-		"Never skip A-G to get here",
-		// INFRA-118 dropped H's "nothing to act on in A-G" list (which named
-		// conflicted); H now just follows all of A-G, C included.
-		"Do this step after A-G, in order",
+		"step G would",
+		"after A-H",
+		"Never skip A-H to get here",
+		// INFRA-118 dropped the backlog step's "nothing to act on in A-G"
+		// list (which named conflicted); it now just follows all of A-H, C
+		// included (I after INFRA-124's queue step).
+		"Do this step after A-H, in order",
 	} {
 		if !strings.Contains(p, must) {
 			t.Errorf("orchestrator prompt lacks %q", must)

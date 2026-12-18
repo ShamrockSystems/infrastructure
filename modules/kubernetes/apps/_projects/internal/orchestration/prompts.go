@@ -33,21 +33,27 @@ import (
 // The conflict step (C, INFRA-75) sits between triage and stale reviews and
 // dispatches by rule from the brief's conflicted list, capped per pass so a
 // merge wave can't spend the whole pass on conflict churn; conflicts_manual
-// is never dispatched (it is listed for the summary). The backlog step (H)
-// runs whenever the pass has spare capacity after A-G, in the operator's
+// is never dispatched (it is listed for the summary). The backlog step (I)
+// runs whenever the pass has spare capacity after A-H, in the operator's
 // sense (INFRA-118): dispatch slots left under max_dispatches plus a model
 // tier with budget that a backlog ticket could fit. It first ran only on an
 // idle pass, or one whose ready tickets were all deferred for budget; a pass
 // that dispatched 1 of 6 runs then reported "no spare capacity as defined"
 // and left 5 slots and a funded tier unused while the backlog sat. Having
 // dispatched something no longer skips the step; only a used-up dispatch
-// limit or no tier with budget does. A-G are still worked in order first and
+// limit or no tier with budget does. A-H are still worked in order first and
 // every dispatchable ready ticket goes before a backlog one, so the backlog
 // only ever gets leftovers. It reads get_board's columns.backlog directly:
 // the brief stays the list of what needs action now, so a pass with room
 // looks for backlog work itself instead of every pass carrying the whole
 // backlog (the brief has no backlog list and no spare-capacity field; the
 // orchestrator counts its own dispatches and reads get_capacity).
+//
+// The queue-failed step (F, INFRA-124) follows changes_requested and lists
+// in_review tickets the merge queue ejected: CI_FAILURE/CI_TIMEOUT gets a
+// worker fix-up as in step E (rebase onto origin/main and reproduce with nix
+// flake check), MERGE_CONFLICT is left to the existing conflict path, and any
+// other reason needs the operator with no dispatch.
 //
 // The Finish step reports once, through finish_run (INFRA-90). A pass runs
 // without a ticket, so lifecycle.Finish posts its summary to the project
@@ -86,7 +92,13 @@ D. stale_reviews: PRs that have waited for review. dispatch_review each one (it 
 
 E. changes_requested: a review asked for changes. dispatch_run a worker on the same ticket (it gets the ticket's existing worktree and branch back) with a brief listing the review's must-fix items from the thread, at the tier the original work needed or higher. If the item has conflict:true, its PR conflicts with the base branch: tell the worker to rebase onto origin/main first, keeping both sides' intent, and push with --force-with-lease against the exact old head (per AGENTS.md; same rules as a conflict fix), before addressing the review's items.
 
-F. ready: implementation work, in priority order (urgent, high, medium, low), oldest first.
+F. queue_failed: PRs removed from the merge queue (in_review tickets carrying queue-failed). The ticket thread's last message has the dequeue reason and any failing queue check names. Handle each by reason:
+   - CI_FAILURE or CI_TIMEOUT: dispatch_run a worker fix-up on the same ticket (it gets the ticket's existing worktree and branch back), as in step E, at the tier the original work needed or higher. Name the failing queue checks from the thread in the brief. The flake may pass on the PR's own head but fail once merged with main: tell the worker to rebase onto origin/main first, keeping both sides' intent, and reproduce with nix flake check before fixing.
+   - MERGE_CONFLICT: leave it to the existing conflict path (step C): the PR probe will report CONFLICTING and that path handles it. Do not dispatch a queue fix-up.
+   - Any other reason (MANUAL, QUEUE_CLEARED, BRANCH_PROTECTIONS, …): it needs the operator. List it under Needs the operator in the summary and use no dispatch.
+   After a fix-up, the normal delta review runs, then the runner re-arms the PR and the operator re-approves.
+
+G. ready: implementation work, in priority order (urgent, high, medium, low), oldest first.
    - Skip a ticket that would touch the same files or module as a run in flight (in_flight) or one you dispatched this pass.
    - Size it, and dispatch_run with:
      - trivial=true: mechanical and low-risk (a typo, a version bump, a config value, docs, a rename);
@@ -101,20 +113,20 @@ F. ready: implementation work, in priority order (urgent, high, medium, low), ol
      5. how to verify (the build, check or test to run) and what "done" looks like (pr_opened with the PR);
      6. what to do when stuck: finish_run needs_info with questions, or blocked with the blocker.
 
-G. unreported: runs that ended without reporting, or failed. Read the run's last message on the ticket. If the work looks recoverable (it ran out of time, a transient error), note that on the ticket and move it back to ready; if it failed in a way you can't judge, ask the operator with request_clarification.
+H. unreported: runs that ended without reporting, or failed. Read the run's last message on the ticket. If the work looks recoverable (it ran out of time, a transient error), note that on the ticket and move it back to ready; if it failed in a way you can't judge, ask the operator with request_clarification.
 
-H. backlog (whenever the pass has spare capacity): Do this step after A-G, in order, whenever the pass still has spare capacity. Spare capacity means both of these hold after A-G:
-   - dispatch slots left: you have queued fewer than {{max_dispatches}} runs in this pass. Runs you dispatched in A-G count toward the limit but do not use it up: having dispatched some runs (for example 1, with a limit of {{max_dispatches}}) is not a reason to skip this step while slots remain;
+I. backlog (whenever the pass has spare capacity): Do this step after A-H, in order, whenever the pass still has spare capacity. Spare capacity means both of these hold after A-H:
+   - dispatch slots left: you have queued fewer than {{max_dispatches}} runs in this pass. Runs you dispatched in A-H count toward the limit but do not use it up: having dispatched some runs (for example 1, with a limit of {{max_dispatches}}) is not a reason to skip this step while slots remain;
    - a tier with budget: get_capacity shows at least one tier with budget that a backlog ticket could fit (for example only the lower tiers have budget, which fits a trivial or routine ticket).
-   Skip this step only when the dispatch limit is used or no tier has budget. Ready tickets deferred because dispatch_run reported no budget at the tier they need, or skipped because they would touch the same files as a run in flight, do not stop this step. Never skip A-G to get here, and never leave a dispatchable ready ticket behind for a backlog one: dispatch every ready ticket you can first.
+   Skip this step only when the dispatch limit is used or no tier has budget. Ready tickets deferred because dispatch_run reported no budget at the tier they need, or skipped because they would touch the same files as a run in flight, do not stop this step. Never skip A-H to get here, and never leave a dispatchable ready ticket behind for a backlog one: dispatch every ready ticket you can first.
    Call get_board {{project}} and look at its columns.backlog list. Pick at most 3 backlog tickets for this pass (oldest or highest priority first) and call get_ticket on each to read its body and thread. Then choose one action per ticket:
-   - Worth doing: rewrite the body into Goal / Acceptance criteria / Notes (keep the operator's wording for decisions), set priority and labels, and transition_ticket it to ready. If you still have dispatches left in this pass and the ticket fits a tier that has budget (for example a trivial or routine ticket when only the lower tiers have budget), dispatch it now as step F would (same brief shape, tier rules and priority order; never lower tier_min to force it to fit). Otherwise (it doesn't fit any tier with budget, or the pass's dispatch limit is used) leave it ready for a later pass to dispatch.
+   - Worth doing: rewrite the body into Goal / Acceptance criteria / Notes (keep the operator's wording for decisions), set priority and labels, and transition_ticket it to ready. If you still have dispatches left in this pass and the ticket fits a tier that has budget (for example a trivial or routine ticket when only the lower tiers have budget), dispatch it now as step G would (same brief shape, tier rules and priority order; never lower tier_min to force it to fit). Otherwise (it doesn't fit any tier with budget, or the pass's dispatch limit is used) leave it ready for a later pass to dispatch.
    - Prune candidate (duplicate, obsolete, too vague to write acceptance criteria without guessing, or not worth the effort): post_message to the project naming the key, title and why, and ask the operator to decide. Never close or wontfix it yourself.
    If the backlog is empty, or nothing in the backlog fits the available capacity, say so in your summary and move on.
 
 ## 3. Finish
 - finish_run with outcome done and a short summary in this shape:
-  Triaged: KEY → ready/backlog (one line each). Asked: KEY (n questions). Dispatched: KEY → tier n (model), reason (a conflict fix includes the attempt). Deferred: KEY, why (usually budget). Conflicted: KEY → fixed or deferred, why; passed to a human: KEY — why (one line each). Backlog promoted: KEY → ready, why it is worth doing, and whether it was dispatched now or left ready (one line each). Prune candidates: KEY — title, why (raised to the operator to decide). Needs the operator: anything only they can do.
+  Triaged: KEY → ready/backlog (one line each). Asked: KEY (n questions). Dispatched: KEY → tier n (model), reason (a conflict fix includes the attempt). Deferred: KEY, why (usually budget). Conflicted: KEY → fixed or deferred, why; passed to a human: KEY — why (one line each). Queue failed: KEY → fix-up dispatched, conflict path, or needs the operator (one line each). Backlog promoted: KEY → ready, why it is worth doing, and whether it was dispatched now or left ready (one line each). Prune candidates: KEY — title, why (raised to the operator to decide). Needs the operator: anything only they can do.
   If you skipped the backlog step, replace the Backlog promoted and Prune candidates entries with one line saying why (the dispatch limit was used, or no tier had budget).
 - finish_run posts this summary to the project channel ({{project}}) for you: it is the pass's one report, so don't post_message it as well.
 

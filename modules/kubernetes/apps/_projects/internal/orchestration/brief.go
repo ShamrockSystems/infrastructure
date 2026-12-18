@@ -27,6 +27,10 @@ const (
 	LabelChangesRequested = "changes-requested"
 	LabelReviewApproved   = "review-approved"
 	LabelSwarmEligible    = "swarm-eligible"
+	// LabelQueueFailed marks a ticket whose PR was removed from the merge
+	// queue for a failure (INFRA-124). The store constant is the one home;
+	// the orchestrator brief and prompt use this name.
+	LabelQueueFailed = model.LabelQueueFailed
 )
 
 // Conflict is the block a conflicted or conflicts_manual item carries: what
@@ -99,6 +103,7 @@ type Brief struct {
 	Triage           []Item    `json:"triage"`
 	Conflicted       []Item    `json:"conflicted"`
 	ConflictsManual  []Item    `json:"conflicts_manual"`
+	QueueFailed      []Item    `json:"queue_failed"`
 	StaleReviews     []Item    `json:"stale_reviews"`
 	ChangesRequested []Item    `json:"changes_requested"`
 	Ready            []Item    `json:"ready"`
@@ -451,6 +456,19 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 				b.Ready = append(b.Ready, it)
 			}
 		case model.StatusInReview:
+			// A queue-failed ticket is listed for the orchestrator's queue
+			// step even when review-approved: the approval/auto-merge no
+			// longer stands after an ejection. Its thread's latest message
+			// carries the reason and failing queue checks.
+			if has(t.Labels, LabelQueueFailed) {
+				it.Why = "removed from the merge queue"
+				msgs, _ := st.ListMessages(ctx, model.OwnerTicket, t.ID, 1)
+				if len(msgs) > 0 {
+					it.LastMessage = clip(msgs[len(msgs)-1].Content, 600)
+				}
+				b.QueueFailed = append(b.QueueFailed, it)
+				continue
+			}
 			if t.PRURL == "" {
 				continue
 			}
