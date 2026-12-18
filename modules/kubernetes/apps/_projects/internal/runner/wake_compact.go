@@ -22,6 +22,11 @@ package runner
 //     WakeCompactMinTokens (default 20K): below that a re-read is cheap and
 //     pi-vcc would answer "Nothing to compact yet" anyway.
 //
+// Cold parking (INFRA-37-J) is the other compaction point: it must compact
+// before exiting pi so the session left on disk is small. That compaction
+// sets cold_compacted, and the first wake after it skips this rule and only
+// appends the vcc_recall note.
+//
 // Then the runner sends `/pi-vcc keep:1`, waits for pi to go idle (with a
 // timeout), and sends the wake with a line pointing at vcc_recall. Two
 // sends rather than `/pi-vcc keep:1 <wake>` so a long or multi-line wake
@@ -137,7 +142,17 @@ func (r *Runner) deliverWake(ctx context.Context, ar *activeRun, text string) er
 	ar.wakeWaited, ar.wakeClaimed = 0, false
 	tokens := ar.activity.Counters.ContextTokens
 	addr := ar.hcAddr
+	coldCompacted := ar.coldCompacted
+	ar.coldCompacted = false
 	r.mu.Unlock()
+
+	// Cold parking already compacted the context before exiting pi
+	// (INFRA-37-J): don't run /pi-vcc a second time on the first wake, just
+	// carry the vcc_recall note.
+	if coldCompacted {
+		slog.Info("runner: wake after cold-park compaction", "run_id", ar.run.ID)
+		return r.hc.Send(ctx, addr, text+wakeRecallNote)
+	}
 
 	compact, why := wakeCompaction(backend, ttl, waited, claimed, tokens, r.wakeCompactMinTokens())
 	if !compact {

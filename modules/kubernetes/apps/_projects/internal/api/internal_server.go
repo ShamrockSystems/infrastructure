@@ -101,6 +101,7 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.Handle("/mcp", s.withSTSCaller(s.mcp.HTTPHandler()))
 	mux.HandleFunc("POST /v1/runner/claim", s.withRunnerAuth(s.handleRunnerClaim))
 	mux.HandleFunc("POST /v1/runner/runs/{id}/status", s.withRunnerAuth(s.handleRunnerStatus))
+	mux.HandleFunc("POST /v1/runner/runs/{id}/cold", s.withRunnerAuth(s.handleRunnerColdPark))
 	mux.HandleFunc("POST /v1/runner/runs/{id}/activity", s.withRunnerAuth(s.handleRunnerActivity))
 	mux.HandleFunc("POST /v1/runner/runs/{id}/abandon", s.withRunnerAuth(s.handleRunnerAbandon))
 	mux.HandleFunc("POST /v1/runner/heartbeat", s.withRunnerAuth(s.handleRunnerHeartbeat))
@@ -377,6 +378,30 @@ func (s *InternalServer) handleRunnerStatus(w http.ResponseWriter, r *http.Reque
 		_ = s.store.SetRunNudges(r.Context(), id, req.Nudges)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "run_status": effective})
+}
+
+// handleRunnerColdPark records that the runner compacted and exited a
+// waiting/waking run's pi process and removed its hc terminal (cold parking,
+// INFRA-37-J). The run keeps its status, subscriptions and worktree; a later
+// wake relaunches `pi --session <run id>`.
+func (s *InternalServer) handleRunnerColdPark(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Compacted bool `json:"compacted"`
+	}
+	// An empty body is fine and means uncompacted (a terminal lost across a
+	// herdr restart was converted without pi-vcc).
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req)
+	status, err := s.store.MarkRunColdParked(r.Context(), id, req.Compacted)
+	if errors.Is(err, store.ErrNotFound) {
+		apiErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		apiErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "run_status": string(status)})
 }
 
 // handleRunnerActivity stores a run's activity snapshot (model.RunActivity,

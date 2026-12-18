@@ -91,7 +91,7 @@ This is a resident orchestrator session: keep it alive between event batches. At
 - timeout: 2h
 - note: %s
 (project %s is filled in automatically, and you may omit after_seq: the server starts from your last wake.)
-When wait_for_event returns parked: true, END YOUR TURN now: do not call finish_run and do not answer with a message. Your run is marked waiting, frees its model lane, and you will be woken in this session with every event since your last wake as the agenda; a long wait is compacted first with pi-vcc (use vcc_recall for details). If wait_for_event returns an agenda immediately, handle it first and then wait again.
+When wait_for_event returns parked: true, END YOUR TURN now: do not call finish_run and do not answer with a message. Your run is marked waiting, frees its model lane, and you will be woken in this session with every event since your last wake as the agenda; a long wait is cold-parked (compacted with pi-vcc, pi exited and terminal removed, worktree kept) and resumed as the same session on wake (use vcc_recall for details). If wait_for_event returns an agenda immediately, handle it first and then wait again.
 The server rotates this session after 12h or 20 wakes: it finishes this run and queues a fresh resident run with the pending events as its agenda. If wait_for_event reports that the resident session rotated, end your turn. Call finish_run only if you must stop the session early (blocked, failed or needs_info).`,
 		strings.Join(filter.Types, ", "), OrchestrationWhere, subscriptions.ResidentWaitNote, project)
 }

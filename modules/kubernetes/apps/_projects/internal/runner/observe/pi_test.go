@@ -213,6 +213,35 @@ func TestPiPreparePinsSession(t *testing.T) {
 	}
 }
 
+func TestPiPrepareResumeUsesSession(t *testing.T) {
+	run := model.AgentRun{ID: "fd198798c07ea7c7e09bf0bb", Backend: "go:deepseek-v4.1-flash:high"}
+	layer := NewPiLayer(run)
+	argv, env := PrepareArgs(layer, run, workspace.Workspace{Dir: "/work/wt/INFRA-60"}, true)
+	want := []string{"--session", "fd198798c07ea7c7e09bf0bb", "--tui-mode", "regular"}
+	if len(argv) != len(want) {
+		t.Fatalf("PrepareResume argv = %v, want %v", argv, want)
+	}
+	for i := range want {
+		if argv[i] != want[i] {
+			t.Fatalf("PrepareResume argv = %v, want %v", argv, want)
+		}
+	}
+	if len(env) != 0 || layer.SessionID != run.ID || layer.Cwd != "/work/wt/INFRA-60" {
+		t.Fatalf("PrepareResume env=%v state=%q %q", env, layer.SessionID, layer.Cwd)
+	}
+	// The full observer chain (hc layer + pi adapter) keeps resume mode through
+	// ForBackend, which is what the runner uses when relaunching.
+	obs := ForBackend(run, &fakeHC{})
+	argv2, _ := PrepareArgs(obs, run, workspace.Workspace{Dir: "/work/wt/INFRA-60"}, true)
+	if len(argv2) < 2 || argv2[0] != "--session" || argv2[1] != run.ID {
+		t.Fatalf("ForBackend resume argv = %v, want --session %s", argv2, run.ID)
+	}
+	argv3, _ := PrepareArgs(obs, run, workspace.Workspace{Dir: "/work/wt/INFRA-60"}, false)
+	if len(argv3) < 2 || argv3[0] != "--session-id" || argv3[1] != run.ID {
+		t.Fatalf("ForBackend launch argv = %v, want --session-id %s", argv3, run.ID)
+	}
+}
+
 func TestPiEncodeCwdAndDiscovery(t *testing.T) {
 	if got := piEncodeCwd("/home/shamrock/work/.projects/infrastructure/wt/INFRA-25"); got != "--home-shamrock-work-.projects-infrastructure-wt-INFRA-25--" {
 		t.Fatalf("piEncodeCwd = %q", got)

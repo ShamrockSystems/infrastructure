@@ -171,7 +171,9 @@ const (
 	MaxWaitTimeoutOrchestrator = 7 * 24 * time.Hour
 	MaxOpenWaitsPerRun         = 3
 	// MaxWarmParkedRuns caps the number of warm-parked (waiting/waking)
-	// processes herdr holds at once.
+	// processes herdr holds at once. The runner cold-parks excess warm runs
+	// (oldest first) when this cap is exceeded; wait_for_event no longer
+	// refuses a wait at the cap (INFRA-37-J).
 	MaxWarmParkedRuns = 6
 )
 
@@ -755,6 +757,13 @@ type AgentRun struct {
 	WaitStartedAt *time.Time `json:"wait_started_at,omitempty"`
 	WaitingOn     string     `json:"waiting_on,omitempty"`
 	WaitUntil     *time.Time `json:"wait_until,omitempty"`
+	// ColdParkedAt marks a waiting/waking run whose pi process was exited and
+	// whose hc terminal was removed by cold parking (INFRA-37-J); its worktree
+	// and pi session stay on disk for `pi --session <run id>` on wake.
+	// ColdCompacted records that pi-vcc compacted the session before exit, so
+	// the first wake appends the vcc_recall note and skips a second /pi-vcc.
+	ColdParkedAt  *time.Time `json:"cold_parked_at,omitempty"`
+	ColdCompacted bool       `json:"cold_compacted,omitempty"`
 	// CacheTTLSeconds is the run's model's catalog cache_ttl (INFRA-37-D),
 	// sent to the runner with claims and heartbeats so it can tell whether
 	// a woken run's prompt cache has expired. Nil when the backend isn't in

@@ -137,6 +137,8 @@ func (s *Store) ApplyRunnerStatus(ctx context.Context, runID string, status mode
 		    last_error = CASE WHEN $6 <> '' THEN $6 ELSE last_error END,
 		    waited_seconds = waited_seconds + $7,
 		    wait_started_at = $8,
+		    cold_parked_at = CASE WHEN $3 <> '' THEN NULL ELSE cold_parked_at END,
+		    cold_compacted = CASE WHEN $3 <> '' THEN false ELSE cold_compacted END,
 		    finished_at = `+finishedSQL+`
 		WHERE id = $1
 	`, runID, string(effective), hcAddr, hcName, turnCount, lastErr, waitedAdd, waitStart); err != nil {
@@ -524,8 +526,7 @@ func (s *Store) CountOpenWaits(ctx context.Context, runID string) (int, error) {
 	return n, err
 }
 
-// CountParkedRuns counts other warm-parked (waiting or waking) runs, for the
-// at-most-6 parked cap.
+// CountParkedRuns counts other parked (waiting or waking, warm or cold) runs.
 func (s *Store) CountParkedRuns(ctx context.Context, excludeRunID string) (int, error) {
 	var n int
 	err := s.pool.QueryRow(ctx, `
@@ -533,4 +534,36 @@ func (s *Store) CountParkedRuns(ctx context.Context, excludeRunID string) (int, 
 		WHERE status IN ('waiting', 'waking') AND id <> $1
 	`, excludeRunID).Scan(&n)
 	return n, err
+}
+
+// MarkRunColdParked records that a waiting or waking run has been cold
+// parked: its pi process is gone and its hc terminal removed, while status,
+// waits, lease and worktree stay. compacted is whether pi-vcc compacted the
+// session before exit. The runner retries this if the server was unreachable
+// right after removing the terminal. Returns the run's current status so an
+// ended run is not mistaken for a newly cold one.
+func (s *Store) MarkRunColdParked(ctx context.Context, runID string, compacted bool) (model.RunStatus, error) {
+	var status model.RunStatus
+	err := s.pool.QueryRow(ctx, `
+		UPDATE agent_runs
+		SET cold_parked_at = COALESCE(cold_parked_at, now()),
+		    cold_compacted = cold_compacted OR $2,
+		    hc_addr = '',
+		    hc_name = '',
+		    runner_seen_at = now()
+		WHERE id = $1 AND status IN ('waiting', 'waking')
+		RETURNING status
+	`, runID, compacted).Scan(&status)
+	if err == nil {
+		s.notifyRunsChanged()
+		return status, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	err = s.pool.QueryRow(ctx, `SELECT status FROM agent_runs WHERE id = $1`, runID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return status, err
 }

@@ -500,7 +500,7 @@ Stacked PRs: ordinary PRs target the project's base branch (opt-in stacked dispa
 
 If the requirements are unclear, don't guess: finish_run needs_info with numbered questions.
 If the ticket is dependency-blocked unexpectedly, finish blocked rather than work around it: finish_run blocked naming the blocker instead.
-If you need to wait for something external (a CI result, another run, an operator reply) without polling or sitting idle, call wait_for_event with a filter and a timeout. When it returns parked: true, end your turn (do NOT call finish_run); your run is marked waiting, frees its model lane and keeps its lease, and you will be woken in this session with the event or a wait.timeout. Use cancel_wait if you no longer need a wait.%[3]s%[4]s`, t.Key, t.Title, subtasks.String(), blocked.String())
+If you need to wait for something external (a CI result, another run, an operator reply) without polling or sitting idle, call wait_for_event with a filter and a timeout. When it returns parked: true, end your turn (do NOT call finish_run); your run is marked waiting, frees its model lane and keeps its lease, and you will be woken in this session with the event or a wait.timeout (a long wait may be cold-parked: compacted, exited and resumed as the same pi session in your kept worktree). Use cancel_wait if you no longer need a wait.%[3]s%[4]s`, t.Key, t.Title, subtasks.String(), blocked.String())
 }
 
 // ConflictPrompt is a conflict-fix run's task (dispatch_conflict_fix,

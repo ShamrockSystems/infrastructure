@@ -206,6 +206,23 @@ func TestLoadRunnerWakeCompact(t *testing.T) {
 	}
 }
 
+func TestLoadRunnerColdParkAfter(t *testing.T) {
+	t.Setenv("PROJECTS_COLD_PARK_AFTER", "")
+	if got := LoadRunner().ColdParkAfter; got != 30*time.Minute {
+		t.Errorf("ColdParkAfter default = %v, want 30m", got)
+	}
+	t.Setenv("PROJECTS_COLD_PARK_AFTER", "12m")
+	if got := LoadRunner().ColdParkAfter; got != 12*time.Minute {
+		t.Errorf("ColdParkAfter override = %v, want 12m", got)
+	}
+	for _, bad := range []string{"0", "-1m", "soon"} {
+		t.Setenv("PROJECTS_COLD_PARK_AFTER", bad)
+		if got := LoadRunner().ColdParkAfter; got != 30*time.Minute {
+			t.Errorf("ColdParkAfter(%q) = %v, want default 30m", bad, got)
+		}
+	}
+}
+
 func TestLoadServerCIDefaults(t *testing.T) {
 	for _, k := range []string{
 		"PROJECTS_CI_APP_ID", "PROJECTS_CI_FAILURE_CONFIRM", "PROJECTS_CI_NO_CHECKS_AFTER",
