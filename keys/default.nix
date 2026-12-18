@@ -69,6 +69,14 @@
   # operatorDiscordId for the Discord bot). Public, not a secret.
   operatorGithubLogin = "GreenCappuccino";
 
+  # The "Shamrock CI" GitHub App's id (app.id in check run/suite webhooks),
+  # the app nixbot reports check runs as. One home for it: nixbot's
+  # services.nixbot.github.appId (modules/hosts/nixbot/nixbot.nix), and
+  # Projects' PROJECTS_CI_APP_ID (modules/kubernetes/apps/projects.nix),
+  # which counts only this app's checks toward main's CI state (INFRA-134).
+  # Public, not a secret.
+  shamrockCiGithubAppId = 6092523;
+
   # Who OpenBao's fifth unseal share is encrypted to (age recipients, public):
   # the operator's YubiKey 5C through age-plugin-yubikey (`age1yubikey1...`),
   # and a spare YubiKey if there is one. Every recipient can decrypt it alone.

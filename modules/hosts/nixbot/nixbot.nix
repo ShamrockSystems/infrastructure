@@ -279,7 +279,8 @@ in
 
           github = {
             enable = lib.mkDefault haveSecrets;
-            appId = 6092523;
+            # keys/default.nix: Projects matches the same id (INFRA-134).
+            appId = keys.shamrockCiGithubAppId;
             appSecretKeyFile = config.sops.secrets.github-app-key.path;
             webhookSecretFile = config.sops.secrets.github-webhook-secret.path;
             repoAllowlist = [ "ShamrockSystems/infrastructure" ];

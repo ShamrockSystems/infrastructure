@@ -184,3 +184,48 @@ func TestLoadRunnerWakeCompact(t *testing.T) {
 		t.Fatalf("overrides: min tokens %d, timeout %v", cfg.WakeCompactMinTokens, cfg.WakeCompactTimeout)
 	}
 }
+
+func TestLoadServerCIDefaults(t *testing.T) {
+	for _, k := range []string{
+		"PROJECTS_CI_APP_ID", "PROJECTS_CI_FAILURE_CONFIRM", "PROJECTS_CI_NO_CHECKS_AFTER",
+		"PROJECTS_CI_BUILD_STUCK_AFTER", "PROJECTS_CI_EFFECTS_STUCK_AFTER",
+		"PROJECTS_CI_RECONCILE_INTERVAL", "PROJECTS_CI_HISTORY_RETENTION", "PROJECTS_CI_MAX_RUNS_PER_HEAD",
+	} {
+		t.Setenv(k, "")
+	}
+	c := LoadServer()
+	if c.CIAppID != 0 {
+		t.Errorf("CIAppID = %d, want 0 (disabled) when unset", c.CIAppID)
+	}
+	if c.CIFailureConfirm != 10*time.Minute || c.CINoChecksAfter != 15*time.Minute ||
+		c.CIBuildStuckAfter != 30*time.Minute || c.CIEffectsStuckAfter != time.Hour ||
+		c.CIReconcileInterval != time.Minute || c.CIHistoryRetention != 7*24*time.Hour ||
+		c.CIMaxRunsPerHead != 300 {
+		t.Errorf("CI defaults = %+v", c)
+	}
+}
+
+func TestLoadServerCIOverrides(t *testing.T) {
+	t.Setenv("PROJECTS_CI_APP_ID", "6092523")
+	t.Setenv("PROJECTS_CI_FAILURE_CONFIRM", "5m")
+	t.Setenv("PROJECTS_CI_NO_CHECKS_AFTER", "20m")
+	t.Setenv("PROJECTS_CI_BUILD_STUCK_AFTER", "45m")
+	t.Setenv("PROJECTS_CI_EFFECTS_STUCK_AFTER", "90m")
+	t.Setenv("PROJECTS_CI_RECONCILE_INTERVAL", "30s")
+	t.Setenv("PROJECTS_CI_HISTORY_RETENTION", "72h")
+	t.Setenv("PROJECTS_CI_MAX_RUNS_PER_HEAD", "120")
+	c := LoadServer()
+	if c.CIAppID != 6092523 || c.CIFailureConfirm != 5*time.Minute || c.CINoChecksAfter != 20*time.Minute ||
+		c.CIBuildStuckAfter != 45*time.Minute || c.CIEffectsStuckAfter != 90*time.Minute ||
+		c.CIReconcileInterval != 30*time.Second || c.CIHistoryRetention != 72*time.Hour || c.CIMaxRunsPerHead != 120 {
+		t.Errorf("CI overrides = %+v", c)
+	}
+	// Invalid values fall back to the defaults.
+	t.Setenv("PROJECTS_CI_APP_ID", "not-a-number")
+	t.Setenv("PROJECTS_CI_BUILD_STUCK_AFTER", "-5m")
+	t.Setenv("PROJECTS_CI_MAX_RUNS_PER_HEAD", "0")
+	c = LoadServer()
+	if c.CIAppID != 0 || c.CIBuildStuckAfter != 30*time.Minute || c.CIMaxRunsPerHead != 300 {
+		t.Errorf("CI invalid fallbacks = app %d build %s cap %d", c.CIAppID, c.CIBuildStuckAfter, c.CIMaxRunsPerHead)
+	}
+}

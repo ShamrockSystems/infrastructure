@@ -44,6 +44,7 @@ export const EVENT_TYPE_SUGGESTIONS = [
   'wait.cancelled',
   'timer.fired',
   'capacity.changed',
+  'ci.main.changed',
 ];
 
 type Tone = 'ok' | 'warn' | 'bad' | 'info' | 'muted' | 'accent';

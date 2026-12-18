@@ -50,6 +50,11 @@ const (
 	// knows.
 	TypeWaitCancelled   = "wait.cancelled"
 	TypeCapacityChanged = "capacity.changed"
+
+	// TypeCIMainChanged: a project's base-branch CI state, derived from
+	// push/check webhooks by internal/ci (INFRA-134), changed its canonical
+	// state or its fingerprint set. Source projects, subject owner/repo.
+	TypeCIMainChanged = "ci.main.changed"
 )
 
 // Event sources. Store-emitted ticket, run and message events come from
@@ -212,6 +217,42 @@ type PushData struct {
 	Ref        string `json:"ref,omitempty"`
 	After      string `json:"after,omitempty"`
 	Reconciled bool   `json:"reconciled,omitempty"`
+}
+
+// CIMainChangedData is the payload of ci.main.changed (INFRA-134). From and
+// To (= State) are canonical states: running, green, failing,
+// effects_failing, stuck or unknown. Fingerprints is the full current set
+// (confirmed failures plus the stuck phase,
+// ci:<owner/repo>:<branch>:<kind>:<name>), Added/Removed the change.
+// Why is a short server-written line; no check output (text, summary or
+// title) is ever carried. FirstBadSHA is the head where the red episode
+// began; CulpritPR/CulpritTicket are its merged PR and that PR's ticket when
+// the merge_commit_sha is known (best effort, else empty). Trigger is what
+// caused the change: push, check_run, check_suite or tick (the 60s
+// reconciler). Reconciled is true when the triggering webhook was a
+// reconciler-requested redelivery (INFRA-93).
+type CIMainChangedData struct {
+	Repo            string     `json:"repo"`
+	Branch          string     `json:"branch"`
+	From            string     `json:"from"`
+	To              string     `json:"to"`
+	State           string     `json:"state"`
+	Why             string     `json:"why,omitempty"`
+	UnknownReason   string     `json:"unknown_reason,omitempty"`
+	HeadSHA         string     `json:"head_sha,omitempty"`
+	StuckPhase      string     `json:"stuck_phase,omitempty"`
+	RedSince        *time.Time `json:"red_since,omitempty"`
+	StuckSince      *time.Time `json:"stuck_since,omitempty"`
+	LastGreenSHA    string     `json:"last_green_sha,omitempty"`
+	LastFinishedSHA string     `json:"last_finished_sha,omitempty"`
+	FirstBadSHA     string     `json:"first_bad_sha,omitempty"`
+	CulpritPR       int        `json:"culprit_pr,omitempty"`
+	CulpritTicket   string     `json:"culprit_ticket,omitempty"`
+	Fingerprints    []string   `json:"fingerprints"`
+	Added           []string   `json:"added,omitempty"`
+	Removed         []string   `json:"removed,omitempty"`
+	Trigger         string     `json:"trigger,omitempty"`
+	Reconciled      bool       `json:"reconciled"`
 }
 
 // TimerFiredData is the payload of timer.fired. Exactly one of TimerID (a

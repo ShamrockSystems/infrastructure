@@ -20,6 +20,7 @@ import (
 	"shamrock.systems/projects/internal/api"
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/catalog"
+	"shamrock.systems/projects/internal/ci"
 	"shamrock.systems/projects/internal/config"
 	"shamrock.systems/projects/internal/db"
 	"shamrock.systems/projects/internal/discord"
@@ -217,6 +218,27 @@ func runServe(ctx context.Context) {
 		uiSrv.ConfigureGitHubWebhook(secret, cfg.GitHubOperatorLogin)
 		webhookConfigured = true
 		slog.Info("github webhook enabled")
+	}
+	// Main-branch CI state from push/check webhooks (INFRA-134). The
+	// reducer runs in the webhook's event transaction; the reconciler
+	// confirms failures and applies the stuck rules every interval. With
+	// no PROJECTS_CI_APP_ID both stay off.
+	ciReducer := ci.New(ci.Config{
+		AppID:             cfg.CIAppID,
+		FailureConfirm:    cfg.CIFailureConfirm,
+		NoChecksAfter:     cfg.CINoChecksAfter,
+		BuildStuckAfter:   cfg.CIBuildStuckAfter,
+		EffectsStuckAfter: cfg.CIEffectsStuckAfter,
+		ReconcileInterval: cfg.CIReconcileInterval,
+		HistoryRetention:  cfg.CIHistoryRetention,
+		MaxRunsPerHead:    cfg.CIMaxRunsPerHead,
+	})
+	if ciReducer.Enabled() {
+		uiSrv.ConfigureCI(ciReducer)
+		startWorker((&ci.Reconciler{Pool: pool, Reducer: ciReducer}).Run)
+		slog.Info("main CI state enabled", "app_id", cfg.CIAppID)
+	} else {
+		slog.Warn("main CI state disabled: PROJECTS_CI_APP_ID not set")
 	}
 	internalSrv.ConfigureWebhookRecovery(webhookConfigured, cfg.PublicURL, cfg.WebhookRecoveryMaxAttempts)
 	internalSrv.ConfigureAutoMergeArming(cfg.ArmAutoMerge)

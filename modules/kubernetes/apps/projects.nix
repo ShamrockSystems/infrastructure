@@ -116,6 +116,34 @@
 # after INFRA-121's merge queue and protected ruleset are applied (in the
 # cluster's k8s aspect, then re-renders manifests). With it off the server
 # returns no arm targets and the runner makes no GitHub mutation.
+#
+# Main CI state (INFRA-134, INFRA-71-B): Projects derives each project's
+# base-branch CI state from the push, check_run and check_suite webhooks
+# alone; it makes no GitHub call, holds no Checks permission and runs no
+# probe. internal/ci applies each event in the webhook's own transaction
+# (event row, ci_status/ci_heads/ci_check_runs/ci_failures rows from
+# migration 032, and any derived event commit together; a duplicate
+# delivery GUID never reapplies) and a 60s ticker, row-locked under the
+# events advisory lock so replicas are safe, confirms failures and applies
+# the stuck rules. Only runs of the Shamrock CI app count
+# (PROJECTS_CI_APP_ID = keys.shamrockCiGithubAppId, the same id nixbot.nix
+# uses), on the base branch, its merge-queue branches, or a sha pushed to
+# it: main's head is the merge-queue commit, whose eval/build finished on
+# the queue branch before the fast-forward. States are running, green,
+# failing (eval/build), effects_failing (every effect failure, a denied
+# grants approval included: check output never enters events), stuck
+# (no check 15m after the push, eval/build unfinished 30m after it, or
+# effects unfinished 1h after the build went green) and unknown (no push
+# seen since deploy; no backfill). A failure counts only after 10m (a rerun
+# that goes green first is never reported). ci.main.changed (source
+# projects, subject owner/repo) is emitted only when the state or the
+# fingerprint set (ci:<owner/repo>:<branch>:<kind>:<name>) changes, with
+# from/to, why, head, red_since, last green, first bad sha and its merged PR
+# and ticket when known. Thresholds: on the 48 main heads in the event log
+# (2026-12-17/18) eval/build finished within 1 minute and effects within 6
+# minutes of the push; a grants approval wait can hold an effect for most
+# of an hour, hence 1h. Nothing reacts to the event yet: INFRA-136 surfaces
+# it in the brief and triggers.
 {
   cloudflare,
   keys,
@@ -404,6 +432,19 @@ in
                         # by default; see the file header for why.
                         PROJECTS_ARM_AUTO_MERGE = if config.shamrock.kubernetes.projects.armAutoMerge then "on" else "off";
                         PROJECTS_MODEL_CATALOG = builtins.toJSON modelCatalog;
+                        # Main CI state from webhooks (INFRA-134): only check
+                        # runs/suites of this app (keys/default.nix, the one
+                        # nixbot reports as) count. Thresholds measured on
+                        # main's builds on 2026-12-18 (see the header); these
+                        # are the code defaults, listed so they are tuned here.
+                        PROJECTS_CI_APP_ID = toString keys.shamrockCiGithubAppId;
+                        PROJECTS_CI_FAILURE_CONFIRM = "10m";
+                        PROJECTS_CI_NO_CHECKS_AFTER = "15m";
+                        PROJECTS_CI_BUILD_STUCK_AFTER = "30m";
+                        PROJECTS_CI_EFFECTS_STUCK_AFTER = "1h";
+                        PROJECTS_CI_RECONCILE_INTERVAL = "60s";
+                        PROJECTS_CI_HISTORY_RETENTION = "168h";
+                        PROJECTS_CI_MAX_RUNS_PER_HEAD = "300";
                       };
                       ports = [
                         {
