@@ -219,6 +219,10 @@ func runServe(ctx context.Context) {
 		slog.Info("github webhook enabled")
 	}
 	internalSrv.ConfigureWebhookRecovery(webhookConfigured, cfg.PublicURL, cfg.WebhookRecoveryMaxAttempts)
+	internalSrv.ConfigureAutoMergeArming(cfg.ArmAutoMerge)
+	if cfg.ArmAutoMerge {
+		slog.Info("merge-queue auto-merge arming enabled")
+	}
 
 	errs := make(chan error, 2)
 	uiHTTP := &http.Server{Addr: cfg.UIListen, Handler: uiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}

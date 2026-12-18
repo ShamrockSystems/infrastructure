@@ -225,6 +225,12 @@ func TestProbePRsPostsPerProjectReports(t *testing.T) {
 			}}
 			raw, _ := json.Marshal(resp)
 			return 200, json.Unmarshal(raw, dst)
+		case "/v1/runner/prs/arm-targets":
+			raw, _ := json.Marshal(map[string]any{"projects": []model.ArmTargetProject{}})
+			if dst != nil {
+				return 200, json.Unmarshal(raw, dst)
+			}
+			return 200, nil
 		case "/v1/runner/prs":
 			rep, ok := payload.(model.PRReport)
 			if !ok {

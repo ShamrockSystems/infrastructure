@@ -77,6 +77,16 @@ type PullRequest struct {
 	LastAttemptRunID string `json:"last_attempt_run_id,omitempty"`
 	ManualReason     string `json:"manual_reason,omitempty"`
 
+	// ArmedHeadSHA is the PR head the Projects runner last enabled
+	// merge-queue auto-merge for (or saw armed), and ArmedAt when that was
+	// recorded (INFRA-126). QueueState is "ejected" when the probe saw that
+	// armed head with no autoMergeRequest (the backstop for a missed
+	// dequeue webhook); it is kept per head so the head is never re-armed
+	// and the backstop labels/messages once.
+	ArmedHeadSHA string     `json:"armed_head_sha,omitempty"`
+	ArmedAt      *time.Time `json:"armed_at,omitempty"`
+	QueueState   string     `json:"queue_state,omitempty"`
+
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
@@ -110,6 +120,10 @@ type PRProbeTarget struct {
 	Status      TicketStatus `json:"status"`
 	SourceTrust TrustTier    `json:"source_trust"`
 	Labels      []string     `json:"labels"`
+	// ArmedHeadSHA is the stored last armed head for this ticket's PR
+	// (INFRA-126). The probe compares it with GitHub's autoMergeRequest:
+	// same head and no request reports queue_state=ejected.
+	ArmedHeadSHA string `json:"armed_head_sha,omitempty"`
 }
 
 // PRProbeProject is a project with a repository, and its probe targets
@@ -137,6 +151,14 @@ type PRObservation struct {
 	Mergeable        Mergeable `json:"mergeable"`
 	MergeStateStatus string    `json:"merge_state_status,omitempty"`
 	ConflictFiles    []string  `json:"conflict_files,omitempty"`
+	// AutoMergeRequested is whether GitHub reports an autoMergeRequest for
+	// the PR head (INFRA-126). The probe stores the last armed head from it
+	// as a backstop when the runner's arm report was lost.
+	AutoMergeRequested bool `json:"auto_merge_requested,omitempty"`
+	// QueueState is "ejected" when this is the last armed head and GitHub
+	// has no autoMergeRequest for it (INFRA-126, backstop for a missed
+	// dequeue webhook). Empty otherwise.
+	QueueState string `json:"queue_state,omitempty"`
 }
 
 // PRReport is one project's probe result (POST /v1/runner/prs). Closed lists
@@ -146,4 +168,24 @@ type PRReport struct {
 	Project string          `json:"project"`
 	PRs     []PRObservation `json:"prs"`
 	Closed  []string        `json:"closed,omitempty"`
+}
+
+// ArmTarget is one reviewed PR the runner may enable merge-queue
+// auto-merge for (POST /v1/runner/prs/arm-targets, INFRA-126). HeadSHA is
+// the head the latest approving review saw; the runner pins the mutation to
+// it with expectedHeadOid after re-checking GitHub's live PR state.
+type ArmTarget struct {
+	Key     string `json:"key"`
+	PRURL   string `json:"pr_url"`
+	Number  int    `json:"number"`
+	HeadSHA string `json:"head_sha"`
+}
+
+// ArmTargetProject is a project with a repository and the reviewed PRs the
+// runner may arm.
+type ArmTargetProject struct {
+	Slug       string      `json:"slug"`
+	RepoURL    string      `json:"repo_url"`
+	BaseBranch string      `json:"base_branch"`
+	Targets    []ArmTarget `json:"targets"`
 }

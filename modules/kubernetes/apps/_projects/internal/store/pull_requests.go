@@ -84,12 +84,12 @@ func (s *Store) ListPRProbeTargets(ctx context.Context) ([]model.PRProbeProject,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var projectID string
 		var tg model.PRProbeTarget
 		var labels []byte
 		if err := rows.Scan(&projectID, &tg.Key, &tg.PRURL, &tg.Status, &tg.SourceTrust, &labels); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		_ = json.Unmarshal(labels, &tg.Labels)
@@ -100,13 +100,49 @@ func (s *Store) ListPRProbeTargets(ctx context.Context) ([]model.PRProbeProject,
 			out[i].Targets = append(out[i].Targets, tg)
 		}
 	}
-	return out, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// The last armed head per PR row (INFRA-126): the probe reports
+	// queue_state=ejected when GitHub has no autoMergeRequest for it.
+	armed := map[string]string{}
+	rows, err = s.pool.Query(ctx, `
+		SELECT pr.pr_url, pr.armed_head_sha
+		FROM pull_requests pr
+		JOIN tickets t ON t.id = pr.ticket_id
+		JOIN projects p ON p.id = t.project_id
+		WHERE p.archived_at IS NULL AND p.repo_url <> '' AND pr.armed_head_sha <> ''
+	`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var url, head string
+		if err := rows.Scan(&url, &head); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		armed[url] = head
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		for j := range out[i].Targets {
+			out[i].Targets[j].ArmedHeadSHA = armed[model.CanonicalPRURL(out[i].Targets[j].PRURL)]
+		}
+	}
+	return out, nil
 }
 
 // PRChange is what a report changed for one ticket.
 type PRChange struct {
 	TicketKey          string          `json:"ticket_key"`
 	PRURL              string          `json:"pr_url"`
+	Number             int             `json:"number,omitempty"`
 	From               model.Mergeable `json:"from,omitempty"`
 	To                 model.Mergeable `json:"to"`
 	FilesCount         int             `json:"files_count"`
@@ -114,13 +150,27 @@ type PRChange struct {
 	LabelAdded         bool            `json:"label_added,omitempty"`
 	LabelRemoved       bool            `json:"label_removed,omitempty"`
 	ManualLabelRemoved bool            `json:"manual_label_removed,omitempty"`
+	QueueLabelAdded    bool            `json:"queue_label_added,omitempty"`
+	QueueLabelRemoved  bool            `json:"queue_label_removed,omitempty"`
+	QueueEjected       bool            `json:"queue_ejected,omitempty"`
+}
+
+// PRQueueEjection is the probe's first report that an armed head is no longer
+// armed (no autoMergeRequest): the backstop for a missed dequeue webhook.
+// The handler posts the ticket thread message; the store has already added
+// queue-failed and marked the head ejected.
+type PRQueueEjection struct {
+	TicketKey string `json:"ticket_key"`
+	PRURL     string `json:"pr_url"`
+	Number    int    `json:"number"`
 }
 
 // PRReportResult summarizes RecordPullRequests.
 type PRReportResult struct {
-	Recorded int        `json:"recorded"`
-	Skipped  []string   `json:"skipped"`
-	Changes  []PRChange `json:"changes"`
+	Recorded       int               `json:"recorded"`
+	Skipped        []string          `json:"skipped"`
+	Changes        []PRChange        `json:"changes"`
+	QueueEjections []PRQueueEjection `json:"queue_ejections,omitempty"`
 }
 
 // RecordPullRequests applies a runner report for one project: upserts each
@@ -129,7 +179,7 @@ type PRReportResult struct {
 // github.pull_request.mergeability for each change. Observations that don't
 // map to a ticket of the project are skipped with a reason.
 func (s *Store) RecordPullRequests(ctx context.Context, r model.PRReport) (PRReportResult, error) {
-	res := PRReportResult{Skipped: []string{}, Changes: []PRChange{}}
+	res := PRReportResult{Skipped: []string{}, Changes: []PRChange{}, QueueEjections: []PRQueueEjection{}}
 	project, err := s.GetProjectBySlug(ctx, r.Project)
 	if err != nil {
 		return res, fmt.Errorf("project %q: %w", r.Project, err)
@@ -146,8 +196,14 @@ func (s *Store) RecordPullRequests(ctx context.Context, r model.PRReport) (PRRep
 		}
 		res.Recorded++
 		done[ticketID] = true
-		if ch.Event || ch.LabelAdded || ch.LabelRemoved || ch.ManualLabelRemoved {
+		if ch.Event || ch.LabelAdded || ch.LabelRemoved || ch.ManualLabelRemoved ||
+			ch.QueueLabelAdded || ch.QueueLabelRemoved || ch.QueueEjected {
 			res.Changes = append(res.Changes, ch)
+		}
+		if ch.QueueEjected {
+			res.QueueEjections = append(res.QueueEjections, PRQueueEjection{
+				TicketKey: ch.TicketKey, PRURL: ch.PRURL, Number: ch.Number,
+			})
 		}
 	}
 	for _, raw := range r.Closed {
@@ -266,10 +322,23 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 	if err != nil {
 		return PRChange{}, "", "", err
 	}
-	ch := PRChange{TicketKey: t.Key, PRURL: url, To: o.Mergeable}
+	ch := PRChange{TicketKey: t.Key, PRURL: url, Number: o.Number, To: o.Mergeable}
 	if hadRow {
 		ch.From = prev.Mergeable
 	}
+	// A probe-reported ejection is only trusted for the head we armed (the
+	// stored last armed head, propagated to the probe target). It is a
+	// transition only the first time for that head, so a repeated 10-min
+	// probe neither reposts the ticket message nor re-labels.
+	probeEjected := o.QueueState == queueStateEjected && hadRow &&
+		prev.ArmedHeadSHA != "" && prev.ArmedHeadSHA == o.HeadSHA && o.HeadSHA != ""
+	// The backstop action (label already missing, message, event) fires only
+	// when the dequeue webhook's queue-failed label wasn't already there;
+	// a webhook-handled ejection still marks the head ejected so it is not
+	// re-armed, without posting a second message.
+	alreadyQueueLabel := slices.Contains(t.Labels, model.LabelQueueFailed)
+	firstEject := probeEjected && (prev.QueueState != queueStateEjected || prev.HeadSHA != o.HeadSHA) && !alreadyQueueLabel
+	headChanged := hadRow && prev.HeadSHA != o.HeadSHA
 
 	if o.Mergeable == model.MergeableUnknown {
 		// Keep the previous state; only make the PR known, or follow it to
@@ -283,6 +352,11 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 			}
 		} else if prev.TicketID != t.ID {
 			if _, err := tx.Exec(ctx, `UPDATE pull_requests SET ticket_id = $2, updated_at = now() WHERE pr_url = $1`, url, t.ID); err != nil {
+				return PRChange{}, "", "", err
+			}
+		}
+		if probeEjected {
+			if _, err := tx.Exec(ctx, `UPDATE pull_requests SET queue_state = $2, updated_at = now() WHERE pr_url = $1`, url, queueStateEjected); err != nil {
 				return PRChange{}, "", "", err
 			}
 		}
@@ -323,10 +397,16 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 			  last_attempt_base = CASE WHEN EXCLUDED.mergeable = 'MERGEABLE' THEN '' ELSE pull_requests.last_attempt_base END,
 			  last_attempt_run_id = CASE WHEN EXCLUDED.mergeable = 'MERGEABLE' THEN NULL ELSE pull_requests.last_attempt_run_id END,
 			  manual_reason = CASE WHEN EXCLUDED.mergeable = 'MERGEABLE' THEN '' ELSE pull_requests.manual_reason END,
+			  queue_state = CASE WHEN EXCLUDED.head_sha <> pull_requests.head_sha THEN '' ELSE pull_requests.queue_state END,
 			  checked_at = now(), updated_at = now()
 		`, url, t.ID, o.Number, o.HeadRef, o.HeadSHA, o.BaseRef, o.BaseSHA, o.CrossRepo, o.Author, o.Draft,
 			string(o.Mergeable), files); err != nil {
 			return PRChange{}, "", "", err
+		}
+		if probeEjected {
+			if _, err := tx.Exec(ctx, `UPDATE pull_requests SET queue_state = $2, updated_at = now() WHERE pr_url = $1`, url, queueStateEjected); err != nil {
+				return PRChange{}, "", "", err
+			}
 		}
 
 		if ch.Event {
@@ -356,15 +436,66 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 		}
 	}
 
+	// Remember the head GitHub reports armed as the last armed head even if
+	// the runner's arm report was lost (backstop for a missed report), so a
+	// later ejection on that head can still be detected.
+	if o.AutoMergeRequested && o.HeadSHA != "" && (!hadRow || prev.ArmedHeadSHA != o.HeadSHA) {
+		if _, err := tx.Exec(ctx, `
+			UPDATE pull_requests SET armed_head_sha = $2, armed_at = now(), queue_state = '', updated_at = now()
+			WHERE pr_url = $1
+		`, url, o.HeadSHA); err != nil {
+			return PRChange{}, "", "", err
+		}
+	}
+	// queue-failed follows the probe as the backstop: an ejection adds it
+	// (once the armed head has no autoMergeRequest) and a new head clears
+	// it, like INFRA-124's synchronize webhook. Both go through the
+	// server-managed label write so the merge-conflict reconcile below sees
+	// the updated label set.
+	var queueAdded, queueRemoved bool
+	if t.open() {
+		if headChanged {
+			queueRemoved, err = setQueueFailedLabelTx(ctx, tx, &t, false)
+			if err != nil {
+				return PRChange{}, "", "", err
+			}
+		}
+		if probeEjected {
+			queueAdded, err = setQueueFailedLabelTx(ctx, tx, &t, true)
+			if err != nil {
+				return PRChange{}, "", "", err
+			}
+		}
+	}
 	added, removed, manualRemoved, err := reconcileLabelTx(ctx, tx, t)
 	if err != nil {
 		return PRChange{}, "", "", err
 	}
+	if firstEject && t.open() {
+		if _, err := events.Emit(ctx, tx, events.Event{
+			Type:      events.TypeGithubPullRequestDequeued,
+			Source:    events.SourceGitHub,
+			ProjectID: t.ProjectID,
+			TicketID:  t.ID,
+			Subject:   t.Key,
+			TrustTier: model.TrustInternal,
+			Data: events.PullRequestData{
+				Number:     o.Number,
+				HeadSHA:    o.HeadSHA,
+				Reason:     QueueMissedWebhookReason,
+				Reconciled: true,
+			},
+		}); err != nil {
+			return PRChange{}, "", "", err
+		}
+	}
 	ch.LabelAdded, ch.LabelRemoved, ch.ManualLabelRemoved = added, removed, manualRemoved
+	ch.QueueLabelAdded, ch.QueueLabelRemoved = queueAdded, queueRemoved
+	ch.QueueEjected = firstEject && t.open()
 	if err := tx.Commit(ctx); err != nil {
 		return PRChange{}, "", "", err
 	}
-	if added || removed || manualRemoved {
+	if added || removed || manualRemoved || queueAdded || queueRemoved {
 		s.notifyTicketsChanged(t.ID)
 	}
 	return ch, t.ID, "", nil
@@ -500,14 +631,14 @@ const pullRequestColumns = `
 	pr.pr_url, pr.ticket_id, t.key, pr.number, pr.head_ref, pr.head_sha, pr.base_ref, pr.base_sha,
 	pr.cross_repo, pr.author, pr.draft, pr.mergeable, pr.conflict_files, pr.conflict_since, pr.checked_at,
 	pr.attempts, pr.last_attempt_head, pr.last_attempt_base, COALESCE(pr.last_attempt_run_id, ''),
-	pr.manual_reason, pr.updated_at`
+	pr.manual_reason, pr.armed_head_sha, pr.armed_at, pr.queue_state, pr.updated_at`
 
 func scanPullRequest(row pgx.Row) (model.PullRequest, error) {
 	var pr model.PullRequest
 	err := row.Scan(&pr.PRURL, &pr.TicketID, &pr.TicketKey, &pr.Number, &pr.HeadRef, &pr.HeadSHA, &pr.BaseRef, &pr.BaseSHA,
 		&pr.CrossRepo, &pr.Author, &pr.Draft, &pr.Mergeable, &pr.ConflictFiles, &pr.ConflictSince, &pr.CheckedAt,
 		&pr.Attempts, &pr.LastAttemptHead, &pr.LastAttemptBase, &pr.LastAttemptRunID,
-		&pr.ManualReason, &pr.UpdatedAt)
+		&pr.ManualReason, &pr.ArmedHeadSHA, &pr.ArmedAt, &pr.QueueState, &pr.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pr, ErrNotFound
 	}
