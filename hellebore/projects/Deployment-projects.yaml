@@ -27,6 +27,8 @@ spec:
                   name: projects-db-app
             - name: PROJECTS_API_LISTEN
               value: :8081
+            - name: PROJECTS_ARM_AUTO_MERGE
+              value: "off"
             - name: PROJECTS_CLIENT_ID
               value: projects
             - name: PROJECTS_CLIENT_SECRET_FILE
@@ -61,7 +63,7 @@ spec:
               value: :8080
             - name: PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS
               value: "5"
-          image: nix:0/nix/store/siw2mmmbc4frg61n2akvw02lpcx503sj-nix-image-projects.tar
+          image: nix:0/nix/store/s0rd2q8aj8kdkrqh0m2014c7xmgmrhcd-nix-image-projects.tar
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
