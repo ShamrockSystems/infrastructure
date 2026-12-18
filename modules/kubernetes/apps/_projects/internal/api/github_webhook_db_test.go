@@ -166,8 +166,16 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 	if err := json.Unmarshal(raw, &prData); err != nil {
 		t.Fatal(err)
 	}
-	if prData.Number != 135 || !prData.Merged || prData.Reconciled || prData.Branch != "agent/infra-55" {
+	if prData.Number != 135 || !prData.Merged || prData.Reconciled || prData.Branch != "agent/infra-55" ||
+		prData.MergeSHA != "merge789mergedsha" || prData.Actor != "GreenCappuccino" {
 		t.Fatalf("closed merged data: %+v (%s)", prData, raw)
+	}
+	var prFields map[string]any
+	if err := json.Unmarshal(raw, &prFields); err != nil {
+		t.Fatal(err)
+	}
+	if prFields["merge_sha"] != "merge789mergedsha" || prFields["actor"] != "GreenCappuccino" {
+		t.Fatalf("stored merged JSON = %s, want merge_sha and actor", raw)
 	}
 	if strings.Contains(string(raw), "SECRET_") {
 		t.Fatalf("raw payload text stored in event data: %s", raw)
@@ -243,8 +251,8 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 	if err := json.Unmarshal(closedRaw, &closedData); err != nil {
 		t.Fatal(err)
 	}
-	if closedData.Reconciled {
-		t.Fatalf("existing first-written event changed to reconciled: %s", closedRaw)
+	if closedData.Reconciled || closedData.MergeSHA != "merge789mergedsha" || closedData.Actor != "GreenCappuccino" {
+		t.Fatalf("existing first-written event changed: %s", closedRaw)
 	}
 
 	// ── Reconciler-requested redelivery records the event reconciled ──

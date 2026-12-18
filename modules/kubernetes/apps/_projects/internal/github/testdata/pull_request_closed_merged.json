@@ -9,6 +9,7 @@
     "body": "SECRET_BODY_MARKER",
     "merged": true,
     "merged_at": "2026-12-17T15:00:00Z",
+    "merge_commit_sha": "merge789mergedsha",
     "author_association": "OWNER",
     "user": {"login": "GreenCappuccino", "type": "User"},
     "head": {
