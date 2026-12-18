@@ -119,7 +119,11 @@ type Subscription struct {
 	Status      string    `json:"status"`
 	FiredSeq    *int64    `json:"fired_seq,omitempty"`
 	MatchCount  int       `json:"match_count"`
-	Note        string    `json:"note,omitempty"`
+	// Recurring subscriptions (orchestration triggers) stay open after a
+	// match so the matcher calls the action for every matching event; ordinary
+	// run waits are one-shot and close on their first match.
+	Recurring bool   `json:"recurring,omitempty"`
+	Note      string `json:"note,omitempty"`
 }
 
 // Delivery is a row of event_deliveries: the subscription has already acted

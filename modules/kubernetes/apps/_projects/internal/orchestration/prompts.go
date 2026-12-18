@@ -9,10 +9,15 @@ import (
 )
 
 // DefaultOrchestratorPrompt is an orchestrator pass's task, unless the
-// project sets its own. {{project}}, {{max_dispatches}} and
+// project sets its own. {{project}}, {{agenda}}, {{max_dispatches}} and
 // {{max_conflict_fixes}} are filled in when the pass is queued. It names
 // tools and tiers, never models: the catalog (projects.nix) decides what a
 // tier is today.
+//
+// Section 0 (Agenda, INFRA-37-G) carries the events a reactive pass was
+// queued for: handle them first, then work the brief. A scheduled or manual
+// pass renders the empty-agenda line. The agenda is structured event data
+// only (internal/orchestration/agenda.go), never raw message text.
 //
 // Written for a mid-tier model (DeepSeek V4.1 Flash, the catalog's
 // orchestrator on 2026-12-16): explicit order, explicit stop conditions,
@@ -49,6 +54,9 @@ import (
 // post that always happens, so it is the one that stays. Other post_message
 // calls in a pass (prune candidates, ticket notes) are unaffected.
 const DefaultOrchestratorPrompt = `You are the orchestrator for project {{project}}. Do one pass over its board, then stop. You coordinate; you never write code, commit, open PRs or deploy.
+
+## 0. Agenda
+{{agenda}}
 
 ## 1. Read the state
 - get_capacity: which tiers have budget right now, and why the others don't.
@@ -113,13 +121,21 @@ H. backlog (whenever the pass has spare capacity): Do this step after A-G, in or
 // when no configured value is given.
 const DefaultMaxConflictFixes = 2
 
-// RenderOrchestratorPrompt fills in a pass's placeholders.
-func RenderOrchestratorPrompt(tmpl, project string, maxDispatches, maxConflictFixes int) string {
+// RenderOrchestratorPrompt fills in a pass's placeholders. The optional
+// agenda argument is the rendered {{agenda}} block; without it (a scheduled
+// safety sweep, the manual Orchestrate button, or a custom prompt test) a
+// short no-agenda line is used.
+func RenderOrchestratorPrompt(tmpl, project string, maxDispatches, maxConflictFixes int, agenda ...string) string {
 	if maxConflictFixes <= 0 {
 		maxConflictFixes = DefaultMaxConflictFixes
 	}
+	agendaText := DefaultAgendaText
+	if len(agenda) > 0 && strings.TrimSpace(agenda[0]) != "" {
+		agendaText = strings.TrimSpace(agenda[0])
+	}
 	r := strings.NewReplacer(
 		"{{project}}", project,
+		"{{agenda}}", agendaText,
 		"{{max_dispatches}}", fmt.Sprint(maxDispatches),
 		"{{max_conflict_fixes}}", fmt.Sprint(maxConflictFixes),
 	)

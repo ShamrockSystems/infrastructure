@@ -32,6 +32,7 @@ function SettingsForm(props: { project: Project }) {
   const [repo, setRepo] = createSignal(p.repo_url || '');
   const [branch, setBranch] = createSignal(p.base_branch || 'main');
   const [orchModel, setOrchModel] = createSignal(p.orchestrator_backend || '');
+  const [orchMode, setOrchMode] = createSignal<'scheduled' | 'reactive'>(p.orchestration_mode === 'reactive' ? 'reactive' : 'scheduled');
   const [customPrompt, setCustomPrompt] = createSignal(Boolean(p.orchestrator_prompt?.trim()));
   const [prompt, setPrompt] = createSignal(p.orchestrator_prompt || me()?.default_orchestrator_prompt || '');
   const manage = () => can('project:manage');
@@ -42,6 +43,7 @@ function SettingsForm(props: { project: Project }) {
     repo() !== (p.repo_url || '') ||
     branch() !== (p.base_branch || 'main') ||
     orchModel() !== (p.orchestrator_backend || '') ||
+    orchMode() !== (p.orchestration_mode === 'reactive' ? 'reactive' : 'scheduled') ||
     (customPrompt() ? prompt() : '') !== (p.orchestrator_prompt || '');
 
   const [saving, save] = action(async () => {
@@ -51,6 +53,7 @@ function SettingsForm(props: { project: Project }) {
       repo_url: repo().trim(),
       base_branch: branch().trim() || 'main',
       orchestrator_backend: orchModel(),
+      orchestration_mode: orchMode(),
       orchestrator_prompt: customPrompt() ? prompt() : '',
     });
     toast('Settings saved');
@@ -151,8 +154,22 @@ function SettingsForm(props: { project: Project }) {
           <h2>Orchestrator</h2>
           <p class="muted">
             A pass reads the board, answers follow-ups, triages, asks you about unclear tickets, dispatches agents at a tier that fits each task, and sends stale
-            PRs for review. It runs from the Orchestrate button or a schedule.
+            PRs for review. It runs from the Orchestrate button and schedules, and in reactive mode also from board events.
           </p>
+          <Field
+            label="Passes"
+            hint={orchMode() === 'reactive'
+              ? 'Reactive: board events queue passes, coalesced (2 min quiet, 10 min at most) and limited to 6 per hour; the existing cron schedule stays as a safety sweep.'
+              : 'Scheduled: passes start from the Orchestrate button and cron schedules only.'}
+          >
+            <Select
+              value={orchMode()}
+              items={['scheduled', 'reactive'] as const}
+              valueOf={(v) => v}
+              labelOf={(v) => (v === 'reactive' ? 'Reactive (events + cron safety sweep)' : 'Scheduled (button and cron)')}
+              onChange={(v) => setOrchMode(v === 'reactive' ? 'reactive' : 'scheduled')}
+            />
+          </Field>
           <Field label="Model">
             <Show when={capacityLoaded()} fallback={<Skeleton class="skeleton-control" label="Loading models" />}>
               <Select value={orchModel()} items={models()} valueOf={(m) => m.id} labelOf={(m) => `${m.label} (tier ${m.tier})`} onChange={setOrchModel}>
@@ -183,7 +200,7 @@ function SettingsForm(props: { project: Project }) {
               </details>
             }
           >
-            <Field label="Prompt" hint="{{project}}, {{max_dispatches}} and {{max_conflict_fixes}} are filled in for each pass. Name tools and tiers, not models.">
+            <Field label="Prompt" hint="{{project}}, {{agenda}}, {{max_dispatches}} and {{max_conflict_fixes}} are filled in for each pass. Name tools and tiers, not models.">
               <textarea class="mono" rows={18} value={prompt()} onInput={(e) => setPrompt(e.currentTarget.value)} />
             </Field>
             <div>

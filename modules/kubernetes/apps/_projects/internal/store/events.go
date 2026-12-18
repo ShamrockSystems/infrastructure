@@ -148,6 +148,7 @@ func (s *Store) PruneEvents(ctx context.Context, olderThan time.Time) (int64, er
 		  AND NOT EXISTS (
 		    SELECT 1 FROM event_subscriptions s
 		    WHERE s.status = 'open'
+		      AND NOT s.recurring
 		      AND s.project_id = e.project_id
 		      AND s.after_seq < e.seq
 		  )

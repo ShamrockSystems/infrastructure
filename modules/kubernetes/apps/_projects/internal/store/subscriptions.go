@@ -35,6 +35,9 @@ type CreateSubscriptionParams struct {
 	CreatedBy string
 	ExpiresAt time.Time
 	Note      string
+	// Recurring keeps the subscription open across matches (orchestration
+	// triggers); ordinary waits are one-shot and default false.
+	Recurring bool
 }
 
 // CreateSubscription validates and stores a new open subscription scoped to
@@ -113,14 +116,14 @@ func (s *Store) CreateSubscription(ctx context.Context, p CreateSubscriptionPara
 	if err := s.pool.QueryRow(ctx, `
 		INSERT INTO event_subscriptions (
 			project_id, owner_kind, run_id, ticket_id, filter, where_expr,
-			after_seq, created_by, expires_at, note
+			after_seq, created_by, expires_at, note, recurring
 		) VALUES (
 			$1, $2, NULLIF($3, ''), NULLIF($4, ''), $5::jsonb, $6,
-			$7, NULLIF($8, ''), $9, $10
+			$7, NULLIF($8, ''), $9, $10, $11
 		)
 		RETURNING id, created_at
 	`, projectID, p.OwnerKind, strings.TrimSpace(p.RunID), ticketID, string(filterJSON),
-		p.WhereExpr, p.AfterSeq, strings.TrimSpace(p.CreatedBy), p.ExpiresAt.UTC(), p.Note).Scan(&id, &createdAt); err != nil {
+		p.WhereExpr, p.AfterSeq, strings.TrimSpace(p.CreatedBy), p.ExpiresAt.UTC(), p.Note, p.Recurring).Scan(&id, &createdAt); err != nil {
 		return subscriptions.Subscription{}, err
 	}
 	return s.GetSubscription(ctx, id)
@@ -233,7 +236,7 @@ const subscriptionSelect = `
 	SELECT s.id, s.project_id, p.slug, s.owner_kind,
 	       COALESCE(s.run_id, ''), COALESCE(s.ticket_id, ''), COALESCE(t.key, ''),
 	       s.filter, s.where_expr, s.after_seq, COALESCE(s.created_by, ''),
-	       s.created_at, s.expires_at, s.status, s.fired_seq, s.match_count, s.note
+	       s.created_at, s.expires_at, s.status, s.fired_seq, s.match_count, s.recurring, s.note
 	FROM event_subscriptions s
 	JOIN projects p ON p.id = s.project_id
 	LEFT JOIN tickets t ON t.id = s.ticket_id
@@ -246,7 +249,7 @@ func scanStoreSubscription(row interface{ Scan(...any) error }) (subscriptions.S
 		&sub.ID, &sub.ProjectID, &sub.ProjectSlug, &sub.OwnerKind,
 		&sub.RunID, &sub.TicketID, &sub.TicketKey,
 		&raw, &sub.WhereExpr, &sub.AfterSeq, &sub.CreatedBy,
-		&sub.CreatedAt, &sub.ExpiresAt, &sub.Status, &sub.FiredSeq, &sub.MatchCount, &sub.Note,
+		&sub.CreatedAt, &sub.ExpiresAt, &sub.Status, &sub.FiredSeq, &sub.MatchCount, &sub.Recurring, &sub.Note,
 	); err != nil {
 		return subscriptions.Subscription{}, err
 	}

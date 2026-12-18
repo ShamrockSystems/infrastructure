@@ -276,6 +276,7 @@ type Project struct {
 	Description         string     `json:"description"`
 	OrchestratorBackend string     `json:"orchestrator_backend"`
 	OrchestratorPrompt  string     `json:"orchestrator_prompt"`
+	OrchestrationMode   string     `json:"orchestration_mode"`
 	RepoURL             string     `json:"repo_url"`
 	BaseBranch          string     `json:"base_branch"`
 	NextTicketNumber    int        `json:"next_ticket_number"`
@@ -283,6 +284,18 @@ type Project struct {
 	ArchivedAt          *time.Time `json:"archived_at,omitempty"`
 	CreatedAt           time.Time  `json:"created_at"`
 	DiscordChannelID    string     `json:"discord_channel_id,omitempty"`
+}
+
+// Orchestration modes (projects.orchestration_mode, migration 024). Reactive
+// installs trigger subscriptions and coalesces their events into passes;
+// scheduled keeps the cron and Orchestrate button only.
+const (
+	OrchestrationModeScheduled = "scheduled"
+	OrchestrationModeReactive  = "reactive"
+)
+
+func ValidOrchestrationMode(s string) bool {
+	return s == OrchestrationModeScheduled || s == OrchestrationModeReactive
 }
 
 type Epic struct {
@@ -692,6 +705,10 @@ type AgentRun struct {
 	ReviewHeadSHA string `json:"review_head_sha,omitempty"`
 	// Purpose tells a conflict fix from the ticket's own work.
 	Purpose RunPurpose `json:"purpose,omitempty"`
+	// Agenda is the rendered event agenda of a reactive orchestrator pass
+	// (INFRA-37-G): the events coalesced into it, filled into {{agenda}} in
+	// the prompt and shown on the run.
+	Agenda string `json:"agenda,omitempty"`
 	// Activity is the run's latest activity snapshot (GET /api/v1/runs/{id}
 	// and MCP get_run); the list endpoints return only the projection below.
 	Activity *RunActivity `json:"activity,omitempty"`

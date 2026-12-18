@@ -26,6 +26,7 @@ import (
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
+	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/runner"
 	"shamrock.systems/projects/internal/runner/observe"
 	"shamrock.systems/projects/internal/scheduler"
@@ -167,6 +168,11 @@ func runServe(ctx context.Context) {
 
 	lc := lifecycle.New(st, bot)
 
+	reactor := orchestration.NewReactor(st, dp)
+	reactor.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
+	reactor.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
+	matcherAction := orchestration.NewTriggerAction(st, subscriptions.WakeAction{}, time.Now)
+
 	var workers sync.WaitGroup
 	startWorker := func(fn func(context.Context)) {
 		workers.Add(1)
@@ -178,7 +184,8 @@ func runServe(ctx context.Context) {
 	startWorker(bot.Start)
 	startWorker(sched.Start)
 	startWorker(lc.Sweep)
-	startWorker(subscriptions.NewMatcher(pool, subscriptions.WakeAction{}).Run)
+	startWorker(reactor.Run)
+	startWorker(subscriptions.NewMatcher(pool, matcherAction).Run)
 
 	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
 	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter

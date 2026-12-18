@@ -303,6 +303,14 @@ export function RunPanel(props: { runId: string; slug: string; onClose: () => vo
 
               <RunActivitySections run={r()} />
 
+              <Show when={r().agenda}>
+                <section class="section">
+                  <h3>Agenda</h3>
+                  <p class="muted small">Events that triggered this pass; handle these first, then the brief.</p>
+                  <pre class="brief">{r().agenda}</pre>
+                </section>
+              </Show>
+
               <Show when={r().outcome || r().outcome_summary}>
                 <section class="section">
                   <div class="section-head">
