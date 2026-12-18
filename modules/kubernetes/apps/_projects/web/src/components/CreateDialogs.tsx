@@ -10,9 +10,9 @@ import { boardError, boardLoaded, boardSlug, epics, loadBoard, loadProjects, pro
 import { LabelsInput } from './bits';
 
 type Kind = 'ticket' | 'epic' | 'project';
-const [open, setOpen] = createSignal<{ kind: Kind; slug?: string; epicId?: string } | null>(null);
+const [open, setOpen] = createSignal<{ kind: Kind; slug?: string; epicId?: string; parentKey?: string } | null>(null);
 
-export const openCreate = (kind: Kind, opts: { slug?: string; epicId?: string } = {}) => setOpen({ kind, ...opts });
+export const openCreate = (kind: Kind, opts: { slug?: string; epicId?: string; parentKey?: string } = {}) => setOpen({ kind, ...opts });
 
 export function CreateDialogs() {
   return (
@@ -20,7 +20,7 @@ export function CreateDialogs() {
       {(o) => (
         <Switch>
           <Match when={o().kind === 'ticket'}>
-            <NewTicket slug={o().slug || boardSlug()} epicId={o().epicId} onClose={() => setOpen(null)} />
+            <NewTicket slug={o().slug || boardSlug()} epicId={o().epicId} parentKey={o().parentKey} onClose={() => setOpen(null)} />
           </Match>
           <Match when={o().kind === 'epic'}>
             <NewEpic slug={o().slug || boardSlug()} onClose={() => setOpen(null)} />
@@ -78,14 +78,16 @@ export function MarkdownEditor(props: { value: string; onInput: (v: string) => v
 
 const PRIORITY_OPTS = [...PRIORITIES].reverse().map((p) => ({ value: p, label: p }));
 
-function NewTicket(props: { slug: string; epicId?: string; onClose: () => void }) {
+function NewTicket(props: { slug: string; epicId?: string; parentKey?: string; onClose: () => void }) {
   const [title, setTitle] = createSignal('');
   const [body, setBody] = createSignal('');
   const [status, setStatus] = createSignal<TicketStatus>('triage');
   const [priority, setPriority] = createSignal<Priority>('medium');
   const [epicId, setEpicId] = createSignal(props.epicId || '');
+  const [parentKey, setParentKey] = createSignal(props.parentKey || '');
   const [labels, setLabels] = createSignal<string[]>([]);
   const project = () => projectBySlug(props.slug);
+  const parentTicket = () => (parentKey() ? tickets().find((t) => t.key === parentKey()) : undefined);
   const allLabels = createMemo(() => [...new Set(tickets().flatMap((t) => t.labels))].sort());
   const openEpics = createMemo(() => epics().filter((e) => e.status === 'open'));
   const epicOptions = createMemo(() => {
@@ -104,6 +106,7 @@ function NewTicket(props: { slug: string; epicId?: string; onClose: () => void }
       priority: priority(),
       labels: labels(),
       epic_id: epicId() || null,
+      parent_key: parentKey() || undefined,
     });
     props.onClose();
     toast(`Created ${t.key}`);
@@ -134,6 +137,18 @@ function NewTicket(props: { slug: string; epicId?: string; onClose: () => void }
           void submit();
         }}
       >
+        <Show when={parentKey()}>
+          <div class="parent-preset">
+            <span class="muted small">Subtask of</span>
+            <span class="tag parent">
+              {parentKey()}
+              <Show when={parentTicket()}>{(p) => <span class="muted"> — {p().title}</span>}</Show>
+            </span>
+            <button type="button" class="link" onClick={() => setParentKey('')}>
+              Not a subtask
+            </button>
+          </div>
+        </Show>
         <Field label="Title">
           <input value={title()} onInput={(e) => setTitle(e.currentTarget.value)} placeholder="What should be true when this is done?" autofocus required />
         </Field>

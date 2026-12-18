@@ -1,16 +1,33 @@
 // Starting an agent run on a ticket by hand: a role, a model (auto: the
 // strongest with budget at or above a tier, or one from the catalog), and
-// the brief (the standard one for the role, or your own).
+// the brief (the standard one for the role, or your own). When the ticket is
+// a parent with subtasks, choose between one bundle run on the parent and an
+// individual run on one subtask key; dependency-blocked tickets cannot be
+// dispatched until their blockers are done or won't fix.
 import { For, Show, createEffect, createSignal, on } from 'solid-js';
-import { Ticket, api } from '../api';
+import { Ticket, api, statusLabel } from '../api';
+import { describeBlockers } from './bits';
 import { prNumber } from '../lib/format';
 import { toast } from '../lib/toast';
-import { Badge, Button, Dialog, Field, Segmented, Skeleton, action } from '../lib/ui';
+import { Badge, Button, Dialog, Field, Segmented, Select, Skeleton, action } from '../lib/ui';
 import { capacityLoaded, models, modelLabel } from '../models';
-import { refreshBoard } from '../state';
+import { normTicket, refreshBoard } from '../state';
 
 export function DispatchDialog(props: { ticket: Ticket; onClose: () => void; onQueued: () => void }) {
-  const hasPR = () => Boolean(prNumber(props.ticket.pr_url));
+  const subtasks = () => props.ticket.subtasks || [];
+  const [shape, setShape] = createSignal<'bundle' | 'individual'>('bundle');
+  const [subtaskKey, setSubtaskKey] = createSignal(subtasks()[0]?.key || '');
+  const [subDetail, setSubDetail] = createSignal<Ticket | null>(null);
+  const [subLoading, setSubLoading] = createSignal(false);
+  const individual = () => subtasks().length > 0 && shape() === 'individual';
+  const targetKey = () => (individual() && subtaskKey() ? subtaskKey() : props.ticket.key);
+  const targetTicket = () => (individual() ? subDetail() : props.ticket);
+  const hasPR = () => Boolean(prNumber(targetTicket()?.pr_url));
+  const blocked = () => Boolean(targetTicket()?.dependency_blocked);
+  const blockerText = () => {
+    const t = targetTicket();
+    return t ? describeBlockers(t) : '';
+  };
   const [role, setRole] = createSignal<'worker' | 'reviewer'>(props.ticket.status === 'in_review' && hasPR() ? 'reviewer' : 'worker');
   const [modelId, setModelId] = createSignal('auto');
   const [tierMin, setTierMin] = createSignal(role() === 'reviewer' ? 3 : 2);
@@ -21,31 +38,75 @@ export function DispatchDialog(props: { ticket: Ticket; onClose: () => void; onQ
   const [custom, setCustom] = createSignal('');
   const [customTouched, setCustomTouched] = createSignal(false);
   let briefSeq = 0;
+  let subSeq = 0;
+  let lastTarget = '';
+
+  // Keep the subtask selection valid if the parent's subtask list refreshes.
+  createEffect(
+    on(
+      subtasks,
+      (list) => {
+        if (list.length && !list.some((s) => s.key === subtaskKey())) setSubtaskKey(list[0].key);
+      },
+      { defer: true },
+    ),
+  );
+
+  // Individual dispatch needs the subtask's own relations for its
+  // dependency-blocked state (the parent's subtask list is light refs only).
+  createEffect(
+    on(
+      () => (individual() ? subtaskKey() : ''),
+      async (key) => {
+        const seq = ++subSeq;
+        setSubDetail(null);
+        setSubLoading(Boolean(key));
+        if (!key) return;
+        try {
+          const data = await api.getTicket(key);
+          if (seq !== subSeq) return;
+          setSubDetail(normTicket(data.ticket));
+        } catch {
+          // The brief request surfaces the same error inline.
+        } finally {
+          if (seq === subSeq) setSubLoading(false);
+        }
+      },
+    ),
+  );
 
   createEffect(
-    on(role, async (r) => {
-      const seq = ++briefSeq;
-      setBriefLoading(true);
-      setBrief('');
-      try {
-        const b = await api.ticketBrief(props.ticket.key, r);
-        if (seq !== briefSeq) return;
-        setBrief(b.prompt);
-        if (!customTouched()) setCustom(b.prompt);
-      } catch (err) {
-        if (seq !== briefSeq) return;
-        setBrief(`(${err instanceof Error ? err.message : err})`);
-      } finally {
-        if (seq === briefSeq) setBriefLoading(false);
-      }
-    }),
+    on(
+      () => [role(), targetKey()] as const,
+      async ([r, key]) => {
+        const seq = ++briefSeq;
+        if (key !== lastTarget) {
+          lastTarget = key;
+          setCustomTouched(false);
+        }
+        setBriefLoading(true);
+        setBrief('');
+        try {
+          const b = await api.ticketBrief(key, r);
+          if (seq !== briefSeq) return;
+          setBrief(b.prompt);
+          if (!customTouched()) setCustom(b.prompt);
+        } catch (err) {
+          if (seq !== briefSeq) return;
+          setBrief(`(${err instanceof Error ? err.message : err})`);
+        } finally {
+          if (seq === briefSeq) setBriefLoading(false);
+        }
+      },
+    ),
   );
 
   const [busy, submit] = action(async () => {
+    if (blocked()) throw new Error(`Blocked by ${blockerText() || 'unfinished dependencies'}`);
     const auto = modelId() === 'auto';
     const run = await api.createRun({
       project: props.ticket.project_slug,
-      ticket_key: props.ticket.key,
+      ticket_key: targetKey(),
       assumed_role: role(),
       backend: modelId(),
       tier_min: auto ? tierMin() : undefined,
@@ -53,27 +114,40 @@ export function DispatchDialog(props: { ticket: Ticket; onClose: () => void; onQ
       prompt: briefMode() === 'custom' ? custom() : undefined,
     });
     props.onClose();
-    toast(`Queued a ${role()} on ${modelLabel(run.backend)}`, 'success', { label: 'Open run', href: `/p/${props.ticket.project_slug}/runs/${run.id}` });
+    toast(`Queued a ${role()} on ${targetKey()} (${modelLabel(run.backend)})`, 'success', { label: 'Open run', href: `/p/${props.ticket.project_slug}/runs/${run.id}` });
     props.onQueued();
     void refreshBoard();
   });
 
   return (
     <Dialog
-      title={`Start an agent on ${props.ticket.key}`}
+      title={`Start an agent on ${targetKey()}`}
       size="lg"
       onClose={props.onClose}
       dirty={() => briefMode() === 'custom' && customTouched()}
       footer={
         <>
           <Button onClick={props.onClose}>Cancel</Button>
-          <Button variant="primary" busy={busy()} onClick={() => void submit()} disabled={role() === 'reviewer' && !hasPR()}>
+          <Button
+            variant="primary"
+            busy={busy()}
+            onClick={() => void submit()}
+            disabled={blocked() || subLoading() || (role() === 'reviewer' && !hasPR())}
+            title={blocked() ? 'Blocked by unfinished dependencies' : undefined}
+          >
             Queue run
           </Button>
         </>
       }
     >
       <div class="stack">
+        <Show when={blocked()}>
+          <div class="callout warn dep-blocked-note">
+            Dependency blocked: {blockerText() || 'unfinished dependencies'}. Dispatch is refused by the server until every blocker is done or won't fix; an
+            in-flight blocker still blocks.
+          </div>
+        </Show>
+
         <Field group label="Role">
           <Segmented
             value={role()}
@@ -92,6 +166,41 @@ export function DispatchDialog(props: { ticket: Ticket; onClose: () => void; onQ
             ]}
           />
         </Field>
+
+        <Show when={subtasks().length}>
+          <Field
+            group
+            label="Dispatch shape"
+            hint={
+              shape() === 'bundle'
+                ? 'One run on the parent: its brief lists the subtasks and works them as one work package in the parent worktree and branch.'
+                : 'One run on the chosen subtask key, with its own branch and PR.'
+            }
+          >
+            <Segmented
+              value={shape()}
+              onChange={setShape}
+              label="Dispatch shape"
+              options={[
+                { value: 'bundle', label: `Parent bundle (${props.ticket.key})` },
+                { value: 'individual', label: 'Individual subtask' },
+              ]}
+            />
+            <Show when={individual()}>
+              <Select
+                value={subtaskKey()}
+                items={subtasks()}
+                valueOf={(s) => s.key}
+                labelOf={(s) => `${s.key} — ${s.title} (${statusLabel(s.status)})`}
+                onChange={setSubtaskKey}
+                aria-label="Subtask to dispatch"
+              />
+              <Show when={subLoading()}>
+                <span class="muted small">Loading {subtaskKey()}…</span>
+              </Show>
+            </Show>
+          </Field>
+        </Show>
 
         <Field group label="Model" hint="Auto picks the strongest model in range whose provider has budget. A run never silently drops below the minimum tier.">
           <div class="model-list" role="radiogroup">
@@ -144,7 +253,11 @@ export function DispatchDialog(props: { ticket: Ticket; onClose: () => void; onQ
           </div>
         </Field>
 
-        <Field group label="Brief" hint="The runner adds the workspace and the reporting contract (finish_run) to whichever brief you send.">
+        <Field
+          group
+          label="Brief"
+          hint={`The runner adds the workspace and the reporting contract (finish_run) to whichever brief you send.${individual() ? ` Showing the standard brief for ${targetKey()}.` : ''}`}
+        >
           <Segmented
             value={briefMode()}
             onChange={setBriefMode}

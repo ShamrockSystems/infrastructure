@@ -5,7 +5,7 @@
 // drag between columns; each is a link, so it opens with the keyboard too.
 import { For, Show, createMemo, createSignal } from 'solid-js';
 import { Epic, PRIORITIES, Ticket, TicketStatus } from '../api';
-import { FLAG_LABELS, PriorityIcon, TicketFlags, WaitingBadge } from '../components/bits';
+import { DependencyBlockedBadge, FLAG_LABELS, PriorityIcon, TicketFlags, WaitingBadge } from '../components/bits';
 import { openCreate } from '../components/CreateDialogs';
 import { moveTicket } from '../components/move';
 import { OrchestrateButton } from '../components/Orchestrate';
@@ -48,6 +48,8 @@ export function BoardPage(props: { slug: string }) {
   };
 
   const epicById = createMemo(() => new Map(epics().map((e) => [e.id, e])));
+  const ticketByKey = createMemo(() => new Map(tickets().map((t) => [t.key, t])));
+  const statusOf = (key: string) => ticketByKey().get(key)?.status;
   const allLabels = createMemo(() => [...new Set(tickets().flatMap((t) => t.labels))].sort());
   const epicFilterOptions = createMemo<Epic[]>(() => {
     const selected = q().get('epic') || '';
@@ -73,6 +75,7 @@ export function BoardPage(props: { slug: string }) {
     const label = q().get('label') || '';
     const prio = q().get('priority') || '';
     const running = q().get('running') === '1';
+    const deps = q().get('deps') === '1';
     const closed = q().get('closed') === '1';
     const cutoff = Date.now() - DONE_DAYS * 86400_000;
     return tickets().filter((t) => {
@@ -81,6 +84,7 @@ export function BoardPage(props: { slug: string }) {
       if (label && !t.labels.includes(label)) return false;
       if (prio && t.priority !== prio) return false;
       if (running && !(t.active_run_count > 0 || t.lease)) return false;
+      if (deps && !t.dependency_blocked) return false;
       if (!closed && (t.status === 'wontfix' || (t.status === 'done' && new Date(t.closed_at || t.updated_at).getTime() < cutoff))) return false;
       return true;
     });
@@ -98,7 +102,7 @@ export function BoardPage(props: { slug: string }) {
       });
 
   const backlog = () => inColumn(['backlog']);
-  const filtersOn = () => ['q', 'epic', 'label', 'priority', 'running', 'closed'].some((k) => q().get(k));
+  const filtersOn = () => ['q', 'epic', 'label', 'priority', 'running', 'deps', 'closed'].some((k) => q().get(k));
 
   const onDrop = (col: { drop: TicketStatus; statuses: TicketStatus[] }) => (e: DragEvent) => {
     e.preventDefault();
@@ -122,6 +126,7 @@ export function BoardPage(props: { slug: string }) {
   const Card = (cp: { t: Ticket }) => {
     const t = () => cp.t;
     const epic = () => (t().epic_id ? epicById().get(t().epic_id!) : undefined);
+    const parent = () => (t().parent_key ? ticketByKey().get(t().parent_key) : undefined);
     const tags = () => t().labels.filter((l) => !FLAG_LABELS[l]);
     const running = () => runsByTicket().get(t().key);
     return (
@@ -154,16 +159,27 @@ export function BoardPage(props: { slug: string }) {
           </Show>
         </div>
         <div class="card-title">{t().title}</div>
-        <Show when={t().status === 'blocked' || t().labels.some((l) => FLAG_LABELS[l])}>
+        <Show when={t().status === 'blocked' || t().dependency_blocked || t().labels.some((l) => FLAG_LABELS[l])}>
           <div class="card-flags">
             <Show when={t().status === 'blocked'}>
               <Badge tone="bad">Blocked</Badge>
             </Show>
+            <DependencyBlockedBadge ticket={t()} statusOf={statusOf} />
             <TicketFlags ticket={t()} />
           </div>
         </Show>
-        <Show when={epic() || tags().length}>
+        <Show when={epic() || tags().length || t().parent_key || t().subtask_total > 0}>
           <div class="card-tags">
+            <Show when={t().parent_key}>
+              <span class="tag parent" title={parent() ? `Subtask of ${parent()!.key} — ${parent()!.title}` : `Subtask of ${t().parent_key}`}>
+                subtask of {t().parent_key}
+              </span>
+            </Show>
+            <Show when={t().subtask_total > 0}>
+              <span class="tag subtasks" title={`${t().subtask_done} of ${t().subtask_total} subtasks done`}>
+                {t().subtask_done}/{t().subtask_total} subtasks
+              </span>
+            </Show>
             <Show when={epic()}>
               <span class="tag epic">{epic()!.title}</span>
             </Show>
@@ -243,12 +259,16 @@ export function BoardPage(props: { slug: string }) {
             <input type="checkbox" checked={q().get('running') === '1'} onChange={(e) => setQuery({ running: e.currentTarget.checked ? '1' : '' })} />
             Agent on it
           </label>
+          <label class="check" title="Tickets with unfinished blocking dependencies">
+            <input type="checkbox" checked={q().get('deps') === '1'} onChange={(e) => setQuery({ deps: e.currentTarget.checked ? '1' : '' })} />
+            Blocked by deps
+          </label>
           <label class="check" title={`Done older than ${DONE_DAYS} days, and Won't fix`}>
             <input type="checkbox" checked={q().get('closed') === '1'} onChange={(e) => setQuery({ closed: e.currentTarget.checked ? '1' : '' })} />
             All closed
           </label>
           <Show when={filtersOn()}>
-            <button class="link" onClick={() => setQuery({ q: '', epic: '', label: '', priority: '', running: '', closed: '' })}>
+            <button class="link" onClick={() => setQuery({ q: '', epic: '', label: '', priority: '', running: '', deps: '', closed: '' })}>
               Clear filters
             </button>
           </Show>

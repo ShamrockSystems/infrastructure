@@ -107,27 +107,74 @@ export async function loadBoard(slug: string, silent = false) {
 
 export const refreshBoard = () => loadBoard(boardSlug(), true);
 
-// The API omits empty lists and zero counts.
-export const normTicket = (t: Ticket): Ticket => ({ ...t, labels: t.labels || [], active_run_count: t.active_run_count || 0 });
+// The API omits empty lists and zero counts (and list reads omit detail
+// relation arrays), so normalize every ticket before it reaches components.
+export const normTicket = (t: Ticket): Ticket => ({
+  ...t,
+  labels: t.labels || [],
+  active_run_count: t.active_run_count ?? 0,
+  parent_key: t.parent_key || '',
+  subtasks: t.subtasks || [],
+  subtask_total: t.subtask_total ?? 0,
+  subtask_done: t.subtask_done ?? 0,
+  blocked_by: t.blocked_by || [],
+  blocks: t.blocks || [],
+  dependency_blocked: Boolean(t.dependency_blocked),
+  blocked_by_keys: t.blocked_by_keys || [],
+  blocked_by_count: t.blocked_by_count ?? 0,
+});
 
 // fullWait: raw came from GET /tickets/{key}, whose waiting_on/wait_until
 // are authoritative (omitted means nothing waits); other responses (a
 // transition) may not project waits, so theirs are kept.
-export function upsertTicket(raw: Ticket, fullWait = false) {
-  const t = { ...raw, labels: raw.labels || [] };
+// detail: raw came from a detail read or relation PATCH, so its relation
+// lists are authoritative (including empty ones after unlinking). List,
+// transition and move responses omit those fields (or send zero-valued
+// dependency_blocked), so the last known relations are preserved.
+export function upsertTicket(raw: Ticket, fullWait = false, detail = false) {
   setTickets((ts) => {
-    const i = ts.findIndex((x) => x.id === t.id);
+    const i = ts.findIndex((x) => x.id === raw.id);
     if (i < 0) {
       boardMutationVersion++;
-      return [...ts, t];
+      return [...ts, normTicket(raw)];
     }
-    // Keep what only the list endpoint fills in.
-    const merged = { ...ts[i], ...t, lease: t.lease ?? ts[i].lease, active_run_count: t.active_run_count ?? ts[i].active_run_count };
+    const prev = ts[i];
+    const mergedRaw: Ticket = {
+      ...prev,
+      ...raw,
+      labels: raw.labels || prev.labels || [],
+      lease: raw.lease ?? prev.lease,
+      active_run_count: raw.active_run_count ?? prev.active_run_count,
+    };
     if (fullWait) {
-      merged.waiting_on = t.waiting_on;
-      merged.wait_until = t.wait_until;
+      mergedRaw.waiting_on = raw.waiting_on;
+      mergedRaw.wait_until = raw.wait_until;
     }
-    if (sameValue(ts[i], merged)) return ts;
+    if (detail) {
+      mergedRaw.parent = raw.parent;
+      mergedRaw.parent_key = raw.parent_key || '';
+      mergedRaw.subtasks = raw.subtasks || [];
+      mergedRaw.subtask_total = raw.subtask_total ?? 0;
+      mergedRaw.subtask_done = raw.subtask_done ?? 0;
+      mergedRaw.blocked_by = raw.blocked_by || [];
+      mergedRaw.blocks = raw.blocks || [];
+      mergedRaw.dependency_blocked = Boolean(raw.dependency_blocked);
+      mergedRaw.blocked_by_keys = raw.blocked_by_keys || [];
+      mergedRaw.blocked_by_count = raw.blocked_by_count ?? 0;
+    } else {
+      mergedRaw.parent = prev.parent;
+      mergedRaw.parent_key = prev.parent_key;
+      mergedRaw.subtasks = prev.subtasks;
+      mergedRaw.subtask_total = prev.subtask_total;
+      mergedRaw.subtask_done = prev.subtask_done;
+      mergedRaw.blocked_by = prev.blocked_by;
+      mergedRaw.blocks = prev.blocks;
+      mergedRaw.dependency_blocked = prev.dependency_blocked;
+      mergedRaw.blocked_by_keys = prev.blocked_by_keys;
+      mergedRaw.blocked_by_count = prev.blocked_by_count;
+    }
+    const merged = normTicket(mergedRaw);
+    if (sameValue(prev, merged)) return ts;
     boardMutationVersion++;
     const next = ts.slice();
     next[i] = merged;
