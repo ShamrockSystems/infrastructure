@@ -93,6 +93,11 @@ func TestOverridesReadPerCall(t *testing.T) {
 		t.Fatal("a pinned context must keep the catalog it was pinned with")
 	}
 
+	o = catalog.Overrides{Models: map[string]catalog.ModelOverride{"opus": {Disabled: ptr(true)}}}
+	if !d.AtCapacity(ctx, "pi:claude-bridge/claude-opus-5-5:high", 0) {
+		t.Fatal("a disabled model must not launch queued runs")
+	}
+
 	// A failed read: the claim errors; callers without an error fall back
 	// to Nix.
 	o = catalog.Overrides{Models: map[string]catalog.ModelOverride{"opus": {MaxConcurrent: ptr(1)}}}

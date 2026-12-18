@@ -137,6 +137,9 @@ export function CapacityWidget() {
                           <span class={`dot ${m.available ? 'ok' : 'bad'}`} />
                           <span>
                             {m.label} <span class="muted">· tier {m.tier}</span>
+                            <Show when={m.disabled}>
+                              <Badge tone="warn"> disabled</Badge>
+                            </Show>
                           </span>
                           <span class="muted small">
                             {m.active_runs ? `${m.active_runs}${m.max_concurrent ? `/${m.max_concurrent}` : ''} running` : ''}

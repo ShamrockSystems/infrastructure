@@ -385,6 +385,7 @@ export interface ModelAvailability {
   backend: string;
   quota?: string;
   max_concurrent?: number;
+  disabled?: boolean;
   available: boolean;
   quota_known: boolean;
   why?: string;
@@ -414,6 +415,7 @@ export interface CatalogModel {
   backend: string;
   quota?: string;
   max_concurrent?: number;
+  disabled?: boolean;
   notes?: string;
 }
 
@@ -430,6 +432,7 @@ export interface PolicyOverride {
 export interface ModelOverride {
   tier?: number | null;
   max_concurrent?: number | null;
+  disabled?: boolean | null;
   updated_by?: string;
   updated_at?: string;
 }

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,7 +84,7 @@ func TestCatalogOverridesAgainstPostgres(t *testing.T) {
 	saved := catalog.Overrides{
 		Policy: catalog.PolicyOverride{Reserve5hPct: ptr(88.0), PaceSlackPct: ptr(0.0), Orchestrator: ptr("ovr-strong")},
 		Models: map[string]catalog.ModelOverride{
-			"ovr-mid":  {MaxConcurrent: ptr(1)},
+			"ovr-mid":  {MaxConcurrent: ptr(1), Disabled: ptr(true)},
 			"ovr-gone": {Tier: ptr(3)}, // a model Nix no longer lists
 		},
 	}
@@ -97,6 +98,12 @@ func TestCatalogOverridesAgainstPostgres(t *testing.T) {
 	}
 	if ch, err := dp.Resolve(ctx, catalog.Request{Role: "orchestrator"}); err != nil || ch.ModelID != "ovr-strong" {
 		t.Fatalf("orchestrator override: %+v %v", ch, err)
+	}
+	if _, err := dp.Resolve(ctx, catalog.Request{Backend: "ovr-mid"}); err == nil || !strings.Contains(err.Error(), "disabled by operator") {
+		t.Fatalf("disabled model by id: %v", err)
+	}
+	if _, err := dp.Resolve(ctx, catalog.Request{Backend: "qwen9b:high"}); err == nil || !strings.Contains(err.Error(), "disabled by operator") {
+		t.Fatalf("disabled model by spec: %v", err)
 	}
 	if dp.DefaultOrchestrator(ctx) != "ovr-strong" {
 		t.Fatal("DefaultOrchestrator ignores the override")
@@ -125,6 +132,9 @@ func TestCatalogOverridesAgainstPostgres(t *testing.T) {
 		if m.ID == "ovr-mid" && m.MaxConcurrent != 1 {
 			t.Fatalf("report models: %+v", m)
 		}
+		if m.ID == "ovr-mid" && (!m.Disabled || m.Available || !strings.Contains(m.Why, "disabled by operator")) {
+			t.Fatalf("report disabled model: %+v", m)
+		}
 	}
 	for _, p := range rep.Providers {
 		if p.Provider == "ovr-quota" && !p.BudgetOK {
@@ -143,7 +153,7 @@ func TestCatalogOverridesAgainstPostgres(t *testing.T) {
 	if got.Policy.PaceSlackPct == nil || *got.Policy.PaceSlackPct != 0 {
 		t.Fatalf("pace_slack_pct 0 must round-trip as set: %+v", got.Policy)
 	}
-	if m := got.Models["ovr-mid"]; m.UpdatedBy != opID || m.UpdatedAt == nil || m.Tier != nil || *m.MaxConcurrent != 1 {
+	if m := got.Models["ovr-mid"]; m.UpdatedBy != opID || m.UpdatedAt == nil || m.Tier != nil || *m.MaxConcurrent != 1 || m.Disabled == nil || !*m.Disabled {
 		t.Fatalf("model row: %+v", m)
 	}
 
@@ -162,8 +172,27 @@ func TestCatalogOverridesAgainstPostgres(t *testing.T) {
 	if _, ok := got.Models["ovr-gone"]; ok || len(got.Models) != 1 {
 		t.Fatalf("replace kept a dropped row: %+v", got.Models)
 	}
+	if got.Models["ovr-mid"].Disabled != nil {
+		t.Fatalf("replace kept the dropped disabled override: %+v", got.Models["ovr-mid"])
+	}
 	if got.Policy.UpdatedBy != opID || got.Models["ovr-mid"].UpdatedBy != opID {
 		t.Fatalf("an unchanged row lost its author: %+v", got)
+	}
+	// Explicit disabled false round-trips too and re-enables the model.
+	if err := st.ReplaceCatalogOverrides(ctx, catalog.Overrides{Models: map[string]catalog.ModelOverride{
+		"ovr-mid": {Disabled: ptr(false)},
+	}}, opID); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.LoadCatalogOverrides(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := got.Models["ovr-mid"]; m.Disabled == nil || *m.Disabled || m.Tier != nil || m.MaxConcurrent != nil {
+		t.Fatalf("explicit disabled false row: %+v", m)
+	}
+	if ch, err := dp.Resolve(ctx, catalog.Request{Backend: "ovr-mid"}); err != nil || ch.ModelID != "ovr-mid" {
+		t.Fatalf("re-enabled model: %+v %v", ch, err)
 	}
 
 	// The database's checks back up Validate.

@@ -4,14 +4,28 @@ package store
 // the Dispatcher lays over the Nix catalog on every call. The store keeps
 // what it is given; checking it against the catalog is catalog.Validate's
 // job (the API's, before saving), and the tables' CHECKs are the backstop.
+//
+// A model's disabled flag needs no new migration: catalog model ids cannot
+// contain ':' (catalog.Parse rejects one), so metadata-only rows keyed
+// ":disabled:<id>" or ":enabled:<id>" carry an explicit disabled true/false
+// beside the model's normal tier/max_concurrent row. Load merges them (the
+// newest updated_at supplies updated_by/at); Replace writes and drops the
+// same reserved keys, so unchanged rows keep their author and explicit
+// false round-trips.
 
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"shamrock.systems/projects/internal/catalog"
+)
+
+const (
+	disabledModelPrefix = ":disabled:"
+	enabledModelPrefix  = ":enabled:"
 )
 
 // LoadCatalogOverrides reads the whole override document. With nothing
@@ -41,17 +55,40 @@ func (s *Store) LoadCatalogOverrides(ctx context.Context) (catalog.Overrides, er
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
-		var m catalog.ModelOverride
+		var key string
+		var tier, maxConcurrent *int
 		var by *string
 		var at time.Time
-		if err := rows.Scan(&id, &m.Tier, &m.MaxConcurrent, &by, &at); err != nil {
+		if err := rows.Scan(&key, &tier, &maxConcurrent, &by, &at); err != nil {
 			return catalog.Overrides{}, err
 		}
-		if by != nil {
-			m.UpdatedBy = *by
+		id := key
+		var disabled *bool
+		switch {
+		case strings.HasPrefix(key, disabledModelPrefix):
+			id = strings.TrimPrefix(key, disabledModelPrefix)
+			v := true
+			disabled = &v
+		case strings.HasPrefix(key, enabledModelPrefix):
+			id = strings.TrimPrefix(key, enabledModelPrefix)
+			v := false
+			disabled = &v
 		}
-		m.UpdatedAt = &at
+		m := o.Models[id]
+		if disabled != nil {
+			m.Disabled = disabled
+		} else {
+			m.Tier = tier
+			m.MaxConcurrent = maxConcurrent
+		}
+		if m.UpdatedAt == nil || at.After(*m.UpdatedAt) {
+			m.UpdatedAt = &at
+			if by != nil {
+				m.UpdatedBy = *by
+			} else {
+				m.UpdatedBy = ""
+			}
+		}
 		if o.Models == nil {
 			o.Models = map[string]catalog.ModelOverride{}
 		}
@@ -95,18 +132,34 @@ func (s *Store) ReplaceCatalogOverrides(ctx context.Context, o catalog.Overrides
 		if !m.IsSet() {
 			continue
 		}
-		keep = append(keep, id)
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO catalog_model_override AS c (model_id, tier, max_concurrent, updated_by, updated_at)
-			VALUES ($1, $2, $3, NULLIF($4, ''), now())
-			ON CONFLICT (model_id) DO UPDATE SET
-			  tier = EXCLUDED.tier,
-			  max_concurrent = EXCLUDED.max_concurrent,
-			  updated_by = EXCLUDED.updated_by,
-			  updated_at = EXCLUDED.updated_at
-			WHERE (c.tier, c.max_concurrent) IS DISTINCT FROM (EXCLUDED.tier, EXCLUDED.max_concurrent)
-		`, id, m.Tier, m.MaxConcurrent, by); err != nil {
-			return err
+		if m.Tier != nil || m.MaxConcurrent != nil {
+			keep = append(keep, id)
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO catalog_model_override AS c (model_id, tier, max_concurrent, updated_by, updated_at)
+				VALUES ($1, $2, $3, NULLIF($4, ''), now())
+				ON CONFLICT (model_id) DO UPDATE SET
+				  tier = EXCLUDED.tier,
+				  max_concurrent = EXCLUDED.max_concurrent,
+				  updated_by = EXCLUDED.updated_by,
+				  updated_at = EXCLUDED.updated_at
+				WHERE (c.tier, c.max_concurrent) IS DISTINCT FROM (EXCLUDED.tier, EXCLUDED.max_concurrent)
+			`, id, m.Tier, m.MaxConcurrent, by); err != nil {
+				return err
+			}
+		}
+		if m.Disabled != nil {
+			key := enabledModelPrefix + id
+			if *m.Disabled {
+				key = disabledModelPrefix + id
+			}
+			keep = append(keep, key)
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO catalog_model_override AS c (model_id, tier, max_concurrent, updated_by, updated_at)
+				VALUES ($1, NULL, NULL, NULLIF($2, ''), now())
+				ON CONFLICT (model_id) DO NOTHING
+			`, key, by); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM catalog_model_override WHERE NOT (model_id = ANY($1))`, keep); err != nil {

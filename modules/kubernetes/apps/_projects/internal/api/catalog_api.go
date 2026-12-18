@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 
 	"shamrock.systems/projects/internal/auth"
@@ -96,6 +97,26 @@ func (s *UIServer) catalogView(ctx context.Context, c auth.Caller) (CatalogView,
 	return v, nil
 }
 
+// recordCatalogCapacity emits capacity.changed when saving or resetting
+// overrides changes which tiers have budget (for example, disabling a
+// model), so capacity-deferred orchestrator passes wake without waiting
+// for the runner's next usage report.
+func (s *UIServer) recordCatalogCapacity(ctx context.Context) {
+	if s.dispatch == nil || s.store == nil {
+		return
+	}
+	tiers, err := s.dispatch.TiersWithBudget(ctx)
+	if err != nil {
+		slog.Warn("catalog: computing tiers with budget failed", "err", err)
+		return
+	}
+	if n, err := s.store.RecordCapacity(ctx, tiers); err != nil {
+		slog.Warn("catalog: recording capacity.changed failed", "err", err)
+	} else if n > 0 {
+		slog.Info("catalog: capacity changed", "tiers_available", tiers, "projects", n)
+	}
+}
+
 func (s *UIServer) handleGetCatalog(w http.ResponseWriter, r *http.Request, c auth.Caller) {
 	view, err := s.catalogView(r.Context(), c)
 	if err != nil {
@@ -132,6 +153,7 @@ func (s *UIServer) handlePutCatalogOverrides(w http.ResponseWriter, r *http.Requ
 		apiErr(w, http.StatusInternalServerError, "save catalog overrides: "+err.Error())
 		return
 	}
+	s.recordCatalogCapacity(r.Context())
 	view, err := s.catalogView(r.Context(), c)
 	if err != nil {
 		apiErr(w, http.StatusInternalServerError, "load catalog overrides: "+err.Error())
@@ -154,6 +176,7 @@ func (s *UIServer) handleDeleteCatalogOverrides(w http.ResponseWriter, r *http.R
 		apiErr(w, http.StatusInternalServerError, "reset catalog overrides: "+err.Error())
 		return
 	}
+	s.recordCatalogCapacity(r.Context())
 	view, err := s.catalogView(r.Context(), c)
 	if err != nil {
 		apiErr(w, http.StatusInternalServerError, "load catalog overrides: "+err.Error())

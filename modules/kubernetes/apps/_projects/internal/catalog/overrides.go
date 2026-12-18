@@ -7,9 +7,10 @@ package catalog
 //
 // The operator's decisions (INFRA-33, 2026-12-17): the database overrides
 // the catalog and Nix only describes the defaults; what can be overridden
-// is the policy (the five knobs below) and each model's tier and
-// max_concurrent. A model's quota, label and backend are its identity and
-// probe wiring, so they stay Nix-only. So does its cache_ttl (INFRA-37-D):
+// is the policy (the five knobs below) and each model's tier,
+// max_concurrent and disabled. A model's quota, label and backend are its
+// identity and probe wiring, so they stay Nix-only. So does its cache_ttl
+// (INFRA-37-D):
 // how long the provider keeps a prompt cache is a fact about the provider,
 // not a dispatch policy, so there is nothing for the operator to tune live. A max_concurrent override may go
 // above the Nix default (Apply warns about it); it can't be 0, which in Nix
@@ -17,7 +18,10 @@ package catalog
 // Helium's.
 //
 // Every field is a pointer: nil means "use the Nix default", so a
-// legitimate zero (pace_slack_pct = 0) is not mistaken for unset.
+// legitimate zero (pace_slack_pct = 0) is not mistaken for unset. Models
+// are enabled by default in Nix (there is no per-model disabled default);
+// disabled true stops both automatic selection and explicit requests, and
+// disabled false is an explicit "enabled" override that round-trips.
 //
 // Validate is strict and is for writes (the API rejects bad input). Apply
 // is lenient and is for reads: an override that no longer fits the Nix
@@ -46,12 +50,15 @@ type PolicyOverride struct {
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 }
 
-// ModelOverride overrides one model's tier and concurrency.
+// ModelOverride overrides one model's tier, concurrency and enabled state.
 type ModelOverride struct {
-	Tier          *int       `json:"tier,omitempty"`
-	MaxConcurrent *int       `json:"max_concurrent,omitempty"`
-	UpdatedBy     string     `json:"updated_by,omitempty"`
-	UpdatedAt     *time.Time `json:"updated_at,omitempty"`
+	Tier          *int `json:"tier,omitempty"`
+	MaxConcurrent *int `json:"max_concurrent,omitempty"`
+	// Disabled true disables the model; false explicitly enables it (the
+	// Nix default); nil leaves the default.
+	Disabled  *bool      `json:"disabled,omitempty"`
+	UpdatedBy string     `json:"updated_by,omitempty"`
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 }
 
 // Overrides is the whole override document. The zero value overrides
@@ -67,7 +74,9 @@ func (p PolicyOverride) IsSet() bool {
 }
 
 // IsSet reports whether the model override changes anything.
-func (m ModelOverride) IsSet() bool { return m.Tier != nil || m.MaxConcurrent != nil }
+func (m ModelOverride) IsSet() bool {
+	return m.Tier != nil || m.MaxConcurrent != nil || m.Disabled != nil
+}
 
 // IsZero reports whether nothing is overridden.
 func (o Overrides) IsZero() bool {
@@ -146,6 +155,8 @@ func (c *Catalog) modelProblems(m ModelOverride) map[string]string {
 
 var policyFields = []string{"reserve_5h_pct", "pace_slack_pct", "reviewer_min_tier", "trivial_max_tier", "orchestrator"}
 
+var modelFields = []string{"tier", "max_concurrent", "disabled"}
+
 // Validate checks an override document against this (the Nix) catalog,
 // strictly: unknown model ids, an orchestrator that isn't a model id,
 // tiers the catalog doesn't have, percentages out of range and a
@@ -168,7 +179,7 @@ func (c *Catalog) Validate(o Overrides) error {
 			continue
 		}
 		bad := c.modelProblems(o.Models[id])
-		for _, f := range []string{"tier", "max_concurrent"} {
+		for _, f := range modelFields {
 			if why, ok := bad[f]; ok {
 				errs = append(errs, fmt.Sprintf("models.%s.%s: %s", id, f, why))
 			}
@@ -229,7 +240,7 @@ func (c *Catalog) Apply(o Overrides) (*Catalog, []string) {
 			continue
 		}
 		bad := c.modelProblems(mo)
-		for _, f := range []string{"tier", "max_concurrent"} {
+		for _, f := range modelFields {
 			if why, ok := bad[f]; ok {
 				warnings = append(warnings, fmt.Sprintf("override of %s for model %q ignored: %s", f, id, why))
 			}
@@ -244,6 +255,9 @@ func (c *Catalog) Apply(o Overrides) (*Catalog, []string) {
 				warnings = append(warnings, fmt.Sprintf("model %q: max_concurrent %d is above its Nix default of %d", id, *mo.MaxConcurrent, def))
 			}
 			m.MaxConcurrent = *mo.MaxConcurrent
+		}
+		if mo.Disabled != nil {
+			m.Disabled = *mo.Disabled
 		}
 	}
 	out.order()

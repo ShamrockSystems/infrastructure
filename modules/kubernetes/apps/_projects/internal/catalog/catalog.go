@@ -7,8 +7,8 @@
 // it draws on, and how many may run at once. Prompts and agents speak in
 // tiers ("tier_min 3"); the catalog decides which model that is today.
 // The Nix catalog holds the defaults: the operator's overrides from the
-// database (policy knobs, each model's tier and max_concurrent) are laid
-// over it on every call (overrides.go).
+// database (policy knobs, each model's tier, max_concurrent and disabled)
+// are laid over it on every call (overrides.go).
 //
 // The rule, as the operator set it (2026-12-16): prefer the strongest model
 // that has budget, but keep trivial work on the cheap, plentiful tiers.
@@ -23,7 +23,9 @@
 //
 // A model whose quota is unknown (no probe yet, or a stale one) counts as
 // available, flagged: a broken probe shouldn't stop all dispatching. A model
-// without a quota (local) is always available but for concurrency.
+// without a quota (local) is always available but for concurrency. A model
+// disabled by an operator override is never available: automatic selection
+// skips it and explicit requests for it are refused.
 package catalog
 
 import (
@@ -42,7 +44,11 @@ type Model struct {
 	Backend       string `json:"backend"`
 	Quota         string `json:"quota,omitempty"` // provider name in usage reports; "" = none
 	MaxConcurrent int    `json:"max_concurrent,omitempty"`
-	Notes         string `json:"notes,omitempty"`
+	// Disabled comes from the operator's override (overrides.go), never
+	// from Nix: a disabled model stays in the catalog and capacity view,
+	// but selection never picks it and explicit requests are refused.
+	Disabled bool   `json:"disabled"`
+	Notes    string `json:"notes,omitempty"`
 	// CacheTTL is how long the provider keeps a run's prompt cache warm
 	// between requests, as a Go duration ("5m", "30m"; "0s" for none,
 	// as on Strata, whose llama.cpp slot the next request reuses). The
@@ -298,6 +304,15 @@ func (c *Catalog) Availability(m Model, st State) Availability {
 	if !a.ConcurrentOK {
 		a.Why = strings.TrimPrefix(a.Why+fmt.Sprintf("; %d of %d running or queued", a.ActiveRuns, m.MaxConcurrent), "; ")
 	}
+	if m.Disabled {
+		if a.Why == "" {
+			a.Why = "disabled by operator"
+		} else {
+			a.Why = "disabled by operator; " + a.Why
+		}
+		a.Available = false
+		return a
+	}
 	a.Available = a.BudgetOK && a.ConcurrentOK
 	return a
 }
@@ -347,6 +362,9 @@ func (c *Catalog) Resolve(req Request, st State) (Choice, error) {
 		if !ok {
 			return Choice{}, fmt.Errorf("unknown model %q (known: %s)", b, strings.Join(c.ids(), ", "))
 		}
+		if m.Disabled {
+			return Choice{}, fmt.Errorf("model %q is disabled by operator", m.ID)
+		}
 		a := c.Availability(m, st)
 		note := fmt.Sprintf("%s (%s), asked for by name", m.ID, a.TierName)
 		if !a.Available {
@@ -356,6 +374,9 @@ func (c *Catalog) Resolve(req Request, st State) (Choice, error) {
 	case IsSpec(b):
 		ch := Choice{Backend: b, Note: "backend spec given explicitly"}
 		if m, ok := c.ByBackend(b); ok {
+			if m.Disabled {
+				return Choice{}, fmt.Errorf("model %q (backend %q) is disabled by operator", m.ID, b)
+			}
 			ch.ModelID, ch.Tier = m.ID, m.Tier
 		}
 		return ch, nil
@@ -436,7 +457,7 @@ func (c *Catalog) TiersWithBudget(usage map[string]*ProviderUsage, now time.Time
 	seen := map[int]bool{}
 	out := []int{}
 	for _, m := range c.Models {
-		if seen[m.Tier] {
+		if m.Disabled || seen[m.Tier] {
 			continue
 		}
 		ok := true
