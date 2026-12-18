@@ -161,7 +161,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_board",
-		Description: "Get a compact Kanban summary for a project (epics + ticket keys, statuses, labels, leases, active run counts).",
+		Description: "Get a compact Kanban summary for a project (epics + ticket keys, statuses, labels, leases, active run counts, parent keys, subtask progress and dependency-blocked state with blocker keys).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args boardArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -220,7 +220,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "search_tickets",
-		Description: "Search tickets across projects by status, label, or text query.",
+		Description: "Search tickets across projects by status, label, or text query; results carry parent keys, subtask progress and dependency-blocked state with blocker keys.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args searchArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -267,7 +267,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_ticket",
-		Description: "Get full ticket details, lease status, audit events, and recent messages from its ticket thread.",
+		Description: "Get full ticket details, relations (parent, subtasks, blocked_by, blocks, dependency_blocked), lease status, audit events, and recent messages from its ticket thread.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args keyArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -287,17 +287,19 @@ func (s *Server) registerTools() {
 	})
 
 	type createTicketArgs struct {
-		Project  string   `json:"project" jsonschema:"Project slug"`
-		EpicID   string   `json:"epic_id,omitempty" jsonschema:"Optional epic ID"`
-		Title    string   `json:"title" jsonschema:"Ticket title"`
-		BodyMD   string   `json:"body_md,omitempty" jsonschema:"Markdown description"`
-		Status   string   `json:"status,omitempty" jsonschema:"Initial status (default triage)"`
-		Priority string   `json:"priority,omitempty" jsonschema:"low | medium | high | urgent"`
-		Labels   []string `json:"labels,omitempty" jsonschema:"Labels"`
+		Project   string   `json:"project" jsonschema:"Project slug"`
+		EpicID    string   `json:"epic_id,omitempty" jsonschema:"Optional epic ID"`
+		Title     string   `json:"title" jsonschema:"Ticket title"`
+		BodyMD    string   `json:"body_md,omitempty" jsonschema:"Markdown description"`
+		Status    string   `json:"status,omitempty" jsonschema:"Initial status (default triage)"`
+		Priority  string   `json:"priority,omitempty" jsonschema:"low | medium | high | urgent"`
+		Labels    []string `json:"labels,omitempty" jsonschema:"Labels"`
+		ParentKey string   `json:"parent_key,omitempty" jsonschema:"Optional parent ticket key in the same project (creates a subtask)"`
+		DependsOn []string `json:"depends_on,omitempty" jsonschema:"Optional blocker ticket keys in the same project; the new ticket is hard-blocked until they are done or wontfix"`
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "create_ticket",
-		Description: "Create a new ticket in a project (subject to virtual role status restrictions).",
+		Description: "Create a new ticket in a project (subject to virtual role status restrictions), optionally as a subtask (parent_key) with hard-blocking dependencies (depends_on).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args createTicketArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -330,6 +332,8 @@ func (s *Server) registerTools() {
 			SourceTrust: c.Principal.TrustTier,
 			CreatedBy:   &pid,
 			AssumedRole: c.Role.Name,
+			ParentKey:   args.ParentKey,
+			DependsOn:   args.DependsOn,
 		})
 		if err != nil {
 			return errResult(err.Error())
@@ -381,6 +385,83 @@ func (s *Server) registerTools() {
 		return jsonResult(updated)
 	})
 
+	type setParentArgs struct {
+		TicketKey string `json:"ticket_key" jsonschema:"Ticket key to move"`
+		ParentKey string `json:"parent_key" jsonschema:"Parent ticket key in the same project; empty clears the parent"`
+	}
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name:        "set_parent",
+		Description: "Set or clear a ticket's parent (subtask link); an empty parent_key clears it. Refuses cycles, self-links, cross-project parents and edits to closed tickets.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args setParentArgs) (*sdkmcp.CallToolResult, any, error) {
+		c, err := requireCaller(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		t, err := s.store.GetTicketByKey(ctx, args.TicketKey)
+		if err != nil {
+			return errResult("ticket not found: " + args.TicketKey)
+		}
+		if err := c.ValidateEditTicket(t.ProjectSlug, t); err != nil {
+			return errResult(err.Error())
+		}
+		pid := c.Principal.ID
+		updated, err := s.store.SetTicketParent(ctx, t.ID, args.ParentKey, &pid, c.Role.Name)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(updated)
+	})
+
+	type dependencyArgs struct {
+		TicketKey  string `json:"ticket_key" jsonschema:"Ticket key that depends on the blocker"`
+		BlockerKey string `json:"blocker_key" jsonschema:"Blocker ticket key in the same project"`
+	}
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name:        "add_dependency",
+		Description: "Add a hard-blocking dependency: ticket_key cannot be dispatched or moved forward until blocker_key is done or wontfix. Refuses cycles, self-links, cross-project blockers and edits to closed tickets; adding an existing edge is idempotent.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args dependencyArgs) (*sdkmcp.CallToolResult, any, error) {
+		c, err := requireCaller(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		t, err := s.store.GetTicketByKey(ctx, args.TicketKey)
+		if err != nil {
+			return errResult("ticket not found: " + args.TicketKey)
+		}
+		if err := c.ValidateEditTicket(t.ProjectSlug, t); err != nil {
+			return errResult(err.Error())
+		}
+		pid := c.Principal.ID
+		updated, err := s.store.AddTicketDependency(ctx, t.ID, args.BlockerKey, &pid, c.Role.Name)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(updated)
+	})
+
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name:        "remove_dependency",
+		Description: "Remove ticket_key's hard-blocking dependency on blocker_key. Refuses edits to closed tickets and reports a missing edge.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args dependencyArgs) (*sdkmcp.CallToolResult, any, error) {
+		c, err := requireCaller(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		t, err := s.store.GetTicketByKey(ctx, args.TicketKey)
+		if err != nil {
+			return errResult("ticket not found: " + args.TicketKey)
+		}
+		if err := c.ValidateEditTicket(t.ProjectSlug, t); err != nil {
+			return errResult(err.Error())
+		}
+		pid := c.Principal.ID
+		updated, err := s.store.RemoveTicketDependency(ctx, t.ID, args.BlockerKey, &pid, c.Role.Name)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(updated)
+	})
+
 	type transitionArgs struct {
 		Key      string `json:"key" jsonschema:"Ticket key"`
 		ToStatus string `json:"to_status" jsonschema:"Target column status"`
@@ -388,7 +469,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "transition_ticket",
-		Description: "Transition a ticket between Kanban columns, enforcing virtual role transition rules.",
+		Description: "Transition a ticket between Kanban columns, enforcing virtual role transition rules and refusing forward transitions (ready, in_progress, in_review, done) while unfinished dependency blockers exist, listing the blockers.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args transitionArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -401,6 +482,11 @@ func (s *Server) registerTools() {
 		to := model.TicketStatus(args.ToStatus)
 		if err := c.ValidateTransition(t.ProjectSlug, t, to, args.PRURL); err != nil {
 			return errResult(err.Error())
+		}
+		if to != t.Status && to.RequiresDependenciesResolved() {
+			if msg := dependencyBlockedMessage(t); msg != "" {
+				return errResult(msg)
+			}
 		}
 		pid := c.Principal.ID
 		updated, err := s.store.TransitionTicket(ctx, t.ID, t.Status, to, args.PRURL, &pid, c.Role.Name)
@@ -617,7 +703,7 @@ func (s *Server) registerTools() {
 		Name: "dispatch_run",
 		Description: "Queue a herdr agent session. Choose its model by tier (tier_min, tier_pref, trivial), not by name: the server picks the strongest model " +
 			"in range whose subscription has budget (get_capacity shows them). Fails with 'no model at the requested tier has budget' when nothing fits: " +
-			"defer the ticket then, don't lower tier_min. Refuses a ticket that already has an active run.",
+			"defer the ticket then, don't lower tier_min. Refuses a ticket that already has an active run or is blocked by unfinished dependencies, listing the blockers.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args dispatchArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -642,6 +728,9 @@ func (s *Server) registerTools() {
 			}
 			if t.ActiveRunCount > 0 {
 				return errResult(fmt.Sprintf("%s already has %d active run(s); wait for it to finish", t.Key, t.ActiveRunCount))
+			}
+			if msg := dependencyBlockedMessage(t); msg != "" {
+				return errResult(msg)
 			}
 			ticketID = &t.ID
 		}
@@ -908,7 +997,8 @@ func (s *Server) registerOrchestrationTools() {
 			"The reviewer reads the PR in a checkout of its head, comments on it with gh (never approving or merging), and reports a verdict, " +
 			"which labels the ticket (review-approved) or sends it back to ready (changes-requested). When the ticket's last pr_opened " +
 			"worker or conflict-fix run is newer than its last review, the reviewer gets a delta-review brief: the previous review and " +
-			"the git range-diff of the new head against the reviewed head.",
+			"the git range-diff of the new head against the reviewed head. Refuses a ticket that already has an active run or is " +
+			"blocked by unfinished dependencies, listing the blockers.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args reviewArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -927,6 +1017,9 @@ func (s *Server) registerOrchestrationTools() {
 		}
 		if t.ActiveRunCount > 0 {
 			return errResult(fmt.Sprintf("%s already has %d active run(s)", t.Key, t.ActiveRunCount))
+		}
+		if msg := dependencyBlockedMessage(t); msg != "" {
+			return errResult(msg)
 		}
 		proj, err := s.store.GetProjectBySlug(ctx, t.ProjectSlug)
 		if err != nil {
@@ -981,7 +1074,8 @@ func (s *Server) registerOrchestrationTools() {
 			"The server writes the brief and enforces the rules: the PR must be the agents' own (branch agent/<key>, same repository, " +
 			"against the project's base branch, opened by shamrock-agents), foreign tickets need swarm-eligible, no sops files and at most " +
 			"8 conflicting files, no run in flight, at most 2 attempts per PR and never twice on the same head and base. " +
-			"The model is chosen by tier (2, or 3 for a retry). A refusal says why; 'manual' ones need a human, the others may pass later.",
+			"The model is chosen by tier (2, or 3 for a retry). Refuses a ticket blocked by unfinished dependencies, listing the blockers. " +
+			"A refusal says why; 'manual' ones need a human, the others may pass later.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args reviewArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -1011,6 +1105,9 @@ func (s *Server) registerOrchestrationTools() {
 		plan, err := orchestration.CheckConflictFix(t, proj.BaseBranch, pr)
 		if err != nil {
 			return conflictFixRefused(t.Key, err)
+		}
+		if msg := dependencyBlockedMessage(t); msg != "" {
+			return errResult(msg)
 		}
 		parent, err := s.checkPassBudget(ctx, c)
 		if err != nil {
@@ -1053,6 +1150,24 @@ func (s *Server) registerOrchestrationTools() {
 			"why":     note,
 		})
 	})
+}
+
+// dependencyBlockedMessage formats the same refusal the store returns for a
+// ticket with unfinished dependency blockers, built from a detail read so MCP
+// dispatch and transition paths can refuse early. The store re-checks under
+// its row lock, so a dependency that lands between the read and the mutation
+// still refuses with the same message.
+func dependencyBlockedMessage(t model.Ticket) string {
+	var blockers []model.TicketDependency
+	for _, b := range t.BlockedBy {
+		if !b.Status.SatisfiesDependency() {
+			blockers = append(blockers, b)
+		}
+	}
+	if len(blockers) == 0 {
+		return ""
+	}
+	return (&store.DependencyBlockedError{TicketKey: t.Key, Blockers: blockers}).Error()
 }
 
 // conflictFixRefused reports a CheckConflictFix refusal, saying whether a
