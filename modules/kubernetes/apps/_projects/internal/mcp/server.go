@@ -161,7 +161,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_board",
-		Description: "Get a compact Kanban summary for a project (epics + ticket keys, statuses, labels, leases, active run counts, parent keys, subtask progress and dependency-blocked state with blocker keys).",
+		Description: "Get a compact Kanban summary for a project (epics + ticket keys, statuses, labels, leases, active run counts, parent keys, subtask progress and dependency-blocked state with blocker keys, plus each open PR's stored number, head/base SHA, draft, mergeable state and GitHub labels).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args boardArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -178,6 +178,10 @@ func (s *Server) registerTools() {
 		if err != nil {
 			return errResult(err.Error())
 		}
+		prs, err := s.store.ListPullRequestsForProject(ctx, proj.Slug)
+		if err != nil {
+			return errResult(err.Error())
+		}
 		columns := map[model.TicketStatus][]model.TicketSummary{}
 		for _, st := range model.AllStatuses {
 			columns[st] = []model.TicketSummary{}
@@ -187,7 +191,7 @@ func (s *Server) registerTools() {
 			if t.Lease != nil {
 				holder = t.Lease.HolderLabel
 			}
-			columns[t.Status] = append(columns[t.Status], model.TicketSummary{
+			summary := model.TicketSummary{
 				Key:               t.Key,
 				Title:             t.Title,
 				Status:            t.Status,
@@ -203,7 +207,11 @@ func (s *Server) registerTools() {
 				DependencyBlocked: t.DependencyBlocked,
 				BlockedByKeys:     t.BlockedByKeys,
 				BlockedByCount:    t.BlockedByCount,
-			})
+			}
+			if pr, ok := prs[t.ID]; ok {
+				summary.PR = pr.Summary()
+			}
+			columns[t.Status] = append(columns[t.Status], summary)
 		}
 		return jsonResult(map[string]any{
 			"project": proj,
@@ -279,11 +287,17 @@ func (s *Server) registerTools() {
 		s.ensureTicketThread(ctx, &t)
 		events, _ := s.store.ListTicketEvents(ctx, t.ID)
 		msgs, _ := s.store.ListMessages(ctx, model.OwnerTicket, t.ID, 30)
-		return jsonResult(map[string]any{
+		resp := map[string]any{
 			"ticket":   t,
 			"events":   events,
 			"messages": msgs,
-		})
+		}
+		if got, err := s.store.GetPullRequestForTicket(ctx, t.ID); err == nil {
+			resp["pull_request"] = got
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return errResult(err.Error())
+		}
+		return jsonResult(resp)
 	})
 
 	type createTicketArgs struct {

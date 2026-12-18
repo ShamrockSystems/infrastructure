@@ -1,6 +1,10 @@
 package model
 
-import "testing"
+import (
+	"slices"
+	"testing"
+	"time"
+)
 
 func TestCanonicalPRURL(t *testing.T) {
 	for in, want := range map[string]string{
@@ -17,6 +21,29 @@ func TestCanonicalPRURL(t *testing.T) {
 		if got := CanonicalPRURL(in); got != "" {
 			t.Fatalf("CanonicalPRURL(%q) = %q, want empty", in, got)
 		}
+	}
+}
+
+func TestPullRequestSummary(t *testing.T) {
+	checked := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
+	pr := PullRequest{
+		PRURL: "https://github.com/shamrocksystems/infrastructure/pull/217", TicketID: "t1", Number: 217,
+		HeadRef: "agent/infra-129", HeadSHA: "head", BaseRef: "main", BaseSHA: "base",
+		Draft: false, Author: "app/shamrock-agents", Mergeable: MergeableMergeable,
+		GitHubLabels: []string{"ci:ready", "other"}, CheckedAt: &checked,
+	}
+	s := pr.Summary()
+	if s == nil || s.Number != 217 || s.HeadSHA != "head" || s.BaseSHA != "base" ||
+		s.Mergeable != MergeableMergeable || s.Draft ||
+		!slices.Equal(s.GitHubLabels, []string{"ci:ready", "other"}) ||
+		!s.HasGitHubLabel("ci:ready") || s.HasGitHubLabel("missing") ||
+		s.CheckedAt == nil || !s.CheckedAt.Equal(checked) {
+		t.Fatalf("Summary = %+v", s)
+	}
+	// A nil label slice still marshals as [] for github_labels.
+	bare := (PullRequest{PRURL: pr.PRURL, Number: 1, Mergeable: MergeableUnknown}).Summary()
+	if bare.GitHubLabels == nil || len(bare.GitHubLabels) != 0 {
+		t.Fatalf("bare Summary labels = %#v", bare.GitHubLabels)
 	}
 }
 

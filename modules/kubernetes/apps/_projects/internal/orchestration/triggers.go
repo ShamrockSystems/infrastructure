@@ -3,6 +3,7 @@ package orchestration
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +26,16 @@ const (
 	TriggerReviewVerdict   = TriggerNotePrefix + "review_verdict"
 	TriggerPRClosed        = TriggerNotePrefix + "pr_closed"
 	TriggerCapacityChanged = TriggerNotePrefix + "capacity_changed"
+	// TriggerDefaultBranchPush wakes a pass when a push lands on main
+	// (INFRA-131): queue/tag/other-branch pushes are filtered out by the CEL
+	// where expression. MinTrust is deliberately unset: the protected branch
+	// ruleset already restricts who can push main, and a merge-queue landing
+	// may be pushed by GitHub's actions app, which is not one of our bots.
+	TriggerDefaultBranchPush = TriggerNotePrefix + "default_branch_push"
+	// TriggerReviewLabel wakes a pass when the ticket's review-approved or
+	// changes-requested label is added (INFRA-131): the orchestrator marks the
+	// PR near-merge (ci:ready) on approval and removes the mark on changes.
+	TriggerReviewLabel = TriggerNotePrefix + "review_label"
 )
 
 // triggerDuration is deliberately long: these are server-side subscriptions
@@ -39,17 +50,22 @@ type TriggerSpec struct {
 	Where  string
 }
 
-// TriggerSpecs returns the orchestration event set from INFRA-37 part 2 for
-// a project:
+// TriggerSpecs returns the orchestration event set for a project: the
+// INFRA-37 part 2 set plus the INFRA-131 near-merge/refresh wakes:
 //   - ticket.created in triage;
 //   - run.finished (any outcome) and run.abandoned;
 //   - an operator message.posted on a needs-info/blocked ticket or the
 //     project board channel;
-//   - a review verdict (github.pull_request_review.submitted; reviewer run
-//     finishes also arrive as run.finished);
+//   - an internal/operator review verdict
+//     (github.pull_request_review.submitted; foreign public reviewers cannot
+//     wake passes; reviewer run finishes also arrive as run.finished);
 //   - github.pull_request.closed;
 //   - capacity.changed (the action only keeps it when a tier gained budget
-//     and a pass was capacity-deferred).
+//     and a pass was capacity-deferred);
+//   - github.push on the default branch only (refs/heads/main): queue
+//     builds (gh-readonly-queue/*), tags and other branches do not wake;
+//   - ticket.updated adding review-approved or changes-requested, so the
+//     orchestrator marks the PR ci:ready or removes the mark promptly.
 func TriggerSpecs(projectSlug string) []TriggerSpec {
 	return []TriggerSpec{
 		{
@@ -82,9 +98,10 @@ func TriggerSpecs(projectSlug string) []TriggerSpec {
 		{
 			Note: TriggerReviewVerdict,
 			Filter: subscriptions.Filter{
-				Types:   []string{events.TypeGithubPullRequestReviewSubmitted},
-				Project: projectSlug,
-				Source:  events.SourceGitHub,
+				Types:    []string{events.TypeGithubPullRequestReviewSubmitted},
+				Project:  projectSlug,
+				Source:   events.SourceGitHub,
+				MinTrust: model.TrustInternal,
 			},
 		},
 		{
@@ -103,16 +120,62 @@ func TriggerSpecs(projectSlug string) []TriggerSpec {
 				Source:  events.SourceProjects,
 			},
 		},
+		{
+			Note: TriggerDefaultBranchPush,
+			Filter: subscriptions.Filter{
+				Types:   []string{events.TypeGithubPush},
+				Project: projectSlug,
+				Source:  events.SourceGitHub,
+			},
+			Where: "event.data.ref == 'refs/heads/main'",
+		},
+		{
+			Note: TriggerReviewLabel,
+			Filter: subscriptions.Filter{
+				Types:    []string{events.TypeTicketUpdated},
+				Project:  projectSlug,
+				Source:   events.SourceProjects,
+				MinTrust: model.TrustInternal,
+			},
+			Where: "has(event.data.labels_added) && ('review-approved' in event.data.labels_added || 'changes-requested' in event.data.labels_added)",
+		},
 	}
+}
+
+// triggerSpecMatches reports whether an open trigger subscription already
+// carries spec's exact filter and where expression. Normalized filters are
+// compared field by field so a filter change (for example adding a MinTrust
+// floor to review verdicts) is detected and reconciled.
+func triggerSpecMatches(sub subscriptions.Subscription, spec TriggerSpec) bool {
+	if sub.Note != spec.Note {
+		return false
+	}
+	if strings.TrimSpace(sub.WhereExpr) != strings.TrimSpace(spec.Where) {
+		return false
+	}
+	got, want := sub.Filter.Normalize(), spec.Filter.Normalize()
+	return slices.Equal(got.Types, want.Types) &&
+		got.Project == want.Project && got.Ticket == want.Ticket &&
+		got.Subject == want.Subject && got.Source == want.Source &&
+		got.MinTrust == want.MinTrust
 }
 
 // SyncProjectTriggers reconciles a project's open orchestration trigger
 // subscriptions with its mode: reactive and resident projects get the full
-// recurring set (created from the latest event seq, so enabling the mode
-// does not replay old history), scheduled or archived projects lose them and
-// their pending agenda. Resident keeps the triggers as the fallback path if
-// its long-lived run dies. It is idempotent and safe to call on startup and
-// after a settings change.
+// recurring set, scheduled or archived projects lose them and their pending
+// agenda. Resident keeps the triggers as the fallback path if its long-lived
+// run dies.
+//
+// Reconciliation replaces an open trigger whose filter or where expression
+// changed (INFRA-131): an old review_verdict subscription without the
+// MinTrust floor is cancelled and recreated with the current spec at the
+// latest event seq, so existing reactive projects pick up filter changes on
+// startup instead of silently keeping the old filter. Unchanged triggers are
+// left untouched (same subscription id and cursor); duplicate rows and notes
+// no longer in TriggerSpecs are cancelled. New triggers start at the current
+// end of the log, so enabling reactive mode or upgrading does not replay old
+// history. It is idempotent and safe to call on startup and after a settings
+// change.
 func SyncProjectTriggers(ctx context.Context, st *store.Store, proj model.Project, now time.Time) error {
 	subs, err := st.ListSubscriptions(ctx, store.ListSubscriptionsFilter{
 		Project: proj.Slug,
@@ -122,12 +185,12 @@ func SyncProjectTriggers(ctx context.Context, st *store.Store, proj model.Projec
 	if err != nil {
 		return err
 	}
-	open := make(map[string]int)
+	open := make(map[string][]subscriptions.Subscription)
 	for _, sub := range subs {
 		if sub.OwnerKind != subscriptions.OwnerTrigger || !strings.HasPrefix(sub.Note, TriggerNotePrefix) {
 			continue
 		}
-		open[sub.Note]++
+		open[sub.Note] = append(open[sub.Note], sub)
 	}
 
 	reactive := (proj.OrchestrationMode == model.OrchestrationModeReactive || proj.OrchestrationMode == model.OrchestrationModeResident) && proj.ArchivedAt == nil
@@ -139,11 +202,22 @@ func SyncProjectTriggers(ctx context.Context, st *store.Store, proj model.Projec
 		}
 		for _, spec := range TriggerSpecs(proj.Slug) {
 			wanted[spec.Note] = true
-			if open[spec.Note] > 0 {
+			existing := open[spec.Note]
+			matched := false
+			for _, sub := range existing {
+				if !matched && triggerSpecMatches(sub, spec) {
+					matched = true
+					continue
+				}
+				// Changed filter/where or a duplicate: drop it and recreate
+				// below when no matching subscription remains.
+				if err := st.CancelSubscription(ctx, sub.ID); err != nil && err != store.ErrConflict {
+					return err
+				}
+			}
+			if matched {
 				continue
 			}
-			// New triggers start at the current end of the log, so enabling
-			// reactive mode only reacts to events from here on.
 			if _, err := st.CreateSubscription(ctx, store.CreateSubscriptionParams{
 				ProjectID: proj.ID,
 				OwnerKind: subscriptions.OwnerTrigger,
@@ -165,18 +239,11 @@ func SyncProjectTriggers(ctx context.Context, st *store.Store, proj model.Projec
 		if sub.OwnerKind != subscriptions.OwnerTrigger || !strings.HasPrefix(sub.Note, TriggerNotePrefix) {
 			continue
 		}
-		if open[sub.Note] > 1 {
-			// Drop duplicate open rows, keeping the first.
-			open[sub.Note]--
-			if err := st.CancelSubscription(ctx, sub.ID); err != nil && err != store.ErrConflict {
-				return err
-			}
-			continue
+		if wanted[sub.Note] {
+			continue // kept, or already replaced above
 		}
-		if !wanted[sub.Note] {
-			if err := st.CancelSubscription(ctx, sub.ID); err != nil && err != store.ErrConflict {
-				return err
-			}
+		if err := st.CancelSubscription(ctx, sub.ID); err != nil && err != store.ErrConflict {
+			return err
 		}
 	}
 	return nil

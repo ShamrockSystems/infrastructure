@@ -405,7 +405,28 @@ func TestTicketLinksToolsAgainstPostgres(t *testing.T) {
 		HeadRef: "agent/" + strings.ToLower(cfDep.Key), HeadSHA: "head1",
 		BaseRef: "main", BaseSHA: "base1", Author: "app/shamrock-agents",
 		Mergeable: model.MergeableConflicting, ConflictFiles: []string{"AGENTS.md"},
+		GitHubLabels: []string{"other", "ci:ready"},
 	})
+	// get_board exposes the stored PR summary (number, head/base SHA,
+	// mergeable, GitHub labels) from pull_requests, with no GitHub call.
+	boardWithPR := decodeLinkTool[struct {
+		Columns map[model.TicketStatus][]model.TicketSummary `json:"columns"`
+	}](t, "get_board", mustCall(admin, "get_board", map[string]string{"project": proj.Slug}), false)
+	var cfSummary *model.TicketSummary
+	for _, col := range boardWithPR.Columns {
+		for i := range col {
+			if col[i].Key == cfDep.Key {
+				s := col[i]
+				cfSummary = &s
+			}
+		}
+	}
+	if cfSummary == nil || cfSummary.PR == nil || cfSummary.PR.Number != cfDep.Number ||
+		cfSummary.PR.HeadSHA != "head1" || cfSummary.PR.BaseSHA != "base1" ||
+		cfSummary.PR.Mergeable != model.MergeableConflicting ||
+		len(cfSummary.PR.GitHubLabels) != 2 || cfSummary.PR.GitHubLabels[0] != "ci:ready" || cfSummary.PR.GitHubLabels[1] != "other" {
+		t.Fatalf("get_board PR summary: %+v", cfSummary)
+	}
 	mustCall(admin, "add_dependency", map[string]string{"ticket_key": cfDep.Key, "blocker_key": blocker.Key})
 	refused(admin, "dispatch_conflict_fix", map[string]string{"key": cfDep.Key},
 		cfDep.Key+" is blocked by", wantBlocker)

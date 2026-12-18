@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +28,11 @@ const (
 	LabelChangesRequested = "changes-requested"
 	LabelReviewApproved   = "review-approved"
 	LabelSwarmEligible    = "swarm-eligible"
+	// LabelNearMerge is nixbot's near-merge GitHub PR label (INFRA-130/131):
+	// the orchestrator adds it to an approved ticket's open non-draft PR so
+	// nixbot's automatic refresh picks the PR up after a green main build, and
+	// removes it on changes-requested. It is a PR label, not a ticket label.
+	LabelNearMerge = "ci:ready"
 	// LabelQueueFailed marks a ticket whose PR was removed from the merge
 	// queue for a failure (INFRA-124). The store constant is the one home;
 	// the orchestrator brief and prompt use this name.
@@ -87,6 +93,7 @@ type Item struct {
 	Labels       []string           `json:"labels,omitempty"`
 	AgeHours     int                `json:"age_hours"`
 	PRURL        string             `json:"pr_url,omitempty"`
+	PR           *model.PRSummary   `json:"pr,omitempty"`
 	BodyChars    int                `json:"body_chars"`
 	Foreign      bool               `json:"foreign,omitempty"`
 	Conflict     *Conflict          `json:"conflict,omitempty"`
@@ -124,6 +131,7 @@ type Brief struct {
 	Conflicted        []Item    `json:"conflicted"`
 	ConflictsManual   []Item    `json:"conflicts_manual"`
 	QueueFailed       []Item    `json:"queue_failed"`
+	NearMerge         []Item    `json:"near_merge,omitempty"`
 	StaleReviews      []Item    `json:"stale_reviews"`
 	ChangesRequested  []Item    `json:"changes_requested"`
 	Ready             []Item    `json:"ready"`
@@ -423,6 +431,23 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 			continue
 		}
 
+		// Read the stored PR row once for tickets whose PR state matters here
+		// (in review, or sent back with changes-requested): the brief exposes
+		// its summary (number, head/base SHA, mergeable, draft, GitHub labels)
+		// from the pull_requests store, and the conflict check uses the same
+		// row. No per-PR GitHub call is made.
+		var pr *model.PullRequest
+		if t.PRURL != "" && (t.Status == model.StatusInReview || (t.Status == model.StatusReady && has(t.Labels, LabelChangesRequested))) {
+			got, err := st.GetPullRequestForTicket(ctx, t.ID)
+			switch {
+			case err == nil:
+				pr = &got
+				it.PR = got.Summary()
+			case !errors.Is(err, store.ErrNotFound):
+				return b, err
+			}
+		}
+
 		// Probe an in-review PR for conflicts here, but route it below: a
 		// conflicting PR that needs a human (foreign, off-limits files,
 		// manual label) belongs in conflicts_manual with that reason, while
@@ -430,19 +455,13 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 		// must not be dispatched as conflict fixes.
 		var conflictBlock *Conflict
 		where := conflictNone
-		if t.Status == model.StatusInReview {
-			pr, err := st.GetPullRequestForTicket(ctx, t.ID)
-			switch {
-			case err == nil && pr.Mergeable == model.MergeableConflicting:
-				lastFixEnd, err := st.LastConflictFixEndedAt(ctx, t.ID)
-				if err != nil {
-					return b, err
-				}
-				block, w := placeConflict(t, baseBranch, &pr, lastFixEnd, now, conflictSettleAfter)
-				conflictBlock, where = &block, w
-			case err != nil && !errors.Is(err, store.ErrNotFound):
+		if t.Status == model.StatusInReview && pr != nil && pr.Mergeable == model.MergeableConflicting {
+			lastFixEnd, err := st.LastConflictFixEndedAt(ctx, t.ID)
+			if err != nil {
 				return b, err
 			}
+			block, w := placeConflict(t, baseBranch, pr, lastFixEnd, now, conflictSettleAfter)
+			conflictBlock, where = &block, w
 		}
 
 		if it.Foreign && !has(t.Labels, LabelSwarmEligible) {
@@ -512,10 +531,8 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 		case model.StatusReady:
 			if has(t.Labels, LabelChangesRequested) {
 				it.Why = "a review asked for changes"
-				if pr, err := st.GetPullRequestForTicket(ctx, t.ID); err == nil && pr.Mergeable == model.MergeableConflicting {
+				if pr != nil && pr.Mergeable == model.MergeableConflicting {
 					it.Conflict = conflictFlag()
-				} else if err != nil && !errors.Is(err, store.ErrNotFound) {
-					return b, err
 				}
 				b.ChangesRequested = append(b.ChangesRequested, it)
 			} else {
@@ -552,6 +569,18 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 				continue
 			}
 			if has(t.Labels, LabelReviewApproved) {
+				it.Why = "near-merge: approved; PR not probed yet"
+				if pr != nil {
+					switch {
+					case pr.Draft:
+						it.Why = "near-merge: approved; PR is a draft"
+					case slices.Contains(pr.GitHubLabels, LabelNearMerge):
+						it.Why = "near-merge: PR labelled " + LabelNearMerge
+					default:
+						it.Why = "near-merge: PR missing " + LabelNearMerge
+					}
+				}
+				b.NearMerge = append(b.NearMerge, it)
 				continue
 			}
 			since := t.UpdatedAt

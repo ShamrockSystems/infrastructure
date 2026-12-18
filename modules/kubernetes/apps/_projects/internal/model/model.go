@@ -414,6 +414,11 @@ type TicketSummary struct {
 	DependencyBlocked bool         `json:"dependency_blocked"`
 	BlockedByKeys     []string     `json:"blocked_by_keys,omitempty"`
 	BlockedByCount    int          `json:"blocked_by_count,omitempty"`
+	// PR is the stored view of the ticket's open pull request (INFRA-131):
+	// number, head/base SHA, draft, mergeable and GitHub labels, from the
+	// pull_requests store (no GitHub call). Omitted when the PR was never
+	// probed or is closed.
+	PR *PRSummary `json:"pr,omitempty"`
 }
 
 type TicketEvent struct {

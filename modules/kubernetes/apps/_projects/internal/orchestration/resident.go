@@ -47,11 +47,13 @@ const (
 // Each branch checks event.type first so CEL's && short-circuits before a
 // branch touches data fields that only exist on that event type.
 const OrchestrationWhere = `(event.type == 'ticket.created' && event.source == 'projects' && event.data.status == 'triage') || ` +
+	`(event.type == 'ticket.updated' && event.source == 'projects' && (event.trust_tier == 'internal' || event.trust_tier == 'operator') && has(event.data.labels_added) && ('review-approved' in event.data.labels_added || 'changes-requested' in event.data.labels_added)) || ` +
 	`(event.type == 'run.finished' && event.source == 'projects') || ` +
 	`(event.type == 'run.abandoned' && event.source == 'projects') || ` +
 	`(event.type == 'message.posted' && event.source == 'projects' && event.trust_tier == 'operator' && (event.data.owner == 'project' || event.data.owner == 'ticket')) || ` +
-	`(event.type == 'github.pull_request_review.submitted' && event.source == 'github') || ` +
+	`(event.type == 'github.pull_request_review.submitted' && event.source == 'github' && (event.trust_tier == 'internal' || event.trust_tier == 'operator')) || ` +
 	`(event.type == 'github.pull_request.closed' && event.source == 'github') || ` +
+	`(event.type == 'github.push' && event.source == 'github' && event.data.ref == 'refs/heads/main') || ` +
 	`(event.type == 'capacity.changed' && event.source == 'projects')`
 
 // OrchestrationFilter is the structured prefilter of the resident
@@ -62,11 +64,13 @@ func OrchestrationFilter(projectSlug string) subscriptions.Filter {
 	return subscriptions.Filter{
 		Types: []string{
 			events.TypeTicketCreated,
+			events.TypeTicketUpdated,
 			events.TypeRunFinished,
 			events.TypeRunAbandoned,
 			events.TypeMessagePosted,
 			events.TypeGithubPullRequestReviewSubmitted,
 			events.TypeGithubPullRequestClosed,
+			events.TypeGithubPush,
 			events.TypeCapacityChanged,
 		},
 		Project: projectSlug,

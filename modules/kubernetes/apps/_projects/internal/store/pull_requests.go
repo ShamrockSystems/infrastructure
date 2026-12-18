@@ -322,6 +322,11 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 	if err != nil {
 		return PRChange{}, "", "", err
 	}
+	// Labels are optional on the wire: an older runner omits the field and
+	// must not wipe the stored labels, while the current probe always sends
+	// the list (possibly empty) so a removed ci:ready label is cleared.
+	labelsProvided := o.GitHubLabels != nil
+	githubLabels := normalizeLabels(o.GitHubLabels)
 	ch := PRChange{TicketKey: t.Key, PRURL: url, Number: o.Number, To: o.Mergeable}
 	if hadRow {
 		ch.From = prev.Mergeable
@@ -345,9 +350,13 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 		// the ticket that now names it.
 		if !hadRow {
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO pull_requests (pr_url, ticket_id, number, head_ref, head_sha, base_ref, base_sha, cross_repo, author, draft, mergeable)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'UNKNOWN')
-			`, url, t.ID, o.Number, o.HeadRef, o.HeadSHA, o.BaseRef, o.BaseSHA, o.CrossRepo, o.Author, o.Draft); err != nil {
+				INSERT INTO pull_requests (pr_url, ticket_id, number, head_ref, head_sha, base_ref, base_sha, cross_repo, author, draft, mergeable, github_labels)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'UNKNOWN', $11)
+			`, url, t.ID, o.Number, o.HeadRef, o.HeadSHA, o.BaseRef, o.BaseSHA, o.CrossRepo, o.Author, o.Draft, githubLabels); err != nil {
+				return PRChange{}, "", "", err
+			}
+		} else if labelsProvided {
+			if _, err := tx.Exec(ctx, `UPDATE pull_requests SET ticket_id = $2, github_labels = $3, updated_at = now() WHERE pr_url = $1`, url, t.ID, githubLabels); err != nil {
 				return PRChange{}, "", "", err
 			}
 		} else if prev.TicketID != t.ID {
@@ -379,8 +388,8 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 		// starts, cleared when it stops.
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO pull_requests (pr_url, ticket_id, number, head_ref, head_sha, base_ref, base_sha, cross_repo, author, draft,
-			                           mergeable, conflict_files, conflict_since, checked_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+			                           mergeable, conflict_files, github_labels, conflict_since, checked_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
 			        CASE WHEN $11 = 'CONFLICTING' THEN now() END, now())
 			ON CONFLICT (pr_url) DO UPDATE SET
 			  ticket_id = EXCLUDED.ticket_id, number = EXCLUDED.number,
@@ -388,6 +397,7 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 			  base_ref = EXCLUDED.base_ref, base_sha = EXCLUDED.base_sha,
 			  cross_repo = EXCLUDED.cross_repo, author = EXCLUDED.author, draft = EXCLUDED.draft,
 			  mergeable = EXCLUDED.mergeable, conflict_files = EXCLUDED.conflict_files,
+			  github_labels = CASE WHEN $14 THEN EXCLUDED.github_labels ELSE pull_requests.github_labels END,
 			  conflict_since = CASE
 			    WHEN EXCLUDED.mergeable <> 'CONFLICTING' THEN NULL
 			    WHEN pull_requests.mergeable = 'CONFLICTING' THEN COALESCE(pull_requests.conflict_since, now())
@@ -400,7 +410,7 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 			  queue_state = CASE WHEN EXCLUDED.head_sha <> pull_requests.head_sha THEN '' ELSE pull_requests.queue_state END,
 			  checked_at = now(), updated_at = now()
 		`, url, t.ID, o.Number, o.HeadRef, o.HeadSHA, o.BaseRef, o.BaseSHA, o.CrossRepo, o.Author, o.Draft,
-			string(o.Mergeable), files); err != nil {
+			string(o.Mergeable), files, githubLabels, labelsProvided); err != nil {
 			return PRChange{}, "", "", err
 		}
 		if probeEjected {
@@ -613,6 +623,20 @@ func reconcileLabelTx(ctx context.Context, tx pgx.Tx, t lockedTicket) (added, re
 	return want && !has, has && !want, clearManual, nil
 }
 
+// normalizeLabels trims, drops empties and duplicates, and sorts GitHub PR
+// labels, so equal sets compare equal.
+func normalizeLabels(in []string) []string {
+	out := []string{}
+	for _, l := range in {
+		l = strings.TrimSpace(l)
+		if l != "" && !slices.Contains(out, l) {
+			out = append(out, l)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // normalizeFiles trims, drops empties and duplicates, and sorts, so equal
 // sets compare equal.
 func normalizeFiles(in []string) []string {
@@ -629,14 +653,15 @@ func normalizeFiles(in []string) []string {
 
 const pullRequestColumns = `
 	pr.pr_url, pr.ticket_id, t.key, pr.number, pr.head_ref, pr.head_sha, pr.base_ref, pr.base_sha,
-	pr.cross_repo, pr.author, pr.draft, pr.mergeable, pr.conflict_files, pr.conflict_since, pr.checked_at,
+	pr.cross_repo, pr.author, pr.draft, pr.mergeable, COALESCE(pr.github_labels, '{}'), pr.conflict_files,
+	pr.conflict_since, pr.checked_at,
 	pr.attempts, pr.last_attempt_head, pr.last_attempt_base, COALESCE(pr.last_attempt_run_id, ''),
 	pr.manual_reason, pr.armed_head_sha, pr.armed_at, pr.queue_state, pr.updated_at`
 
 func scanPullRequest(row pgx.Row) (model.PullRequest, error) {
 	var pr model.PullRequest
 	err := row.Scan(&pr.PRURL, &pr.TicketID, &pr.TicketKey, &pr.Number, &pr.HeadRef, &pr.HeadSHA, &pr.BaseRef, &pr.BaseSHA,
-		&pr.CrossRepo, &pr.Author, &pr.Draft, &pr.Mergeable, &pr.ConflictFiles, &pr.ConflictSince, &pr.CheckedAt,
+		&pr.CrossRepo, &pr.Author, &pr.Draft, &pr.Mergeable, &pr.GitHubLabels, &pr.ConflictFiles, &pr.ConflictSince, &pr.CheckedAt,
 		&pr.Attempts, &pr.LastAttemptHead, &pr.LastAttemptBase, &pr.LastAttemptRunID,
 		&pr.ManualReason, &pr.ArmedHeadSHA, &pr.ArmedAt, &pr.QueueState, &pr.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -644,6 +669,9 @@ func scanPullRequest(row pgx.Row) (model.PullRequest, error) {
 	}
 	if pr.ConflictFiles == nil {
 		pr.ConflictFiles = []string{}
+	}
+	if pr.GitHubLabels == nil {
+		pr.GitHubLabels = []string{}
 	}
 	return pr, err
 }
@@ -671,6 +699,33 @@ func (s *Store) GetPullRequest(ctx context.Context, prURL string) (model.PullReq
 		FROM pull_requests pr JOIN tickets t ON t.id = pr.ticket_id
 		WHERE pr.pr_url = $1
 	`, url))
+}
+
+// ListPullRequestsForProject returns the stored rows of a project's open PRs,
+// keyed by ticket id, in one query. get_board uses it to attach the PR
+// summary (number, head/base SHA, mergeable, GitHub labels) without per-PR
+// GitHub calls (INFRA-131).
+func (s *Store) ListPullRequestsForProject(ctx context.Context, projectSlug string) (map[string]model.PullRequest, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+pullRequestColumns+`
+		FROM pull_requests pr
+		JOIN tickets t ON t.id = pr.ticket_id
+		JOIN projects p ON p.id = t.project_id
+		WHERE p.slug = $1
+	`, projectSlug)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]model.PullRequest{}
+	for rows.Next() {
+		pr, err := scanPullRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[pr.TicketID] = pr
+	}
+	return out, rows.Err()
 }
 
 // GetPullRequestForTicket returns the recorded state of the ticket's current

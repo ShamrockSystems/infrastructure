@@ -143,6 +143,7 @@ func TestTriggerSpecsCoverPlanEventSet(t *testing.T) {
 	for _, note := range []string{
 		TriggerTicketCreated, TriggerRunEnded, TriggerOperatorMessage,
 		TriggerReviewVerdict, TriggerPRClosed, TriggerCapacityChanged,
+		TriggerDefaultBranchPush, TriggerReviewLabel,
 	} {
 		if _, ok := byNote[note]; !ok {
 			t.Fatalf("trigger specs lack %s", note)
@@ -166,6 +167,22 @@ func TestTriggerSpecsCoverPlanEventSet(t *testing.T) {
 	if byNote[TriggerReviewVerdict].Filter.Types[0] != events.TypeGithubPullRequestReviewSubmitted ||
 		byNote[TriggerPRClosed].Filter.Types[0] != events.TypeGithubPullRequestClosed {
 		t.Fatalf("github triggers: %+v %+v", byNote[TriggerReviewVerdict], byNote[TriggerPRClosed])
+	}
+	if byNote[TriggerReviewVerdict].Filter.MinTrust != model.TrustInternal {
+		t.Fatalf("review verdict min trust = %q, want internal", byNote[TriggerReviewVerdict].Filter.MinTrust)
+	}
+	if byNote[TriggerReviewLabel].Filter.MinTrust != model.TrustInternal {
+		t.Fatalf("review label min trust = %q, want internal", byNote[TriggerReviewLabel].Filter.MinTrust)
+	}
+	push := byNote[TriggerDefaultBranchPush]
+	if push.Filter.Types[0] != events.TypeGithubPush || push.Filter.Source != events.SourceGitHub ||
+		!strings.Contains(push.Where, "event.data.ref == 'refs/heads/main'") {
+		t.Fatalf("default push trigger: %+v", push)
+	}
+	reviewLabel := byNote[TriggerReviewLabel]
+	if reviewLabel.Filter.Types[0] != events.TypeTicketUpdated || reviewLabel.Filter.Source != events.SourceProjects ||
+		!strings.Contains(reviewLabel.Where, "'review-approved'") || !strings.Contains(reviewLabel.Where, "'changes-requested'") {
+		t.Fatalf("review label trigger: %+v", reviewLabel)
 	}
 	if byNote[TriggerCapacityChanged].Filter.Types[0] != events.TypeCapacityChanged {
 		t.Fatalf("capacity trigger: %+v", byNote[TriggerCapacityChanged])
