@@ -121,6 +121,35 @@ func TestLoadRunnerWebhookRecovery(t *testing.T) {
 	}
 }
 
+func TestLoadRunnerMaxRuntime(t *testing.T) {
+	t.Setenv("PROJECTS_RUN_WORKER_MAX", "")
+	t.Setenv("PROJECTS_RUN_ORCHESTRATOR_MAX", "")
+	cfg := LoadRunner()
+	if cfg.WorkerMaxRuntime != 24*time.Hour {
+		t.Errorf("WorkerMaxRuntime default = %v, want 24h", cfg.WorkerMaxRuntime)
+	}
+	if cfg.OrchestratorMaxRuntime != 30*time.Minute {
+		t.Errorf("OrchestratorMaxRuntime default = %v, want 30m", cfg.OrchestratorMaxRuntime)
+	}
+
+	t.Setenv("PROJECTS_RUN_WORKER_MAX", "3h")
+	t.Setenv("PROJECTS_RUN_ORCHESTRATOR_MAX", "45m")
+	cfg = LoadRunner()
+	if cfg.WorkerMaxRuntime != 3*time.Hour {
+		t.Errorf("WorkerMaxRuntime override = %v, want 3h", cfg.WorkerMaxRuntime)
+	}
+	if cfg.OrchestratorMaxRuntime != 45*time.Minute {
+		t.Errorf("OrchestratorMaxRuntime override = %v, want 45m", cfg.OrchestratorMaxRuntime)
+	}
+
+	for _, invalid := range []string{"0", "-1h", "nonsense"} {
+		t.Setenv("PROJECTS_RUN_WORKER_MAX", invalid)
+		if got := LoadRunner().WorkerMaxRuntime; got != 24*time.Hour {
+			t.Errorf("PROJECTS_RUN_WORKER_MAX=%q: got %v, want 24h", invalid, got)
+		}
+	}
+}
+
 func TestLoadRunnerWakeCompact(t *testing.T) {
 	t.Setenv("PROJECTS_WAKE_COMPACT_MIN_TOKENS", "")
 	t.Setenv("PROJECTS_WAKE_COMPACT_TIMEOUT", "")
