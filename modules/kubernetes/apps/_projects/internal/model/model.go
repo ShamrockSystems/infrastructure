@@ -337,18 +337,20 @@ type TicketRef struct {
 // Resolved is computed from its status and is true only for done/wontfix.
 // Stacked and Stack* carry opt-in stacked dependency metadata (INFRA-148):
 // StackSatisfied is true only while the blocker is in_review with a matching
-// open, non-draft, non-conflicting agent PR on StackBaseRef.
+// open, non-draft, non-conflicting agent PR on StackBaseRef. The stack
+// fields are always present on dependency JSON so surfaces can distinguish a
+// hard edge from an invalidated stacked one.
 type TicketDependency struct {
 	Key             string       `json:"key"`
 	Title           string       `json:"title"`
 	Status          TicketStatus `json:"status"`
 	InFlight        bool         `json:"in_flight"`
 	Resolved        bool         `json:"resolved"`
-	Stacked         bool         `json:"stacked,omitempty"`
-	StackSatisfied  bool         `json:"stack_satisfied,omitempty"`
-	StackBaseRef    string       `json:"stack_base_ref,omitempty"`
-	StackBasePRURL  string       `json:"stack_base_pr_url,omitempty"`
-	StackLinkStatus string       `json:"stack_link_status,omitempty"`
+	Stacked         bool         `json:"stacked"`
+	StackSatisfied  bool         `json:"stack_satisfied"`
+	StackBaseRef    string       `json:"stack_base_ref"`
+	StackBasePRURL  string       `json:"stack_base_pr_url"`
+	StackLinkStatus string       `json:"stack_link_status"`
 }
 
 type Ticket struct {
@@ -380,9 +382,10 @@ type Ticket struct {
 	WaitingOn string     `json:"waiting_on,omitempty"`
 	WaitUntil *time.Time `json:"wait_until,omitempty"`
 
-	// Relationships (INFRA-96): detail reads fill all fields, list reads fill
-	// the light summary fields and leave the detail lists empty. Empty lists
-	// are omitted in JSON like other optional collections.
+	// Relationships (INFRA-96): detail reads fill all fields; list reads fill
+	// the light summary fields and blocked_by summaries (with stacked
+	// dependency metadata), leaving parent, subtasks and blocks empty. Empty
+	// lists are omitted in JSON like other optional collections.
 	Parent            *TicketRef         `json:"parent,omitempty"`
 	ParentKey         string             `json:"parent_key,omitempty"`
 	Subtasks          []TicketRef        `json:"subtasks,omitempty"`
@@ -407,21 +410,22 @@ func DiscordChannelURL(guildID, channelID string) string {
 }
 
 type TicketSummary struct {
-	Key               string       `json:"key"`
-	Title             string       `json:"title"`
-	Status            TicketStatus `json:"status"`
-	Priority          string       `json:"priority"`
-	Labels            []string     `json:"labels"`
-	EpicID            *string      `json:"epic_id,omitempty"`
-	AssigneeRole      string       `json:"assignee_role,omitempty"`
-	LeaseHolder       string       `json:"lease_holder,omitempty"`
-	ActiveRunCount    int          `json:"active_run_count"`
-	ParentKey         string       `json:"parent_key,omitempty"`
-	SubtaskTotal      int          `json:"subtask_total,omitempty"`
-	SubtaskDone       int          `json:"subtask_done,omitempty"`
-	DependencyBlocked bool         `json:"dependency_blocked"`
-	BlockedByKeys     []string     `json:"blocked_by_keys,omitempty"`
-	BlockedByCount    int          `json:"blocked_by_count,omitempty"`
+	Key               string             `json:"key"`
+	Title             string             `json:"title"`
+	Status            TicketStatus       `json:"status"`
+	Priority          string             `json:"priority"`
+	Labels            []string           `json:"labels"`
+	EpicID            *string            `json:"epic_id,omitempty"`
+	AssigneeRole      string             `json:"assignee_role,omitempty"`
+	LeaseHolder       string             `json:"lease_holder,omitempty"`
+	ActiveRunCount    int                `json:"active_run_count"`
+	ParentKey         string             `json:"parent_key,omitempty"`
+	SubtaskTotal      int                `json:"subtask_total,omitempty"`
+	SubtaskDone       int                `json:"subtask_done,omitempty"`
+	DependencyBlocked bool               `json:"dependency_blocked"`
+	BlockedBy         []TicketDependency `json:"blocked_by,omitempty"`
+	BlockedByKeys     []string           `json:"blocked_by_keys,omitempty"`
+	BlockedByCount    int                `json:"blocked_by_count,omitempty"`
 	// PR is the stored view of the ticket's open pull request (INFRA-131):
 	// number, head/base SHA, draft, mergeable and GitHub labels, from the
 	// pull_requests store (no GitHub call). Omitted when the PR was never

@@ -268,8 +268,9 @@ func TestTicketRelationshipsAgainstPostgres(t *testing.T) {
 	if c := byKey[child.Key]; c.ParentKey != parent.Key || !c.DependencyBlocked || c.BlockedByCount != 1 || len(c.BlockedByKeys) != 1 {
 		t.Fatalf("list child summary: parent=%q blocked=%v count=%d keys=%v", c.ParentKey, c.DependencyBlocked, c.BlockedByCount, c.BlockedByKeys)
 	}
-	if c := byKey[child.Key]; len(c.Subtasks) != 0 || len(c.BlockedBy) != 0 || len(c.Blocks) != 0 || c.Parent != nil {
-		t.Fatalf("list returned detail lists for %s: %+v", c.Key, c)
+	if c := byKey[child.Key]; len(c.BlockedBy) != 1 || c.BlockedBy[0].Key != blocker.Key || c.BlockedBy[0].Resolved ||
+		len(c.Subtasks) != 0 || len(c.Blocks) != 0 || c.Parent != nil {
+		t.Fatalf("list child blocked_by summary/detail lists: %+v", c)
 	}
 
 	// Parent mutations: set, clear, self, cross-project, missing, cycles at depth.

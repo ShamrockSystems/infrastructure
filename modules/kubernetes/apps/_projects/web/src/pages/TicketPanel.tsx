@@ -426,7 +426,8 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
                 <Show when={t().dependency_blocked}>
                   <div class="callout warn dep-blocked-note">
                     Blocked by unfinished dependencies: {describeBlockers(t()) || 'unfinished dependencies'}. Dispatch and forward transitions (ready, in progress,
-                    in review, done) are refused until every blocker is done or won't fix; an in-flight blocker still blocks.
+                    in review, done) are refused until every blocker is done or won't fix, except that a valid stacked dependency allows dispatch/review and
+                    progression (not done); invalidated stacked edges must be re-stacked or unstacked. An in-flight blocker still blocks.
                   </div>
                 </Show>
                 <div class="rel-group">
@@ -446,6 +447,18 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
                             <Show when={b.in_flight}>
                               <Badge tone="accent" class="pulse" title="A run is active on this blocker; it still blocks">
                                 in flight
+                              </Badge>
+                            </Show>
+                            <Show when={b.stacked}>
+                              <Badge
+                                tone={b.stack_satisfied ? 'accent' : 'warn'}
+                                title={
+                                  b.stack_satisfied
+                                    ? `Stacked dependency on ${b.stack_base_ref} (${b.stack_base_pr_url}) is satisfied${b.stack_link_status ? `; link: ${b.stack_link_status}` : ''}`
+                                    : `Stacked dependency on ${b.stack_base_ref} is invalidated; re-stack with stack_dependency or unstack`
+                                }
+                              >
+                                {b.stack_satisfied ? 'stacked' : 'stack invalidated'}
                               </Badge>
                             </Show>
                             <Show when={canEdit() && !closed()}>
@@ -501,6 +514,18 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
                             <Show when={b.in_flight}>
                               <Badge tone="accent" class="pulse" title="A run is active on this ticket; it still blocks">
                                 in flight
+                              </Badge>
+                            </Show>
+                            <Show when={b.stacked}>
+                              <Badge
+                                tone={b.stack_satisfied ? 'accent' : 'warn'}
+                                title={
+                                  b.stack_satisfied
+                                    ? `Stacked dependency satisfied on ${b.stack_base_ref}`
+                                    : `Stacked dependency on ${b.stack_base_ref} is invalidated`
+                                }
+                              >
+                                {b.stack_satisfied ? 'stacked' : 'stack invalidated'}
                               </Badge>
                             </Show>
                           </li>

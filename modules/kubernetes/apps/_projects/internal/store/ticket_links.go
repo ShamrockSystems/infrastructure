@@ -69,7 +69,15 @@ func (e *DependencyBlockedError) Error() string {
 	}
 	parts := make([]string, 0, len(e.Blockers))
 	for _, b := range e.Blockers {
-		parts = append(parts, fmt.Sprintf("%s (%s)", b.Key, b.Status))
+		ref := fmt.Sprintf("%s (%s)", b.Key, b.Status)
+		if b.Stacked {
+			if b.StackSatisfied {
+				ref = fmt.Sprintf("%s (%s, stacked dependency satisfied; done still requires the blocker to be done or wontfix)", b.Key, b.Status)
+			} else {
+				ref = fmt.Sprintf("%s (%s, stacked dependency invalidated: re-stack with stack_dependency or unstack)", b.Key, b.Status)
+			}
+		}
+		parts = append(parts, ref)
 	}
 	return fmt.Sprintf("%s is blocked by %s", e.TicketKey, strings.Join(parts, ", "))
 }
@@ -431,9 +439,10 @@ func populateTicketRelations(ctx context.Context, q querier, t *model.Ticket) er
 }
 
 // populateTicketSummaries bulk-loads list summary fields for tickets in a
-// fixed number of queries (no per-ticket N+1): subtask progress and
-// unresolved blocker keys/count/flag. ListTickets has already filled
-// ParentKey from its parent join.
+// fixed number of queries (no per-ticket N+1): subtask progress, blocked_by
+// summaries with stacked dependency metadata, and unresolved blocker
+// keys/count/flag. ListTickets has already filled ParentKey from its parent
+// join.
 func populateTicketSummaries(ctx context.Context, q querier, tickets []model.Ticket) error {
 	if len(tickets) == 0 {
 		return nil
@@ -444,6 +453,7 @@ func populateTicketSummaries(ctx context.Context, q querier, tickets []model.Tic
 		ids[i] = tickets[i].ID
 		index[tickets[i].ID] = i
 		tickets[i].DependencyBlocked = false
+		tickets[i].BlockedBy = nil
 		tickets[i].BlockedByKeys = nil
 		tickets[i].BlockedByCount = 0
 	}
@@ -476,15 +486,19 @@ func populateTicketSummaries(ctx context.Context, q querier, tickets []model.Tic
 	rows.Close()
 
 	rows, err = q.Query(ctx, `
-		SELECT d.ticket_id, b.key
+		SELECT d.ticket_id, b.key, b.title, b.status,
+		       EXISTS(SELECT 1 FROM agent_runs r WHERE r.ticket_id = b.id AND r.status IN `+activeRunStatusesSQL+`),
+		       d.stacked,
+		       `+stackSatisfiedSQL+`,
+		       d.stack_base_ref,
+		       d.stack_base_pr_url,
+		       d.stack_link_status
 		FROM ticket_dependencies d
 		JOIN tickets b ON b.id = d.blocker_id
 		JOIN projects bp ON bp.id = b.project_id
 		LEFT JOIN pull_requests bpr ON bpr.ticket_id = b.id AND bpr.pr_url = d.stack_base_pr_url
 		LEFT JOIN ticket_dependencies bd ON bd.ticket_id = b.id AND bd.stacked
 		WHERE d.ticket_id = ANY($1)
-		  AND b.status NOT IN ('done', 'wontfix')
-		  AND NOT `+stackSatisfiedSQL+`
 		ORDER BY d.ticket_id, b.key
 	`, ids)
 	if err != nil {
@@ -492,14 +506,19 @@ func populateTicketSummaries(ctx context.Context, q querier, tickets []model.Tic
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var ticketID, key string
-		if err := rows.Scan(&ticketID, &key); err != nil {
+		var ticketID string
+		var d model.TicketDependency
+		if err := rows.Scan(&ticketID, &d.Key, &d.Title, &d.Status, &d.InFlight, &d.Stacked, &d.StackSatisfied, &d.StackBaseRef, &d.StackBasePRURL, &d.StackLinkStatus); err != nil {
 			return err
 		}
+		d.Resolved = d.Status.SatisfiesDependency()
 		if i, ok := index[ticketID]; ok {
-			tickets[i].DependencyBlocked = true
-			tickets[i].BlockedByKeys = append(tickets[i].BlockedByKeys, key)
-			tickets[i].BlockedByCount++
+			tickets[i].BlockedBy = append(tickets[i].BlockedBy, d)
+			if !d.Resolved && !d.StackSatisfied {
+				tickets[i].DependencyBlocked = true
+				tickets[i].BlockedByKeys = append(tickets[i].BlockedByKeys, d.Key)
+				tickets[i].BlockedByCount++
+			}
 		}
 	}
 	return rows.Err()

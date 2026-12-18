@@ -2,7 +2,7 @@
 // board (epics, tickets, active runs), refreshed in the background so
 // agents' changes show up without a reload.
 import { batch, createSignal } from 'solid-js';
-import { AgentRun, Epic, MeResponse, Project, Ticket, api, setCSRF, setUnauthorizedHandler } from './api';
+import { AgentRun, Epic, MeResponse, Project, Ticket, TicketDependency, api, setCSRF, setUnauthorizedHandler } from './api';
 import { setTicketPrefixes } from './lib/markdown';
 import { replaceStable, sameValue } from './lib/stable';
 import { toastError } from './lib/toast';
@@ -107,8 +107,19 @@ export async function loadBoard(slug: string, silent = false) {
 
 export const refreshBoard = () => loadBoard(boardSlug(), true);
 
-// The API omits empty lists and zero counts (and list reads omit detail
-// relation arrays), so normalize every ticket before it reaches components.
+const normDependency = (d: TicketDependency): TicketDependency => ({
+  ...d,
+  in_flight: Boolean(d.in_flight),
+  resolved: Boolean(d.resolved),
+  stacked: Boolean(d.stacked),
+  stack_satisfied: Boolean(d.stack_satisfied),
+  stack_base_ref: d.stack_base_ref || '',
+  stack_base_pr_url: d.stack_base_pr_url || '',
+  stack_link_status: d.stack_link_status || '',
+});
+
+// The API omits empty lists and zero counts, so normalize every ticket
+// before it reaches components.
 export const normTicket = (t: Ticket): Ticket => ({
   ...t,
   labels: t.labels || [],
@@ -117,8 +128,8 @@ export const normTicket = (t: Ticket): Ticket => ({
   subtasks: t.subtasks || [],
   subtask_total: t.subtask_total ?? 0,
   subtask_done: t.subtask_done ?? 0,
-  blocked_by: t.blocked_by || [],
-  blocks: t.blocks || [],
+  blocked_by: (t.blocked_by || []).map(normDependency),
+  blocks: (t.blocks || []).map(normDependency),
   dependency_blocked: Boolean(t.dependency_blocked),
   blocked_by_keys: t.blocked_by_keys || [],
   blocked_by_count: t.blocked_by_count ?? 0,

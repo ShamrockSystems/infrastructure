@@ -79,14 +79,21 @@ export function TicketStatusBadge(props: { status: string }) {
   return <Badge tone={STATUS_TONE[props.status] || 'muted'}>{statusLabel(props.status)}</Badge>;
 }
 
-// describeBlockers names a ticket's unfinished blockers for badge titles and
-// blocked-dispatch explanations. Detail tickets carry blocked_by (with status
-// and in-flight flags); board summaries carry blocker keys plus a status
-// lookup over the board's tickets.
+// describeBlockers names a ticket's unresolved blockers for badge titles and
+// blocked-dispatch explanations. Detail and list tickets carry blocked_by
+// summaries (with status, in-flight and stacked dependency state); older
+// summaries fall back to blocker keys plus a status lookup over the board.
 export function describeBlockers(t: Ticket, statusOf?: (key: string) => string | undefined): string {
-  const unresolved = (t.blocked_by || []).filter((b) => !b.resolved && b.status !== 'done' && b.status !== 'wontfix');
+  const unresolved = (t.blocked_by || []).filter(
+    (b) => !b.resolved && !b.stack_satisfied && b.status !== 'done' && b.status !== 'wontfix',
+  );
   if (unresolved.length) {
-    return unresolved.map((b) => `${b.key} (${b.status}${b.in_flight ? ', in flight' : ''})`).join(', ');
+    return unresolved
+      .map((b) => {
+        const stack = b.stacked ? (b.stack_satisfied ? ', stacked' : ', stacked invalidated') : '';
+        return `${b.key} (${b.status}${b.in_flight ? ', in flight' : ''}${stack})`;
+      })
+      .join(', ');
   }
   return (t.blocked_by_keys || [])
     .map((k) => {
