@@ -15,7 +15,7 @@ import { CapacityWidget } from './components/Capacity';
 import { CreateDialogs, openCreate } from './components/CreateDialogs';
 import { A, match, navigate, path, query, withQuery } from './lib/router';
 import { Toaster } from './lib/toast';
-import { ConfirmHost, Menu, PromptHost } from './lib/ui';
+import { ConfirmHost, Menu, PromptHost, Skeleton } from './lib/ui';
 import { startCapacityPolling } from './models';
 import { AdminPage } from './pages/Admin';
 import { BoardPage } from './pages/Board';
@@ -26,6 +26,7 @@ import { SettingsPage } from './pages/Settings';
 import { TicketPanel } from './pages/TicketPanel';
 import {
   activeRuns,
+  boardLoaded,
   boardSlug,
   can,
   epics,
@@ -56,7 +57,14 @@ export function App() {
 
   return (
     <>
-      <Show when={ready()} fallback={<div class="splash" aria-busy="true" />}>
+      <Show
+        when={ready()}
+        fallback={
+          <div class="splash" role="status" aria-busy="true" aria-label="Loading Projects">
+            <Skeleton class="splash-block" />
+          </div>
+        }
+      >
         <Show when={me()?.authenticated} fallback={<SignIn />}>
           <Shell />
         </Show>
@@ -299,15 +307,29 @@ function Sidebar(props: { slug: string }) {
                   <NavItem href={`/p/${p.slug}/settings`} active={page() === 'settings'}>
                     Settings
                   </NavItem>
-                  <Show when={epics().some((e) => e.status === 'open')}>
-                    <div class="side-heading">Epics</div>
-                    <For each={epics().filter((e) => e.status === 'open')}>
-                      {(ep) => (
-                        <NavItem href={`/p/${p.slug}?epic=${ep.id}`} active={page() === 'board' && epicParam() === ep.id} badge={<span class="muted small">{openCount(ep.id)}</span>}>
-                          {ep.title}
-                        </NavItem>
-                      )}
-                    </For>
+                  <Show
+                    when={boardSlug() === p.slug && (boardLoaded() || epics().length)}
+                    fallback={
+                      <>
+                        <div class="side-heading">Epics</div>
+                        <div class="side-skeleton" role="status" aria-busy="true" aria-label="Loading epics">
+                          <Skeleton class="skeleton-line" />
+                          <Skeleton class="skeleton-line skeleton-w-70" />
+                          <Skeleton class="skeleton-line skeleton-w-50" />
+                        </div>
+                      </>
+                    }
+                  >
+                    <Show when={epics().some((e) => e.status === 'open')}>
+                      <div class="side-heading">Epics</div>
+                      <For each={epics().filter((e) => e.status === 'open')}>
+                        {(ep) => (
+                          <NavItem href={`/p/${p.slug}?epic=${ep.id}`} active={page() === 'board' && epicParam() === ep.id} badge={<span class="muted small">{openCount(ep.id)}</span>}>
+                            {ep.title}
+                          </NavItem>
+                        )}
+                      </For>
+                    </Show>
                   </Show>
                 </div>
               </Show>

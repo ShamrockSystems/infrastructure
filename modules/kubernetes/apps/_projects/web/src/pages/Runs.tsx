@@ -9,7 +9,8 @@ import { RunActivitySections, RunActivitySummary } from '../components/RunActivi
 import { duration, firstLine, fullDate, shortId } from '../lib/format';
 import { A, navigate, query, setQuery } from '../lib/router';
 import { toast } from '../lib/toast';
-import { Ago, Badge, Button, CopyButton, Dialog, Empty, Markdown, Segmented, action, confirmAction, now } from '../lib/ui';
+import { replaceStable } from '../lib/stable';
+import { Ago, Badge, Button, CopyButton, Dialog, Empty, Markdown, Segmented, Skeleton, SkeletonList, action, confirmAction, now } from '../lib/ui';
 import { modelFor } from '../models';
 import { can, refreshBoard } from '../state';
 
@@ -17,14 +18,25 @@ type Filter = 'active' | 'recent';
 
 export function RunsPage(props: { slug: string; runId?: string }) {
   const [runs, setRuns] = createSignal<AgentRun[] | null>(null);
+  const [loadError, setLoadError] = createSignal('');
   const filter = () => (query().get('show') as Filter) || 'recent';
   const anyActive = () => (runs() || []).some(isActiveRun);
+  let loadSeq = 0;
 
   const load = async () => {
+    const seq = ++loadSeq;
+    const active = filter() === 'active';
     try {
-      setRuns(await api.listRuns({ project: props.slug, active: filter() === 'active', limit: 100 }));
-    } catch {
-      if (!runs()) setRuns([]);
+      const list = await api.listRuns({ project: props.slug, active, limit: 100 });
+      if (seq !== loadSeq) return;
+      setRuns((prev) => (prev === null ? list : replaceStable(prev, list, (r) => r.id)));
+      setLoadError('');
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      if (!runs()) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+        setRuns([]);
+      }
     }
   };
   let timer: number | undefined;
@@ -56,6 +68,7 @@ export function RunsPage(props: { slug: string; runId?: string }) {
             onChange={(v) => {
               setQuery({ show: v === 'recent' ? '' : v });
               setRuns(null);
+              setLoadError('');
               void load();
             }}
             options={[
@@ -67,72 +80,77 @@ export function RunsPage(props: { slug: string; runId?: string }) {
         <OrchestrateButton slug={props.slug} />
       </div>
 
-      <Show when={runs()} fallback={<div class="loading">Loading…</div>}>
+      <Show when={runs()} fallback={<SkeletonList rows={6} label="Loading runs" />}>
         <Show
-          when={shown().length}
-          fallback={<Empty title={filter() === 'active' ? 'No agent is running' : 'No runs yet'}>Start one from a ticket, or run an orchestrator pass.</Empty>}
+          when={!loadError() || shown().length}
+          fallback={<Empty title="Couldn't load runs">{loadError()}</Empty>}
         >
-          <div class="table-wrap">
-            <table class="table runs">
-              <thead>
-                <tr>
-                  <th>Status</th>
-                  <th>Role</th>
-                  <th>Ticket</th>
-                  <th>Model</th>
-                  <th>Result</th>
-                  <th>Started</th>
-                  <th>Took</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={shown()}>
-                  {(r) => (
-                    <tr
-                      class={`clickable ${props.runId === r.id ? 'selected' : ''}`}
-                      onClick={(e) => {
-                        if (!(e.target as HTMLElement).closest('a')) navigate(`/p/${props.slug}/runs/${r.id}${location.search}`);
-                      }}
-                    >
-                      <td>
-                        <div class="run-status-cell">
-                          <div class="row nowrap">
-                            <A href={`/p/${props.slug}/runs/${r.id}${location.search}`} class="mono" aria-label={`Run ${shortId(r.id)}`}>
-                              <RunStatusBadge status={r.status} />
-                            </A>
-                            <Show when={r.nudge_count > 0}>
-                              <Badge tone="warn" title="The watchdog reminded it to report">
-                                nudged {r.nudge_count}×
-                              </Badge>
-                            </Show>
+          <Show
+            when={shown().length}
+            fallback={<Empty title={filter() === 'active' ? 'No agent is running' : 'No runs yet'}>Start one from a ticket, or run an orchestrator pass.</Empty>}
+          >
+            <div class="table-wrap">
+              <table class="table runs">
+                <thead>
+                  <tr>
+                    <th>Status</th>
+                    <th>Role</th>
+                    <th>Ticket</th>
+                    <th>Model</th>
+                    <th>Result</th>
+                    <th>Started</th>
+                    <th>Took</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={shown()}>
+                    {(r) => (
+                      <tr
+                        class={`clickable ${props.runId === r.id ? 'selected' : ''}`}
+                        onClick={(e) => {
+                          if (!(e.target as HTMLElement).closest('a')) navigate(`/p/${props.slug}/runs/${r.id}${location.search}`);
+                        }}
+                      >
+                        <td>
+                          <div class="run-status-cell">
+                            <div class="row nowrap">
+                              <A href={`/p/${props.slug}/runs/${r.id}${location.search}`} class="mono" aria-label={`Run ${shortId(r.id)}`}>
+                                <RunStatusBadge status={r.status} />
+                              </A>
+                              <Show when={r.nudge_count > 0}>
+                                <Badge tone="warn" title="The watchdog reminded it to report">
+                                  nudged {r.nudge_count}×
+                                </Badge>
+                              </Show>
+                            </div>
+                            <RunActivitySummary run={r} />
                           </div>
-                          <RunActivitySummary run={r} />
-                        </div>
-                      </td>
-                      <td>
-                        <RoleBadge role={r.assumed_role} />
-                      </td>
-                      <td>
-                        <Show when={r.ticket_key} fallback={<span class="muted">{r.schedule_id ? 'schedule' : '—'}</span>}>
-                          <A href={`/p/${props.slug}/t/${r.ticket_key}`} class="mono">
-                            {r.ticket_key}
-                          </A>
-                        </Show>
-                      </td>
-                      <td>{runModel(r)}</td>
-                      <td class="result">
-                        <OutcomeBadge outcome={r.outcome} /> <span class="muted">{firstLine(r.outcome_summary || r.last_error, 100)}</span>
-                      </td>
-                      <td class="nowrap">
-                        <Ago iso={r.started_at || r.created_at} />
-                      </td>
-                      <td class="nowrap">{(now(), duration(r.started_at || r.created_at, r.finished_at))}</td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
-          </div>
+                        </td>
+                        <td>
+                          <RoleBadge role={r.assumed_role} />
+                        </td>
+                        <td>
+                          <Show when={r.ticket_key} fallback={<span class="muted">{r.schedule_id ? 'schedule' : '—'}</span>}>
+                            <A href={`/p/${props.slug}/t/${r.ticket_key}`} class="mono">
+                              {r.ticket_key}
+                            </A>
+                          </Show>
+                        </td>
+                        <td>{runModel(r)}</td>
+                        <td class="result">
+                          <OutcomeBadge outcome={r.outcome} /> <span class="muted">{firstLine(r.outcome_summary || r.last_error, 100)}</span>
+                        </td>
+                        <td class="nowrap">
+                          <Ago iso={r.started_at || r.created_at} />
+                        </td>
+                        <td class="nowrap">{(now(), duration(r.started_at || r.created_at, r.finished_at))}</td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
+          </Show>
         </Show>
       </Show>
 
@@ -149,6 +167,18 @@ export function RunsPage(props: { slug: string; runId?: string }) {
           />
         )}
       </Show>
+    </div>
+  );
+}
+
+function RunSkeleton() {
+  return (
+    <div class="stack" role="status" aria-busy="true" aria-label="Loading run">
+      <Skeleton class="skeleton-title" />
+      <SkeletonList rows={4} />
+      <Skeleton class="skeleton-heading" />
+      <SkeletonList rows={3} />
+      <Skeleton class="skeleton-block" />
     </div>
   );
 }
@@ -226,7 +256,14 @@ export function RunPanel(props: { runId: string; slug: string; onClose: () => vo
         </span>
       }
     >
-      <Show when={data()} fallback={<Show when={missing()} fallback={<div class="loading">Loading…</div>}>{<Empty title="Couldn't load this run">{missing()}</Empty>}</Show>}>
+      <Show
+        when={data()}
+        fallback={
+          <Show when={missing()} fallback={<RunSkeleton />}>
+            <Empty title="Couldn't load this run">{missing()}</Empty>
+          </Show>
+        }
+      >
         {(d) => {
           const r = () => d().run;
           return (

@@ -4,8 +4,8 @@ import { For, Show } from 'solid-js';
 import { QuotaWindow } from '../api';
 import { ago, fullDate } from '../lib/format';
 import { A } from '../lib/router';
-import { Ago, Badge, Popover, now } from '../lib/ui';
-import { capacity, capacityError, providerName, refreshCapacity } from '../models';
+import { Ago, Badge, Popover, Skeleton, SkeletonList, now } from '../lib/ui';
+import { capacity, capacityError, capacityLoaded, providerName, refreshCapacity } from '../models';
 import { can } from '../state';
 
 const tone = (w: QuotaWindow) => {
@@ -36,7 +36,14 @@ export function CapacityWidget() {
       class="capacity"
       trigger={(open, toggle) => (
         <button class="capacity-trigger" aria-expanded={open()} onClick={toggle} title="Model quota">
-          <Show when={capacity()} fallback={<span class="muted small">{capacityError() ? 'quota unavailable' : 'quota…'}</span>}>
+          <Show
+            when={capacity()}
+            fallback={
+              <Show when={capacityLoaded()} fallback={<span class="cap-chip"><Skeleton class="skeleton-chip" /></span>}>
+                <span class="muted small">{capacityError() ? 'quota unavailable' : 'no quota data'}</span>
+              </Show>
+            }
+          >
             {(c) => (
               <For each={c().providers}>
                 {(p) => {
@@ -63,7 +70,14 @@ export function CapacityWidget() {
     >
       {(close) => (
         <div class="capacity-pop">
-          <Show when={capacity()} fallback={<p class="muted">{capacityError() || 'Loading…'}</p>}>
+          <Show
+            when={capacity()}
+            fallback={
+              <Show when={capacityLoaded()} fallback={<SkeletonList rows={4} label="Loading model quota" />}>
+                <p class="muted">{capacityError() || 'No quota data yet.'}</p>
+              </Show>
+            }
+          >
             {(c) => (
               <>
                 <div class="row spread">

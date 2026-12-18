@@ -5,8 +5,8 @@ import { Priority, PRIORITIES, STATUSES, TicketStatus, api } from '../api';
 import { slugify } from '../lib/format';
 import { navigate } from '../lib/router';
 import { toast } from '../lib/toast';
-import { Button, Dialog, Field, Markdown, Segmented, action } from '../lib/ui';
-import { boardSlug, epics, loadBoard, loadProjects, projectBySlug, tickets } from '../state';
+import { Button, Dialog, Field, Markdown, Segmented, Select, Skeleton, action } from '../lib/ui';
+import { boardError, boardLoaded, boardSlug, epics, loadBoard, loadProjects, projectBySlug, tickets } from '../state';
 import { LabelsInput } from './bits';
 
 type Kind = 'ticket' | 'epic' | 'project';
@@ -87,6 +87,13 @@ function NewTicket(props: { slug: string; epicId?: string; onClose: () => void }
   const [labels, setLabels] = createSignal<string[]>([]);
   const project = () => projectBySlug(props.slug);
   const allLabels = createMemo(() => [...new Set(tickets().flatMap((t) => t.labels))].sort());
+  const openEpics = createMemo(() => epics().filter((e) => e.status === 'open'));
+  const epicOptions = createMemo(() => {
+    const id = epicId();
+    if (!id || openEpics().some((e) => e.id === id)) return openEpics();
+    const selected = epics().find((e) => e.id === id);
+    return selected ? [...openEpics(), selected] : [...openEpics(), { id, project_id: '', slug: '', title: 'Selected epic', description: '', status: 'closed' as const }];
+  });
 
   const [busy, submit] = action(async () => {
     if (!title().trim()) throw new Error('Give the ticket a title');
@@ -142,11 +149,12 @@ function NewTicket(props: { slug: string; epicId?: string; onClose: () => void }
           <Field group label="Priority">
             <Segmented value={priority()} options={PRIORITY_OPTS} onChange={setPriority} label="Priority" />
           </Field>
-          <Field label="Epic">
-            <select value={epicId()} onChange={(e) => setEpicId(e.currentTarget.value)}>
-              <option value="">None</option>
-              <For each={epics().filter((e) => e.status === 'open')}>{(ep) => <option value={ep.id}>{ep.title}</option>}</For>
-            </select>
+          <Field label="Epic" hint={boardLoaded() && !boardError() && !openEpics().length && !epicId() ? 'This project has no open epics yet.' : undefined}>
+            <Show when={boardSlug() === props.slug && (boardLoaded() || epics().length)} fallback={<Skeleton class="skeleton-control" label="Loading epics" />}>
+              <Select value={epicId()} items={epicOptions()} valueOf={(e) => e.id} labelOf={(e) => e.title} onChange={setEpicId}>
+                <option value="">None</option>
+              </Select>
+            </Show>
           </Field>
           <Field group label="Labels" hint="swarm-eligible lets foreign agents work on it">
             <LabelsInput value={labels()} onChange={setLabels} suggestions={allLabels()} />

@@ -3,7 +3,7 @@
 import { Ticket, TicketStatus, api, statusLabel } from '../api';
 import { toast, toastError } from '../lib/toast';
 import { promptText } from '../lib/ui';
-import { setTickets, tickets, upsertTicket } from '../state';
+import { markBoardMutation, setTickets, tickets, upsertTicket } from '../state';
 
 export async function moveTicket(t: Ticket, to: TicketStatus): Promise<Ticket | undefined> {
   if (t.status === to) return t;
@@ -21,6 +21,7 @@ export async function moveTicket(t: Ticket, to: TicketStatus): Promise<Ticket | 
     pr = v;
   }
   // Optimistic: move the card now, put it back if the server says no.
+  markBoardMutation();
   const before = tickets();
   setTickets(before.map((x) => (x.id === t.id ? { ...x, status: to } : x)));
   try {

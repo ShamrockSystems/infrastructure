@@ -1,7 +1,7 @@
 // Shared building blocks: buttons with a busy state, labelled fields,
 // dialogs and drawers (Escape, focus kept inside, a guard against losing
 // unsaved edits), confirmation, menus, badges.
-import { JSX, Show, createSignal, onCleanup, onMount, For, splitProps, createUniqueId } from 'solid-js';
+import { JSX, Show, createEffect, createSignal, onCleanup, onMount, For, splitProps, createUniqueId } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { toastError } from './toast';
 import { ago, fullDate } from './format';
@@ -80,6 +80,68 @@ export function Field(props: { label: string; hint?: JSX.Element; children: JSX.
         {inner()}
       </div>
     </Show>
+  );
+}
+
+// Select is a controlled <select> whose value is re-applied whenever its
+// reactive options change. Background refreshes can replace option items
+// (or a selected item can arrive after the first render); without this,
+// removing the selected <option> makes the browser fall back to the first
+// option while Solid's value binding never re-runs because the signal did
+// not change. Items are rendered with <For> so stable item references keep
+// their DOM nodes across refreshes.
+export interface SelectProps<T> {
+  value: string;
+  items: readonly T[];
+  valueOf: (item: T) => string;
+  labelOf: (item: T) => string;
+  disabledOf?: (item: T) => boolean;
+  onChange: (value: string) => void;
+  class?: string;
+  disabled?: boolean;
+  title?: string;
+  id?: string;
+  autofocus?: boolean;
+  'aria-label'?: string;
+  children?: JSX.Element;
+}
+
+export function Select<T>(props: SelectProps<T>) {
+  let el!: HTMLSelectElement;
+  createEffect(() => {
+    const value = props.value;
+    // Touch every option value so adding/removing/replacing options also
+    // re-runs this synchronisation.
+    for (const item of props.items) props.valueOf(item);
+    if (value !== undefined) {
+      queueMicrotask(() => {
+        if (!el) return;
+        const latest = props.value;
+        if (el.value !== latest) el.value = latest;
+      });
+    }
+  });
+  return (
+    <select
+      ref={el}
+      value={props.value}
+      class={props.class}
+      disabled={props.disabled}
+      title={props.title}
+      id={props.id}
+      autofocus={props.autofocus}
+      aria-label={props['aria-label']}
+      onChange={(e) => props.onChange(e.currentTarget.value)}
+    >
+      {props.children}
+      <For each={props.items}>
+        {(item) => (
+          <option value={props.valueOf(item)} disabled={props.disabledOf?.(item)}>
+            {props.labelOf(item)}
+          </option>
+        )}
+      </For>
+    </select>
   );
 }
 
@@ -358,6 +420,24 @@ export function Badge(props: { tone?: 'ok' | 'warn' | 'bad' | 'info' | 'muted' |
     <span class={`badge ${props.tone || 'muted'} ${props.class || ''}`} title={props.title}>
       {props.children}
     </span>
+  );
+}
+
+// Skeletons are cheap CSS shimmer placeholders shown while data loads;
+// empty states are only for a finished load that genuinely has no data.
+export function Skeleton(props: { class?: string; label?: string }) {
+  return props.label
+    ? <div class={`skeleton ${props.class || ''}`} role="status" aria-busy="true" aria-label={props.label} />
+    : <div class={`skeleton ${props.class || ''}`} aria-hidden="true" />;
+}
+
+export function SkeletonList(props: { rows?: number; class?: string; rowClass?: string; label?: string }) {
+  return (
+    <div class={`skeleton-list ${props.class || ''}`} role={props.label ? 'status' : undefined} aria-busy={props.label ? 'true' : undefined} aria-label={props.label}>
+      <For each={Array.from({ length: props.rows ?? 4 })}>
+        {() => <div class={`skeleton ${props.rowClass || 'skeleton-row'}`} aria-hidden="true" />}
+      </For>
+    </div>
   );
 }
 
