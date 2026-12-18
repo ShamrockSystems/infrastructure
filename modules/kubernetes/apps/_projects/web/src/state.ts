@@ -1,9 +1,10 @@
 // App-wide state: the session, the project list, and the open project's
 // board (epics, tickets, active runs), refreshed in the background so
 // agents' changes show up without a reload.
-import { createSignal } from 'solid-js';
+import { batch, createSignal } from 'solid-js';
 import { AgentRun, Epic, MeResponse, Project, Ticket, api, setCSRF, setUnauthorizedHandler } from './api';
 import { setTicketPrefixes } from './lib/markdown';
+import { replaceStable, sameValue } from './lib/stable';
 import { toastError } from './lib/toast';
 
 export const [me, setMe] = createSignal<MeResponse | null>(null);
@@ -13,7 +14,8 @@ const [boardSlug, setBoardSlug] = createSignal('');
 export const [epics, setEpics] = createSignal<Epic[]>([]);
 export const [tickets, setTickets] = createSignal<Ticket[]>([]);
 export const [activeRuns, setActiveRuns] = createSignal<AgentRun[]>([]);
-export const [boardLoading, setBoardLoading] = createSignal(false);
+export const [boardLoaded, setBoardLoaded] = createSignal(false);
+export const [boardError, setBoardError] = createSignal('');
 export { boardSlug };
 
 setUnauthorizedHandler(() => {
@@ -38,7 +40,8 @@ export async function loadMe() {
 export async function loadProjects() {
   try {
     const ps = await api.listProjects();
-    setProjects(ps.filter((p) => !p.archived_at));
+    const active = ps.filter((p) => !p.archived_at);
+    setProjects((prev) => replaceStable(prev, active, (p) => p.id));
     setTicketPrefixes(ps.map((p) => p.key_prefix));
   } catch (err) {
     toastError(err);
@@ -51,28 +54,54 @@ export const projectForKey = (key: string) => {
   return projects().find((p) => p.key_prefix.toUpperCase() === prefix);
 };
 
+// Bumped by local mutations (optimistic moves, ticket updates from the
+// panel) so a background refresh that started before the mutation cannot
+// overwrite it with stale server state when it lands.
+let boardMutationVersion = 0;
+export function markBoardMutation() {
+  boardMutationVersion++;
+}
+
+let boardSeq = 0;
+
 // loadBoard loads a project's epics, tickets and active runs. silent: a
-// background refresh, without the loading state or error toasts.
+// background refresh, without clearing current data or error toasts.
 export async function loadBoard(slug: string, silent = false) {
   if (!slug) return;
   const switching = slug !== boardSlug();
   if (switching) {
-    setBoardSlug(slug);
-    setEpics([]);
-    setTickets([]);
-    setActiveRuns([]);
+    batch(() => {
+      setBoardSlug(slug);
+      setEpics([]);
+      setTickets([]);
+      setActiveRuns([]);
+      setBoardLoaded(false);
+      setBoardError('');
+    });
   }
-  if (!silent) setBoardLoading(true);
+  const seq = ++boardSeq;
+  const mutation = boardMutationVersion;
   try {
     const [eps, tix, runs] = await Promise.all([api.listEpics(slug), api.listTickets(slug), api.listRuns({ project: slug, active: true })]);
-    if (boardSlug() !== slug) return;
-    setEpics(eps || []);
-    setTickets((tix || []).map(normTicket));
-    setActiveRuns(runs || []);
+    if (boardSlug() !== slug || seq !== boardSeq || (silent && mutation !== boardMutationVersion)) return;
+    batch(() => {
+      // Preserve object identity for unchanged items so <For> doesn't tear
+      // down option/row nodes (and lose the user's selection) on every poll.
+      setEpics((prev) => replaceStable(prev, eps || [], (e) => e.id));
+      setTickets((prev) => replaceStable(prev, (tix || []).map(normTicket), (t) => t.id));
+      setActiveRuns((prev) => replaceStable(prev, runs || [], (r) => r.id));
+      setBoardError('');
+      setBoardLoaded(true);
+    });
   } catch (err) {
-    if (!silent) toastError(err);
+    if (!silent && boardSlug() === slug && seq === boardSeq) {
+      setBoardError(err instanceof Error ? err.message : String(err));
+      toastError(err);
+    }
   } finally {
-    if (!silent) setBoardLoading(false);
+    if (boardSlug() === slug && seq === boardSeq) {
+      setBoardLoaded(true);
+    }
   }
 }
 
@@ -85,10 +114,16 @@ export function upsertTicket(raw: Ticket) {
   const t = { ...raw, labels: raw.labels || [] };
   setTickets((ts) => {
     const i = ts.findIndex((x) => x.id === t.id);
-    if (i < 0) return [...ts, t];
-    const next = ts.slice();
+    if (i < 0) {
+      boardMutationVersion++;
+      return [...ts, t];
+    }
     // Keep what only the list endpoint fills in.
-    next[i] = { ...ts[i], ...t, lease: t.lease ?? ts[i].lease, active_run_count: t.active_run_count ?? ts[i].active_run_count };
+    const merged = { ...ts[i], ...t, lease: t.lease ?? ts[i].lease, active_run_count: t.active_run_count ?? ts[i].active_run_count };
+    if (sameValue(ts[i], merged)) return ts;
+    boardMutationVersion++;
+    const next = ts.slice();
+    next[i] = merged;
     return next;
   });
 }

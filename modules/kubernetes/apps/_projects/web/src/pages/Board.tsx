@@ -4,16 +4,16 @@
 // the URL, so a filtered board can be linked and survives a reload. Cards
 // drag between columns; each is a link, so it opens with the keyboard too.
 import { For, Show, createMemo, createSignal } from 'solid-js';
-import { PRIORITIES, Ticket, TicketStatus } from '../api';
+import { Epic, PRIORITIES, Ticket, TicketStatus } from '../api';
 import { FLAG_LABELS, PriorityIcon, TicketFlags } from '../components/bits';
 import { openCreate } from '../components/CreateDialogs';
 import { moveTicket } from '../components/move';
 import { OrchestrateButton } from '../components/Orchestrate';
 import { prNumber } from '../lib/format';
 import { A, query, setQuery, withQuery } from '../lib/router';
-import { Badge, Button, Empty } from '../lib/ui';
+import { Badge, Button, Empty, Select, Skeleton } from '../lib/ui';
 import { modelLabel } from '../models';
-import { activeRuns, boardLoading, can, epics, projectBySlug, tickets } from '../state';
+import { activeRuns, boardError, boardLoaded, boardSlug, can, epics, projectBySlug, tickets } from '../state';
 
 interface Column {
   id: string;
@@ -49,6 +49,17 @@ export function BoardPage(props: { slug: string }) {
 
   const epicById = createMemo(() => new Map(epics().map((e) => [e.id, e])));
   const allLabels = createMemo(() => [...new Set(tickets().flatMap((t) => t.labels))].sort());
+  const epicFilterOptions = createMemo<Epic[]>(() => {
+    const selected = q().get('epic') || '';
+    const list = epics();
+    if (!selected || selected === 'none' || list.some((e) => e.id === selected)) return list;
+    return [...list, { id: selected, project_id: '', slug: '', title: 'Unknown epic', description: '', status: 'closed' }];
+  });
+  const labelFilterOptions = createMemo(() => {
+    const selected = q().get('label') || '';
+    const list = allLabels();
+    return selected && !list.includes(selected) ? [...list, selected] : list;
+  });
   const runsByTicket = createMemo(() => {
     const m = new Map<string, string[]>();
     for (const r of activeRuns()) if (r.ticket_key) m.set(r.ticket_key, [...(m.get(r.ticket_key) || []), modelLabel(r.backend)]);
@@ -187,15 +198,37 @@ export function BoardPage(props: { slug: string }) {
             onInput={(e) => setQuery({ q: e.currentTarget.value })}
             aria-label="Filter tickets"
           />
-          <select value={q().get('epic') || ''} onChange={(e) => setQuery({ epic: e.currentTarget.value })} aria-label="Epic">
-            <option value="">All epics</option>
-            <option value="none">No epic</option>
-            <For each={epics()}>{(ep) => <option value={ep.id}>{ep.title + (ep.status === 'closed' ? ' (closed)' : '')}</option>}</For>
-          </select>
-          <select value={q().get('label') || ''} onChange={(e) => setQuery({ label: e.currentTarget.value })} aria-label="Label">
-            <option value="">Any label</option>
-            <For each={allLabels()}>{(l) => <option value={l}>{l}</option>}</For>
-          </select>
+          <Show
+            when={boardSlug() === props.slug && (boardLoaded() || epics().length || tickets().length)}
+            fallback={
+              <>
+                <Skeleton class="skeleton-control skeleton-filter" label="Loading board filters" />
+                <Skeleton class="skeleton-control skeleton-filter" />
+              </>
+            }
+          >
+            <Select
+              value={q().get('epic') || ''}
+              items={epicFilterOptions()}
+              valueOf={(ep) => ep.id}
+              labelOf={(ep) => ep.title + (ep.status === 'closed' ? ' (closed)' : '')}
+              onChange={(v) => setQuery({ epic: v })}
+              aria-label="Epic"
+            >
+              <option value="">All epics</option>
+              <option value="none">No epic</option>
+            </Select>
+            <Select
+              value={q().get('label') || ''}
+              items={labelFilterOptions()}
+              valueOf={(l) => l}
+              labelOf={(l) => l}
+              onChange={(v) => setQuery({ label: v })}
+              aria-label="Label"
+            >
+              <option value="">Any label</option>
+            </Select>
+          </Show>
           <select value={q().get('priority') || ''} onChange={(e) => setQuery({ priority: e.currentTarget.value })} aria-label="Priority">
             <option value="">Any priority</option>
             <For each={PRIORITIES}>{(p) => <option value={p}>{p}</option>}</For>
@@ -217,58 +250,75 @@ export function BoardPage(props: { slug: string }) {
         <div class="row">
           <OrchestrateButton slug={props.slug} />
           <Show when={can('ticket:create')}>
-            <Button variant="primary" onClick={() => openCreate('ticket', { slug: props.slug, epicId: q().get('epic') || undefined })} title="New ticket (c)">
+            <Button
+              variant="primary"
+              onClick={() => {
+                const epic = q().get('epic') || '';
+                openCreate('ticket', { slug: props.slug, epicId: epic && epic !== 'none' ? epic : undefined });
+              }}
+              title="New ticket (c)"
+            >
               New ticket
             </Button>
           </Show>
         </div>
       </div>
 
-      <Show when={!boardLoading() || tickets().length} fallback={<div class="board-skeleton" aria-busy="true" />}>
+      <Show when={boardSlug() === props.slug && (boardLoaded() || tickets().length)} fallback={<div class="board-skeleton" role="status" aria-busy="true" aria-label="Loading board" />}>
         <Show
-          when={tickets().length}
-          fallback={
-            <Empty title={`${projectBySlug(props.slug)?.name || props.slug} has no tickets yet`}>
-              <Show when={can('ticket:create')}>
-                <Button variant="primary" onClick={() => openCreate('ticket', { slug: props.slug })}>
-                  Create the first ticket
-                </Button>
-              </Show>
-            </Empty>
-          }
+          when={!boardError() || tickets().length}
+          fallback={<Empty title="Couldn't load this board">{boardError()}</Empty>}
         >
-          <div class={`board ${backlogOpen() ? 'with-backlog' : ''}`}>
-            <section
-              class={`column backlog ${backlogOpen() ? 'open' : 'folded'} ${dropTarget() === 'backlog' ? 'drop' : ''}`}
-              {...dropProps('backlog', { drop: 'backlog', statuses: ['backlog'] })}
-              aria-label="Backlog"
-            >
-              <button class="col-head fold" onClick={toggleBacklog} aria-expanded={backlogOpen()} title={backlogOpen() ? 'Fold the backlog' : 'Show the backlog'}>
-                <span class="col-name">Backlog</span>
-                <span class="count">{backlog().length}</span>
-              </button>
-              <Show when={backlogOpen()}>
-                <div class="col-body">
-                  <For each={backlog()}>{(t) => <Card t={t} />}</For>
-                </div>
-              </Show>
-            </section>
-            <For each={COLUMNS}>
-              {(col) => (
-                <section class={`column ${dropTarget() === col.id ? 'drop' : ''}`} {...dropProps(col.id, col)} aria-label={col.label}>
-                  <header class="col-head" title={col.hint}>
-                    <span class="col-name">{col.label}</span>
-                    <span class="count">{inColumn(col.statuses).length}</span>
-                  </header>
+          <Show
+            when={tickets().length}
+            fallback={
+              <Empty title={`${projectBySlug(props.slug)?.name || props.slug} has no tickets yet`}>
+                <Show when={can('ticket:create')}>
+                  <Button variant="primary" onClick={() => openCreate('ticket', { slug: props.slug })}>
+                    Create the first ticket
+                  </Button>
+                </Show>
+              </Empty>
+            }
+          >
+            <div class={`board ${backlogOpen() ? 'with-backlog' : ''}`}>
+              <section
+                class={`column backlog ${backlogOpen() ? 'open' : 'folded'} ${dropTarget() === 'backlog' ? 'drop' : ''}`}
+                {...dropProps('backlog', { drop: 'backlog', statuses: ['backlog'] })}
+                aria-label="Backlog"
+              >
+                <button
+                  class="col-head fold"
+                  onClick={toggleBacklog}
+                  aria-expanded={backlogOpen()}
+                  title={backlogOpen() ? 'Fold the backlog' : 'Show the backlog'}
+                >
+                  <span class="col-name">Backlog</span>
+                  <span class="count">{backlog().length}</span>
+                </button>
+                <Show when={backlogOpen()}>
                   <div class="col-body">
-                    <For each={inColumn(col.statuses)} fallback={<p class="col-empty">{col.hint}</p>}>
-                      {(t) => <Card t={t} />}
-                    </For>
+                    <For each={backlog()}>{(t) => <Card t={t} />}</For>
                   </div>
-                </section>
-              )}
-            </For>
-          </div>
+                </Show>
+              </section>
+              <For each={COLUMNS}>
+                {(col) => (
+                  <section class={`column ${dropTarget() === col.id ? 'drop' : ''}`} {...dropProps(col.id, col)} aria-label={col.label}>
+                    <header class="col-head" title={col.hint}>
+                      <span class="col-name">{col.label}</span>
+                      <span class="count">{inColumn(col.statuses).length}</span>
+                    </header>
+                    <div class="col-body">
+                      <For each={inColumn(col.statuses)} fallback={<p class="col-empty">{col.hint}</p>}>
+                        {(t) => <Card t={t} />}
+                      </For>
+                    </div>
+                  </section>
+                )}
+              </For>
+            </div>
+          </Show>
         </Show>
       </Show>
     </div>

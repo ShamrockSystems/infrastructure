@@ -5,13 +5,21 @@ import { Project, api } from '../api';
 import { openCreate } from '../components/CreateDialogs';
 import { navigate } from '../lib/router';
 import { toast } from '../lib/toast';
-import { Badge, Button, Field, action, confirmAction } from '../lib/ui';
-import { capacity, modelLabel, models } from '../models';
-import { can, epics, loadBoard, loadProjects, me, projectBySlug, tickets } from '../state';
+import { Badge, Button, Field, Select, Skeleton, action, confirmAction } from '../lib/ui';
+import { capacity, capacityLoaded, modelLabel, models } from '../models';
+import { boardError, boardLoaded, boardSlug, can, epics, loadBoard, loadProjects, me, projectBySlug, tickets } from '../state';
 
 export function SettingsPage(props: { slug: string }) {
   return (
-    <Show when={projectBySlug(props.slug)} keyed fallback={<div class="loading">Loading…</div>}>
+    <Show
+      when={projectBySlug(props.slug)}
+      keyed
+      fallback={
+        <div class="page">
+          <Skeleton class="skeleton-panel" label="Loading settings" />
+        </div>
+      }
+    >
       {(p) => <SettingsForm project={p} />}
     </Show>
   );
@@ -146,13 +154,14 @@ function SettingsForm(props: { project: Project }) {
             PRs for review. It runs from the Orchestrate button or a schedule.
           </p>
           <Field label="Model">
-            <select value={orchModel()} onChange={(e) => setOrchModel(e.currentTarget.value)}>
-              <option value="">Default ({modelLabel(capacity()?.policy.orchestrator) || 'the catalog orchestrator'})</option>
-              <For each={models()}>{(m) => <option value={m.id}>{`${m.label} (tier ${m.tier})`}</option>}</For>
-              <Show when={orchModel() && !models().some((m) => m.id === orchModel())}>
-                <option value={orchModel()}>{orchModel()}</option>
-              </Show>
-            </select>
+            <Show when={capacityLoaded()} fallback={<Skeleton class="skeleton-control" label="Loading models" />}>
+              <Select value={orchModel()} items={models()} valueOf={(m) => m.id} labelOf={(m) => `${m.label} (tier ${m.tier})`} onChange={setOrchModel}>
+                <option value="">Default ({modelLabel(capacity()?.policy.orchestrator) || 'the catalog orchestrator'})</option>
+                <Show when={orchModel() && !models().some((m) => m.id === orchModel())}>
+                  <option value={orchModel()}>{orchModel()}</option>
+                </Show>
+              </Select>
+            </Show>
           </Field>
           <label class="check">
             <input
@@ -195,34 +204,41 @@ function SettingsForm(props: { project: Project }) {
             </Button>
           </Show>
         </div>
-        <Show when={epics().length} fallback={<p class="muted">No epics. An epic groups tickets toward one larger goal.</p>}>
-          <table class="table">
-            <tbody>
-              <For each={epics()}>
-                {(ep) => (
-                  <tr class={ep.status === 'closed' ? 'dim' : ''}>
-                    <td>
-                      <strong>{ep.title}</strong>
-                      <div class="muted small mono">{ep.slug}</div>
-                    </td>
-                    <td class="muted">
-                      {counts().get(ep.id)?.open || 0} open / {counts().get(ep.id)?.all || 0} tickets
-                    </td>
-                    <td>
-                      <Badge tone={ep.status === 'open' ? 'ok' : 'muted'}>{ep.status}</Badge>
-                    </td>
-                    <td class="row end">
-                      <Show when={ep.status === 'open' && can('epic:manage')}>
-                        <Button size="sm" variant="ghost" onClick={() => void closeEpic(ep.id, ep.title)}>
-                          Close
-                        </Button>
-                      </Show>
-                    </td>
-                  </tr>
-                )}
-              </For>
-            </tbody>
-          </table>
+        <Show when={boardSlug() === p.slug && (boardLoaded() || epics().length)} fallback={<Skeleton class="skeleton-panel skeleton-panel-sm" label="Loading epics" />}>
+          <Show
+            when={!boardError() || epics().length}
+            fallback={<p class="error-text">Couldn't load epics: {boardError()}</p>}
+          >
+            <Show when={epics().length} fallback={<p class="muted">No epics. An epic groups tickets toward one larger goal.</p>}>
+              <table class="table">
+                <tbody>
+                  <For each={epics()}>
+                    {(ep) => (
+                      <tr class={ep.status === 'closed' ? 'dim' : ''}>
+                        <td>
+                          <strong>{ep.title}</strong>
+                          <div class="muted small mono">{ep.slug}</div>
+                        </td>
+                        <td class="muted">
+                          {counts().get(ep.id)?.open || 0} open / {counts().get(ep.id)?.all || 0} tickets
+                        </td>
+                        <td>
+                          <Badge tone={ep.status === 'open' ? 'ok' : 'muted'}>{ep.status}</Badge>
+                        </td>
+                        <td class="row end">
+                          <Show when={ep.status === 'open' && can('epic:manage')}>
+                            <Button size="sm" variant="ghost" onClick={() => void closeEpic(ep.id, ep.title)}>
+                              Close
+                            </Button>
+                          </Show>
+                        </td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </Show>
+          </Show>
         </Show>
       </section>
 

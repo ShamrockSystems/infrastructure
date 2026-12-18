@@ -4,8 +4,8 @@
 // its Discord thread (a bare public thread in the project's board channel)
 // and the audit trail, saying what changed. Runs on the ticket are listed
 // with a way to start one.
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
-import { AgentRun, ChannelMessage, PRIORITIES, Priority, STATUSES, Ticket, TicketEvent, TicketStatus, api, isActiveRun, statusLabel } from '../api';
+import { For, Show, batch, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { AgentRun, ChannelMessage, Epic, PRIORITIES, Priority, STATUSES, Ticket, TicketEvent, TicketStatus, api, isActiveRun, statusLabel } from '../api';
 import { LabelsInput, OutcomeBadge, PriorityIcon, RoleBadge, RunStatusBadge, TicketFlags, runModel } from '../components/bits';
 import { MarkdownEditor } from '../components/CreateDialogs';
 import { DispatchDialog } from '../components/DispatchDialog';
@@ -13,8 +13,9 @@ import { moveTicket } from '../components/move';
 import { duration, firstLine, fullDate, prNumber } from '../lib/format';
 import { A } from '../lib/router';
 import { toast, toastError } from '../lib/toast';
-import { Ago, Badge, Button, CopyButton, Dialog, Empty, Markdown, action } from '../lib/ui';
-import { can, epics, me, normTicket, tickets, upsertTicket } from '../state';
+import { replaceStable, sameValue } from '../lib/stable';
+import { Ago, Badge, Button, CopyButton, Dialog, Empty, Markdown, Select, Skeleton, SkeletonList, action } from '../lib/ui';
+import { boardLoaded, boardSlug, can, epics, me, normTicket, tickets, upsertTicket } from '../state';
 
 type Entry = { at: string; kind: 'message'; m: ChannelMessage } | { at: string; kind: 'event'; e: TicketEvent };
 
@@ -29,21 +30,29 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
   const [reply, setReply] = createSignal('');
   const [dispatching, setDispatching] = createSignal(false);
   let timelineEnd: HTMLDivElement | undefined;
+  let mutating = 0;
+  let loadSeq = 0;
 
   const load = async (silent = false) => {
+    if (silent && mutating > 0) return;
+    const seq = ++loadSeq;
     try {
       const [data, rs] = await Promise.all([api.getTicket(props.ticketKey), api.listRuns({ ticket: props.ticketKey, limit: 20 })]);
+      if (seq !== loadSeq || (silent && mutating > 0)) return;
       const t = normTicket(data.ticket);
       const grew = (data.messages || []).length + (data.events || []).length > messages().length + events().length;
-      // Don't overwrite a title being typed.
-      if (!editingTitle() || !ticket()) setTicket(t);
-      setEvents(data.events || []);
-      setMessages(data.messages || []);
-      setRuns(rs || []);
-      upsertTicket(t);
+      batch(() => {
+        // Don't overwrite a title being typed.
+        if (!editingTitle() || !ticket()) setTicket((prev) => (prev && sameValue(prev, t) ? prev : t));
+        setEvents((prev) => replaceStable(prev, data.events || [], (e) => e.id));
+        setMessages((prev) => replaceStable(prev, data.messages || [], (m) => m.id));
+        setRuns((prev) => replaceStable(prev, rs || [], (r) => r.id));
+        upsertTicket(t);
+        setMissing('');
+      });
       if (!silent || grew) queueMicrotask(() => timelineEnd?.scrollIntoView({ block: 'end' }));
     } catch (err) {
-      if (!silent) setMissing(err instanceof Error ? err.message : String(err));
+      if (!silent && seq === loadSeq) setMissing(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -53,28 +62,75 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
     onCleanup(() => clearInterval(timer));
   });
 
+  const applyOptimistic = (t: Ticket, patch: Record<string, unknown>): Ticket => {
+    const next = { ...t };
+    if ('title' in patch) next.title = String(patch.title);
+    if ('priority' in patch) next.priority = patch.priority as Priority;
+    if ('epic_id' in patch) next.epic_id = patch.epic_id ? String(patch.epic_id) : undefined;
+    if ('labels' in patch) next.labels = Array.isArray(patch.labels) ? (patch.labels as string[]) : [];
+    if ('pr_url' in patch) next.pr_url = String(patch.pr_url);
+    if ('body_md' in patch) next.body_md = String(patch.body_md);
+    return next;
+  };
+
+  // Apply only the fields a PATCH touched, so a slower response for one
+  // field cannot undo a newer change to another.
+  const applySavedFields = (cur: Ticket, source: Ticket, patch: Record<string, unknown>): Ticket => {
+    const next = { ...cur };
+    if ('title' in patch) next.title = source.title;
+    if ('priority' in patch) next.priority = source.priority;
+    if ('epic_id' in patch) next.epic_id = source.epic_id;
+    if ('labels' in patch) next.labels = source.labels;
+    if ('pr_url' in patch) next.pr_url = source.pr_url;
+    if ('body_md' in patch) next.body_md = source.body_md;
+    if (source.updated_at) next.updated_at = source.updated_at;
+    return next;
+  };
+
   const save = async (patch: Record<string, unknown>, what: string) => {
     const t = ticket();
     if (!t) return;
+    let ok = false;
+    mutating++;
     try {
+      const optimistic = applyOptimistic(t, patch);
+      setTicket((cur) => (cur && cur.id === t.id ? optimistic : cur));
+      upsertTicket(optimistic);
       const updated = normTicket(await api.updateTicket(t.key, patch));
-      setTicket({ ...t, ...updated, lease: t.lease, active_run_count: t.active_run_count });
-      upsertTicket(updated);
+      const merged = applySavedFields(ticket() || updated, updated, patch);
+      setTicket((cur) => (cur && cur.id === t.id ? applySavedFields(cur, updated, patch) : merged));
+      upsertTicket(merged);
       toast(`Saved ${what}`);
-      void load(true);
+      ok = true;
     } catch (err) {
+      const reverted = applySavedFields(ticket() || t, t, patch);
+      setTicket((cur) => (cur && cur.id === t.id ? applySavedFields(cur, t, patch) : reverted));
+      upsertTicket(reverted);
       toastError(err, `Couldn't save ${what}`);
+    } finally {
+      mutating--;
     }
+    if (ok) void load(true);
   };
 
   const setStatus = async (to: TicketStatus) => {
     const t = ticket();
-    if (!t) return;
-    const updated = await moveTicket(t, to);
-    if (updated) {
-      setTicket({ ...t, ...normTicket(updated), lease: t.lease });
-      void load(true);
-    } else setTicket({ ...t }); // put the select back
+    if (!t || t.status === to) return;
+    mutating++;
+    let updated: Ticket | undefined;
+    setTicket((cur) => (cur && cur.id === t.id ? { ...cur, status: to } : cur));
+    try {
+      updated = await moveTicket(t, to);
+      if (updated) {
+        const next = normTicket(updated);
+        setTicket((cur) => (cur && cur.id === t.id ? { ...cur, status: next.status, pr_url: next.pr_url, updated_at: next.updated_at } : next));
+      } else {
+        setTicket((cur) => (cur && cur.id === t.id ? { ...cur, status: t.status, pr_url: t.pr_url } : cur));
+      }
+    } finally {
+      mutating--;
+    }
+    if (updated) void load(true);
   };
 
   const [sending, send] = action(async () => {
@@ -94,6 +150,13 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
 
   const epicName = (id?: string) => epics().find((e) => e.id === id)?.title;
   const allLabels = createMemo(() => [...new Set(tickets().flatMap((t) => t.labels))].sort());
+  const epicOptions = createMemo<Epic[]>(() => {
+    const chosen = ticket()?.epic_id;
+    const list = epics().filter((e) => e.status === 'open' || e.id === chosen);
+    if (!chosen || list.some((e) => e.id === chosen)) return list;
+    const selected = epics().find((e) => e.id === chosen);
+    return selected ? [...list, selected] : [...list, { id: chosen, project_id: '', slug: '', title: 'Selected epic', description: '', status: 'closed' }];
+  });
   const timeline = createMemo<Entry[]>(() =>
     [...messages().map((m) => ({ at: m.created_at, kind: 'message' as const, m })), ...events().map((e) => ({ at: e.created_at, kind: 'event' as const, e }))].sort(
       (a, b) => new Date(a.at).getTime() - new Date(b.at).getTime(),
@@ -116,7 +179,7 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
       }
       headerExtra={<CopyButton text={`${location.origin}/t/${props.ticketKey}`} label="Copy link" />}
     >
-      <Show when={ticket()} fallback={<Show when={missing()} fallback={<div class="loading">Loading…</div>}>{<Empty title="Couldn't open this ticket">{missing()}</Empty>}</Show>}>
+      <Show when={ticket()} fallback={<Show when={missing()} fallback={<TicketSkeleton />}>{<Empty title="Couldn't open this ticket">{missing()}</Empty>}</Show>}>
         {(t) => (
           <div class="ticket">
             <div class="ticket-main">
@@ -275,10 +338,18 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
                 </select>
               </Prop>
               <Prop label="Epic">
-                <select value={t().epic_id || ''} disabled={!canEdit()} onChange={(e) => void save({ epic_id: e.currentTarget.value || null }, 'the epic')}>
-                  <option value="">None</option>
-                  <For each={epics().filter((e) => e.status === 'open' || e.id === t().epic_id)}>{(ep) => <option value={ep.id}>{ep.title}</option>}</For>
-                </select>
+                <Show when={boardSlug() === props.slug && (boardLoaded() || epics().length)} fallback={<Skeleton class="skeleton-control" label="Loading epics" />}>
+                  <Select
+                    value={t().epic_id || ''}
+                    items={epicOptions()}
+                    valueOf={(e) => e.id}
+                    labelOf={(e) => e.title}
+                    disabled={!canEdit()}
+                    onChange={(v) => void save({ epic_id: v || null }, 'the epic')}
+                  >
+                    <option value="">None</option>
+                  </Select>
+                </Show>
               </Prop>
               <Prop label="Labels" group>
                 <Show when={canEdit()} fallback={<span>{t().labels.join(', ') || '—'}</span>}>
@@ -350,6 +421,36 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
         <DispatchDialog ticket={ticket()!} onClose={() => setDispatching(false)} onQueued={() => void load(true)} />
       </Show>
     </Dialog>
+  );
+}
+
+function TicketSkeleton() {
+  return (
+    <div class="ticket" role="status" aria-busy="true" aria-label="Loading ticket">
+      <div class="ticket-main">
+        <Skeleton class="skeleton-title" />
+        <div class="row">
+          <Skeleton class="skeleton-badge" />
+          <Skeleton class="skeleton-badge" />
+        </div>
+        <Skeleton class="skeleton-heading" />
+        <SkeletonList rows={3} />
+        <Skeleton class="skeleton-heading" />
+        <SkeletonList rows={2} />
+        <Skeleton class="skeleton-heading" />
+        <SkeletonList rows={4} />
+      </div>
+      <aside class="ticket-side">
+        <For each={[0, 1, 2, 3, 4]}>
+          {() => (
+            <div class="prop">
+              <Skeleton class="skeleton-prop-label" />
+              <Skeleton class="skeleton-prop-value" />
+            </div>
+          )}
+        </For>
+      </aside>
+    </div>
   );
 }
 

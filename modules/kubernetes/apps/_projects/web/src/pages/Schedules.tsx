@@ -6,8 +6,9 @@ import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from 's
 import { Schedule, api } from '../api';
 import { ORDINALS, WEEKDAYS, describeCron, firstLine, fullDate } from '../lib/format';
 import { toast } from '../lib/toast';
-import { Ago, Badge, Button, Dialog, Empty, Field, Menu, Segmented, action, confirmAction } from '../lib/ui';
-import { modelLabel, models } from '../models';
+import { replaceStable } from '../lib/stable';
+import { Ago, Badge, Button, Dialog, Empty, Field, Menu, Segmented, Select, Skeleton, SkeletonList, action, confirmAction } from '../lib/ui';
+import { capacityLoaded, modelLabel, models } from '../models';
 import { can } from '../state';
 
 const PRESETS = [
@@ -27,14 +28,20 @@ const timeZones = (): string[] => {
 
 export function SchedulesPage(props: { slug: string }) {
   const [items, setItems] = createSignal<Schedule[] | null>(null);
+  const [loadError, setLoadError] = createSignal('');
   const [editing, setEditing] = createSignal<Schedule | 'new' | null>(null);
   const [expanded, setExpanded] = createSignal('');
 
   const load = async () => {
     try {
-      setItems(await api.listSchedules(props.slug));
-    } catch {
-      if (!items()) setItems([]);
+      const list = await api.listSchedules(props.slug);
+      setItems((prev) => (prev === null ? list : replaceStable(prev, list, (s) => s.id)));
+      setLoadError('');
+    } catch (err) {
+      if (!items()) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+        setItems([]);
+      }
     }
   };
   onMount(() => void load());
@@ -70,95 +77,100 @@ export function SchedulesPage(props: { slug: string }) {
           </Button>
         </Show>
       </div>
-      <Show when={items()} fallback={<div class="loading">Loading…</div>}>
+      <Show when={items()} fallback={<SkeletonList rows={5} label="Loading schedules" />}>
         <Show
-          when={items()!.length}
-          fallback={
-            <Empty title="No schedules">
-              A schedule queues an agent run on a cadence: an orchestrator pass every few hours, a weekly audit, a monthly dependency bump.
-            </Empty>
-          }
+          when={!loadError() || items()!.length}
+          fallback={<Empty title="Couldn't load schedules">{loadError()}</Empty>}
         >
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th aria-label="Enabled" />
-                  <th>Name</th>
-                  <th>When</th>
-                  <th>Runs as</th>
-                  <th>Next</th>
-                  <th>Last</th>
-                  <th aria-label="Actions" />
-                </tr>
-              </thead>
-              <tbody>
-                <For each={items()!}>
-                  {(s) => (
-                    <>
-                      <tr class={s.enabled ? '' : 'dim'}>
-                        <td>
-                          <label class="switch" title={s.enabled ? 'Pause' : 'Enable'}>
-                            <input type="checkbox" checked={s.enabled} disabled={!manage()} onChange={() => void toggle(s)} aria-label={`${s.name} enabled`} />
-                            <span />
-                          </label>
-                        </td>
-                        <td>
-                          <button class="link strong" onClick={() => setExpanded(expanded() === s.id ? '' : s.id)} aria-expanded={expanded() === s.id}>
-                            {s.name}
-                          </button>
-                          <div class="muted small">{firstLine(s.prompt_template, 80) || (s.assumed_role === 'orchestrator' ? "The project's orchestrator prompt" : '')}</div>
-                        </td>
-                        <td>
-                          <div>{describeCron(s.cron_expr, s.nth_weekday)}</div>
-                          <div class="muted small mono">
-                            {describeCron(s.cron_expr, s.nth_weekday).startsWith(s.cron_expr) ? s.timezone : `${s.cron_expr} · ${s.timezone}`}
-                          </div>
-                        </td>
-                        <td>
-                          <div>{s.assumed_role}</div>
-                          <div class="muted small">{s.backend === 'auto' || !s.backend ? 'auto' : modelLabel(s.backend)}</div>
-                        </td>
-                        <td class="nowrap">{s.enabled ? <Ago iso={s.next_run_at} /> : <Badge>paused</Badge>}</td>
-                        <td class="nowrap">
-                          <Show when={s.last_run_at} fallback={<span class="muted">never</span>}>
-                            <Ago iso={s.last_run_at} />
-                          </Show>
-                        </td>
-                        <td>
-                          <Show when={manage()}>
-                            <Menu
-                              label="⋯"
-                              ariaLabel={`Actions for ${s.name}`}
-                              size="sm"
-                              variant="ghost"
-                              items={[
-                                { label: 'Run now', onSelect: () => void runNow(s) },
-                                { label: 'Edit', onSelect: () => setEditing(s) },
-                                { label: 'Delete', danger: true, onSelect: () => void remove(s) },
-                              ]}
-                            />
-                          </Show>
-                        </td>
-                      </tr>
-                      <Show when={expanded() === s.id}>
-                        <tr class="expanded">
-                          <td />
-                          <td colSpan={6}>
-                            <pre class="brief">{s.prompt_template || "(empty: uses the project's orchestrator prompt)"}</pre>
-                            <p class="muted small">
-                              Overlap: {s.overlap_policy === 'queue' ? 'queue another run even if the last is still going' : 'skip while the last run is still going'}
-                              {s.next_run_at ? ` · next ${fullDate(s.next_run_at)}` : ''}
-                            </p>
+          <Show
+            when={items()!.length}
+            fallback={
+              <Empty title="No schedules">
+                A schedule queues an agent run on a cadence: an orchestrator pass every few hours, a weekly audit, a monthly dependency bump.
+              </Empty>
+            }
+          >
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th aria-label="Enabled" />
+                    <th>Name</th>
+                    <th>When</th>
+                    <th>Runs as</th>
+                    <th>Next</th>
+                    <th>Last</th>
+                    <th aria-label="Actions" />
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={items()!}>
+                    {(s) => (
+                      <>
+                        <tr class={s.enabled ? '' : 'dim'}>
+                          <td>
+                            <label class="switch" title={s.enabled ? 'Pause' : 'Enable'}>
+                              <input type="checkbox" checked={s.enabled} disabled={!manage()} onChange={() => void toggle(s)} aria-label={`${s.name} enabled`} />
+                              <span />
+                            </label>
+                          </td>
+                          <td>
+                            <button class="link strong" onClick={() => setExpanded(expanded() === s.id ? '' : s.id)} aria-expanded={expanded() === s.id}>
+                              {s.name}
+                            </button>
+                            <div class="muted small">{firstLine(s.prompt_template, 80) || (s.assumed_role === 'orchestrator' ? "The project's orchestrator prompt" : '')}</div>
+                          </td>
+                          <td>
+                            <div>{describeCron(s.cron_expr, s.nth_weekday)}</div>
+                            <div class="muted small mono">
+                              {describeCron(s.cron_expr, s.nth_weekday).startsWith(s.cron_expr) ? s.timezone : `${s.cron_expr} · ${s.timezone}`}
+                            </div>
+                          </td>
+                          <td>
+                            <div>{s.assumed_role}</div>
+                            <div class="muted small">{s.backend === 'auto' || !s.backend ? 'auto' : modelLabel(s.backend)}</div>
+                          </td>
+                          <td class="nowrap">{s.enabled ? <Ago iso={s.next_run_at} /> : <Badge>paused</Badge>}</td>
+                          <td class="nowrap">
+                            <Show when={s.last_run_at} fallback={<span class="muted">never</span>}>
+                              <Ago iso={s.last_run_at} />
+                            </Show>
+                          </td>
+                          <td>
+                            <Show when={manage()}>
+                              <Menu
+                                label="⋯"
+                                ariaLabel={`Actions for ${s.name}`}
+                                size="sm"
+                                variant="ghost"
+                                items={[
+                                  { label: 'Run now', onSelect: () => void runNow(s) },
+                                  { label: 'Edit', onSelect: () => setEditing(s) },
+                                  { label: 'Delete', danger: true, onSelect: () => void remove(s) },
+                                ]}
+                              />
+                            </Show>
                           </td>
                         </tr>
-                      </Show>
-                    </>
-                  )}
-                </For>
-              </tbody>
-            </table>
-          </div>
+                        <Show when={expanded() === s.id}>
+                          <tr class="expanded">
+                            <td />
+                            <td colSpan={6}>
+                              <pre class="brief">{s.prompt_template || "(empty: uses the project's orchestrator prompt)"}</pre>
+                              <p class="muted small">
+                                Overlap: {s.overlap_policy === 'queue' ? 'queue another run even if the last is still going' : 'skip while the last run is still going'}
+                                {s.next_run_at ? ` · next ${fullDate(s.next_run_at)}` : ''}
+                              </p>
+                            </td>
+                          </tr>
+                        </Show>
+                      </>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
+          </Show>
         </Show>
       </Show>
       <Show when={editing()} keyed>
@@ -194,14 +206,17 @@ function ScheduleEditor(props: { slug: string; schedule: Schedule | null; onClos
   const nthValue = () => (useNth() ? { nth: nth(), weekday: weekday() } : null);
 
   let debounce: number | undefined;
+  let previewSeq = 0;
   createEffect(
     on([cron, tz, useNth, nth, weekday], () => {
       clearTimeout(debounce);
+      const seq = ++previewSeq;
       debounce = window.setTimeout(async () => {
         try {
-          setPreview(await api.schedulePreview(cron(), tz(), nthValue()));
+          const p = await api.schedulePreview(cron(), tz(), nthValue());
+          if (seq === previewSeq) setPreview(p);
         } catch (err) {
-          setPreview({ next: [], error: err instanceof Error ? err.message : String(err) });
+          if (seq === previewSeq) setPreview({ next: [], error: err instanceof Error ? err.message : String(err) });
         }
       }, 300);
     }),
@@ -227,12 +242,6 @@ function ScheduleEditor(props: { slug: string; schedule: Schedule | null; onClos
     toast(s ? `Saved ${body.name}` : `Created ${body.name}`);
     props.onSaved();
   });
-
-  const backends = () => {
-    const opts = [{ value: 'auto', label: 'Auto: strongest with budget when it fires' }, ...models().map((m) => ({ value: m.id, label: `${m.label} (tier ${m.tier})` }))];
-    if (!opts.some((o) => o.value === backend())) opts.push({ value: backend(), label: backend() });
-    return opts;
-  };
 
   return (
     <Dialog
@@ -289,7 +298,7 @@ function ScheduleEditor(props: { slug: string; schedule: Schedule | null; onClos
           </span>
         </div>
         <div class="preview">
-          <Show when={preview()} fallback={<span class="muted small">Working out the next runs…</span>}>
+          <Show when={preview()} fallback={<Skeleton class="skeleton-line skeleton-w-60" label="Working out the next runs" />}>
             {(p) => (
               <Show when={!p().error} fallback={<span class="error-text small">{p().error}</span>}>
                 <span class="muted small">Next: </span>
@@ -318,9 +327,14 @@ function ScheduleEditor(props: { slug: string; schedule: Schedule | null; onClos
             />
           </Field>
           <Field label="Model">
-            <select value={backend()} onChange={(e) => setBackend(e.currentTarget.value)}>
-              <For each={backends()}>{(o) => <option value={o.value}>{o.label}</option>}</For>
-            </select>
+            <Show when={capacityLoaded()} fallback={<Skeleton class="skeleton-control" label="Loading models" />}>
+              <Select value={backend()} items={models()} valueOf={(m) => m.id} labelOf={(m) => `${m.label} (tier ${m.tier})`} onChange={setBackend}>
+                <option value="auto">Auto: strongest with budget when it fires</option>
+                <Show when={backend() !== 'auto' && !models().some((m) => m.id === backend())}>
+                  <option value={backend()}>{backend()}</option>
+                </Show>
+              </Select>
+            </Show>
           </Field>
         </div>
         <Field

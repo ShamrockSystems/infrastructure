@@ -1,9 +1,10 @@
 // Access: who (people, workloads, foreign agents) may act in which roles,
 // and what each role can do.
-import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
+import { For, Show, batch, createMemo, createSignal, onMount } from 'solid-js';
 import { Principal, RoleBinding, VirtualRole, api } from '../api';
 import { toast } from '../lib/toast';
-import { Badge, Button, Dialog, Empty, Field, Segmented, action, confirmAction } from '../lib/ui';
+import { replaceStable } from '../lib/stable';
+import { Badge, Button, Dialog, Empty, Field, Segmented, SkeletonList, action, confirmAction } from '../lib/ui';
 import { can, me, projects } from '../state';
 
 export function AdminPage() {
@@ -11,20 +12,26 @@ export function AdminPage() {
   const [roles, setRoles] = createSignal<VirtualRole[]>([]);
   const [bindings, setBindings] = createSignal<RoleBinding[]>([]);
   const [loaded, setLoaded] = createSignal(false);
+  const [loadError, setLoadError] = createSignal('');
   const [adding, setAdding] = createSignal(false);
   const [binding, setBinding] = createSignal<Principal | null>(null);
 
   const load = async () => {
     try {
       const d = await api.getRBAC();
-      setPrincipals(d.principals || []);
-      setRoles(d.roles || []);
-      setBindings(d.bindings || []);
+      batch(() => {
+        setPrincipals((prev) => replaceStable(prev, d.principals || [], (p) => p.id));
+        setRoles((prev) => replaceStable(prev, d.roles || [], (r) => r.name));
+        setBindings((prev) => replaceStable(prev, d.bindings || [], (b) => b.id));
+        setLoadError('');
+      });
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoaded(true);
     }
   };
-  onMount(() => void load().catch(() => {}));
+  onMount(() => void load());
 
   const projectName = (id?: string) => (id ? projects().find((p) => p.id === id)?.slug || 'a project' : 'all projects');
   const bindingsOf = (pid: string) => bindings().filter((b) => b.principal_id === pid);
@@ -64,113 +71,115 @@ export function AdminPage() {
         A principal is a person (Keycloak login), a workload (an agent with a Keycloak token, like herdr) or a foreign agent swarm. It acts in the roles bound
         to it; a role's capabilities decide what it may do. Foreign principals only touch tickets labelled swarm-eligible.
       </p>
-      <Show when={loaded()} fallback={<div class="loading">Loading…</div>}>
-        <section class="card-section">
-          <h2>Principals</h2>
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Identity</th>
-                  <th>Roles</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={principals()} fallback={<tr><td colSpan={3}><Empty title="No principals" /></td></tr>}>
-                  {(p) => (
-                    <tr>
-                      <td>
-                        <strong>{p.display_name}</strong>
-                        <Show when={p.id === me()?.principal?.id}>
-                          <Badge tone="info">you</Badge>
-                        </Show>
-                        <div class="row">
-                          <Badge tone="muted">{p.kind}</Badge>
-                          <Badge tone={p.trust_tier === 'foreign' ? 'bad' : p.trust_tier === 'operator' ? 'accent' : 'ok'}>{p.trust_tier}</Badge>
-                        </div>
-                      </td>
-                      <td class="small">
-                        <div class="mono">{p.issuer}</div>
-                        <div class="muted">
-                          subject <span class="mono">{p.subject}</span>
-                          {p.azp ? (
-                            <>
-                              {' '}
-                              · client <span class="mono">{p.azp}</span>
-                            </>
-                          ) : (
-                            ''
-                          )}
-                        </div>
-                        <Show when={p.discord_actor_id}>
-                          <div class="muted">
-                            Discord <span class="mono">{p.discord_actor_id}</span>
-                          </div>
-                        </Show>
-                      </td>
-                      <td>
-                        <div class="row">
-                          <For each={bindingsOf(p.id)}>
-                            {(b) => (
-                              <span class="chip" title={`in ${projectName(b.project_id)}`}>
-                                {b.role_name}
-                                <Show when={b.project_id}>
-                                  <span class="muted"> · {projectName(b.project_id)}</span>
-                                </Show>
-                                <Show when={canManageBinding(b)}>
-                                  <button aria-label={`Remove ${b.role_name}`} onClick={() => void unbind(b, p)}>
-                                    ×
-                                  </button>
-                                </Show>
-                              </span>
-                            )}
-                          </For>
-                          <Show when={manage() || canBindSome()}>
-                            <Button size="sm" variant="ghost" onClick={() => setBinding(p)}>
-                              + role
-                            </Button>
+      <Show when={loaded()} fallback={<SkeletonList rows={5} label="Loading access" />}>
+        <Show when={!loadError()} fallback={<Empty title="Couldn't load access">{loadError()}</Empty>}>
+          <section class="card-section">
+            <h2>Principals</h2>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Identity</th>
+                    <th>Roles</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={principals()} fallback={<tr><td colSpan={3}><Empty title="No principals" /></td></tr>}>
+                    {(p) => (
+                      <tr>
+                        <td>
+                          <strong>{p.display_name}</strong>
+                          <Show when={p.id === me()?.principal?.id}>
+                            <Badge tone="info">you</Badge>
                           </Show>
-                        </div>
-                      </td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
-          </div>
-        </section>
+                          <div class="row">
+                            <Badge tone="muted">{p.kind}</Badge>
+                            <Badge tone={p.trust_tier === 'foreign' ? 'bad' : p.trust_tier === 'operator' ? 'accent' : 'ok'}>{p.trust_tier}</Badge>
+                          </div>
+                        </td>
+                        <td class="small">
+                          <div class="mono">{p.issuer}</div>
+                          <div class="muted">
+                            subject <span class="mono">{p.subject}</span>
+                            {p.azp ? (
+                              <>
+                                {' '}
+                                · client <span class="mono">{p.azp}</span>
+                              </>
+                            ) : (
+                              ''
+                            )}
+                          </div>
+                          <Show when={p.discord_actor_id}>
+                            <div class="muted">
+                              Discord <span class="mono">{p.discord_actor_id}</span>
+                            </div>
+                          </Show>
+                        </td>
+                        <td>
+                          <div class="row">
+                            <For each={bindingsOf(p.id)}>
+                              {(b) => (
+                                <span class="chip" title={`in ${projectName(b.project_id)}`}>
+                                  {b.role_name}
+                                  <Show when={b.project_id}>
+                                    <span class="muted"> · {projectName(b.project_id)}</span>
+                                  </Show>
+                                  <Show when={canManageBinding(b)}>
+                                    <button aria-label={`Remove ${b.role_name}`} onClick={() => void unbind(b, p)}>
+                                      ×
+                                    </button>
+                                  </Show>
+                                </span>
+                              )}
+                            </For>
+                            <Show when={manage() || canBindSome()}>
+                              <Button size="sm" variant="ghost" onClick={() => setBinding(p)}>
+                                + role
+                              </Button>
+                            </Show>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
+          </section>
 
-        <section class="card-section">
-          <h2>Roles</h2>
-          <div class="roles">
-            <For each={roles()}>
-              {(r) => (
-                <details class="role-card">
-                  <summary>
-                    <strong>{r.name}</strong>
-                    <Show when={r.special}>
-                      {' '}
-                      <Badge tone="accent" title="Additive: never a session's role, cannot be assumed, binds globally">
-                        special
-                      </Badge>
-                    </Show>{' '}
-                    <span class="muted">{r.description}</span>
-                  </summary>
-                  <div class="row">
-                    <For each={r.capabilities}>{(c) => <span class="tag mono">{c}</span>}</For>
-                  </div>
-                  <p class="muted small">
-                    {r.special ? 'Additive: bound globally only, never a session\'s role, never assumable. ' : ''}
-                    {r.require_swarm_eligible ? 'Only swarm-eligible tickets. ' : ''}
-                    {r.require_pr_for_review ? 'Needs a PR to move a ticket to review. ' : ''}
-                    <Show when={!r.special}>Sessions last up to {Math.round(r.max_ttl_seconds / 60)} minutes.</Show>
-                  </p>
-                </details>
-              )}
-            </For>
-          </div>
-        </section>
+          <section class="card-section">
+            <h2>Roles</h2>
+            <div class="roles">
+              <For each={roles()}>
+                {(r) => (
+                  <details class="role-card">
+                    <summary>
+                      <strong>{r.name}</strong>
+                      <Show when={r.special}>
+                        {' '}
+                        <Badge tone="accent" title="Additive: never a session's role, cannot be assumed, binds globally">
+                          special
+                        </Badge>
+                      </Show>{' '}
+                      <span class="muted">{r.description}</span>
+                    </summary>
+                    <div class="row">
+                      <For each={r.capabilities}>{(c) => <span class="tag mono">{c}</span>}</For>
+                    </div>
+                    <p class="muted small">
+                      {r.special ? 'Additive: bound globally only, never a session\'s role, never assumable. ' : ''}
+                      {r.require_swarm_eligible ? 'Only swarm-eligible tickets. ' : ''}
+                      {r.require_pr_for_review ? 'Needs a PR to move a ticket to review. ' : ''}
+                      <Show when={!r.special}>Sessions last up to {Math.round(r.max_ttl_seconds / 60)} minutes.</Show>
+                    </p>
+                  </details>
+                )}
+              </For>
+            </div>
+          </section>
+        </Show>
       </Show>
 
       <Show when={adding()}>

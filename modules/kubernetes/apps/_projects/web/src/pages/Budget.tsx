@@ -9,7 +9,7 @@ import { CatalogModel, CatalogOverrides, CatalogResponse, ModelOverride, PolicyO
 import { fullDate } from '../lib/format';
 import { A } from '../lib/router';
 import { toast, toastError } from '../lib/toast';
-import { Ago, Badge, Button, action, confirmAction } from '../lib/ui';
+import { Ago, Badge, Button, SkeletonList, action, confirmAction } from '../lib/ui';
 import { refreshCapacity } from '../models';
 
 interface Field<T> {
@@ -327,7 +327,7 @@ export function BudgetPage() {
         when={cat()}
         fallback={
           <Show when={loading()} fallback={<div class="error-text">{loadError()}</div>}>
-            <div class="loading">Loading…</div>
+            <SkeletonList rows={6} label="Loading budget" />
           </Show>
         }
       >
