@@ -45,13 +45,19 @@ import (
 // "closed", so closed PRs are only reported below it.
 const prListLimit = 100
 
-// prListFields are the gh pr list --json fields the probe reads.
-const prListFields = "url,number,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,author,isDraft,mergeable,mergeStateStatus,autoMergeRequest"
+// prListFields are the gh pr list --json fields the probe reads. labels is
+// included so Projects stores GitHub labels (e.g. nixbot's ci:ready) from the
+// same single list request (INFRA-131).
+const prListFields = "url,number,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,author,isDraft,mergeable,mergeStateStatus,autoMergeRequest,labels"
 
 // ghAutoMergeRequest is GitHub's PullRequest.autoMergeRequest, non-nil only
 // while auto-merge is armed (INFRA-126).
 type ghAutoMergeRequest struct {
 	EnabledAt string `json:"enabledAt"`
+}
+
+type ghLabel struct {
+	Name string `json:"name"`
 }
 
 // ghPR is one entry of `gh pr list --json <prListFields>`.
@@ -67,9 +73,10 @@ type ghPR struct {
 		Login string `json:"login"`
 		IsBot bool   `json:"is_bot"`
 	} `json:"author"`
-	IsDraft          bool   `json:"isDraft"`
-	Mergeable        string `json:"mergeable"`
-	MergeStateStatus string `json:"mergeStateStatus"`
+	IsDraft          bool      `json:"isDraft"`
+	Mergeable        string    `json:"mergeable"`
+	MergeStateStatus string    `json:"mergeStateStatus"`
+	Labels           []ghLabel `json:"labels"`
 	// AutoMergeRequest is null unless auto-merge is armed.
 	AutoMergeRequest *ghAutoMergeRequest `json:"autoMergeRequest"`
 }
@@ -127,6 +134,12 @@ func buildPRReport(ctx context.Context, project string, targets []model.PRProbeT
 			}
 			continue
 		}
+		labels := make([]string, 0, len(pr.Labels))
+		for _, l := range pr.Labels {
+			if name := strings.TrimSpace(l.Name); name != "" {
+				labels = append(labels, name)
+			}
+		}
 		obs := model.PRObservation{
 			TicketKey:          tg.Key,
 			URL:                pr.URL,
@@ -139,6 +152,7 @@ func buildPRReport(ctx context.Context, project string, targets []model.PRProbeT
 			Author:             pr.Author.Login,
 			Draft:              pr.IsDraft,
 			Mergeable:          model.Mergeable(strings.ToUpper(pr.Mergeable)),
+			GitHubLabels:       labels,
 			MergeStateStatus:   pr.MergeStateStatus,
 			AutoMergeRequested: pr.AutoMergeRequest != nil,
 		}

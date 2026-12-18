@@ -67,6 +67,7 @@ type PullRequest struct {
 	Author        string     `json:"author"`
 	Draft         bool       `json:"draft"`
 	Mergeable     Mergeable  `json:"mergeable"`
+	GitHubLabels  []string   `json:"github_labels,omitempty"`
 	ConflictFiles []string   `json:"conflict_files"`
 	ConflictSince *time.Time `json:"conflict_since,omitempty"`
 	CheckedAt     *time.Time `json:"checked_at,omitempty"`
@@ -88,6 +89,44 @@ type PullRequest struct {
 	QueueState   string     `json:"queue_state,omitempty"`
 
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// PRSummary is the compact stored view of a ticket's open PR the orchestrator
+// brief and get_board expose (INFRA-131): the fields needed to decide whether
+// to mark a PR near-merge (ci:ready) or post a targeted /refresh comment,
+// without any per-PR GitHub call. It comes from the pull_requests row the
+// runner's probe wrote, never from a live GitHub query.
+type PRSummary struct {
+	URL          string     `json:"url,omitempty"`
+	Number       int        `json:"number"`
+	HeadRef      string     `json:"head_ref,omitempty"`
+	HeadSHA      string     `json:"head_sha,omitempty"`
+	BaseRef      string     `json:"base_ref,omitempty"`
+	BaseSHA      string     `json:"base_sha,omitempty"`
+	Draft        bool       `json:"draft"`
+	Author       string     `json:"author,omitempty"`
+	Mergeable    Mergeable  `json:"mergeable"`
+	GitHubLabels []string   `json:"github_labels"`
+	CheckedAt    *time.Time `json:"checked_at,omitempty"`
+}
+
+// HasGitHubLabel reports whether the PR currently carries l on GitHub
+// (according to the stored probe).
+func (s PRSummary) HasGitHubLabel(l string) bool {
+	return slices.Contains(s.GitHubLabels, l)
+}
+
+// Summary returns the compact view of pr for the brief and get_board.
+func (pr PullRequest) Summary() *PRSummary {
+	labels := append([]string(nil), pr.GitHubLabels...)
+	if labels == nil {
+		labels = []string{}
+	}
+	return &PRSummary{
+		URL: pr.PRURL, Number: pr.Number, HeadRef: pr.HeadRef, HeadSHA: pr.HeadSHA,
+		BaseRef: pr.BaseRef, BaseSHA: pr.BaseSHA, Draft: pr.Draft, Author: pr.Author,
+		Mergeable: pr.Mergeable, GitHubLabels: labels, CheckedAt: pr.CheckedAt,
+	}
 }
 
 // CanonicalPRURL normalizes a GitHub pull request URL to
@@ -149,6 +188,7 @@ type PRObservation struct {
 	Author           string    `json:"author"`
 	Draft            bool      `json:"draft"`
 	Mergeable        Mergeable `json:"mergeable"`
+	GitHubLabels     []string  `json:"labels"`
 	MergeStateStatus string    `json:"merge_state_status,omitempty"`
 	ConflictFiles    []string  `json:"conflict_files,omitempty"`
 	// AutoMergeRequested is whether GitHub reports an autoMergeRequest for

@@ -168,6 +168,7 @@ func TestPullRequestsAgainstPostgres(t *testing.T) {
 			TicketKey: review.Key, URL: pr1, Number: 1,
 			HeadRef: "agent/" + strings.ToLower(review.Key), HeadSHA: "h1", BaseRef: "main", BaseSHA: "b1",
 			Author: "app/shamrock-agents", Mergeable: m, ConflictFiles: files,
+			GitHubLabels: []string{"ci:ready", "ci:ready", " "},
 		}
 	}
 
@@ -177,7 +178,8 @@ func TestPullRequestsAgainstPostgres(t *testing.T) {
 		t.Fatalf("first unknown: %+v", res)
 	}
 	got, err := st.GetPullRequest(ctx, pr1)
-	if err != nil || got.Mergeable != model.MergeableUnknown || got.CheckedAt != nil || got.TicketID != review.ID {
+	if err != nil || got.Mergeable != model.MergeableUnknown || got.CheckedAt != nil || got.TicketID != review.ID ||
+		!slices.Equal(got.GitHubLabels, []string{"ci:ready"}) {
 		t.Fatalf("first unknown row: %+v %v", got, err)
 	}
 
@@ -190,8 +192,18 @@ func TestPullRequestsAgainstPostgres(t *testing.T) {
 	}
 	got, _ = st.GetPullRequest(ctx, "https://GITHUB.com/example/repo/pull/1/files")
 	if got.Mergeable != model.MergeableConflicting || !slices.Equal(got.ConflictFiles, []string{"AGENTS.md", "b.go"}) ||
+		!slices.Equal(got.GitHubLabels, []string{"ci:ready"}) ||
 		got.ConflictSince == nil || got.CheckedAt == nil || got.HeadRef != "agent/"+strings.ToLower(review.Key) || got.Author != "app/shamrock-agents" {
 		t.Fatalf("conflicting row: %+v", got)
+	}
+	// The project's stored PR rows are listed in one query for get_board.
+	prs, err := st.ListPullRequestsForProject(ctx, "prs")
+	if err != nil || len(prs) != 1 {
+		t.Fatalf("ListPullRequestsForProject = %+v, %v", prs, err)
+	}
+	if listed, ok := prs[review.ID]; !ok || listed.Number != 1 || listed.GitHubLabels == nil ||
+		!slices.Equal(listed.Summary().GitHubLabels, []string{"ci:ready"}) {
+		t.Fatalf("listed PR row = %+v ok=%v", listed, ok)
 	}
 	since, checked := *got.ConflictSince, *got.CheckedAt
 	if !slices.Contains(labels(review.ID), model.LabelMergeConflict) {
@@ -224,10 +236,14 @@ func TestPullRequestsAgainstPostgres(t *testing.T) {
 	}
 	checked = *got.CheckedAt
 
-	// 4. UNKNOWN keeps the previous state (and its check time).
-	res = report(model.PRReport{Project: "prs", PRs: []model.PRObservation{obs(model.MergeableUnknown)}})
+	// 4. UNKNOWN keeps the previous state (and its check time), while the
+	// GitHub labels still follow the probe (sorted and deduplicated).
+	unknownObs := obs(model.MergeableUnknown)
+	unknownObs.GitHubLabels = []string{"needs-rebase", "ci:ready", "needs-rebase"}
+	res = report(model.PRReport{Project: "prs", PRs: []model.PRObservation{unknownObs}})
 	got, _ = st.GetPullRequest(ctx, pr1)
 	if len(res.Changes) != 0 || got.Mergeable != model.MergeableConflicting || len(got.ConflictFiles) != 2 ||
+		!slices.Equal(got.GitHubLabels, []string{"ci:ready", "needs-rebase"}) ||
 		!got.CheckedAt.Equal(checked) || !slices.Contains(labels(review.ID), model.LabelMergeConflict) || len(mergeEvents()) != 1 {
 		t.Fatalf("unknown changed state: %+v %+v", res, got)
 	}

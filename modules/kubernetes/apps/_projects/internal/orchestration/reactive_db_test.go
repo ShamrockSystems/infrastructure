@@ -561,6 +561,291 @@ func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
 		}
 	})
 
+	// ── INFRA-131: main pushes wake one coalesced pass; queue/tag/branch pushes do not ──
+	t.Run("main push wakes one coalesced pass", func(t *testing.T) {
+		h.t = t
+		h.now = time.Now().UTC().Truncate(time.Microsecond)
+		proj := h.newReactiveProject("orch-push", "OP")
+		push := func(ref string) {
+			h.t.Helper()
+			h.emit(events.Event{
+				Type: events.TypeGithubPush, Source: events.SourceGitHub,
+				ProjectID: proj.ID, Subject: "ShamrockSystems/infrastructure",
+				TrustTier: model.TrustInternal,
+				Data:      events.PushData{Ref: ref, After: "abc123"},
+			})
+			h.process()
+		}
+		push("refs/heads/gh-readonly-queue/main/pr-1-abc123")
+		push("refs/tags/v1.0.0")
+		push("refs/heads/agent/infra-1")
+		if _, _, _, ok := h.pending(proj.ID); ok {
+			t.Fatal("a queue, tag or other-branch push queued an agenda")
+		}
+		if n := h.reactorOnce(); n != 0 {
+			t.Fatalf("queued %d passes without a pending agenda", n)
+		}
+		for i := 0; i < 3; i++ {
+			push("refs/heads/main")
+		}
+		if count, due, _, ok := h.pending(proj.ID); !ok || count != 3 || !due.Equal(h.now.Add(CoalesceQuiet)) {
+			t.Fatalf("after 3 main pushes: count=%d due=%v ok=%v, want 3 due %v", count, due, ok, h.now.Add(CoalesceQuiet))
+		}
+		h.advance(CoalesceQuiet)
+		if n := h.reactorOnce(); n != 1 {
+			t.Fatalf("queued %d passes for the main-push burst, want 1", n)
+		}
+		runs := h.orchestratorRuns(proj)
+		if len(runs) != 1 {
+			t.Fatalf("orchestrator runs = %d, want 1", len(runs))
+		}
+		if !strings.Contains(runs[0].Agenda, events.TypeGithubPush) || !strings.Contains(runs[0].Agenda, "ref=refs/heads/main") {
+			t.Fatalf("agenda lacks the main push:\n%s", runs[0].Agenda)
+		}
+	})
+
+	// ── INFRA-131: foreign review submitted does not wake a pass ──
+	t.Run("foreign review does not wake", func(t *testing.T) {
+		h.t = t
+		h.now = time.Now().UTC().Truncate(time.Microsecond)
+		proj := h.newReactiveProject("orch-foreign-review", "OFR")
+		h.emit(events.Event{
+			Type: events.TypeGithubPullRequestReviewSubmitted, Source: events.SourceGitHub,
+			ProjectID: proj.ID, Subject: "ShamrockSystems/infrastructure#7",
+			TrustTier: model.TrustForeign,
+			Data:      events.PullRequestReviewData{State: "APPROVED"},
+		})
+		h.process()
+		if _, _, _, ok := h.pending(proj.ID); ok {
+			t.Fatal("a foreign review queued an agenda")
+		}
+		h.advance(CoalesceQuiet)
+		if n := h.reactorOnce(); n != 0 {
+			t.Fatalf("queued %d passes for a foreign review", n)
+		}
+		// An internal review still wakes.
+		h.emit(events.Event{
+			Type: events.TypeGithubPullRequestReviewSubmitted, Source: events.SourceGitHub,
+			ProjectID: proj.ID, Subject: "ShamrockSystems/infrastructure#7",
+			TrustTier: model.TrustInternal,
+			Data:      events.PullRequestReviewData{State: "APPROVED"},
+		})
+		h.process()
+		if count, _, _, ok := h.pending(proj.ID); !ok || count != 1 {
+			t.Fatalf("internal review pending: count=%d ok=%v, want 1", count, ok)
+		}
+		if err := h.st.DeleteOrchestrationPending(ctx, proj.ID); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// ── INFRA-131: a burst of merges + review approvals coalesces and respects 6/h ──
+	t.Run("merge and review burst coalesces and rate limits", func(t *testing.T) {
+		h.t = t
+		h.now = time.Now().UTC().Truncate(time.Microsecond)
+		proj := h.newReactiveProject("orch-merge-burst", "OMB")
+		// Five earlier orchestrator passes this hour: the coalesced burst will
+		// be the sixth, and the next one must wait for the sliding hour.
+		for i := 0; i < MaxPassesPerHour-1; i++ {
+			if _, err := h.st.CreateRun(ctx, model.AgentRun{
+				ProjectID: proj.ID, AssumedRole: "orchestrator", Backend: "test:orchestrator",
+				Prompt: "earlier", Status: model.RunFinished,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tk, err := h.st.CreateTicket(ctx, store.CreateTicketParams{
+			ProjectID: proj.ID, Title: "Near merge", Status: model.StatusReady, SourceTrust: model.TrustInternal,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.process()
+		for i := 1; i <= 3; i++ {
+			h.emit(events.Event{
+				Type: events.TypeGithubPullRequestClosed, Source: events.SourceGitHub,
+				ProjectID: proj.ID, Subject: fmt.Sprintf("ShamrockSystems/infrastructure#%d", i),
+				TrustTier: model.TrustInternal,
+				Data:      events.PullRequestData{Number: i, Merged: true},
+			})
+		}
+		for i := 0; i < 2; i++ {
+			h.emit(events.Event{
+				Type: events.TypeGithubPullRequestReviewSubmitted, Source: events.SourceGitHub,
+				ProjectID: proj.ID, Subject: "ShamrockSystems/infrastructure#9",
+				TrustTier: model.TrustInternal,
+				Data:      events.PullRequestReviewData{State: "APPROVED"},
+			})
+		}
+		if _, err := h.st.UpdateTicket(ctx, tk.ID, store.UpdateTicketParams{Labels: []string{"review-approved"}, HasLabels: true}, nil, "system"); err != nil {
+			t.Fatal(err)
+		}
+		h.process()
+		if count, due, _, ok := h.pending(proj.ID); !ok || count != 6 || !due.Equal(h.now.Add(CoalesceQuiet)) {
+			t.Fatalf("after merge/review burst: count=%d due=%v ok=%v, want 6 due %v", count, due, ok, h.now.Add(CoalesceQuiet))
+		}
+		if n := h.reactorOnce(); n != 0 {
+			t.Fatalf("queued %d passes before quiet elapsed", n)
+		}
+		h.advance(CoalesceQuiet)
+		if n := h.reactorOnce(); n != 1 {
+			t.Fatalf("queued %d passes for the coalesced burst, want 1", n)
+		}
+		runs := h.orchestratorRuns(proj)
+		if len(runs) != MaxPassesPerHour {
+			t.Fatalf("orchestrator runs = %d, want %d (5 earlier + 1 coalesced)", len(runs), MaxPassesPerHour)
+		}
+		var pass model.AgentRun
+		for _, r := range runs {
+			if r.Status == model.RunQueued {
+				pass = r
+			}
+		}
+		if pass.ID == "" {
+			t.Fatalf("no queued pass among %+v", runs)
+		}
+		for _, want := range []string{events.TypeGithubPullRequestClosed, events.TypeGithubPullRequestReviewSubmitted, events.TypeTicketUpdated, tk.Key} {
+			if !strings.Contains(pass.Agenda, want) {
+				t.Fatalf("coalesced agenda lacks %q:\n%s", want, pass.Agenda)
+			}
+		}
+		// Finish the pass so the next burst is not blocked by an active run.
+		orchCaller := auth.WithCaller(ctx, auth.Caller{
+			Principal:  model.Principal{TrustTier: model.TrustInternal},
+			SessionRef: model.RunSessionRef(pass.ID),
+		})
+		if _, err := h.st.CloseRun(orchCaller, pass.ID, model.RunFinished, model.OutcomeDone, "pass done", ""); err != nil {
+			t.Fatal(err)
+		}
+		h.process()
+		// Another merge and approval in the same hour must not queue a 7th pass.
+		h.emit(events.Event{
+			Type: events.TypeGithubPullRequestClosed, Source: events.SourceGitHub,
+			ProjectID: proj.ID, Subject: "ShamrockSystems/infrastructure#10",
+			TrustTier: model.TrustInternal, Data: events.PullRequestData{Number: 10, Merged: true},
+		})
+		h.emit(events.Event{
+			Type: events.TypeGithubPullRequestReviewSubmitted, Source: events.SourceGitHub,
+			ProjectID: proj.ID, Subject: "ShamrockSystems/infrastructure#10",
+			TrustTier: model.TrustInternal, Data: events.PullRequestReviewData{State: "APPROVED"},
+		})
+		h.process()
+		h.advance(CoalesceQuiet)
+		if n := h.reactorOnce(); n != 0 {
+			t.Fatalf("rate-limited hour queued %d passes, want 0", n)
+		}
+		if _, _, _, ok := h.pending(proj.ID); !ok {
+			t.Fatal("rate-limited agenda was dropped")
+		}
+		h.advance(time.Hour)
+		if n := h.reactorOnce(); n != 1 {
+			t.Fatalf("queued %d passes after the hour slid, want 1", n)
+		}
+		if got := len(h.orchestratorRuns(proj)); got != MaxPassesPerHour+1 {
+			t.Fatalf("orchestrator runs = %d, want %d", got, MaxPassesPerHour+1)
+		}
+	})
+
+	// ── INFRA-131: trigger filter reconciliation upgrades existing reactive projects ──
+	t.Run("trigger filter reconciliation", func(t *testing.T) {
+		h.t = t
+		h.now = time.Now().UTC().Truncate(time.Microsecond)
+		proj, err := h.st.CreateProject(ctx, "orch-reconcile", "ORC", "Reconcile", "", nil, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mkSub := func(note string, filter subscriptions.Filter, where string) subscriptions.Subscription {
+			sub, err := h.st.CreateSubscription(ctx, store.CreateSubscriptionParams{
+				ProjectID: proj.ID, OwnerKind: subscriptions.OwnerTrigger,
+				Filter: filter, WhereExpr: where, AfterSeq: 0,
+				ExpiresAt: h.now.Add(triggerDuration), Note: note, Recurring: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return sub
+		}
+		// Pre-INFRA-131 shape: review_verdict without a trust floor, an
+		// unchanged PR-closed trigger, and an obsolete trigger note.
+		oldReview := mkSub(TriggerReviewVerdict, subscriptions.Filter{
+			Types: []string{events.TypeGithubPullRequestReviewSubmitted}, Project: proj.Slug, Source: events.SourceGitHub,
+		}, "")
+		keepPR := mkSub(TriggerPRClosed, subscriptions.Filter{
+			Types: []string{events.TypeGithubPullRequestClosed}, Project: proj.Slug, Source: events.SourceGitHub,
+		}, "")
+		obsolete := mkSub(TriggerNotePrefix+"legacy", subscriptions.Filter{
+			Types: []string{events.TypeTicketCreated}, Project: proj.Slug, Source: events.SourceProjects,
+		}, "")
+
+		mode := model.OrchestrationModeReactive
+		proj, err = h.st.UpdateProject(ctx, proj.Slug, store.UpdateProjectParams{OrchestrationMode: &mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest, err := h.st.LatestEventSeq(ctx, proj.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := SyncProjectTriggers(ctx, h.st, proj, h.now); err != nil {
+			t.Fatal(err)
+		}
+		subs := h.triggerSubs(proj)
+		if len(subs) != len(TriggerSpecs(proj.Slug)) {
+			t.Fatalf("trigger subscriptions = %d, want %d", len(subs), len(TriggerSpecs(proj.Slug)))
+		}
+		byNote := map[string]subscriptions.Subscription{}
+		for _, sub := range subs {
+			if _, dup := byNote[sub.Note]; dup {
+				t.Fatalf("duplicate open trigger %s", sub.Note)
+			}
+			byNote[sub.Note] = sub
+		}
+		review, ok := byNote[TriggerReviewVerdict]
+		if !ok || review.Filter.MinTrust != model.TrustInternal || review.ID == oldReview.ID {
+			t.Fatalf("review trigger not reconciled: %+v (old id %s)", review, oldReview.ID)
+		}
+		if _, ok := byNote[TriggerDefaultBranchPush]; !ok {
+			t.Fatal("default-branch push trigger missing after sync")
+		}
+		if _, ok := byNote[TriggerReviewLabel]; !ok {
+			t.Fatal("review-label ticket.updated trigger missing after sync")
+		}
+		if kept, ok := byNote[TriggerPRClosed]; !ok || kept.ID != keepPR.ID || kept.AfterSeq != keepPR.AfterSeq {
+			t.Fatalf("unchanged trigger recreated: %+v, want id %s after %d", kept, keepPR.ID, keepPR.AfterSeq)
+		}
+		for _, sub := range subs {
+			if sub.Note == TriggerPRClosed {
+				continue
+			}
+			if sub.AfterSeq != latest {
+				t.Fatalf("new/changed trigger %s starts at %d, want latest %d (no replay)", sub.Note, sub.AfterSeq, latest)
+			}
+		}
+		for name, id := range map[string]string{"old review": oldReview.ID, "obsolete": obsolete.ID} {
+			sub, err := h.st.GetSubscription(ctx, id)
+			if err != nil || sub.Status != subscriptions.StatusCancelled {
+				t.Fatalf("%s subscription = %+v, %v; want cancelled", name, sub, err)
+			}
+		}
+		// A second sync is idempotent: same open subscriptions, same ids.
+		before := map[string]string{}
+		for _, sub := range subs {
+			before[sub.Note] = sub.ID
+		}
+		if err := SyncProjectTriggers(ctx, h.st, proj, h.now); err != nil {
+			t.Fatal(err)
+		}
+		after := h.triggerSubs(proj)
+		if len(after) != len(before) {
+			t.Fatalf("second sync changed trigger count: %d -> %d", len(before), len(after))
+		}
+		for _, sub := range after {
+			if before[sub.Note] != sub.ID {
+				t.Fatalf("second sync recreated %s: %s -> %s", sub.Note, before[sub.Note], sub.ID)
+			}
+		}
+	})
+
 	// ── scheduled mode installs no triggers and queues no event passes ──
 	t.Run("scheduled mode", func(t *testing.T) {
 		h.t = t

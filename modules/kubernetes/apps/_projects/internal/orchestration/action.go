@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -172,6 +173,28 @@ func (a *TriggerAction) Deliver(ctx context.Context, tx pgx.Tx, sub subscription
 		// status.
 		var d events.TicketCreatedData
 		if !decodeEventData(ev, &d) || d.Status != model.StatusTriage {
+			return nil
+		}
+	case TriggerReviewVerdict:
+		// The filter's MinTrust floor excludes foreign reviewers; keep a Go
+		// check so an outdated stored subscription cannot wake a pass for a
+		// public reviewer's review.
+		if ev.TrustTier != model.TrustInternal && ev.TrustTier != model.TrustOperator {
+			return nil
+		}
+	case TriggerDefaultBranchPush:
+		// Only a push to the default branch wakes a pass; queue builds
+		// (gh-readonly-queue/*), tags and other branches never do.
+		var d events.PushData
+		if !decodeEventData(ev, &d) || strings.TrimSpace(d.Ref) != "refs/heads/main" {
+			return nil
+		}
+	case TriggerReviewLabel:
+		// Only the review-approved / changes-requested label additions are
+		// near-merge signals; other ticket edits stay out of the agenda.
+		var d events.TicketUpdatedData
+		if !decodeEventData(ev, &d) ||
+			(!slices.Contains(d.LabelsAdded, LabelReviewApproved) && !slices.Contains(d.LabelsAdded, LabelChangesRequested)) {
 			return nil
 		}
 	}

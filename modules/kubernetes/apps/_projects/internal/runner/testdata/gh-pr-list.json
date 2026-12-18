@@ -1,6 +1,9 @@
 [
   {
-    "author": {"is_bot": true, "login": "app/shamrock-agents"},
+    "author": {
+      "is_bot": true,
+      "login": "app/shamrock-agents"
+    },
     "baseRefName": "main",
     "baseRefOid": "e748288642de717c3e9f56de248c2e709d0ec130",
     "headRefName": "agent/infra-66",
@@ -10,10 +13,21 @@
     "mergeStateStatus": "DIRTY",
     "mergeable": "CONFLICTING",
     "number": 152,
-    "url": "https://github.com/ShamrockSystems/infrastructure/pull/152"
+    "url": "https://github.com/ShamrockSystems/infrastructure/pull/152",
+    "labels": [
+      {
+        "name": "ci:ready"
+      },
+      {
+        "name": "needs-rebase"
+      }
+    ]
   },
   {
-    "author": {"is_bot": true, "login": "app/shamrock-agents"},
+    "author": {
+      "is_bot": true,
+      "login": "app/shamrock-agents"
+    },
     "baseRefName": "main",
     "baseRefOid": "e748288642de717c3e9f56de248c2e709d0ec130",
     "headRefName": "agent/infra-90",
@@ -23,10 +37,14 @@
     "mergeStateStatus": "CLEAN",
     "mergeable": "MERGEABLE",
     "number": 160,
-    "url": "https://github.com/ShamrockSystems/infrastructure/pull/160"
+    "url": "https://github.com/ShamrockSystems/infrastructure/pull/160",
+    "labels": []
   },
   {
-    "author": {"is_bot": true, "login": "app/shamrock-agents"},
+    "author": {
+      "is_bot": true,
+      "login": "app/shamrock-agents"
+    },
     "baseRefName": "main",
     "baseRefOid": "e748288642de717c3e9f56de248c2e709d0ec130",
     "headRefName": "agent/infra-91",
@@ -36,10 +54,18 @@
     "mergeStateStatus": "UNKNOWN",
     "mergeable": "UNKNOWN",
     "number": 161,
-    "url": "https://github.com/ShamrockSystems/infrastructure/pull/161"
+    "url": "https://github.com/ShamrockSystems/infrastructure/pull/161",
+    "labels": [
+      {
+        "name": "ci:ready"
+      }
+    ]
   },
   {
-    "author": {"is_bot": false, "login": "octocat"},
+    "author": {
+      "is_bot": false,
+      "login": "octocat"
+    },
     "baseRefName": "main",
     "baseRefOid": "e748288642de717c3e9f56de248c2e709d0ec130",
     "headRefName": "agent/infra-92",
@@ -49,6 +75,7 @@
     "mergeStateStatus": "DIRTY",
     "mergeable": "CONFLICTING",
     "number": 162,
-    "url": "https://github.com/ShamrockSystems/infrastructure/pull/162"
+    "url": "https://github.com/ShamrockSystems/infrastructure/pull/162",
+    "labels": []
   }
 ]

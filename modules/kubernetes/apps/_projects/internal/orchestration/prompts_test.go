@@ -143,6 +143,63 @@ func TestOrchestratorPromptReportsOnce(t *testing.T) {
 	}
 }
 
+// TestOrchestratorPromptNearMergeRefresh covers INFRA-131: the prompt's
+// near-merge / refresh step sits after the brief steps (before Finish),
+// reads stored PR fields, marks approved PRs ci:ready as shamrock-agents,
+// removes the mark on changes-requested, relies on nixbot's automatic
+// near-merge refresh after a main move and posts /refresh only for a
+// specific PR when needed, without approving, merging, force-pushing or
+// fanning out over all open PRs.
+func TestOrchestratorPromptNearMergeRefresh(t *testing.T) {
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
+	iBacklog := strings.Index(p, "J. backlog (whenever the pass has spare capacity)")
+	iK := strings.Index(p, "K. near_merge_refresh:")
+	iFinish := strings.Index(p, "## 3. Finish")
+	if iBacklog < 0 || iK < 0 || iFinish < 0 || !(iBacklog < iK && iK < iFinish) {
+		t.Fatalf("near-merge step must sit between backlog and Finish: J=%d K=%d Finish=%d", iBacklog, iK, iFinish)
+	}
+	section := p[iK:iFinish]
+	for _, want := range []string{
+		"github_labels",
+		"pr.number",
+		"head_sha", "base_sha", "mergeable", "draft",
+		"ticket.updated adding review-approved",
+		"github.pull_request_review.submitted with state APPROVED",
+		"review-approved",
+		"non-draft",
+		"gh pr edit <n> --repo ShamrockSystems/infrastructure --add-label ci:ready",
+		"shamrock-agents",
+		"changes-requested",
+		"gh pr edit <n> --repo ShamrockSystems/infrastructure --remove-label ci:ready",
+		"github.push agenda for refs/heads/main",
+		"automatic near-merge refresh",
+		`mode "near"`,
+		"Never fan out /refresh over all open PRs",
+		"gh pr comment <n> --repo ShamrockSystems/infrastructure --body /refresh",
+		"not marked ci:ready",
+		"last refresh failed",
+		"explicitly requested",
+		"POST /api/repos/github/ShamrockSystems/infrastructure/pulls/<n>/refresh",
+		"Never approve, merge, enqueue, arm, force-push, or edit protections",
+		"another ticket's PR",
+		"Report every label added/removed and every /refresh comment",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("near-merge/refresh step lacks %q:\n%s", want, section)
+		}
+	}
+	// The stored PR fields are described in the read-state and finish summary.
+	for _, want := range []string{
+		"near_merge (review-approved in-review PRs)",
+		"stored pr summary (number, head/base SHA, draft, mergeable, github_labels)",
+		"PR near-merge/refresh:",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("orchestrator prompt lacks %q", want)
+		}
+	}
+}
+
 func TestReviewPrompt(t *testing.T) {
 	p := ReviewPrompt(model.Ticket{Key: "INFRA-9", Title: "x", PRURL: "https://github.com/o/r/pull/12"}, "12")
 	for _, want := range []string{"gh pr diff 12", "gh pr review 12 --comment", "Never --approve", "verdict"} {

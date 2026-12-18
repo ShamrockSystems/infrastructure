@@ -55,7 +55,8 @@ func TestParsePRListFixture(t *testing.T) {
 		conflict.Author.IsBot != true ||
 		conflict.IsDraft ||
 		conflict.Mergeable != "CONFLICTING" ||
-		conflict.MergeStateStatus != "DIRTY" {
+		conflict.MergeStateStatus != "DIRTY" ||
+		len(conflict.Labels) != 2 || conflict.Labels[0].Name != "ci:ready" || conflict.Labels[1].Name != "needs-rebase" {
 		t.Fatalf("PR 152 decoded as %+v", conflict)
 	}
 	if draft := byNumber[160]; !draft.IsDraft || draft.Mergeable != "MERGEABLE" || draft.MergeStateStatus != "CLEAN" {
@@ -132,6 +133,7 @@ func TestBuildPRReport(t *testing.T) {
 		conflict.Draft ||
 		conflict.Mergeable != model.MergeableConflicting ||
 		conflict.MergeStateStatus != "DIRTY" ||
+		!slices.Equal(conflict.GitHubLabels, []string{"ci:ready", "needs-rebase"}) ||
 		!slices.Equal(conflict.ConflictFiles, []string{"model.go", "AGENTS.md"}) {
 		t.Fatalf("PR 152 observation: %+v", conflict)
 	}
@@ -140,7 +142,8 @@ func TestBuildPRReport(t *testing.T) {
 		t.Fatalf("PR 160 observation: %+v", mergeable)
 	}
 	if unknown := byNumber[161]; unknown.TicketKey != "INFRA-161" ||
-		unknown.Mergeable != model.MergeableUnknown || unknown.ConflictFiles != nil {
+		unknown.Mergeable != model.MergeableUnknown || unknown.ConflictFiles != nil ||
+		!slices.Equal(unknown.GitHubLabels, []string{"ci:ready"}) {
 		t.Fatalf("PR 161 observation: %+v", unknown)
 	}
 	if cross := byNumber[162]; cross.TicketKey != "INFRA-162" || !cross.CrossRepo ||
