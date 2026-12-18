@@ -214,11 +214,14 @@ func LoadRunner() Config {
 		CloudMaxConcurrent:   envIntOr("PROJECTS_LANE_CLOUD_MAX", 3),
 		RunnerPollIntervalMs: envIntOr("PROJECTS_RUNNER_POLL_MS", 2000),
 
+		// Workers may legitimately run a full day (long builds, waiting out
+		// CI or review); parked time is already excluded from the cap. The
+		// orchestrator pass stays short at 30m.
 		IdleNudgeAfter:         envDurationOr("PROJECTS_RUN_IDLE_NUDGE_AFTER", 90*time.Second),
 		NudgeInterval:          envDurationOr("PROJECTS_RUN_NUDGE_INTERVAL", 4*time.Minute),
 		MaxNudges:              envIntOr("PROJECTS_RUN_MAX_NUDGES", 2),
 		BlockedTimeout:         envDurationOr("PROJECTS_RUN_BLOCKED_TIMEOUT", 15*time.Minute),
-		WorkerMaxRuntime:       envDurationOr("PROJECTS_RUN_WORKER_MAX", 2*time.Hour),
+		WorkerMaxRuntime:       envDurationOr("PROJECTS_RUN_WORKER_MAX", 24*time.Hour),
 		OrchestratorMaxRuntime: envDurationOr("PROJECTS_RUN_ORCHESTRATOR_MAX", 30*time.Minute),
 		StaleAdoptIdle:         envDurationOr("PROJECTS_RUN_STALE_ADOPT_IDLE", 30*time.Minute),
 
