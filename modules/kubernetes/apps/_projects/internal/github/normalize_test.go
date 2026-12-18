@@ -50,61 +50,61 @@ func TestNormalizeFixtures(t *testing.T) {
 		{
 			fixture: "pull_request_opened.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestOpened, wantTrust: model.TrustOperator,
-			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "GreenCappuccino", Branch: "agent/infra-55"},
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "GreenCappuccino", Branch: "agent/infra-55", BaseRef: "main"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
 			fixture: "pull_request_closed_merged.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestClosed, wantTrust: model.TrustOperator,
-			wantData:     events.PullRequestData{Number: 135, Merged: true, HeadSHA: "abc123headsha456", MergeSHA: mergedSHA, MergeCommitSHA: mergedSHA, MergedAt: mergedAt, Actor: "GreenCappuccino", Branch: "agent/infra-55"},
+			wantData:     events.PullRequestData{Number: 135, Merged: true, HeadSHA: "abc123headsha456", MergeSHA: mergedSHA, MergeCommitSHA: mergedSHA, MergedAt: mergedAt, Actor: "GreenCappuccino", Branch: "agent/infra-55", BaseRef: "main"},
 			wantMergeSHA: mergedSHA, wantMergedAt: mergedAt, wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135, wantMerged: true,
 		},
 		{
 			fixture: "pull_request_closed_unmerged.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestClosed, wantTrust: model.TrustInternal,
-			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-agents[bot]", Branch: "agent/infra-55"},
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-agents[bot]", Branch: "agent/infra-55", BaseRef: "main"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
 			fixture: "pull_request_reopened.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestReopened, wantTrust: model.TrustInternal,
-			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "org-member", Branch: "agent/infra-55"},
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "org-member", Branch: "agent/infra-55", BaseRef: "main"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
 			fixture: "pull_request_synchronize.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestSynchronize, wantTrust: model.TrustInternal,
-			wantData:  events.PullRequestData{Number: 135, HeadSHA: "def456newsha", Actor: "org-collaborator", Branch: "agent/infra-55"},
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "def456newsha", Actor: "org-collaborator", Branch: "agent/infra-55", BaseRef: "main"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
 			fixture: "pull_request_ready_for_review.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestReadyForReview, wantTrust: model.TrustForeign,
-			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "random-contributor", Branch: "agent/infra-55"},
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "random-contributor", Branch: "agent/infra-55", BaseRef: "main"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
 			fixture: "pull_request_enqueued.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestEnqueued, wantTrust: model.TrustInternal,
-			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-agents[bot]", Branch: "agent/infra-55"},
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-agents[bot]", Branch: "agent/infra-55", BaseRef: "main"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
 			fixture: "pull_request_dequeued.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestDequeued, wantTrust: model.TrustInternal,
-			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-ci[bot]", Branch: "agent/infra-55", Reason: "CI_FAILURE"},
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-ci[bot]", Branch: "agent/infra-55", Reason: "CI_FAILURE", BaseRef: "main"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
 			fixture: "pull_request_auto_merge_enabled.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestAutoMergeEnabled, wantTrust: model.TrustInternal,
-			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-agents[bot]", Branch: "agent/infra-55"},
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-agents[bot]", Branch: "agent/infra-55", BaseRef: "main"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
 			fixture: "pull_request_auto_merge_disabled.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestAutoMergeDisabled, wantTrust: model.TrustOperator,
-			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "GreenCappuccino", Branch: "agent/infra-55"},
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "GreenCappuccino", Branch: "agent/infra-55", BaseRef: "main"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
@@ -288,6 +288,9 @@ func TestMarkReconciledFixtures(t *testing.T) {
 		{"pull_request_dequeued.json", EventPullRequest},
 		{"pull_request_auto_merge_enabled.json", EventPullRequest},
 		{"pull_request_auto_merge_disabled.json", EventPullRequest},
+		{"pull_request_stacked.json", EventPullRequest},
+		{"pull_request_edited_base.json", EventPullRequest},
+		{"pull_request_dequeued_stacked.json", EventPullRequest},
 		{"pull_request_review_submitted.json", EventPullRequestReview},
 		{"check_run_created.json", EventCheckRun},
 		{"check_run_main_completed.json", EventCheckRun},
@@ -353,12 +356,13 @@ func TestNormalizePingAndUnsupported(t *testing.T) {
 		event string
 		raw   string
 	}{
-		"unknown event":           {"installation", `{}`},
-		"pull_request labeled":    {EventPullRequest, `{"action":"labeled","pull_request":{"number":1},"repository":{"full_name":"ShamrockSystems/infrastructure"}}`},
-		"review dismissed":        {EventPullRequestReview, `{"action":"dismissed","review":{"state":"dismissed"}}`},
-		"check_run rerequested":   {EventCheckRun, `{"action":"rerequested","check_run":{"name":"build"}}`},
-		"check_suite rerequested": {EventCheckSuite, `{"action":"rerequested","check_suite":{"app":{"name":"CI"}}}`},
-		"issue_comment edited":    {EventIssueComment, `{"action":"edited","comment":{"body":"x"}}`},
+		"unknown event":                             {"installation", `{}`},
+		"pull_request labeled":                      {EventPullRequest, `{"action":"labeled","pull_request":{"number":1},"repository":{"full_name":"ShamrockSystems/infrastructure"}}`},
+		"review dismissed":                          {EventPullRequestReview, `{"action":"dismissed","review":{"state":"dismissed"}}`},
+		"check_run rerequested":                     {EventCheckRun, `{"action":"rerequested","check_run":{"name":"build"}}`},
+		"check_suite rerequested":                   {EventCheckSuite, `{"action":"rerequested","check_suite":{"app":{"name":"CI"}}}`},
+		"issue_comment edited":                      {EventIssueComment, `{"action":"edited","comment":{"body":"x"}}`},
+		"pull_request edited without a base change": {EventPullRequest, string(readFixture(t, "pull_request_edited_title.json"))},
 	} {
 		_, handled, err := Normalize(tc.event, []byte(tc.raw), testOperatorLogin)
 		if err != nil {
@@ -498,6 +502,9 @@ func TestNormalizedDataHasNoRawPayload(t *testing.T) {
 		"pull_request_opened.json":           EventPullRequest,
 		"pull_request_closed_merged.json":    EventPullRequest,
 		"pull_request_dequeued.json":         EventPullRequest,
+		"pull_request_stacked.json":          EventPullRequest,
+		"pull_request_edited_base.json":      EventPullRequest,
+		"pull_request_dequeued_stacked.json": EventPullRequest,
 		"pull_request_review_submitted.json": EventPullRequestReview,
 		"check_run_created.json":             EventCheckRun,
 		"check_run_main_completed.json":      EventCheckRun,
@@ -563,5 +570,120 @@ func TestCheckRunHeadBranchFromSuite(t *testing.T) {
 	}
 	if strings.Contains(fmt.Sprintf("%+v", n.Data), "SECRET_") {
 		t.Fatalf("check output leaked: %+v", n.Data)
+	}
+}
+
+// TestNormalizeStackedPullRequests covers INFRA-142: the stacked action,
+// pull_request.stack on lifecycle events and edited base retargets decode
+// to normalized stack/base fields only, with GitHub's stack shape as the
+// INFRA-141 pilot read it (GET /pulls/222 on stack #223:
+// {"base":{"ref":"main","sha":null},"id":...,"number":223,"position":3,"size":3}).
+func TestNormalizeStackedPullRequests(t *testing.T) {
+	const base = "https://github.com/ShamrockSystems/infrastructure/pull/"
+	cases := []struct {
+		fixture   string
+		wantType  string
+		wantTrust model.TrustTier
+		wantData  events.PullRequestData
+		wantURL   string
+	}{
+		{
+			fixture: "pull_request_stacked.json", wantType: events.TypeGithubPullRequestStacked, wantTrust: model.TrustInternal,
+			wantData: events.PullRequestData{
+				Number: 222, HeadSHA: "83c19fb0000000000000000000000000000000aa", Actor: "shamrock-agents[bot]", Branch: "agent/infra-202",
+				BaseRef: "agent/infra-201", BaseSHA: "a3fd33d0000000000000000000000000000000bb",
+				Stack: &model.PRStack{Number: 223, Position: 3, Size: 3, BaseRef: "main"},
+			},
+			wantURL: base + "222",
+		},
+		{
+			// A retarget after the layer below merged (stack #229 in the
+			// pilot): previous base is the merged lower branch.
+			fixture: "pull_request_edited_base.json", wantType: events.TypeGithubPullRequestEdited, wantTrust: model.TrustOperator,
+			wantData: events.PullRequestData{
+				Number: 227, HeadSHA: "7fce2c40000000000000000000000000000000dd", Actor: "GreenCappuccino", Branch: "agent/infra-201",
+				BaseRef: "main", BaseSHA: "2cbf7af0000000000000000000000000000000ee",
+				PreviousBaseRef: "agent/infra-200", PreviousBaseSHA: "2cbf7af0000000000000000000000000000000cc",
+				Stack: &model.PRStack{Number: 229, Position: 2, Size: 3, BaseRef: "main"},
+			},
+			wantURL: base + "227",
+		},
+		{
+			// The merge queue bot is not one of our apps: trust stays foreign
+			// (trust rules are unchanged by stacks).
+			fixture: "pull_request_dequeued_stacked.json", wantType: events.TypeGithubPullRequestDequeued, wantTrust: model.TrustForeign,
+			wantData: events.PullRequestData{
+				Number: 221, HeadSHA: "a3fd33d0000000000000000000000000000000bb", Actor: "github-merge-queue[bot]", Branch: "agent/infra-201",
+				Reason: "CI_FAILURE", BaseRef: "agent/infra-200", BaseSHA: "1db33da0000000000000000000000000000000ff",
+				Stack: &model.PRStack{Number: 223, Position: 2, Size: 3, BaseRef: "main"},
+			},
+			wantURL: base + "221",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.fixture, func(t *testing.T) {
+			n, handled, err := Normalize(EventPullRequest, readFixture(t, tc.fixture), testOperatorLogin)
+			if err != nil || !handled {
+				t.Fatalf("Normalize: handled=%v err=%v", handled, err)
+			}
+			if n.Type != tc.wantType || n.TrustTier != tc.wantTrust || n.PRURL != tc.wantURL {
+				t.Fatalf("type/trust/url = %q/%q/%q", n.Type, n.TrustTier, n.PRURL)
+			}
+			if !reflect.DeepEqual(n.Data, tc.wantData) {
+				t.Fatalf("data = %#v\nwant  %#v", n.Data, tc.wantData)
+			}
+			encoded, _ := json.Marshal(n.Data)
+			if strings.Contains(string(encoded), "SECRET_") || strings.Contains(string(encoded), `"id"`) {
+				t.Fatalf("raw payload leaked: %s", encoded)
+			}
+		})
+	}
+
+	// A malformed or partial stack object is dropped, not stored.
+	for name, stack := range map[string]string{
+		"no number":         `{"number":0,"position":1,"size":2}`,
+		"no position":       `{"number":5,"position":0,"size":2}`,
+		"position > size":   `{"number":5,"position":3,"size":2}`,
+		"control char base": `{"number":5,"position":1,"size":2,"base":{"ref":"ma\u0001in"}}`,
+	} {
+		body := `{"action":"stacked","pull_request":{"number":9,"head":{"ref":"agent/x-1","sha":"abc"},"base":{"ref":"main","sha":"zz-not-hex"},"stack":` + stack + `},"repository":{"full_name":"ShamrockSystems/infrastructure"},"sender":{"login":"shamrock-agents[bot]"}}`
+		n, handled, err := Normalize(EventPullRequest, []byte(body), testOperatorLogin)
+		if err != nil || !handled {
+			t.Fatalf("%s: handled=%v err=%v", name, handled, err)
+		}
+		d := n.Data.(events.PullRequestData)
+		if name == "control char base" {
+			if d.Stack == nil || d.Stack.BaseRef != "" {
+				t.Fatalf("%s: stack = %+v, want kept with the bad ref dropped", name, d.Stack)
+			}
+		} else if d.Stack != nil {
+			t.Fatalf("%s: stack = %+v, want nil", name, d.Stack)
+		}
+		if d.BaseSHA != "" {
+			t.Fatalf("%s: non-hex base sha kept: %q", name, d.BaseSHA)
+		}
+	}
+}
+
+// TestMergeQueueStackLayersMapPerPR replays the INFRA-141 pilot's queue
+// branches for stack #223: each layer is its own queue entry built on the
+// previous entry's head, so a check on each branch maps to its own PR.
+func TestMergeQueueStackLayersMapPerPR(t *testing.T) {
+	for branch, want := range map[string]int{
+		"gh-readonly-queue/main/pr-220-a7f78af1846c8e0646b452eeb4fa580d578527fe": 220,
+		"gh-readonly-queue/main/pr-221-25b8282771b8d2871b25a9a3d2f0b0ef694848ee": 221,
+		"gh-readonly-queue/main/pr-222-c3c020898f8d97cd4122fa9f0a644229eac25aad": 222,
+	} {
+		body := `{"action":"completed","check_run":{"name":"nixbot/nix-build","status":"completed","conclusion":"failure","head_sha":"25b8282","pull_requests":[],"check_suite":{"head_branch":"` + branch + `"},"app":{"id":1}},"repository":{"full_name":"ShamrockSystems/infrastructure"},"sender":{"login":"shamrock-ci[bot]"}}`
+		n, handled, err := Normalize(EventCheckRun, []byte(body), testOperatorLogin)
+		if err != nil || !handled {
+			t.Fatalf("%s: handled=%v err=%v", branch, handled, err)
+		}
+		if n.Number != want || n.PRURL != BuildPRURL("ShamrockSystems/infrastructure", want) {
+			t.Fatalf("%s mapped to #%d %q, want #%d", branch, n.Number, n.PRURL, want)
+		}
+		if d := n.Data.(events.CheckData); d.QueueBranch != branch {
+			t.Fatalf("%s: queue branch = %q", branch, d.QueueBranch)
+		}
 	}
 }

@@ -1,0 +1,65 @@
+{
+  "action": "edited",
+  "number": 227,
+  "changes": {
+    "base": {
+      "ref": {
+        "from": "agent/infra-200"
+      },
+      "sha": {
+        "from": "2cbf7af0000000000000000000000000000000cc"
+      }
+    },
+    "title": {
+      "from": "SECRET_OLD_TITLE_MARKER"
+    },
+    "body": {
+      "from": "SECRET_OLD_BODY_MARKER"
+    }
+  },
+  "pull_request": {
+    "number": 227,
+    "html_url": "https://github.com/ShamrockSystems/infrastructure/pull/227",
+    "state": "open",
+    "title": "SECRET_TITLE_MARKER",
+    "body": "SECRET_BODY_MARKER",
+    "merged": false,
+    "author_association": "NONE",
+    "user": {
+      "login": "shamrock-agents[bot]",
+      "type": "Bot"
+    },
+    "head": {
+      "ref": "agent/infra-201",
+      "sha": "7fce2c40000000000000000000000000000000dd",
+      "label": "ShamrockSystems:agent/infra-201"
+    },
+    "base": {
+      "ref": "main",
+      "sha": "2cbf7af0000000000000000000000000000000ee"
+    },
+    "stack": {
+      "base": {
+        "ref": "main",
+        "sha": null
+      },
+      "id": 5416999,
+      "number": 229,
+      "position": 2,
+      "size": 3
+    }
+  },
+  "repository": {
+    "name": "infrastructure",
+    "full_name": "ShamrockSystems/infrastructure",
+    "html_url": "https://github.com/ShamrockSystems/infrastructure",
+    "url": "https://api.github.com/repos/ShamrockSystems/infrastructure",
+    "owner": {
+      "login": "ShamrockSystems"
+    }
+  },
+  "sender": {
+    "login": "GreenCappuccino",
+    "type": "User"
+  }
+}

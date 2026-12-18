@@ -277,7 +277,7 @@ func TestBuildPRReportQueueEjectionBackstop(t *testing.T) {
 	}}
 	build := func(pr ghPR) model.PRObservation {
 		return buildPRReport(context.Background(), "infrastructure", targets, []ghPR{pr}, true,
-			func(context.Context, ghPR) ([]string, bool, error) { return nil, true, nil }).PRs[0]
+			func(context.Context, ghPR) ([]string, bool, error) { return nil, true, nil }, nil).PRs[0]
 	}
 	// Armed head, no autoMergeRequest: ejected (missed dequeue webhook).
 	if obs := build(prs[0]); obs.QueueState != "ejected" || obs.AutoMergeRequested {

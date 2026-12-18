@@ -233,7 +233,9 @@ func TestProbePRsOnlyRequestedProjects(t *testing.T) {
 	r := &Runner{
 		cfg: config.Config{PRProbeInterval: 10 * time.Minute},
 		ghFn: func(_ context.Context, args ...string) ([]byte, error) {
-			ghCalls++
+			if args[0] == "pr" { // the PR list; the stack read is a second call
+				ghCalls++
+			}
 			return []byte("[]"), nil
 		},
 	}

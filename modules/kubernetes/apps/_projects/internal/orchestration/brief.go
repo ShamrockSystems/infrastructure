@@ -214,6 +214,12 @@ type Brief struct {
 	Unreported        []Item    `json:"unreported"`
 	InFlight          []RunItem `json:"in_flight"`
 	Skipped           []Item    `json:"skipped,omitempty"`
+	// Stacks lists the native GitHub stacked-PR groups among the project's
+	// stored ticket PRs (INFRA-142), bottom layer first, with
+	// needs_stack_rebase and stack_conflict where the stored state shows
+	// them. It is information only: no list above routes on it, and
+	// stacked PRs are never conflict-fixed or armed automatically.
+	Stacks []model.StackGroup `json:"stacks,omitempty"`
 }
 
 func has(labels []string, l string) bool {
@@ -252,6 +258,14 @@ type BriefSource interface {
 	LastConflictFixEndedAt(ctx context.Context, ticketID string) (*time.Time, error)
 	ListUnresolvedTicketBlockers(ctx context.Context, ticketID string) ([]model.TicketDependency, error)
 	ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error)
+}
+
+// briefStackSource is the optional project-wide PR read the stacks section
+// and the per-item stack flags use (INFRA-142). Optional so existing
+// BriefSource test doubles keep working: without it items carry their own
+// stack layer but no group flags, and the brief has no stacks list.
+type briefStackSource interface {
+	ListPullRequestsForProject(ctx context.Context, projectSlug string) (map[string]model.PullRequest, error)
 }
 
 // briefCISource is the optional slice of the store the CI section reads. It
@@ -485,6 +499,21 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 	if err != nil {
 		return b, err
 	}
+	var stackGroups []model.StackGroup
+	if src, ok := st.(briefStackSource); ok {
+		prs, err := src.ListPullRequestsForProject(ctx, projectSlug)
+		if err != nil {
+			return b, err
+		}
+		list := make([]model.PullRequest, 0, len(prs))
+		for _, pr := range prs {
+			list = append(list, pr)
+		}
+		stackGroups = model.StackGroups(list)
+		if len(stackGroups) > 0 {
+			b.Stacks = stackGroups
+		}
+	}
 	sort.SliceStable(tickets, func(i, j int) bool {
 		pi, pj := priorityRank[tickets[i].Priority], priorityRank[tickets[j].Priority]
 		if pi != pj {
@@ -535,6 +564,7 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 			case err == nil:
 				pr = &got
 				it.PR = got.Summary()
+				it.PR.Stack = model.StackSummaryFor(stackGroups, got)
 			case !errors.Is(err, store.ErrNotFound):
 				return b, err
 			}

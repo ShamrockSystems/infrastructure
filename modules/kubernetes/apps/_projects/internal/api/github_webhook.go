@@ -42,6 +42,22 @@ type githubEventTxStore interface {
 	EmitEventOnceWith(ctx context.Context, ev events.Event, then func(context.Context, pgx.Tx, events.Event) error) (events.Event, bool, error)
 }
 
+// githubStackStore is the optional slice of *store.Store for native stacked
+// PRs (INFRA-142): refreshing a stored PR row's base/stack from a webhook,
+// and reading a stack's stored layers for the queue-failure note. A fake
+// without it keeps the pre-stack behaviour.
+type githubStackStore interface {
+	RecordPullRequestWebhookState(ctx context.Context, projectID, prURL, baseRef, baseSHA string, stack *model.PRStack) (bool, error)
+	GetPullRequest(ctx context.Context, prURL string) (model.PullRequest, error)
+	ListStackPullRequests(ctx context.Context, projectID string, stackNumber int) ([]model.PullRequest, error)
+}
+
+// githubQueueNoteHandler is the optional lifecycle method that appends the
+// stack lines to a queue-failure note (*lifecycle.Service implements it).
+type githubQueueNoteHandler interface {
+	MarkQueueFailedWithNote(ctx context.Context, key, prURL, repo string, prNumber int, reason string, checks []string, extra string) (bool, error)
+}
+
 // githubTicketMerger is the lifecycle action a merged pull_request.closed
 // event drives. *lifecycle.Service implements it; tests can fake it.
 type githubTicketMerger interface {
@@ -280,6 +296,14 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A stacked/edited/stack-carrying PR event refreshes the stored row's
+	// stack membership and (on a retarget) its base between probes
+	// (INFRA-142). Best effort: the event is recorded and the probe
+	// converges within 10 minutes.
+	if inserted {
+		s.applyGitHubStackState(r.Context(), st, proj.ID, normalized)
+	}
+
 	// Queue side effects run once per delivery: EmitEventOnce dedupes on the
 	// delivery GUID, so a replay neither re-posts the failure nor clears a
 	// label a later event set. MarkMerged below is unconditional and
@@ -339,10 +363,78 @@ func (s *UIServer) applyGitHubQueueEffects(ctx context.Context, st githubEventSt
 			slog.Warn("github webhook: queue check failures lookup failed", "ticket", ticket.Key, "err", err)
 			checks = nil
 		}
+		// Every stack layer gets its own dequeued delivery (INFRA-141
+		// pilot), so each layer's ticket is labelled from its own event;
+		// the note adds the stack and the other layers' failing checks.
+		if extra := s.queueStackNote(ctx, st, ticket, n, data); extra != "" {
+			if nh, ok := qh.(githubQueueNoteHandler); ok {
+				if _, err := nh.MarkQueueFailedWithNote(ctx, ticket.Key, n.PRURL, n.Repo, n.Number, reason, checks, extra); err != nil {
+					slog.Warn("github webhook: mark queue-failed failed", "ticket", ticket.Key, "err", err)
+				}
+				return
+			}
+		}
 		if _, err := qh.MarkQueueFailed(ctx, ticket.Key, n.PRURL, n.Repo, n.Number, reason, checks); err != nil {
 			slog.Warn("github webhook: mark queue-failed failed", "ticket", ticket.Key, "err", err)
 		}
 	}
+}
+
+// applyGitHubStackState refreshes the stored PR row from a pull_request
+// event: its stack membership when the payload carried one, and its direct
+// base on a stacked or edited (retarget) event.
+func (s *UIServer) applyGitHubStackState(ctx context.Context, st githubEventStore, projectID string, n github.Normalized) {
+	data, ok := n.Data.(events.PullRequestData)
+	if !ok || n.PRURL == "" {
+		return
+	}
+	baseRef, baseSHA := "", ""
+	if n.Type == events.TypeGithubPullRequestStacked || n.Type == events.TypeGithubPullRequestEdited {
+		baseRef, baseSHA = data.BaseRef, data.BaseSHA
+	}
+	if data.Stack == nil && baseRef == "" {
+		return
+	}
+	ss, ok := st.(githubStackStore)
+	if !ok {
+		return
+	}
+	if _, err := ss.RecordPullRequestWebhookState(ctx, projectID, n.PRURL, baseRef, baseSHA, data.Stack); err != nil {
+		slog.Warn("github webhook: recording PR stack state failed", "pr", n.PRURL, "err", err)
+	}
+}
+
+// queueStackNote builds the stack lines of a dequeued stacked PR's note
+// from the event's stack (else the stored row's) and the stored layers.
+func (s *UIServer) queueStackNote(ctx context.Context, st githubEventStore, ticket model.Ticket, n github.Normalized, data events.PullRequestData) string {
+	ss, ok := st.(githubStackStore)
+	if !ok {
+		return ""
+	}
+	stack := data.Stack
+	if stack == nil {
+		pr, err := ss.GetPullRequest(ctx, n.PRURL)
+		if err != nil || !pr.IsStacked() {
+			return ""
+		}
+		stack = pr.Stack
+	}
+	rows, err := ss.ListStackPullRequests(ctx, ticket.ProjectID, stack.Number)
+	if err != nil {
+		slog.Warn("github webhook: stack layers lookup failed", "pr", n.PRURL, "err", err)
+		rows = nil
+	}
+	layers := make([]lifecycle.QueueStackLayer, 0, len(rows))
+	for _, pr := range rows {
+		l := lifecycle.QueueStackLayer{Number: pr.Number, TicketKey: pr.TicketKey, Position: pr.Stack.Position}
+		if pr.Number != n.Number && pr.TicketID != "" {
+			if checks, err := st.QueueCheckFailures(ctx, pr.TicketID, 10); err == nil {
+				l.FailingChecks = checks
+			}
+		}
+		layers = append(layers, l)
+	}
+	return lifecycle.QueueStackNote(stack, n.Number, layers)
 }
 
 // queueDequeueMerged reports whether a pull_request.dequeued reason means the

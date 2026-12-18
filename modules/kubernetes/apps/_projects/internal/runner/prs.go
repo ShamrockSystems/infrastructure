@@ -12,6 +12,9 @@ package runner
 //     tickets whose PR may need checking.
 //  2. Per repository, one `gh pr list --state open --limit 100 --json ...`:
 //     a single GraphQL request for every open PR, not one `gh pr view` each.
+//     Then one read-only `gh api graphql` for every open PR's native stack
+//     membership and merge-queue presence (INFRA-142; gh pr list has no
+//     stack field).
 //  3. For each target PR that is CONFLICTING, `git merge-tree --write-tree
 //     --name-only origin/<base> origin/<head>` in the bare clone (fetched
 //     first) for the exact files, without touching any worktree.
@@ -104,6 +107,109 @@ func ghRepoArg(repoURL string) (string, error) {
 	return u.Host + "/" + parts[0] + "/" + strings.TrimSuffix(parts[1], ".git"), nil
 }
 
+// ── Native stack membership (INFRA-142, part B of INFRA-140) ─────────────
+//
+// gh pr list has no stack field, so after the list the probe makes one more
+// read-only request per repository: a GraphQL query for every open PR's
+// PullRequestStack (number, size, baseRefName), its stackEntry position and
+// isInMergeQueue. The result rides on each observation (stack_known=true);
+// if the query fails (an older GitHub schema, a transient error) the
+// observations say stack_known=false and the server keeps what it had, so
+// a failed read never unstacks a PR. GitHub's GraphQL stack has no base
+// commit: the stack's base SHA is the base commit of its lowest open layer
+// that targets the stack's base branch, from the same PR list.
+
+const stackReadQuery = `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 100) {
+      nodes {
+        number
+        isInMergeQueue
+        stack { number size baseRefName }
+        stackEntry { position }
+      }
+    }
+  }
+}`
+
+type ghStackNode struct {
+	Number         int  `json:"number"`
+	IsInMergeQueue bool `json:"isInMergeQueue"`
+	Stack          *struct {
+		Number      int    `json:"number"`
+		Size        int    `json:"size"`
+		BaseRefName string `json:"baseRefName"`
+	} `json:"stack"`
+	StackEntry *struct {
+		Position int `json:"position"`
+	} `json:"stackEntry"`
+}
+
+type ghStackResponse struct {
+	Data struct {
+		Repository struct {
+			PullRequests struct {
+				Nodes []ghStackNode `json:"nodes"`
+			} `json:"pullRequests"`
+		} `json:"repository"`
+	} `json:"data"`
+	Errors []ghGraphQLError `json:"errors"`
+}
+
+// prStackInfo is one open PR's stack read: its membership (nil when
+// standalone) and whether it is in the merge queue.
+type prStackInfo struct {
+	Stack        *model.PRStack
+	InMergeQueue bool
+}
+
+// parseStackRead decodes the stack query's output into stack info by PR
+// number.
+func parseStackRead(raw []byte) (map[int]prStackInfo, error) {
+	var resp ghStackResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("gh api graphql: %w", err)
+	}
+	if len(resp.Errors) > 0 {
+		return nil, fmt.Errorf("gh api graphql: %s", resp.Errors[0].Message)
+	}
+	out := map[int]prStackInfo{}
+	for _, n := range resp.Data.Repository.PullRequests.Nodes {
+		if n.Number <= 0 {
+			continue
+		}
+		info := prStackInfo{InMergeQueue: n.IsInMergeQueue}
+		if n.Stack != nil && n.StackEntry != nil {
+			st := &model.PRStack{
+				Number: n.Stack.Number, Position: n.StackEntry.Position, Size: n.Stack.Size,
+				BaseRef: strings.TrimSpace(n.Stack.BaseRefName),
+			}
+			info.Stack = st.Clean()
+		}
+		out[n.Number] = info
+	}
+	return out, nil
+}
+
+// stackBaseSHAs returns, per stack number, the base commit of the stack's
+// lowest open layer that targets the stack's base branch.
+func stackBaseSHAs(prs []ghPR, stacks map[int]prStackInfo) map[int]string {
+	lowest := map[int]int{}
+	out := map[int]string{}
+	for _, pr := range prs {
+		info, ok := stacks[pr.Number]
+		if !ok || info.Stack == nil || pr.BaseRefName != info.Stack.BaseRef || pr.BaseRefOid == "" {
+			continue
+		}
+		n := info.Stack.Number
+		if p, seen := lowest[n]; !seen || info.Stack.Position < p {
+			lowest[n] = info.Stack.Position
+			out[n] = pr.BaseRefOid
+		}
+	}
+	return out
+}
+
 // conflictFunc lists the files that conflict when the PR is merged into its
 // base. clean is true for a merge without conflicts.
 type conflictFunc func(ctx context.Context, pr ghPR) (files []string, clean bool, err error)
@@ -112,8 +218,11 @@ type conflictFunc func(ctx context.Context, pr ghPR) (files []string, clean bool
 // URL) and asks conflicts for the files of each CONFLICTING one. complete
 // says the PR list held every open PR, so a target missing from it is no
 // longer open.
-func buildPRReport(ctx context.Context, project string, targets []model.PRProbeTarget, prs []ghPR, complete bool, conflicts conflictFunc) model.PRReport {
+// stacks is the stack read by PR number, nil when it failed or wasn't made
+// (then every observation says stack_known=false).
+func buildPRReport(ctx context.Context, project string, targets []model.PRProbeTarget, prs []ghPR, complete bool, conflicts conflictFunc, stacks map[int]prStackInfo) model.PRReport {
 	rep := model.PRReport{Project: project, PRs: []model.PRObservation{}}
+	baseSHAs := stackBaseSHAs(prs, stacks)
 	open := map[string]ghPR{}
 	for _, pr := range prs {
 		if u := model.CanonicalPRURL(pr.URL); u != "" {
@@ -158,6 +267,21 @@ func buildPRReport(ctx context.Context, project string, targets []model.PRProbeT
 		}
 		if !obs.Mergeable.Valid() {
 			obs.Mergeable = model.MergeableUnknown
+		}
+		if stacks != nil {
+			obs.StackKnown = true
+			if info, ok := stacks[pr.Number]; ok {
+				obs.InMergeQueue = info.InMergeQueue
+				if info.Stack != nil {
+					st := *info.Stack
+					st.BaseSHA = baseSHAs[st.Number]
+					obs.Stack = &st
+				}
+			} else {
+				// Not in the stack read (opened after the list, or past its
+				// page): say nothing rather than unstack it.
+				obs.StackKnown = false
+			}
 		}
 		// Probe ejection backstop (INFRA-126): we armed this head and
 		// GitHub now has no autoMergeRequest for it, so it left the queue
@@ -410,7 +534,31 @@ func (r *Runner) probeProjectPRs(ctx context.Context, p model.PRProbeProject) (m
 		}
 		return r.ws.ConflictFiles(ctx, p.Slug, base, pr.HeadRefName, number)
 	}
-	return buildPRReport(ctx, p.Slug, p.Targets, prs, len(prs) < prListLimit, conflicts), nil
+	return buildPRReport(ctx, p.Slug, p.Targets, prs, len(prs) < prListLimit, conflicts, r.readStacks(ctx, p)), nil
+}
+
+// readStacks makes the probe's stack read for p's repository; nil (keep
+// the stored membership) when it fails or the repository isn't on
+// github.com.
+func (r *Runner) readStacks(ctx context.Context, p model.PRProbeProject) map[int]prStackInfo {
+	owner, name, err := ghOwnerRepo(p.RepoURL)
+	if err != nil {
+		return nil
+	}
+	raw, err := r.gh(ctx, "api", "graphql",
+		"-f", "query="+stackReadQuery,
+		"-f", "owner="+owner,
+		"-f", "name="+name)
+	if err != nil {
+		slog.Warn("runner: pr probe: stack read failed; keeping stored stacks", "project", p.Slug, "err", err)
+		return nil
+	}
+	stacks, err := parseStackRead(raw)
+	if err != nil {
+		slog.Warn("runner: pr probe: stack read unreadable; keeping stored stacks", "project", p.Slug, "err", err)
+		return nil
+	}
+	return stacks
 }
 
 // ── Merge-queue auto-merge arming (INFRA-126, part C of INFRA-122) ─────────

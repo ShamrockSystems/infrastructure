@@ -70,6 +70,9 @@ func TestCheckArmTarget(t *testing.T) {
 		{"cross repo", func(_ *model.Ticket, pr *model.PullRequest, _ *string) { pr.CrossRepo = true }, "another repository"},
 		{"foreign author", func(_ *model.Ticket, pr *model.PullRequest, _ *string) { pr.Author = "octocat" }, "not app/shamrock-agents"},
 		{"wrong base", func(_ *model.Ticket, pr *model.PullRequest, _ *string) { pr.BaseRef = "release" }, "base branch"},
+		{"native stack bottom layer", func(_ *model.Ticket, pr *model.PullRequest, _ *string) {
+			pr.Stack = &model.PRStack{Number: 223, Position: 1, Size: 3, BaseRef: "main"}
+		}, "layer 1 of stack #223"},
 		{"ejected head", func(_ *model.Ticket, pr *model.PullRequest, _ *string) { pr.QueueState = queueStateEjected }, "ejected"},
 		{"missing reviewed head", func(_ *model.Ticket, _ *model.PullRequest, r *string) { *r = "" }, "no recorded reviewed head"},
 		{"head moved", func(_ *model.Ticket, _ *model.PullRequest, r *string) {
