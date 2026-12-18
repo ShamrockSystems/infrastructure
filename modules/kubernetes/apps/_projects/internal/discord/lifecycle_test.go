@@ -143,8 +143,8 @@ func TestThreadLifecycleOpenDoneReopenWontfix(t *testing.T) {
 		t.Fatalf("done thread not archived and locked: %+v", ch.ThreadMetadata)
 	}
 	trace := callTrace(f, thread)
-	if len(trace) != 2 || !strings.HasPrefix(trace[0], "post:**INFRA-39 closed (done).**") || trace[1] != "edit:archived locked" {
-		t.Fatalf("close trace = %q, want close note then archive+lock", trace)
+	if len(trace) != 3 || !strings.HasPrefix(trace[0], "post:[INFRA-39 · ") || !strings.HasPrefix(trace[1], "post:**INFRA-39 closed (done).**") || trace[2] != "edit:archived locked" {
+		t.Fatalf("close trace = %q, want meta, close note then archive+lock", trace)
 	}
 
 	// Idempotent: syncing again, or after a restart with an empty cache
@@ -163,7 +163,7 @@ func TestThreadLifecycleOpenDoneReopenWontfix(t *testing.T) {
 	if err := restarted.SyncTicket(ctx, ticket.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(callTrace(f, thread)) != 2 {
+	if len(callTrace(f, thread)) != 3 {
 		t.Fatalf("restart re-closed the thread: %q", callTrace(f, thread))
 	}
 
@@ -174,7 +174,7 @@ func TestThreadLifecycleOpenDoneReopenWontfix(t *testing.T) {
 	if ch.ThreadMetadata.Archived || ch.ThreadMetadata.Locked {
 		t.Fatalf("reopened thread still closed: %+v", ch.ThreadMetadata)
 	}
-	trace = callTrace(f, thread)[2:]
+	trace = callTrace(f, thread)[3:]
 	if len(trace) != 2 || trace[0] != "edit:unarchived unlocked" || !strings.HasPrefix(trace[1], "post:**INFRA-39 reopened (ready).**") {
 		t.Fatalf("reopen trace = %q", trace)
 	}
@@ -186,7 +186,7 @@ func TestThreadLifecycleOpenDoneReopenWontfix(t *testing.T) {
 	if !ch.ThreadMetadata.Archived || !ch.ThreadMetadata.Locked {
 		t.Fatalf("wontfix thread not archived and locked: %+v", ch.ThreadMetadata)
 	}
-	trace = callTrace(f, thread)[4:]
+	trace = callTrace(f, thread)[5:]
 	if len(trace) != 2 || !strings.HasPrefix(trace[0], "post:**INFRA-39 closed (wontfix).**") || trace[1] != "edit:archived locked" {
 		t.Fatalf("wontfix trace = %q", trace)
 	}
@@ -215,18 +215,19 @@ func TestOpenTicketToleratesAutoArchive(t *testing.T) {
 
 	// Discord's 7-day auto-archive of an idle open ticket: the THREAD_UPDATE
 	// sync leaves it archived (no unarchive, no note).
+	before := len(callTrace(f, binding.DiscordChannelID))
 	f.setThreadState(binding.DiscordChannelID, true, false, "")
 	b.onThreadUpdate(nil, &discordgo.ThreadUpdate{Channel: &discordgo.Channel{ID: binding.DiscordChannelID, GuildID: "guild-1"}})
 	b.drainSyncQueue(ctx)
-	if trace := callTrace(f, binding.DiscordChannelID); len(trace) != 0 {
-		t.Fatalf("auto-archived open thread was touched: %q", trace)
+	if got := callTrace(f, binding.DiscordChannelID); len(got) != before {
+		t.Fatalf("auto-archived open thread was touched: %q", got)
 	}
 
 	// The next post unarchives it (and leaves it open: the ticket is open).
 	if _, err := b.Post(ctx, PostTarget{OwnerType: model.OwnerTicket, OwnerID: ticket.ID}, nil, "worker", "", "agent", model.TrustInternal, "back to work", false, nil); err != nil {
 		t.Fatal(err)
 	}
-	trace := callTrace(f, binding.DiscordChannelID)
+	trace := callTrace(f, binding.DiscordChannelID)[before:]
 	if len(trace) != 2 || trace[0] != "edit:unarchived unlocked" || trace[1] != "post:back to work" {
 		t.Fatalf("post to auto-archived thread trace = %q", trace)
 	}
@@ -284,8 +285,8 @@ func TestPostBeforeCloseSyncFinishesTheClose(t *testing.T) {
 	}
 	b.drainSyncQueue(ctx)
 	trace := callTrace(f, thread)
-	if len(trace) != 3 || trace[0] != "post:**PR merged:** #2" || !strings.HasPrefix(trace[1], "post:**INFRA-39 closed (done).**") || trace[2] != "edit:archived locked" {
-		t.Fatalf("trace = %q, want post, close note, archive+lock", trace)
+	if len(trace) != 4 || !strings.HasPrefix(trace[0], "post:[INFRA-39 · ") || trace[1] != "post:**PR merged:** #2" || !strings.HasPrefix(trace[2], "post:**INFRA-39 closed (done).**") || trace[3] != "edit:archived locked" {
+		t.Fatalf("trace = %q, want meta, post, close note, archive+lock", trace)
 	}
 	// The post is recorded before the close note.
 	if n := len(st.messages); n < 2 || st.messages[n-2].Content != "**PR merged:** #2" || st.messages[n-1].AuthorDisplay != noteAuthor {
@@ -577,7 +578,7 @@ func TestArchivedProjectBoardReadOnlyAndThreadsClosed(t *testing.T) {
 	if _, ch := threadState(t, f, st, ticket.ID); !ch.ThreadMetadata.Archived || !ch.ThreadMetadata.Locked {
 		t.Fatalf("archived project's open thread not closed: %+v", ch.ThreadMetadata)
 	}
-	if posts := threadPosts(f, binding.DiscordChannelID); len(posts) != 1 || !strings.Contains(posts[0], "is archived") {
+	if posts := threadPosts(f, binding.DiscordChannelID); len(posts) != 2 || !strings.Contains(posts[0], "/t/INFRA-39") || !strings.Contains(posts[1], "is archived") {
 		t.Fatalf("archived project close note: %q", posts)
 	}
 

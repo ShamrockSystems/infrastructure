@@ -18,6 +18,21 @@
 # in state 'legacy' for the operator to delete by hand; the bot never moves
 # or deletes channels, and the old graveyard config is gone.
 #
+# Thread meta message (INFRA-96-G): every newly created ticket thread starts
+# with a system message posted as the bot "Shamrock Projects" (author_display,
+# source and assumed_role 'system', no ping) before any user post, recorded
+# in channel_messages with its Discord id in channel_bindings.meta_message_id
+# (migration 029). It links the ticket's Projects URL (/t/KEY), a
+# `status: ... · priority: ...` line, and compact Projects links for the
+# ticket's parent, subtasks, blocked-by and blocks, adding each related
+# ticket's Discord thread URL when it has an active thread binding. The meta
+# is not rewritten when links change later (the Projects URL is live); a
+# recreated binding posts a fresh one. Existing threads are never backfilled
+# (operator decision 2026-12-17). Subtasks are ordinary tickets and get their
+# own thread in the project's board channel through the same flow (no nested
+# threads, no new Discord permission; posting uses the existing board
+# webhook).
+#
 # Three parts:
 #   projects         (k8s, Argo CD) Go + embedded SolidJS deployment, CNPG
 #                    projects-db (3 instances, ceph-block), AuthorizationPolicy,

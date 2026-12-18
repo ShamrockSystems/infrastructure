@@ -8,6 +8,7 @@ package discord
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 
@@ -74,6 +75,22 @@ func TestStoreLifecycleHooksAgainstPostgres(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The first meta message id sticks; a retry cannot replace it. Related
+	// thread lookup finds the active binding by ticket key.
+	if err := st.SetChannelBindingMetaMessageID(ctx, thread.ID, "meta-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetChannelBindingMetaMessageID(ctx, thread.ID, "meta-2"); err != nil {
+		t.Fatal(err)
+	}
+	threadWithMeta, err := st.GetTicketThread(ctx, ticket.ID)
+	if err != nil || threadWithMeta.MetaMessageID != "meta-1" {
+		t.Fatalf("thread meta id = %+v %v, want meta-1", threadWithMeta, err)
+	}
+	threadsByKey, err := st.ListActiveTicketThreadsByKeys(ctx, []string{ticket.Key, "MISSING-1"})
+	if err != nil || len(threadsByKey) != 1 || threadsByKey[strings.ToUpper(ticket.Key)].ID != thread.ID {
+		t.Fatalf("ListActiveTicketThreadsByKeys = %+v %v", threadsByKey, err)
 	}
 	legacyChannel := "db-lc-legacy-" + ticket.ID
 	if _, err := st.Pool().Exec(ctx, `

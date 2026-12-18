@@ -444,8 +444,11 @@ type ChannelBinding struct {
 	State             string           `json:"state"`
 	Managed           bool             `json:"managed"`
 	Slug              string           `json:"slug"`
-	CreatedAt         time.Time        `json:"created_at"`
-	ArchivedAt        *time.Time       `json:"archived_at,omitempty"`
+	// MetaMessageID is the Discord id of the system meta message posted as
+	// the first message of a newly created ticket thread (INFRA-96-G).
+	MetaMessageID string     `json:"meta_message_id,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	ArchivedAt    *time.Time `json:"archived_at,omitempty"`
 }
 
 type ChannelMessage struct {

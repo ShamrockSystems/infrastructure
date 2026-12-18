@@ -27,6 +27,11 @@ func inboundFixture(t *testing.T) (*Bot, *fakeDiscordAPI, *fakeStore, model.Proj
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Thread creation records the first-message meta system row; these tests
+	// are about inbound chat, so start from an empty conversation.
+	st.mu.Lock()
+	st.messages = nil
+	st.mu.Unlock()
 	return b, f, st, proj, ticket, board, thread
 }
 
