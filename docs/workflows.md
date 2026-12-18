@@ -25,7 +25,7 @@ it.
 | CI (nixbot) | open a same-repo PR: nixbot posts a check run per `checks` attribute automatically; PRs from forks are ignored (no eval, build, checks or effects). Run the same set locally with `nix flake check`, or one with `nix build .#checks.x86_64-linux.<name>` |
 | Merge a PR | the operator reviews and approves; merges to `main` go only through the merge queue, as normal merge commits, with the operator's approval required before enqueue and no bypass actors (`main` and `manifests` are GitHub rulesets applied by the operator, not this repo) |
 | Agent PRs and the merge queue | the agent opens a PR and the agent reviewer approves it (its verdict, not a GitHub approval); the Projects runner arms auto-merge pinned to the reviewed head; the operator approves in batches, and each approval queues the PR for the merge queue, which merges it. Any push creates a new head, so the delta review and the operator's approval are needed again. The operator can also enqueue a PR by hand. A PR ejected from the queue gets the `queue-failed` label and the reason (with failing queue checks) in its ticket thread, nixbot posts failed queue builds to #nixbot, and the orchestrator dispatches a fix-up or leaves it for the operator |
-| Native stacked PRs (read-only in Projects) | Projects records each ticket PR's GitHub stack layer (probe + webhooks) and shows stack groups with positions, `needs_stack_rebase` and `stack_conflict` in the orchestration brief, `get_board`, `get_ticket` and `GET /api/v1/projects/<slug>/stacks`. It never creates, links, rebases, arms or conflict-fixes a stack: every stacked PR, the bottom layer included, is refused by the conflict-fix and arming guardrails, so the operator rebases (Rebase stack or `gh stack rebase`) and enqueues stacks by hand. Each layer is its own queue entry and gets its own dequeue/merged-close webhook, so `queue-failed` and the ticket close land on every affected ticket; a stacked layer's queue note names the stack and the failing checks of the other layers (INFRA-142) |
+| Stacked PRs in Projects (opt-in, flag off) | Projects records every ticket PR's GitHub stack layer (probe + webhooks), shows stack groups with positions, `needs_stack_rebase` and `stack_conflict` in the brief/`get_board`/`get_ticket`/`GET /api/v1/projects/<slug>/stacks`, and — with `PROJECTS_STACKED_DISPATCH=on` — lets the orchestrator opt an eligible hard dependency into stacking (`stack_dependency`, linear chain cap 3). The runner links the PRs (`gh stack link`, REST fallback); workers branch from `origin/agent/<lower>`. See [Stacked PRs](#stacked-prs) for the rules and runbook. It never rebases, arms or conflict-fixes a stack: every stacked PR, the bottom layer included, is refused by the conflict-fix and arming guardrails, so the operator rebases (Rebase stack or `gh stack rebase`) and enqueues stacks by hand. Each layer is its own queue entry and gets its own dequeue/merged-close webhook, so `queue-failed` and the ticket close land on every affected ticket; a stacked layer's queue note names the stack and the failing checks of the other layers (INFRA-142) |
 | Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#easysmart-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
 
 ## CI, PRs and merging
@@ -184,18 +184,21 @@ patch; re-check it when the nixbot input is next bumped.
 
 ### Stacked PRs
 
-**Status (INFRA-145, 2026-12-18):** ordinary one-PR-per-ticket branches
-against `main` and hard `depends_on` gating remain the default. The
-initial conflict/ops policy below is enforced today (`CheckConflictFix`
-refuses stacked PRs as `conflicts_manual`, `store/arm.go` refuses non-`main`
-bases, and `gh stack` v0.3.0 is installed on `herdr`). Opt-in stacked
-dispatch (**INFRA-143**) and stack-aware review/arming/queue handling
-(**INFRA-144**) are approved directions, **not yet implemented**.
+**Status (INFRA-152, 2026-12-18):** ordinary one-PR-per-ticket branches
+against `main` and hard `depends_on` gating remain the default. Opt-in
+stacked dependency dispatch (INFRA-143 sub-tickets 1–5) is implemented but
+dormant until `PROJECTS_STACKED_DISPATCH=on` is set deliberately after merge
+and deploy; stack-aware review, arming and queue handling (**INFRA-144**)
+remains an approved direction, **not yet implemented**. The conflict/ops
+policy below is enforced today (`CheckConflictFix` refuses stacked PRs as
+`conflicts_manual`, `store/arm.go` refuses non-`main` bases, and `gh stack`
+v0.3.0 is installed on `herdr`).
 
 **Rules (every surface):**
 
-- **One PR per layer** in a linear chain (small chain cap, recommended max
-  3). Subtasks stay on the existing parent-bundle / single-PR path.
+- **One PR per layer** in a linear chain, cap 3 open layers (`MaxStackChainLength`;
+  no forks or fan-in). Subtasks stay on the existing parent-bundle / single-PR
+  path.
 - **The operator approves every layer:** the `main` ruleset evaluates each
   layer against `main` (required reviews, `nixbot/nix-eval`,
   `nixbot/nix-build`), so stacking never reduces operator approvals.
@@ -204,20 +207,108 @@ dispatch (**INFRA-143**) and stack-aware review/arming/queue handling
   approved direction for INFRA-144 is to arm only the top PR with
   `enablePullRequestAutoMerge(includeStack:true)` once every layer is
   agent-review-approved (never a bottom PR alone).
-- **Orchestrator discretion (how and why):** once INFRA-143 lands, stacking
-  is chosen at the orchestrator's discretion for explicit hard dependencies
-  whose blocker has an open non-draft PR on `agent/<key>` — weigh unblocking
-  dependent work earlier against cascade-rebase/CI churn and the same *N*
-  operator approvals.
-- **Stack linking is runner/operator-owned** via the `gh stack` extension on
-  `herdr` (with REST `POST /repos/{owner}/{repo}/stacks` as runner fallback).
-  Workers do not unilaterally link, restack or unstack PRs.
+- **Orchestrator discretion (how and why):** with `PROJECTS_STACKED_DISPATCH=on`,
+  stacking is chosen at the orchestrator's discretion for explicit hard
+  dependencies whose blocker has an open non-draft PR on `agent/<key>` and
+  the brief marks the item `stack_eligible` — weigh unblocking dependent work
+  earlier against cascade-rebase/CI churn and the same *N* operator approvals.
+- **Stack linking is runner/operator-owned** via `gh stack link` on `herdr`
+  (PR URLs/numbers only, never branch names or `--open`) with REST
+  `POST /repos/{owner}/{repo}/stacks` fallback. Workers do not unilaterally
+  link, restack or unstack PRs.
 - **Conflicts are manual (`conflicts_manual`):** `CheckConflictFix` refuses
   any PR whose base is not the project's base branch. Agents never improvise
   a cascade rebase.
 - **Fail closed when unsure:** if stack membership, base branch, queue state
   or conflict scope is unclear, stop, abort any rebase, push nothing and
   escalate to the operator.
+
+**Opt-in stacked dispatch (INFRA-143 runbook):**
+
+- **Enable and roll back:** `PROJECTS_STACKED_DISPATCH` (server env, default
+  `off`; `modules/kubernetes/apps/projects.nix` leaves it unset) gates
+  `stack_dependency(..., stacked: true)` and the runner's stack-link targets.
+  Detaching (`stacked: false`) always works, even with the flag off.
+  `dispatch_conflict_fix` and arming stay refused for stacked PRs. Flip the
+  flag `off` to stop new opt-ins and runner linking immediately; migration
+  034/035 and read-only stack awareness stay intact.
+- **Choose and opt in:** the brief annotates `stack_eligible: true` on a
+  `dependency_blocked` item with one unfinished blocker whose stored state is
+  stackable now: same project with `repo_url`, blocker `in_review` without
+  `changes-requested`, probed open non-draft non-conflicting
+  `app/shamrock-agents` PR on `agent/<lower>`, no fork or other stacked edge,
+  trusted (`swarm-eligible` if foreign), dependent has no open PR on the base
+  branch, and the open chain after adding it has at most 3 layers. The
+  orchestrator calls the MCP tool `stack_dependency {ticket_key, blocker_key,
+  stacked: bool}` (same `ValidateEditTicket` auth as `add_dependency`; the
+  hard `depends_on` edge must already exist). Stack a tight linear dependency
+  when the dependent can build cleanly on the blocker's stable open PR and
+  waiting for merge would stall throughput; do not stack independent work, an
+  unstable/conflicting/draft blocker PR, a chain already at 3, or subtasks
+  (parent bundle or single PR). Stacking never reduces approvals: every layer
+  still needs its own operator approval and full nixbot eval/build.
+  `stacked: false` clears the stored stack columns, restores hard
+  `depends_on` blocking immediately, and does not touch GitHub (the thread
+  note says Projects never calls `gh stack unstack` automatically).
+- **Satisfied flow and workspace:** a satisfied stacked edge leaves
+  `dependency_blocked` and the dependent appears in its normal brief list
+  (`ready`, `changes_requested`, `stale_reviews`, …) with compact `stacked_on`
+  `{key, pr_number, base_ref, link_status, needs_stack_rebase}`. A new run
+  snapshots `base_branch` (`stack_base_ref`, or the dependent PR's actual
+  `base_ref` after a retarget); `workspace.Prepare` branches a new worktree
+  from `origin/agent/<lower>` and fails loudly when that branch is missing
+  (no silent fallback to `origin/main`), while fix-up runs reuse the existing
+  worktree untouched. The worker prompt tells it to run `gh pr create --base
+  agent/<lower> --head agent/<upper>`, never push the lower/trunk branch and
+  never run `gh stack` link/merge/submit/push/sync or `gh pr merge`.
+- **Runner linking:** `POST /v1/runner/stacks/link-targets` returns pending
+  stacked edges (empty while the flag is off); the runner re-checks live
+  GitHub state (open, non-draft, same repo, `app/shamrock-agents`,
+  `U.baseRefName == B.headRefName`, open chain ≤ 3) and runs `gh stack link
+  <stack-number-or-B-url> <U-url>` with PR URLs/numbers only — never branch
+  names (they auto-push) or `--open` — from the ticket worktree or project
+  bare repo with an origin remote. If `gh stack` is missing or fails with a
+  non-validation error, the fallback is REST `POST /repos/{owner}/{repo}/stacks`
+  (or `/stacks/{n}/add`) via `gh api -X POST -H "X-GitHub-Api-Version:
+  2026-03-10"`. Transient errors ("Another stack operation is in progress",
+  409/5xx, network) are retried; `POST /v1/runner/stacks/linked` records
+  `linked` with stack number and method (`gh-stack` or `rest`), or counts
+  failed attempts and after 3 marks `failed` and posts one thread note. The
+  runner allowlist never merges, submits, pushes, syncs, unstacks, approves
+  or arms; the `pull_request.stacked` webhook/probe refresh stack rows.
+- **Lower-PR changes:** a push to a lower branch does not update upper
+  layers; INFRA-142's `needs_stack_rebase` flags the drift, and
+  `stack_conflict` flags conflicts (handled manually). Do not stack another
+  layer on top when either is set: pause/note it for the operator. Rebase
+  with server-side **Rebase stack** or local `gh stack rebase` + `gh stack
+  push` (never `gh stack sync` after a server-side Rebase stack). A blocker
+  `changes_requested`, moving out of `in_review`, PR replacement/close/draft,
+  or retarget away from the base branch makes the edge unsatisfied and
+  re-blocks new dispatches and forward transitions (in-flight runs continue;
+  the thread note names the blocker and old/new PR).
+- **Unstack and branch recovery:** per-edge detach is
+  `stack_dependency(..., stacked: false)`; GitHub unstacking is
+  `gh stack unstack <N>` (or the GitHub UI **Unstack** / Stacks REST API;
+  merged or queued PRs cannot be unstacked). Unstacking keeps each open PR's
+  current base branch, so retarget upper PRs to `main` (or rebase/merge
+  sequentially) when returning to ordinary one-PR-per-ticket flow.
+  - **Missing `origin/agent/<lower>` before a new worktree:** `workspace.Prepare`
+    fails loudly with an actionable error (no fallback to `origin/main`);
+    detach with `stack_dependency(..., stacked: false)` or rebase/retarget the
+    dependent PR to `main` by hand.
+  - **Blocker merges (`done`):** the edge resolves, GitHub auto-retargets and
+    auto-rebases remaining upper PRs onto `main` and deletes the lower
+    branch; a dependent with no PR yet bases its next run on `main` (not the
+    deleted branch), and delta review follows the retargeted head.
+  - **Blocker closed `wontfix`:** the edge detaches (`stacked = false`);
+    GitHub does not auto-rebase, so `origin/agent/<lower>` may be unmerged or
+    stale — rebase the dependent onto `main` before opening/merging its PR.
+  - **Blocker `changes_requested`, moved out of `in_review`, PR replaced,
+    closed, draft, or base retargeted:** the edge is invalidated and the
+    dependent re-blocks with a thread note; re-stack with `stack_dependency`
+    once the blocker PR is valid again, or unstack. A dependent PR retargeted
+    to `main` (partial merge or manual unstack) makes the next run use the
+    PR's stored `base_ref` (`main`), never the stale `stack_base_ref`.
 
 **INFRA-141 pilot findings (verified on this repo's ruleset):**
 
@@ -279,14 +370,18 @@ dispatch (**INFRA-143**) and stack-aware review/arming/queue handling
 **Rollout and rollback:**
 
 - **Rollout order:** A (INFRA-141 pilot, done) → B (INFRA-142 read-only
-  stack awareness) → C (INFRA-143 opt-in stacked dispatch) → D (INFRA-144
-  stack-aware review/arming/queue) → E (this policy/docs PR, INFRA-145).
-  `shamrock.kubernetes.projects.armAutoMerge` stays dormant (`false`) until
-  explicitly enabled after INFRA-144.
-- **Rollback:** unstack open PRs via the GitHub UI (**Unstack**) or the
-  GitHub Stacks REST API (merged or queued PRs cannot be unstacked). Because
-  unstacking keeps each PR's current base branch, retarget upper PRs to
-  `main` (or rebase/merge sequentially) when reverting to ordinary
+  stack awareness, done) → C (INFRA-143 opt-in stacked dispatch, sub-tickets
+  1–5 done; dormant until `PROJECTS_STACKED_DISPATCH=on` is set after merge
+  and deploy) → D (INFRA-144 stack-aware review/arming/queue, pending) → E
+  (INFRA-145 policy/docs, merged). `shamrock.kubernetes.projects.armAutoMerge`
+  stays dormant (`false`) until explicitly enabled after INFRA-144.
+- **Rollback:** detach edges with `stack_dependency(..., stacked: false)`
+  (restores hard `depends_on`, never touches GitHub) and set
+  `PROJECTS_STACKED_DISPATCH=off` to stop new opt-ins and runner linking.
+  On GitHub, unstack open PRs with `gh stack unstack <N>` (or the UI
+  **Unstack** / Stacks REST API; merged or queued PRs cannot be unstacked).
+  Because unstacking keeps each PR's current base branch, retarget upper PRs
+  to `main` (or rebase/merge sequentially) when reverting to ordinary
   `depends_on` gating. Disable `armAutoMerge` if enabled.
 
 **Follow-up design (not in INFRA-145) — automated cascade-aware conflict
