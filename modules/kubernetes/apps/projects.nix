@@ -159,6 +159,10 @@
 # stuck, effects_failing with a possible grants failure), tied to the
 # state-change event and posting internal system messages so it cannot wake
 # another pass.
+# INFRA-138 teaches DefaultOrchestratorPrompt to act on it (one ci-main
+# ticket per pass for uncovered items, pages only for stuck/effects_failing,
+# eval/build fixes dispatched PR-only at tier_min 3); docs/workflows.md has
+# the details.
 {
   cloudflare,
   keys,

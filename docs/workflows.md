@@ -79,6 +79,25 @@ new failure joining the set, `main green at <sha7>; please close` when cleared,
 state-change event so duplicate deliveries and ticks do not repeat them; the
 notes are internal system messages and do not wake another pass.
 
+Each orchestrator pass then acts on that `ci` section, never deriving CI
+itself (step "CI on main" in `DefaultOrchestratorPrompt`, INFRA-138). For
+uncovered confirmed items it files at most one `ci-main` ticket per pass
+(triage, urgent, one `CI-Fingerprint:` line per item, head SHA, check names,
+conclusions, `details_url`, first-bad/last-green SHAs, best-effort culprit and a
+repro command) and posts one line on the culprit ticket; covered items get no
+new ticket. It pages the operator once per new episode for `stuck` and
+`effects_failing` (an effect failure may be a denied or expired grants
+approval), never for eval/build failures, and reports `unknown` only as a
+summary line. It does not repeat the server's thread notes, adding a
+`main green at <sha7>; please close` note only where one is missing; it never
+closes tickets. Eval/build tickets may be triaged to ready and dispatched as
+PR-only fixes at `tier_min 3` (a revert of the culprit is fine; deleting,
+skipping or weakening checks, or editing `nixbot.toml` or `modules/ci/`, needs
+the operator's OK); effect and stuck tickets are never dispatched. The pass
+summary carries a `CI main:` line (state, uncovered/covered counts, unknown
+reason). A project that sets its own `orchestrator_prompt` gets none of this
+until the operator updates that override.
+
 ### PR builds and base refresh
 
 nixbot builds a same-repository PR when GitHub sends `opened`,
