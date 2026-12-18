@@ -114,13 +114,18 @@
 # The Projects server returns the arm targets and records the arm; the runner
 # calls only enablePullRequestAutoMerge, and only when GitHub says the merge
 # queue is enabled and there is no autoMergeRequest yet. It never merges,
-# enqueues, approves or uses admin. Dormant behind
+# enqueues, approves or uses admin. The switch is
 # shamrock.kubernetes.projects.armAutoMerge (PROJECTS_ARM_AUTO_MERGE, default
 # off): arming while allow_auto_merge is on but no merge queue/ruleset exists
-# would merge PRs directly once checks pass, so the operator turns it on only
-# after INFRA-121's merge queue and protected ruleset are applied (in the
-# cluster's k8s aspect, then re-renders manifests). With it off the server
-# returns no arm targets and the runner makes no GitHub mutation.
+# would merge PRs directly once checks pass, so it was left off until
+# INFRA-121's merge queue and protected ruleset were applied. The operator
+# turned arming on 2026-12-18 (INFRA-128), after that ruleset was live, by
+# setting the option true in the k8s aspect below, so the deployed pod runs
+# with PROJECTS_ARM_AUTO_MERGE=on; with it off the server returns no arm
+# targets and the runner makes no GitHub mutation. Remaining stale-approval
+# gap: the main ruleset keeps dismiss_stale_reviews_on_push=false, so a push
+# after the operator approved does not dismiss the old approval; the operator
+# deferred changing that.
 #
 # Main CI state (INFRA-134, INFRA-71-B): Projects derives each project's
 # base-branch CI state from the push, check_run and check_suite webhooks
@@ -365,9 +370,13 @@ in
       options.shamrock.kubernetes.projects.armAutoMerge = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Let the Projects runner enable merge-queue auto-merge on reviewed agent PRs (PROJECTS_ARM_AUTO_MERGE). Keep off until INFRA-121's merge queue and protected ruleset are applied; arming without them could merge directly.";
+        description = "Let the Projects runner enable merge-queue auto-merge on reviewed agent PRs (PROJECTS_ARM_AUTO_MERGE). Normally keep off until INFRA-121's merge queue and protected ruleset are applied; arming without them could merge directly. Turned on 2026-12-18 (INFRA-128) after that ruleset was live.";
       };
       config = {
+        # Operator turned arming on 2026-12-18 (INFRA-128), after INFRA-121's
+        # merge queue and protected ruleset were applied.
+        shamrock.kubernetes.projects.armAutoMerge = true;
+
         # Confidential OIDC PKCE web client; Kyverno clones its generated Secret
         # (`keycloak/keycloak-client-web-projects-secret`) into `projects`.
         shamrock.keycloak.webClients.${app} = {
