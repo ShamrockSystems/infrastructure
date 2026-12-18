@@ -22,6 +22,7 @@ type fakeBriefStore struct {
 	prs         map[string]model.PullRequest
 	fixEnds     map[string]time.Time
 	workEnds    map[string]time.Time
+	blockedBy   map[string][]model.TicketDependency
 	runs        []model.AgentRun
 }
 
@@ -43,6 +44,28 @@ func (f *fakeBriefStore) ListTickets(_ context.Context, projectSlug, status, lab
 		}
 		if !includeClosed && (tk.Status == model.StatusDone || tk.Status == model.StatusWontFix) {
 			continue
+		}
+		// Mirror the store's ListTickets summary enrichment: subtask
+		// progress and unresolved blocker keys/flag.
+		tk.DependencyBlocked = false
+		tk.BlockedByKeys = nil
+		tk.BlockedByCount = 0
+		for _, b := range f.blockedBy[tk.ID] {
+			if b.Status.SatisfiesDependency() {
+				continue
+			}
+			tk.DependencyBlocked = true
+			tk.BlockedByKeys = append(tk.BlockedByKeys, b.Key)
+			tk.BlockedByCount++
+		}
+		for _, sub := range f.tickets {
+			if sub.ParentKey != tk.Key {
+				continue
+			}
+			tk.SubtaskTotal++
+			if sub.Status.SatisfiesDependency() {
+				tk.SubtaskDone++
+			}
 		}
 		out = append(out, tk)
 	}
@@ -88,6 +111,10 @@ func (f *fakeBriefStore) LastConflictFixEndedAt(_ context.Context, ticketID stri
 	return nil, nil
 }
 
+func (f *fakeBriefStore) ListUnresolvedTicketBlockers(_ context.Context, ticketID string) ([]model.TicketDependency, error) {
+	return f.blockedBy[ticketID], nil
+}
+
 func (f *fakeBriefStore) LastWorkEndedAt(_ context.Context, ticketID string) (*time.Time, error) {
 	if at, ok := f.workEnds[ticketID]; ok {
 		return &at, nil
@@ -117,6 +144,7 @@ func newFakeBriefStore() *fakeBriefStore {
 		prs:         map[string]model.PullRequest{},
 		fixEnds:     map[string]time.Time{},
 		workEnds:    map[string]time.Time{},
+		blockedBy:   map[string][]model.TicketDependency{},
 	}
 }
 
@@ -636,4 +664,243 @@ func TestBuildBriefStaleReviewsDeltaNoWait(t *testing.T) {
 	}
 	// A reviewed ticket whose last work is older than the review is not stale.
 	// (it would be under the normal 24h path only after the wait).
+}
+
+func TestBuildBriefDependencyBlockedRouting(t *testing.T) {
+	fs := newFakeBriefStore()
+	old := briefNow.Add(-2 * time.Hour)
+	prURL := "https://github.com/Example/Repo/pull/42"
+	labels := func(ls ...string) []string {
+		if len(ls) == 0 {
+			return nil
+		}
+		return ls
+	}
+	add := func(id, key, title string, status model.TicketStatus, priority string, source model.TrustTier, runCount int, ls []string) model.Ticket {
+		if priority == "" {
+			priority = "medium"
+		}
+		if source == "" {
+			source = model.TrustInternal
+		}
+		tk := model.Ticket{
+			ID: id, ProjectID: "p-1", ProjectSlug: "infra", Key: key, Number: 1, Title: title,
+			Status: status, Priority: priority, Labels: ls, PRURL: prURL, SourceTrust: source,
+			ActiveRunCount: runCount, CreatedAt: old, UpdatedAt: old,
+		}
+		fs.tickets = append(fs.tickets, tk)
+		fs.transitions[id] = old
+		return tk
+	}
+
+	// Blocker tickets: the in-flight one has an active run and is shown with
+	// in_flight true; done/wontfix are resolved and must be ignored.
+	add("blk-flight", "INFRA-20", "In-flight blocker", model.StatusInProgress, "", "", 1, nil)
+	add("blk-ready", "INFRA-21", "Ready blocker", model.StatusReady, "", "", 0, nil)
+	// Keep the ready blocker out of the ready list; its own state isn't the
+	// point of this test.
+	fs.tickets[len(fs.tickets)-1].ActiveRunCount = 1
+	add("blk-done", "INFRA-22", "Done blocker", model.StatusDone, "", "", 0, nil)
+	add("blk-wontfix", "INFRA-23", "Abandoned blocker", model.StatusWontFix, "", "", 0, nil)
+
+	inflightDep := model.TicketDependency{Key: "INFRA-20", Title: "In-flight blocker", Status: model.StatusInProgress, InFlight: true}
+	readyDep := model.TicketDependency{Key: "INFRA-21", Title: "Ready blocker", Status: model.StatusReady}
+	doneDep := model.TicketDependency{Key: "INFRA-22", Title: "Done blocker", Status: model.StatusDone, Resolved: true}
+	wontfixDep := model.TicketDependency{Key: "INFRA-23", Title: "Abandoned blocker", Status: model.StatusWontFix, Resolved: true}
+
+	// Open tickets routed to dependency_blocked instead of their normal list.
+	readyBlocked := add("ready-blocked", "INFRA-30", "Ready but blocked", model.StatusReady, "urgent", "", 0, nil)
+	fs.blockedBy[readyBlocked.ID] = []model.TicketDependency{doneDep, wontfixDep, inflightDep, readyDep}
+
+	changesBlocked := add("changes-blocked", "INFRA-31", "Changes but blocked", model.StatusReady, "", "", 0, labels(LabelChangesRequested))
+	fs.blockedBy[changesBlocked.ID] = []model.TicketDependency{readyDep}
+
+	conflictBlocked := add("conflict-blocked", "INFRA-32", "Conflicting but blocked", model.StatusInReview, "", "", 0, labels(model.LabelMergeConflict))
+	fs.prs[conflictBlocked.ID] = model.PullRequest{
+		PRURL: prURL, TicketID: conflictBlocked.ID, Number: 42,
+		HeadRef: "agent/infra-32", HeadSHA: "head", BaseRef: "main", BaseSHA: "base",
+		Author: AgentPRAuthor, Mergeable: model.MergeableConflicting, ConflictFiles: []string{"AGENTS.md"},
+		ConflictSince: ptrTime(old), CheckedAt: ptrTime(old),
+	}
+	fs.blockedBy[conflictBlocked.ID] = []model.TicketDependency{readyDep}
+
+	staleBlocked := add("stale-blocked", "INFRA-33", "Stale but blocked", model.StatusInReview, "", "", 0, nil)
+	fs.blockedBy[staleBlocked.ID] = []model.TicketDependency{readyDep}
+
+	queueBlocked := add("queue-blocked", "INFRA-34", "Queue failed but blocked", model.StatusInReview, "", "", 0, labels(LabelQueueFailed))
+	fs.blockedBy[queueBlocked.ID] = []model.TicketDependency{readyDep}
+
+	triageBlocked := add("triage-blocked", "INFRA-35", "Triage but blocked", model.StatusTriage, "", "", 0, nil)
+	fs.blockedBy[triageBlocked.ID] = []model.TicketDependency{readyDep}
+
+	// Needs-info precedence beats dependency routing.
+	answeredBlocked := add("answered-blocked", "INFRA-36", "Answered but blocked", model.StatusReady, "", "", 0, labels(LabelNeedsInfo))
+	fs.messages[answeredBlocked.ID] = []model.ChannelMessage{{
+		AuthorDisplay: "greencap", TrustTier: model.TrustOperator, Content: "go ahead",
+	}}
+	fs.blockedBy[answeredBlocked.ID] = []model.TicketDependency{readyDep}
+
+	awaitingBlocked := add("awaiting-blocked", "INFRA-37", "Awaiting but blocked", model.StatusReady, "", "", 0, labels(LabelNeedsInfo))
+	fs.blockedBy[awaitingBlocked.ID] = []model.TicketDependency{readyDep}
+
+	// Foreign skip precedence beats dependency routing; swarm-eligible foreign
+	// tickets still respect it.
+	foreignSkipped := add("foreign-skipped", "INFRA-38", "Foreign blocked", model.StatusReady, "", model.TrustForeign, 0, nil)
+	fs.blockedBy[foreignSkipped.ID] = []model.TicketDependency{readyDep}
+	foreignSwarm := add("foreign-swarm", "INFRA-39", "Foreign swarm blocked", model.StatusReady, "", model.TrustForeign, 0, labels(LabelSwarmEligible))
+	fs.blockedBy[foreignSwarm.ID] = []model.TicketDependency{readyDep}
+
+	// Resolved blockers do not route a ticket out of ready.
+	resolvedOnly := add("resolved-only", "INFRA-40", "Resolved deps only", model.StatusReady, "", "", 0, nil)
+	fs.blockedBy[resolvedOnly.ID] = []model.TicketDependency{doneDep, wontfixDep}
+
+	// Parent progress and child parent key.
+	parent := add("parent", "INFRA-50", "Parent ticket", model.StatusReady, "", "", 0, nil)
+	_ = parent
+	add("child-done", "INFRA-51", "Done child", model.StatusDone, "", "", 0, nil)
+	fs.tickets[len(fs.tickets)-1].ParentKey = "INFRA-50"
+	add("child-open", "INFRA-52", "Open child", model.StatusReady, "", "", 0, nil)
+	fs.tickets[len(fs.tickets)-1].ParentKey = "INFRA-50"
+
+	b, err := BuildBrief(context.Background(), fs, fs.project.Slug, time.Hour, DefaultConflictSettleAfter, briefNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blockedKeys := keysOfItems(b.DependencyBlocked)
+	for _, key := range []string{"INFRA-30", "INFRA-31", "INFRA-32", "INFRA-33", "INFRA-34", "INFRA-35", "INFRA-39"} {
+		if findItem(b.DependencyBlocked, key) == nil {
+			t.Errorf("%s missing from dependency_blocked: %v", key, blockedKeys)
+		}
+	}
+	for _, list := range []struct {
+		name  string
+		items []Item
+	}{
+		{"triage", b.Triage}, {"conflicted", b.Conflicted}, {"conflicts_manual", b.ConflictsManual},
+		{"queue_failed", b.QueueFailed}, {"stale_reviews", b.StaleReviews},
+		{"changes_requested", b.ChangesRequested}, {"ready", b.Ready},
+	} {
+		for _, key := range []string{"INFRA-30", "INFRA-31", "INFRA-32", "INFRA-33", "INFRA-34", "INFRA-35", "INFRA-39"} {
+			if findItem(list.items, key) != nil {
+				t.Errorf("blocked %s wrongly listed in %s", key, list.name)
+			}
+		}
+	}
+	if len(b.DependencyBlocked) != 7 {
+		t.Errorf("dependency_blocked has %d items, want 7: %v", len(b.DependencyBlocked), blockedKeys)
+	}
+
+	// blocked_by lists only unfinished blockers; done/wontfix are resolved and
+	// omitted, while the in-flight blocker remains with in_flight true.
+	it := findItem(b.DependencyBlocked, "INFRA-30")
+	if it == nil {
+		t.Fatal("INFRA-30 missing")
+	}
+	if len(it.BlockedBy) != 2 {
+		t.Fatalf("blocked_by = %+v, want in-flight and ready blockers only", it.BlockedBy)
+	}
+	if it.BlockedBy[0].Key != "INFRA-20" || it.BlockedBy[0].Title != "In-flight blocker" ||
+		it.BlockedBy[0].Status != model.StatusInProgress || !it.BlockedBy[0].InFlight {
+		t.Fatalf("in-flight blocker = %+v", it.BlockedBy[0])
+	}
+	if it.BlockedBy[1].Key != "INFRA-21" || it.BlockedBy[1].InFlight {
+		t.Fatalf("non-in-flight blocker = %+v", it.BlockedBy[1])
+	}
+	if !strings.Contains(it.Why, "INFRA-20") || !strings.Contains(it.Why, "INFRA-21") {
+		t.Fatalf("why = %q", it.Why)
+	}
+	if strings.Contains(it.Why, "INFRA-22") || strings.Contains(it.Why, "INFRA-23") {
+		t.Fatalf("why names a resolved blocker: %q", it.Why)
+	}
+
+	// Needs-info precedence: answered and awaiting both win over blocked.
+	if findItem(b.Answered, "INFRA-36") == nil || findItem(b.DependencyBlocked, "INFRA-36") != nil {
+		t.Fatalf("answered ticket routing: answered=%v dependency_blocked=%v", keysOfItems(b.Answered), blockedKeys)
+	}
+	if findItem(b.AwaitingOperator, "INFRA-37") == nil || findItem(b.DependencyBlocked, "INFRA-37") != nil {
+		t.Fatalf("awaiting ticket routing: awaiting=%v dependency_blocked=%v", keysOfItems(b.AwaitingOperator), blockedKeys)
+	}
+	// Foreign skip precedence, and swarm-eligible foreign tickets still route.
+	if findItem(b.Skipped, "INFRA-38") == nil || findItem(b.DependencyBlocked, "INFRA-38") != nil {
+		t.Fatalf("foreign skip routing: skipped=%v dependency_blocked=%v", keysOfItems(b.Skipped), blockedKeys)
+	}
+
+	// Resolved-only dependencies leave the ticket ready with no blocked_by.
+	r := findItem(b.Ready, "INFRA-40")
+	if r == nil {
+		t.Fatalf("resolved-only ticket missing from ready: %v", keysOfItems(b.Ready))
+	}
+	if len(r.BlockedBy) != 0 {
+		t.Fatalf("resolved-only item has blocked_by: %+v", r.BlockedBy)
+	}
+
+	// Parent key and subtask progress survive into the brief item.
+	pi := findItem(b.Ready, "INFRA-50")
+	if pi == nil {
+		t.Fatal("parent missing from ready")
+	}
+	if pi.ParentKey != "" || pi.SubtaskTotal != 2 || pi.SubtaskDone != 1 {
+		t.Fatalf("parent progress = parent=%q total=%d done=%d", pi.ParentKey, pi.SubtaskTotal, pi.SubtaskDone)
+	}
+	ci := findItem(b.Ready, "INFRA-52")
+	if ci == nil || ci.ParentKey != "INFRA-50" {
+		t.Fatalf("child item = %+v", ci)
+	}
+
+	// JSON exposes dependency_blocked and the blocker entry fields.
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["dependency_blocked"]; !ok {
+		t.Fatalf("brief JSON lacks dependency_blocked: %s", raw)
+	}
+	rawItem, err := json.Marshal(it)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item map[string]any
+	if err := json.Unmarshal(rawItem, &item); err != nil {
+		t.Fatal(err)
+	}
+	blockers, ok := item["blocked_by"].([]any)
+	if !ok || len(blockers) != 2 {
+		t.Fatalf("blocked_by JSON = %s", rawItem)
+	}
+	first := blockers[0].(map[string]any)
+	for _, k := range []string{"key", "title", "status", "in_flight"} {
+		if _, ok := first[k]; !ok {
+			t.Errorf("blocker JSON lacks %q: %s", k, rawItem)
+		}
+	}
+	if _, ok := first["resolved"]; ok {
+		t.Errorf("blocker JSON has unwanted resolved field: %s", rawItem)
+	}
+	if rawItemParent, err := json.Marshal(pi); err != nil {
+		t.Fatal(err)
+	} else {
+		var parentMap map[string]any
+		if err := json.Unmarshal(rawItemParent, &parentMap); err != nil {
+			t.Fatal(err)
+		}
+		if parentMap["subtask_total"] != float64(2) || parentMap["subtask_done"] != float64(1) {
+			t.Fatalf("parent JSON progress = %s", rawItemParent)
+		}
+	}
+	rawChild, err := json.Marshal(ci)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childMap map[string]any
+	if err := json.Unmarshal(rawChild, &childMap); err != nil {
+		t.Fatal(err)
+	}
+	if childMap["parent_key"] != "INFRA-50" {
+		t.Fatalf("child JSON parent_key = %s", rawChild)
+	}
 }

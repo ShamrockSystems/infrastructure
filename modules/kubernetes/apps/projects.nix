@@ -33,6 +33,21 @@
 # threads, no new Discord permission; posting uses the existing board
 # webhook).
 #
+# Subtasks and blocking dependencies (INFRA-96): a ticket may link to a parent
+# (parent_key, one parent, same project) and to hard-blocking dependencies
+# (depends_on / add_dependency). Subtasks are ordinary tickets with their own
+# key, branch and thread. Only done/wontfix blockers resolve; an in-flight
+# blocker still blocks, and the store refuses dispatch and forward transitions
+# (ready/in_progress/in_review/done) while unfinished blockers exist. The
+# orchestrator brief surfaces a dependency_blocked list with parent_key,
+# subtask progress (subtask_total/subtask_done) and blocked_by entries
+# (key/title/status/in_flight), and the orchestrator/worker prompts teach the
+# split via create_ticket with parent_key and depends_on, leaving blocked
+# tickets alone, and both dispatch shapes for a parent: a parent bundle (one
+# run on the parent working its subtasks as one work package in the parent's
+# existing worktree/branch, updating subtask statuses via MCP) or individual
+# dispatch per subtask (per-subtask branches and PRs).
+#
 # Three parts:
 #   projects         (k8s, Argo CD) Go + embedded SolidJS deployment, CNPG
 #                    projects-db (3 instances, ceph-block), AuthorizationPolicy,

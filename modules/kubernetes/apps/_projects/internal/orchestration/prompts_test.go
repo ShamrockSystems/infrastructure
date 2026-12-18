@@ -35,6 +35,9 @@ func TestOrchestratorPromptCanCreateSubTickets(t *testing.T) {
 	for _, want := range []string{
 		"When the plan comes back, create the sub-tickets yourself with create_ticket",
 		"triage or backlog (never ready)",
+		"parent_key set to this ticket",
+		"depends_on for the plan's blocking dependencies",
+		"no lettered titles like KEY-A",
 		"Never use create_ticket to bypass triage",
 	} {
 		if !strings.Contains(p, want) {
@@ -48,12 +51,12 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 	if strings.Contains(p, "only when idle") {
 		t.Fatal("backlog step must not be restricted to fully idle passes")
 	}
-	iBacklog := strings.Index(p, "I. backlog (whenever the pass has spare capacity)")
+	iBacklog := strings.Index(p, "J. backlog (whenever the pass has spare capacity)")
 	iFinish := strings.Index(p, "## 3. Finish")
 	if iBacklog < 0 || iFinish < 0 || iBacklog > iFinish {
 		t.Fatal("backlog step must sit after the brief steps and before Finish")
 	}
-	for _, earlier := range []string{"## 2. Work the brief", "A. answered:", "C. conflicted:", "E. changes_requested:", "F. queue_failed:", "G. ready:", "H. unreported:"} {
+	for _, earlier := range []string{"## 2. Work the brief", "A. answered:", "B. triage:", "C. dependency_blocked:", "D. conflicted:", "E. stale_reviews:", "F. changes_requested:", "G. queue_failed:", "H. ready:", "I. unreported:"} {
 		if i := strings.Index(p, earlier); i < 0 || i > iBacklog {
 			t.Fatalf("%q must precede the backlog step", earlier)
 		}
@@ -67,11 +70,11 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 		"is not a reason to skip this step while slots remain",
 		"a tier with budget: get_capacity shows at least one tier with budget that a backlog ticket could fit",
 		"Skip this step only when the dispatch limit is used or no tier has budget",
-		"Never skip A-H to get here",
+		"Never skip A-I to get here",
 		"never leave a dispatchable ready ticket behind for a backlog one",
 		"reported no budget at the tier they need",
 		"fits a tier that has budget",
-		"dispatch it now as step G would",
+		"dispatch it now as step H would",
 		"never lower tier_min to force it to fit",
 		"get_board infrastructure",
 		"columns.backlog",
@@ -93,7 +96,7 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 			t.Fatalf("backlog step still restricts spare capacity: %q", gone)
 		}
 	}
-	for _, want := range []string{"Backlog promoted", "whether it was dispatched now or left ready", "Prune candidates", "If you skipped the backlog step", "the dispatch limit was used, or no tier had budget"} {
+	for _, want := range []string{"Backlog promoted", "Dependency blocked:", "whether it was dispatched now or left ready", "Prune candidates", "If you skipped the backlog step", "the dispatch limit was used, or no tier had budget"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("finish summary lacks %q", want)
 		}
@@ -158,25 +161,26 @@ func TestWorkerPromptExplainsWaiting(t *testing.T) {
 }
 
 // TestOrchestratorPromptGolden pins the orchestrator prompt, including the
-// INFRA-75 conflict step and its place in the lettering. Regenerate with
+// INFRA-96-E dependency_blocked step, INFRA-75 conflict step and INFRA-124
+// queue_failed step and their place in the lettering. Regenerate with
 // go test ./internal/orchestration -run OrchestratorPromptGolden -update.
 // It renders with the production defaults (6 dispatches, 2 conflict fixes)
 // so the golden reads like the live prompt; the prompt itself only says
 // {{max_dispatches}}, never a fixed number (INFRA-118).
 func TestOrchestratorPromptQueueFailedStep(t *testing.T) {
 	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
-	iE := strings.Index(p, "E. changes_requested:")
-	iF := strings.Index(p, "F. queue_failed:")
-	iG := strings.Index(p, "G. ready:")
-	if iE < 0 || iF < 0 || iG < 0 || !(iE < iF && iF < iG) {
-		t.Fatalf("queue_failed step must sit between changes_requested and ready: E=%d F=%d G=%d", iE, iF, iG)
+	iF := strings.Index(p, "F. changes_requested:")
+	iG := strings.Index(p, "G. queue_failed:")
+	iH := strings.Index(p, "H. ready:")
+	if iF < 0 || iG < 0 || iH < 0 || !(iF < iG && iG < iH) {
+		t.Fatalf("queue_failed step must sit between changes_requested and ready: F=%d G=%d H=%d", iF, iG, iH)
 	}
-	section := p[iF:iG]
+	section := p[iG:iH]
 	for _, want := range []string{
 		"in_review tickets carrying queue-failed",
 		"CI_FAILURE", "CI_TIMEOUT",
 		"dispatch_run a worker fix-up on the same ticket",
-		"as in step E",
+		"as in step F",
 		"rebase onto origin/main first",
 		"nix flake check",
 		"failing queue checks",
@@ -196,6 +200,112 @@ func TestOrchestratorPromptQueueFailedStep(t *testing.T) {
 		if !strings.Contains(p, want) {
 			t.Fatalf("finish summary lacks %q", want)
 		}
+	}
+}
+
+func TestOrchestratorPromptDependencyBlockedStep(t *testing.T) {
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
+	iC := strings.Index(p, "C. dependency_blocked:")
+	iD := strings.Index(p, "D. conflicted:")
+	if iC < 0 || iD < 0 || !(iC < iD) {
+		t.Fatalf("dependency_blocked step must sit before conflicted: C=%d D=%d", iC, iD)
+	}
+	section := p[iC:iD]
+	for _, want := range []string{
+		"Leave these alone",
+		"do not dispatch or move them forward",
+		"blocked_by",
+		"key, title, status, in_flight",
+		"an in-flight blocker still blocks",
+		"done or wontfix blocker is resolved",
+		"blockers reach done or wontfix",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("dependency_blocked step lacks %q:\n%s", want, section)
+		}
+	}
+}
+
+func TestOrchestratorPromptSubtaskCreationAndDispatchShapes(t *testing.T) {
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
+	iB := strings.Index(p, "B. triage:")
+	iC := strings.Index(p, "C. dependency_blocked:")
+	iH := strings.Index(p, "H. ready:")
+	iI := strings.Index(p, "I. unreported:")
+	if iB < 0 || iC < 0 || iH < 0 || iI < 0 || !(iB < iC && iH < iI) {
+		t.Fatalf("sections not found in order: B=%d C=%d H=%d I=%d", iB, iC, iH, iI)
+	}
+	triage := p[iB:iC]
+	for _, want := range []string{
+		"create_ticket",
+		"parent_key set to this ticket",
+		"real subtask links, normal keys; no lettered titles like KEY-A",
+		"depends_on for the plan's blocking dependencies",
+	} {
+		if !strings.Contains(triage, want) {
+			t.Fatalf("triage step lacks %q:\n%s", want, triage)
+		}
+	}
+	ready := p[iH:iI]
+	for _, want := range []string{
+		"Parent bundle vs individual dispatch",
+		"dispatch_run on the parent key",
+		"lists its subtasks in scope",
+		"one work package in the parent's worktree and branch",
+		"updating each subtask's status via MCP",
+		"Individual: dispatch_run on each ready subtask key separately",
+		"per-subtask branches and PRs",
+		"Do not bundle a subtask that is itself dependency-blocked",
+		"existing single worktree and branch",
+	} {
+		if !strings.Contains(ready, want) {
+			t.Fatalf("ready step lacks %q:\n%s", want, ready)
+		}
+	}
+}
+
+func TestWorkerPromptBundleAndBlocked(t *testing.T) {
+	tk := model.Ticket{
+		Key: "INFRA-100", Title: "Parent work",
+		Subtasks: []model.TicketRef{
+			{Key: "INFRA-101", Title: "First child", Status: model.StatusReady},
+			{Key: "INFRA-102", Title: "Second child", Status: model.StatusInReview},
+		},
+		BlockedBy: []model.TicketDependency{
+			{Key: "INFRA-99", Title: "Hard blocker", Status: model.StatusInProgress, InFlight: true},
+			{Key: "INFRA-98", Title: "Resolved blocker", Status: model.StatusDone, Resolved: true},
+		},
+		DependencyBlocked: true,
+	}
+	p := WorkerPrompt(tk)
+	for _, want := range []string{
+		"Subtasks of this ticket (parent bundle)",
+		"INFRA-101", "First child", string(model.StatusReady),
+		"INFRA-102", "Second child", string(model.StatusInReview),
+		"one work package in the parent's worktree and branch",
+		"updating each subtask's status via MCP",
+		"Individual dispatch per subtask is the way to get per-subtask branches and PRs",
+		"dependency-blocked by unfinished blockers",
+		"INFRA-99", "Hard blocker", "in_progress, in flight",
+		"If the ticket is dependency-blocked unexpectedly, finish blocked rather than work around it",
+		"finish_run blocked naming the blocker",
+		"Do not work around these blockers",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("worker prompt lacks %q:\n%s", want, p)
+		}
+	}
+	if strings.Contains(p, "INFRA-98") {
+		t.Fatalf("worker prompt lists a resolved blocker:\n%s", p)
+	}
+	solo := WorkerPrompt(model.Ticket{Key: "INFRA-200", Title: "Solo"})
+	for _, absent := range []string{"Subtasks of this ticket", "dependency-blocked by unfinished blockers", "blocked_by"} {
+		if strings.Contains(solo, absent) {
+			t.Fatalf("solo worker prompt has %q:\n%s", absent, solo)
+		}
+	}
+	if !strings.Contains(solo, "If the ticket is dependency-blocked unexpectedly, finish blocked rather than work around it") {
+		t.Fatalf("solo worker prompt lacks the unexpected-block instruction:\n%s", solo)
 	}
 }
 
@@ -224,12 +334,13 @@ func TestOrchestratorPromptGolden(t *testing.T) {
 		t.Fatal("unfilled placeholder")
 	}
 	iB := strings.Index(p, "B. triage:")
-	iC := strings.Index(p, "C. conflicted:")
-	iD := strings.Index(p, "D. stale_reviews:")
-	if iB < 0 || iC < 0 || iD < 0 || !(iB < iC && iC < iD) {
-		t.Fatalf("conflict step must sit between triage and stale reviews: B=%d C=%d D=%d", iB, iC, iD)
+	iC := strings.Index(p, "C. dependency_blocked:")
+	iD := strings.Index(p, "D. conflicted:")
+	iE := strings.Index(p, "E. stale_reviews:")
+	if iB < 0 || iC < 0 || iD < 0 || iE < 0 || !(iB < iC && iC < iD && iD < iE) {
+		t.Fatalf("steps must sit in order triage, dependency_blocked, conflicted, stale_reviews: B=%d C=%d D=%d E=%d", iB, iC, iD, iE)
 	}
-	cStep := p[iC:iD]
+	cStep := p[iD:iE]
 	for _, must := range []string{
 		"dispatch_conflict_fix",
 		"at most 2 per pass",
@@ -243,20 +354,21 @@ func TestOrchestratorPromptGolden(t *testing.T) {
 		"rebase onto origin/main first",
 		"--force-with-lease",
 		"conflict:true",
-		"step G would",
-		"after A-H",
-		"Never skip A-H to get here",
+		"step H would",
+		"after A-I",
+		"Never skip A-I to get here",
 		// INFRA-118 dropped the backlog step's "nothing to act on in A-G"
-		// list (which named conflicted); it now just follows all of A-H, C
-		// included (I after INFRA-124's queue step).
-		"Do this step after A-H, in order",
+		// list (which named conflicted); it now just follows all of A-I, D
+		// included (after INFRA-124's queue step and INFRA-96-E's
+		// dependency_blocked step).
+		"Do this step after A-I, in order",
 	} {
 		if !strings.Contains(p, must) {
 			t.Errorf("orchestrator prompt lacks %q", must)
 		}
 	}
-	if strings.Contains(p, "A-F") {
-		t.Error("orchestrator prompt still refers to A-F")
+	if strings.Contains(p, "A-F") || strings.Contains(p, "A-H") {
+		t.Error("orchestrator prompt still refers to an old step range")
 	}
 	// The conflict-fix cap renders from the argument, and falls back to 2.
 	if got := RenderOrchestratorPrompt("{{max_conflict_fixes}}", "p", 3, 5); got != "5" {

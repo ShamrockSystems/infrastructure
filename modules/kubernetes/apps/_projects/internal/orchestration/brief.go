@@ -64,19 +64,34 @@ func (c Conflict) MarshalJSON() ([]byte, error) {
 
 func conflictFlag() *Conflict { return &Conflict{flag: true} }
 
+// Blocker is one unfinished dependency of a brief item: enough for the
+// orchestrator to see what a dependency_blocked ticket is waiting on without
+// loading the ticket. Done/wontfix blockers are resolved and never listed.
+// InFlight marks a blocker with an active run; it still blocks.
+type Blocker struct {
+	Key      string             `json:"key"`
+	Title    string             `json:"title"`
+	Status   model.TicketStatus `json:"status"`
+	InFlight bool               `json:"in_flight"`
+}
+
 type Item struct {
-	Key         string             `json:"key"`
-	Title       string             `json:"title"`
-	Status      model.TicketStatus `json:"status"`
-	Priority    string             `json:"priority"`
-	Labels      []string           `json:"labels,omitempty"`
-	AgeHours    int                `json:"age_hours"`
-	PRURL       string             `json:"pr_url,omitempty"`
-	BodyChars   int                `json:"body_chars"`
-	Foreign     bool               `json:"foreign,omitempty"`
-	Conflict    *Conflict          `json:"conflict,omitempty"`
-	LastMessage string             `json:"last_message,omitempty"`
-	Why         string             `json:"why,omitempty"`
+	Key          string             `json:"key"`
+	Title        string             `json:"title"`
+	Status       model.TicketStatus `json:"status"`
+	Priority     string             `json:"priority"`
+	Labels       []string           `json:"labels,omitempty"`
+	AgeHours     int                `json:"age_hours"`
+	PRURL        string             `json:"pr_url,omitempty"`
+	BodyChars    int                `json:"body_chars"`
+	Foreign      bool               `json:"foreign,omitempty"`
+	Conflict     *Conflict          `json:"conflict,omitempty"`
+	ParentKey    string             `json:"parent_key,omitempty"`
+	SubtaskTotal int                `json:"subtask_total,omitempty"`
+	SubtaskDone  int                `json:"subtask_done,omitempty"`
+	BlockedBy    []Blocker          `json:"blocked_by,omitempty"`
+	LastMessage  string             `json:"last_message,omitempty"`
+	Why          string             `json:"why,omitempty"`
 
 	// createdAt is the ticket's creation time, kept for ordering the conflict
 	// lists without exposing another JSON field.
@@ -95,21 +110,22 @@ type RunItem struct {
 }
 
 type Brief struct {
-	Project          string    `json:"project"`
-	GeneratedAt      time.Time `json:"generated_at"`
-	ReviewStaleAfter string    `json:"review_stale_after"`
-	Answered         []Item    `json:"answered"`
-	AwaitingOperator []Item    `json:"awaiting_operator"`
-	Triage           []Item    `json:"triage"`
-	Conflicted       []Item    `json:"conflicted"`
-	ConflictsManual  []Item    `json:"conflicts_manual"`
-	QueueFailed      []Item    `json:"queue_failed"`
-	StaleReviews     []Item    `json:"stale_reviews"`
-	ChangesRequested []Item    `json:"changes_requested"`
-	Ready            []Item    `json:"ready"`
-	Unreported       []Item    `json:"unreported"`
-	InFlight         []RunItem `json:"in_flight"`
-	Skipped          []Item    `json:"skipped,omitempty"`
+	Project           string    `json:"project"`
+	GeneratedAt       time.Time `json:"generated_at"`
+	ReviewStaleAfter  string    `json:"review_stale_after"`
+	Answered          []Item    `json:"answered"`
+	AwaitingOperator  []Item    `json:"awaiting_operator"`
+	Triage            []Item    `json:"triage"`
+	DependencyBlocked []Item    `json:"dependency_blocked"`
+	Conflicted        []Item    `json:"conflicted"`
+	ConflictsManual   []Item    `json:"conflicts_manual"`
+	QueueFailed       []Item    `json:"queue_failed"`
+	StaleReviews      []Item    `json:"stale_reviews"`
+	ChangesRequested  []Item    `json:"changes_requested"`
+	Ready             []Item    `json:"ready"`
+	Unreported        []Item    `json:"unreported"`
+	InFlight          []RunItem `json:"in_flight"`
+	Skipped           []Item    `json:"skipped,omitempty"`
 }
 
 func has(labels []string, l string) bool {
@@ -146,6 +162,7 @@ type BriefSource interface {
 	LastRunAt(ctx context.Context, ticketID, role string) (*time.Time, error)
 	GetPullRequestForTicket(ctx context.Context, ticketID string) (model.PullRequest, error)
 	LastConflictFixEndedAt(ctx context.Context, ticketID string) (*time.Time, error)
+	ListUnresolvedTicketBlockers(ctx context.Context, ticketID string) ([]model.TicketDependency, error)
 	ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error)
 }
 
@@ -376,55 +393,17 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 		it := Item{
 			Key: t.Key, Title: t.Title, Status: t.Status, Priority: t.Priority, Labels: t.Labels,
 			AgeHours: int(now.Sub(t.CreatedAt).Hours()), PRURL: t.PRURL, BodyChars: len(t.BodyMD),
-			Foreign: t.SourceTrust == model.TrustForeign, createdAt: t.CreatedAt,
+			Foreign:   t.SourceTrust == model.TrustForeign,
+			ParentKey: t.ParentKey, SubtaskTotal: t.SubtaskTotal, SubtaskDone: t.SubtaskDone,
+			createdAt: t.CreatedAt,
 		}
 		if t.ActiveRunCount > 0 || t.Lease != nil {
 			continue // in flight; listed below
 		}
 
-		// In-review tickets are checked for a conflict before the generic
-		// foreign/needs-info branches: a conflicting PR that needs a human
-		// (foreign, off-limits files, manual label) belongs in
-		// conflicts_manual with that reason, while needs-info still falls
-		// through to answered/awaiting_operator and never stale_reviews.
-		if t.Status == model.StatusInReview {
-			pr, err := st.GetPullRequestForTicket(ctx, t.ID)
-			switch {
-			case err == nil && pr.Mergeable == model.MergeableConflicting:
-				lastFixEnd, err := st.LastConflictFixEndedAt(ctx, t.ID)
-				if err != nil {
-					return b, err
-				}
-				block, where := placeConflict(t, baseBranch, &pr, lastFixEnd, now, conflictSettleAfter)
-				if !has(t.Labels, LabelNeedsInfo) {
-					switch where {
-					case conflictAuto:
-						it.Conflict = &block
-						it.Why = block.Why
-						b.Conflicted = append(b.Conflicted, it)
-						continue
-					case conflictManualList:
-						it.Conflict = &block
-						it.Why = block.Why
-						b.ConflictsManual = append(b.ConflictsManual, it)
-						continue
-					case conflictWait:
-						// Conflicting, but not yet: a reviewer shouldn't
-						// spend a strong model on a PR that can't merge.
-						continue
-					}
-				}
-			case err != nil && !errors.Is(err, store.ErrNotFound):
-				return b, err
-			}
-		}
-
-		if it.Foreign && !has(t.Labels, LabelSwarmEligible) {
-			it.Why = "foreign ticket without " + LabelSwarmEligible
-			b.Skipped = append(b.Skipped, it)
-			continue
-		}
-
+		// Needs-info precedence comes before dependency blocking and the
+		// conflict/status lists: the operator's answer decides what happens
+		// to the ticket, including whether its dependencies still apply.
 		if has(t.Labels, LabelNeedsInfo) {
 			msgs, _ := st.ListMessages(ctx, model.OwnerTicket, t.ID, 1)
 			if len(msgs) > 0 {
@@ -438,6 +417,89 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 				b.AwaitingOperator = append(b.AwaitingOperator, it)
 			}
 			continue
+		}
+
+		// Probe an in-review PR for conflicts here, but route it below: a
+		// conflicting PR that needs a human (foreign, off-limits files,
+		// manual label) belongs in conflicts_manual with that reason, while
+		// foreign tickets need swarm-eligible and dependency-blocked tickets
+		// must not be dispatched as conflict fixes.
+		var conflictBlock *Conflict
+		where := conflictNone
+		if t.Status == model.StatusInReview {
+			pr, err := st.GetPullRequestForTicket(ctx, t.ID)
+			switch {
+			case err == nil && pr.Mergeable == model.MergeableConflicting:
+				lastFixEnd, err := st.LastConflictFixEndedAt(ctx, t.ID)
+				if err != nil {
+					return b, err
+				}
+				block, w := placeConflict(t, baseBranch, &pr, lastFixEnd, now, conflictSettleAfter)
+				conflictBlock, where = &block, w
+			case err != nil && !errors.Is(err, store.ErrNotFound):
+				return b, err
+			}
+		}
+
+		if it.Foreign && !has(t.Labels, LabelSwarmEligible) {
+			// Preserve the existing conflict behavior: an in-review
+			// conflicting foreign PR is listed in conflicts_manual with the
+			// foreign reason, while other foreign tickets without
+			// swarm-eligible are skipped before dependency handling.
+			if !(t.Status == model.StatusInReview && where == conflictManualList) {
+				it.Why = "foreign ticket without " + LabelSwarmEligible
+				b.Skipped = append(b.Skipped, it)
+				continue
+			}
+		}
+
+		// Dependency-blocked tickets are routed before the conflict, stale
+		// review, changes_requested, queue_failed, ready and triage lists.
+		// Only unfinished blockers count: done/wontfix resolve, an in-flight
+		// blocker stays unfinished and is shown with in_flight true.
+		if t.DependencyBlocked {
+			blockers, err := st.ListUnresolvedTicketBlockers(ctx, t.ID)
+			if err != nil {
+				return b, err
+			}
+			var unfinished []Blocker
+			for _, d := range blockers {
+				if d.Status.SatisfiesDependency() {
+					continue
+				}
+				unfinished = append(unfinished, Blocker{
+					Key: d.Key, Title: d.Title, Status: d.Status, InFlight: d.InFlight,
+				})
+			}
+			if len(unfinished) > 0 {
+				it.BlockedBy = unfinished
+				keys := make([]string, len(unfinished))
+				for i, d := range unfinished {
+					keys[i] = d.Key
+				}
+				it.Why = "blocked by " + strings.Join(keys, ", ")
+				b.DependencyBlocked = append(b.DependencyBlocked, it)
+				continue
+			}
+		}
+
+		if conflictBlock != nil {
+			switch where {
+			case conflictAuto:
+				it.Conflict = conflictBlock
+				it.Why = conflictBlock.Why
+				b.Conflicted = append(b.Conflicted, it)
+				continue
+			case conflictManualList:
+				it.Conflict = conflictBlock
+				it.Why = conflictBlock.Why
+				b.ConflictsManual = append(b.ConflictsManual, it)
+				continue
+			case conflictWait:
+				// Conflicting, but not yet: a reviewer shouldn't spend a
+				// strong model on a PR that can't merge.
+				continue
+			}
 		}
 
 		switch t.Status {
