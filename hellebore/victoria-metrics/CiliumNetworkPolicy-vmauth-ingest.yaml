@@ -43,6 +43,11 @@ spec:
               operator: Exists
           matchLabels:
             k8s:io.kubernetes.pod.namespace: ci
+        - matchExpressions:
+            - key: kubevirt.io/vm
+              operator: Exists
+          matchLabels:
+            k8s:io.kubernetes.pod.namespace: vms
       toPorts:
         - ports:
             - port: "8427"

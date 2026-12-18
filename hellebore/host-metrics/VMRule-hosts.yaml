@@ -52,3 +52,30 @@ spec:
           labels:
             host: hellebore2
             severity: critical
+        - alert: HostStoppedReporting
+          annotations:
+            description: 'No up{job="node"} sample from herdr reached VMSingle in 10 minutes: the host is down or off the network, or its vmagent stopped, or it cannot reach the ingest endpoint (10.246.0.15). If several hosts fire at once, suspect the ingest VMAuth or VMSingle instead. Check first: `ssh herdr systemctl status vmagent` (and its journal), then the vmauth-ingest pods.'
+            summary: herdr has sent no metrics for 10 minutes
+          expr: absent_over_time(up{job="node",host="herdr"}[10m])
+          for: 2m
+          labels:
+            host: herdr
+            severity: critical
+        - alert: HostStoppedReporting
+          annotations:
+            description: 'No up{job="node"} sample from nixbot reached VMSingle in 10 minutes: the host is down or off the network, or its vmagent stopped, or it cannot reach the ingest endpoint (10.246.0.15). If several hosts fire at once, suspect the ingest VMAuth or VMSingle instead. Check first: `ssh nixbot systemctl status vmagent` (and its journal), then the vmauth-ingest pods.'
+            summary: nixbot has sent no metrics for 10 minutes
+          expr: absent_over_time(up{job="node",host="nixbot"}[10m])
+          for: 2m
+          labels:
+            host: nixbot
+            severity: critical
+        - alert: HostStoppedReporting
+          annotations:
+            description: 'No up{job="node"} sample from vm-canary reached VMSingle in 10 minutes: the host is down or off the network, or its vmagent stopped, or it cannot reach the ingest endpoint (10.246.0.15). If several hosts fire at once, suspect the ingest VMAuth or VMSingle instead. Check first: `ssh vm-canary systemctl status vmagent` (and its journal), then the vmauth-ingest pods.'
+            summary: vm-canary has sent no metrics for 10 minutes
+          expr: absent_over_time(up{job="node",host="vm-canary"}[10m])
+          for: 2m
+          labels:
+            host: vm-canary
+            severity: critical
