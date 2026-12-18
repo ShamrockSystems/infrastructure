@@ -906,11 +906,15 @@ func (s *Server) registerOrchestrationTools() {
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name: "get_orchestration_brief",
 		Description: "The board sorted for an orchestrator pass: answered (the operator replied to questions), awaiting_operator (leave these), " +
-			"triage, conflicted (in-review PRs ready for an automatic conflict fix, each with a conflict block: number, head/base SHA, files, " +
-			"hours conflicted, attempts, why), conflicts_manual (conflicting PRs that need a human, with the reason), stale_reviews (PRs waiting " +
+			"triage, dependency_blocked (open tickets with unfinished dependencies: each item carries blocked_by entries with key, title, status and " +
+			"in_flight; done/wontfix blockers are resolved and an in-flight blocker still blocks — leave these tickets alone, do not dispatch or move " +
+			"them forward until blockers reach done/wontfix), conflicted (in-review PRs ready for an automatic conflict fix, each with a conflict block: number, head/base SHA, files, " +
+			"hours conflicted, attempts, why), conflicts_manual (conflicting PRs that need a human, with the reason), queue_failed (in-review PRs " +
+			"removed from the merge queue), stale_reviews (PRs waiting " +
 			"too long for a review, plus in-review PRs changed since their last review for a delta re-review; conflicted tickets are left out), changes_requested (a review asked for changes; conflict:true when its PR " +
 			"conflicts), ready (free to dispatch), unreported (runs that ended without reporting or failed), in_flight (active runs). " +
-			"Leased tickets and tickets with active runs are left out.",
+			"Items carry parent_key and subtask_total/subtask_done when the ticket is a subtask or parent. Leased tickets and tickets with active " +
+			"runs are left out.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args projectArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())

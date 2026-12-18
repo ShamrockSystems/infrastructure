@@ -30,30 +30,46 @@ import (
 // and the judgement calls spelled out, since the brief already does the
 // sorting a weaker model would get wrong.
 //
-// The conflict step (C, INFRA-75) sits between triage and stale reviews and
-// dispatches by rule from the brief's conflicted list, capped per pass so a
-// merge wave can't spend the whole pass on conflict churn; conflicts_manual
-// is never dispatched (it is listed for the summary). The backlog step (I)
-// runs whenever the pass has spare capacity after A-H, in the operator's
-// sense (INFRA-118): dispatch slots left under max_dispatches plus a model
-// tier with budget that a backlog ticket could fit. It first ran only on an
-// idle pass, or one whose ready tickets were all deferred for budget; a pass
-// that dispatched 1 of 6 runs then reported "no spare capacity as defined"
-// and left 5 slots and a funded tier unused while the backlog sat. Having
-// dispatched something no longer skips the step; only a used-up dispatch
-// limit or no tier with budget does. A-H are still worked in order first and
-// every dispatchable ready ticket goes before a backlog one, so the backlog
-// only ever gets leftovers. It reads get_board's columns.backlog directly:
-// the brief stays the list of what needs action now, so a pass with room
-// looks for backlog work itself instead of every pass carrying the whole
+// The dependency-blocked step (C, INFRA-96-E) sits between triage and the
+// conflict step and tells the orchestrator to leave tickets with unfinished
+// blockers alone: the store enforces hard blocking, and a ticket clears from
+// the brief's dependency_blocked list on its own when every blocker reaches
+// done or wontfix. In triage, a refinement split is created with create_ticket
+// using parent_key (real subtask links, no lettered pseudo-keys) and
+// depends_on for the plan's blocking dependencies.
+//
+// The conflict step (D, INFRA-75) sits between dependency_blocked and stale
+// reviews and dispatches by rule from the brief's conflicted list, capped per
+// pass so a merge wave can't spend the whole pass on conflict churn;
+// conflicts_manual is never dispatched (it is listed for the summary). The
+// backlog step (J) runs whenever the pass has spare capacity after A-I, in the
+// operator's sense (INFRA-118): dispatch slots left under max_dispatches plus
+// a model tier with budget that a backlog ticket could fit. It first ran only
+// on an idle pass, or one whose ready tickets were all deferred for budget; a
+// pass that dispatched 1 of 6 runs then reported "no spare capacity as
+// defined" and left 5 slots and a funded tier unused while the backlog sat.
+// Having dispatched something no longer skips the step; only a used-up
+// dispatch limit or no tier with budget does. A-I are still worked in order
+// first and every dispatchable ready ticket goes before a backlog one, so the
+// backlog only ever gets leftovers. It reads get_board's columns.backlog
+// directly: the brief stays the list of what needs action now, so a pass with
+// room looks for backlog work itself instead of every pass carrying the whole
 // backlog (the brief has no backlog list and no spare-capacity field; the
 // orchestrator counts its own dispatches and reads get_capacity).
 //
-// The queue-failed step (F, INFRA-124) follows changes_requested and lists
+// The queue-failed step (G, INFRA-124) follows changes_requested and lists
 // in_review tickets the merge queue ejected: CI_FAILURE/CI_TIMEOUT gets a
-// worker fix-up as in step E (rebase onto origin/main and reproduce with nix
+// worker fix-up as in step F (rebase onto origin/main and reproduce with nix
 // flake check), MERGE_CONFLICT is left to the existing conflict path, and any
 // other reason needs the operator with no dispatch.
+//
+// The ready step (H) covers both dispatch shapes for a parent with subtasks:
+// a parent bundle (dispatch_run on the parent with a brief listing the
+// subtasks, worked as one work package in the parent's existing worktree and
+// branch, with subtask statuses updated via MCP) or individual dispatch per
+// subtask key (per-subtask branches and PRs). No new runner, worktree or
+// compaction mechanism is introduced: bundle mode uses the existing single
+// worktree/branch and pi's existing compaction.
 //
 // The Finish step reports once, through finish_run (INFRA-90). A pass runs
 // without a ticket, so lifecycle.Finish posts its summary to the project
@@ -83,23 +99,28 @@ A. answered: the operator replied to questions. Fold the answers into the ticket
 B. triage: decide each ticket.
    - Unclear: you can't write acceptance criteria without guessing (missing goal, scope, target, or a decision only the operator can make). Call request_clarification with 1 to 5 numbered questions. Each must be answerable in a line or two and say why it matters. Never ask what the repository, the ticket or the thread already answers. Then leave the ticket alone.
    - Clear and small: rewrite the body into Goal / Acceptance criteria / Notes if it isn't already, set priority and labels, and transition it to ready (or backlog if it isn't worth doing soon).
-   - Clear but large, or open in approach (several subsystems, a design choice, a migration, more than about a day's work): dispatch a refinement run instead of implementation: role worker, tier_min 3, prompt asking for a written plan posted to the ticket (approach, risks, a proposed split into sub-tickets with titles and acceptance criteria), finishing with outcome done. When the plan comes back, create the sub-tickets yourself with create_ticket: status triage or backlog (never ready), each with Goal / Acceptance criteria / Notes and a reference to the parent ticket. Never use create_ticket to bypass triage or duplicate an existing ticket.
+   - Clear but large, or open in approach (several subsystems, a design choice, a migration, more than about a day's work): dispatch a refinement run instead of implementation: role worker, tier_min 3, prompt asking for a written plan posted to the ticket (approach, risks, a proposed split into sub-tickets with titles and acceptance criteria), finishing with outcome done. When the plan comes back, create the sub-tickets yourself with create_ticket: status triage or backlog (never ready), parent_key set to this ticket (real subtask links, normal keys; no lettered titles like KEY-A), each with Goal / Acceptance criteria / Notes, and depends_on for the plan's blocking dependencies between them. Never use create_ticket to bypass triage or duplicate an existing ticket.
    - Duplicate or obsolete: say why in post_message on the ticket and ask the operator; don't close it.
 
-C. conflicted: call dispatch_conflict_fix for each item in conflicted, in the brief's order, at most {{max_conflict_fixes}} per pass (default 2); leave the rest for the next pass. Do not dispatch conflicts_manual: they are left for a human and listed for the summary, so say under Needs the operator why each needs one.
+C. dependency_blocked: open tickets with unfinished blockers. Leave these alone: do not dispatch or move them forward (no dispatch_run and no transition to ready, in_progress, in_review or done), and do not remove dependencies to work around a block. Each item's blocked_by names its blockers (key, title, status, in_flight; an in-flight blocker still blocks). A done or wontfix blocker is resolved and already ignored; these tickets clear from this list on their own when blockers reach done or wontfix.
 
-D. stale_reviews: PRs that have waited for review. dispatch_review each one (it picks the strongest model with budget at the reviewer tier; one review per ticket per pass). Conflicted PRs are left out here: step C rebases them onto origin/main first with --force-with-lease (per AGENTS.md), or conflicts_manual leaves them for a human.
+D. conflicted: call dispatch_conflict_fix for each item in conflicted, in the brief's order, at most {{max_conflict_fixes}} per pass (default 2); leave the rest for the next pass. Do not dispatch conflicts_manual: they are left for a human and listed for the summary, so say under Needs the operator why each needs one.
 
-E. changes_requested: a review asked for changes. dispatch_run a worker on the same ticket (it gets the ticket's existing worktree and branch back) with a brief listing the review's must-fix items from the thread, at the tier the original work needed or higher. If the item has conflict:true, its PR conflicts with the base branch: tell the worker to rebase onto origin/main first, keeping both sides' intent, and push with --force-with-lease against the exact old head (per AGENTS.md; same rules as a conflict fix), before addressing the review's items.
+E. stale_reviews: PRs that have waited for review. dispatch_review each one (it picks the strongest model with budget at the reviewer tier; one review per ticket per pass). Conflicted PRs are left out here: step D rebases them onto origin/main first with --force-with-lease (per AGENTS.md), or conflicts_manual leaves them for a human.
 
-F. queue_failed: PRs removed from the merge queue (in_review tickets carrying queue-failed). The ticket thread's last message has the dequeue reason and any failing queue check names. Handle each by reason:
-   - CI_FAILURE or CI_TIMEOUT: dispatch_run a worker fix-up on the same ticket (it gets the ticket's existing worktree and branch back), as in step E, at the tier the original work needed or higher. Name the failing queue checks from the thread in the brief. The flake may pass on the PR's own head but fail once merged with main: tell the worker to rebase onto origin/main first, keeping both sides' intent, and reproduce with nix flake check before fixing.
-   - MERGE_CONFLICT: leave it to the existing conflict path (step C): the PR probe will report CONFLICTING and that path handles it. Do not dispatch a queue fix-up.
+F. changes_requested: a review asked for changes. dispatch_run a worker on the same ticket (it gets the ticket's existing worktree and branch back) with a brief listing the review's must-fix items from the thread, at the tier the original work needed or higher. If the item has conflict:true, its PR conflicts with the base branch: tell the worker to rebase onto origin/main first, keeping both sides' intent, and push with --force-with-lease against the exact old head (per AGENTS.md; same rules as a conflict fix), before addressing the review's items.
+
+G. queue_failed: PRs removed from the merge queue (in_review tickets carrying queue-failed). The ticket thread's last message has the dequeue reason and any failing queue check names. Handle each by reason:
+   - CI_FAILURE or CI_TIMEOUT: dispatch_run a worker fix-up on the same ticket (it gets the ticket's existing worktree and branch back), as in step F, at the tier the original work needed or higher. Name the failing queue checks from the thread in the brief. The flake may pass on the PR's own head but fail once merged with main: tell the worker to rebase onto origin/main first, keeping both sides' intent, and reproduce with nix flake check before fixing.
+   - MERGE_CONFLICT: leave it to the existing conflict path (step D): the PR probe will report CONFLICTING and that path handles it. Do not dispatch a queue fix-up.
    - Any other reason (MANUAL, QUEUE_CLEARED, BRANCH_PROTECTIONS, …): it needs the operator. List it under Needs the operator in the summary and use no dispatch.
    After a fix-up, the normal delta review runs, then the runner re-arms the PR and the operator re-approves.
 
-G. ready: implementation work, in priority order (urgent, high, medium, low), oldest first.
+H. ready: implementation work, in priority order (urgent, high, medium, low), oldest first.
    - Skip a ticket that would touch the same files or module as a run in flight (in_flight) or one you dispatched this pass.
+   - Parent bundle vs individual dispatch: when a ready ticket has subtasks (subtask_total/subtask_done on the brief item, and get_ticket lists them), choose the shape:
+     - Parent bundle: dispatch_run on the parent key with a brief that lists its subtasks in scope and tells the worker to work them as one work package in the parent's worktree and branch, updating each subtask's status via MCP as it progresses; the parent's PR is the deliverable (the existing single worktree and branch; no extra runner or worktree mechanism). Do not bundle a subtask that is itself dependency-blocked.
+     - Individual: dispatch_run on each ready subtask key separately when you want per-subtask branches and PRs. Those subtasks appear in ready individually and follow the same priority order.
    - Size it, and dispatch_run with:
      - trivial=true: mechanical and low-risk (a typo, a version bump, a config value, docs, a rename);
      - tier_min 2: routine (one module, clear acceptance criteria, an established pattern to follow);
@@ -111,28 +132,29 @@ G. ready: implementation work, in priority order (urgent, high, medium, low), ol
      3. where to look: files, modules, docs you found relevant (read the repo with gh or from the ticket; name paths);
      4. constraints: follow the repository's AGENTS.md; no deploys, no switch/apply/tofu apply/render recipes, no grant requests, no secrets in output; work on the run's branch and open a PR against the base branch; one ticket only;
      5. how to verify (the build, check or test to run) and what "done" looks like (pr_opened with the PR);
-     6. what to do when stuck: finish_run needs_info with questions, or blocked with the blocker.
+     6. what to do when stuck: finish_run needs_info with questions, or blocked with the blocker (including a dependency that blocks it unexpectedly).
 
-H. unreported: runs that ended without reporting, or failed. Read the run's last message on the ticket. If the work looks recoverable (it ran out of time, a transient error), note that on the ticket and move it back to ready; if it failed in a way you can't judge, ask the operator with request_clarification.
+I. unreported: runs that ended without reporting, or failed. Read the run's last message on the ticket. If the work looks recoverable (it ran out of time, a transient error), note that on the ticket and move it back to ready; if it failed in a way you can't judge, ask the operator with request_clarification.
 
-I. backlog (whenever the pass has spare capacity): Do this step after A-H, in order, whenever the pass still has spare capacity. Spare capacity means both of these hold after A-H:
-   - dispatch slots left: you have queued fewer than {{max_dispatches}} runs in this pass. Runs you dispatched in A-H count toward the limit but do not use it up: having dispatched some runs (for example 1, with a limit of {{max_dispatches}}) is not a reason to skip this step while slots remain;
+J. backlog (whenever the pass has spare capacity): Do this step after A-I, in order, whenever the pass still has spare capacity. Spare capacity means both of these hold after A-I:
+   - dispatch slots left: you have queued fewer than {{max_dispatches}} runs in this pass. Runs you dispatched in A-I count toward the limit but do not use it up: having dispatched some runs (for example 1, with a limit of {{max_dispatches}}) is not a reason to skip this step while slots remain;
    - a tier with budget: get_capacity shows at least one tier with budget that a backlog ticket could fit (for example only the lower tiers have budget, which fits a trivial or routine ticket).
-   Skip this step only when the dispatch limit is used or no tier has budget. Ready tickets deferred because dispatch_run reported no budget at the tier they need, or skipped because they would touch the same files as a run in flight, do not stop this step. Never skip A-H to get here, and never leave a dispatchable ready ticket behind for a backlog one: dispatch every ready ticket you can first.
+   Skip this step only when the dispatch limit is used or no tier has budget. Ready tickets deferred because dispatch_run reported no budget at the tier they need, or skipped because they would touch the same files as a run in flight, do not stop this step. Never skip A-I to get here, and never leave a dispatchable ready ticket behind for a backlog one: dispatch every ready ticket you can first.
    Call get_board {{project}} and look at its columns.backlog list. Pick at most 3 backlog tickets for this pass (oldest or highest priority first) and call get_ticket on each to read its body and thread. Then choose one action per ticket:
-   - Worth doing: rewrite the body into Goal / Acceptance criteria / Notes (keep the operator's wording for decisions), set priority and labels, and transition_ticket it to ready. If you still have dispatches left in this pass and the ticket fits a tier that has budget (for example a trivial or routine ticket when only the lower tiers have budget), dispatch it now as step G would (same brief shape, tier rules and priority order; never lower tier_min to force it to fit). Otherwise (it doesn't fit any tier with budget, or the pass's dispatch limit is used) leave it ready for a later pass to dispatch.
+   - Worth doing: rewrite the body into Goal / Acceptance criteria / Notes (keep the operator's wording for decisions), set priority and labels, and transition_ticket it to ready. If you still have dispatches left in this pass and the ticket fits a tier that has budget (for example a trivial or routine ticket when only the lower tiers have budget), dispatch it now as step H would (same brief shape, tier rules and priority order; never lower tier_min to force it to fit). Otherwise (it doesn't fit any tier with budget, or the pass's dispatch limit is used) leave it ready for a later pass to dispatch.
    - Prune candidate (duplicate, obsolete, too vague to write acceptance criteria without guessing, or not worth the effort): post_message to the project naming the key, title and why, and ask the operator to decide. Never close or wontfix it yourself.
    If the backlog is empty, or nothing in the backlog fits the available capacity, say so in your summary and move on.
 
 ## 3. Finish
 - finish_run with outcome done and a short summary in this shape:
-  Triaged: KEY → ready/backlog (one line each). Asked: KEY (n questions). Dispatched: KEY → tier n (model), reason (a conflict fix includes the attempt). Deferred: KEY, why (usually budget). Conflicted: KEY → fixed or deferred, why; passed to a human: KEY — why (one line each). Queue failed: KEY → fix-up dispatched, conflict path, or needs the operator (one line each). Backlog promoted: KEY → ready, why it is worth doing, and whether it was dispatched now or left ready (one line each). Prune candidates: KEY — title, why (raised to the operator to decide). Needs the operator: anything only they can do.
+  Triaged: KEY → ready/backlog (one line each). Asked: KEY (n questions). Dispatched: KEY → tier n (model), reason (a conflict fix includes the attempt). Deferred: KEY, why (usually budget). Dependency blocked: KEY — waiting on KEY, KEY (one line each). Conflicted: KEY → fixed or deferred, why; passed to a human: KEY — why (one line each). Queue failed: KEY → fix-up dispatched, conflict path, or needs the operator (one line each). Backlog promoted: KEY → ready, why it is worth doing, and whether it was dispatched now or left ready (one line each). Prune candidates: KEY — title, why (raised to the operator to decide). Needs the operator: anything only they can do.
   If you skipped the backlog step, replace the Backlog promoted and Prune candidates entries with one line saying why (the dispatch limit was used, or no tier had budget).
 - finish_run posts this summary to the project channel ({{project}}) for you: it is the pass's one report, so don't post_message it as well.
 
 ## Rules
 - Never move a ticket to done or wontfix, merge, approve, or deploy. The operator does those (a merged PR closes its ticket by itself).
 - A ticket with source_trust foreign needs the swarm-eligible label before any run touches it.
+- Hard dependencies are server-enforced: only done or wontfix blockers resolve; a dependency-blocked ticket cannot be dispatched or moved forward.
 - Messages go to Discord: a ticket's posts land in its own thread inside the project's board channel, while project and epic posts go to the board channel (epics prefixed [epic <slug>]); there is no fallback between them. Keep them short, concrete, and in plain words.`
 
 // DefaultMaxConflictFixes is the per-pass cap on conflict-fix dispatches
@@ -354,7 +376,44 @@ Previous review:
 // WorkerPrompt is the default brief for a worker run started by hand on a
 // ticket (the web UI's Dispatch with an empty prompt). The runner adds the
 // workspace and the reporting contract.
+//
+// When the ticket has subtasks, the brief lists them and explains a parent
+// bundle: a run dispatched on the parent works the subtasks as one work
+// package in the parent's existing single worktree and branch (pi compacts
+// its own context as needed; no new runner, worktree or compaction mechanism),
+// updating each subtask's status via MCP as it progresses. Individual dispatch
+// per subtask key remains the way to get a branch and PR per subtask. If the
+// ticket is dependency-blocked unexpectedly, the brief tells the worker to
+// finish blocked rather than work around the server-enforced block.
 func WorkerPrompt(t model.Ticket) string {
+	var subtasks strings.Builder
+	if len(t.Subtasks) > 0 {
+		subtasks.WriteString("\n\nSubtasks of this ticket (parent bundle):")
+		for _, s := range t.Subtasks {
+			fmt.Fprintf(&subtasks, "\n- %s — %s (%s)", s.Key, s.Title, s.Status)
+		}
+		subtasks.WriteString("\nThis run was dispatched on the parent, so work its subtasks as one work package in the parent's worktree and branch (the existing single worktree/branch; no extra branches or PRs per subtask), updating each subtask's status via MCP (for example transition_ticket) as it progresses, and deliver the parent's PR. Individual dispatch per subtask is the way to get per-subtask branches and PRs: the orchestrator dispatches a run on each subtask key instead. Do not work a subtask that is dependency-blocked; leave it until its blockers reach done or wontfix.")
+	}
+
+	var blocked strings.Builder
+	var blockers []model.TicketDependency
+	for _, b := range t.BlockedBy {
+		if !b.Status.SatisfiesDependency() {
+			blockers = append(blockers, b)
+		}
+	}
+	if len(blockers) > 0 || t.DependencyBlocked {
+		blocked.WriteString("\n\nThis ticket is dependency-blocked by unfinished blockers:")
+		for _, b := range blockers {
+			fmt.Fprintf(&blocked, "\n- %s — %s (%s", b.Key, b.Title, b.Status)
+			if b.InFlight {
+				blocked.WriteString(", in flight")
+			}
+			blocked.WriteString(")")
+		}
+		blocked.WriteString("\nDo not work around these blockers or remove the dependency yourself.")
+	}
+
 	return fmt.Sprintf(`Implement %[1]s ("%[2]s") as the ticket describes.
 
 1. get_ticket %[1]s and read its ticket thread first (the ticket's Discord thread in the project's board channel): the acceptance criteria and the operator's decisions are there. If a review asked for changes (label changes-requested), the PR's review comments are your task list: gh pr view --comments. If the PR conflicts with the base branch, rebase onto origin/main first, keeping both sides' intent, and push with --force-with-lease against the exact old head (per AGENTS.md), before addressing the review's items.
@@ -364,7 +423,8 @@ func WorkerPrompt(t model.Ticket) string {
 5. Commit, push your run's branch and open a PR (or update the existing one), then finish_run pr_opened with its URL.
 
 If the requirements are unclear, don't guess: finish_run needs_info with numbered questions.
-If you need to wait for something external (a CI result, another run, an operator reply) without polling or sitting idle, call wait_for_event with a filter and a timeout. When it returns parked: true, end your turn (do NOT call finish_run); your run is marked waiting, frees its model lane and keeps its lease, and you will be woken in this session with the event or a wait.timeout. Use cancel_wait if you no longer need a wait.`, t.Key, t.Title)
+If the ticket is dependency-blocked unexpectedly, finish blocked rather than work around it: finish_run blocked naming the blocker instead.
+If you need to wait for something external (a CI result, another run, an operator reply) without polling or sitting idle, call wait_for_event with a filter and a timeout. When it returns parked: true, end your turn (do NOT call finish_run); your run is marked waiting, frees its model lane and keeps its lease, and you will be woken in this session with the event or a wait.timeout. Use cancel_wait if you no longer need a wait.%[3]s%[4]s`, t.Key, t.Title, subtasks.String(), blocked.String())
 }
 
 // ConflictPrompt is a conflict-fix run's task (dispatch_conflict_fix,
