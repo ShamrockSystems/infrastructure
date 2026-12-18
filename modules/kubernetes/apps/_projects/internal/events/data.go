@@ -85,10 +85,14 @@ type TicketCreatedData struct {
 	Labels   []string           `json:"labels,omitempty"`
 }
 
-// TicketTransitionedData is the payload of ticket.transitioned.
+// TicketTransitionedData is the payload of ticket.transitioned: the from/to
+// statuses and the ticket's PR URL after the transition (empty when it has no
+// PR). Server-side rules use pr_url to tell a reviewed ticket from one still
+// needing a PR.
 type TicketTransitionedData struct {
-	From model.TicketStatus `json:"from"`
-	To   model.TicketStatus `json:"to"`
+	From  model.TicketStatus `json:"from"`
+	To    model.TicketStatus `json:"to"`
+	PRURL string             `json:"pr_url,omitempty"`
 }
 
 // TicketUpdatedData is the payload of ticket.updated: the names of the fields

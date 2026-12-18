@@ -75,6 +75,9 @@ func (r *Reactor) Run(ctx context.Context) {
 	if err := SyncAllProjectTriggers(ctx, r.Store, r.currentTime()); err != nil && ctx.Err() == nil {
 		slog.Warn("orchestration: syncing trigger subscriptions failed", "err", err)
 	}
+	if err := SyncAllProjectRules(ctx, r.Store, r.currentTime()); err != nil && ctx.Err() == nil {
+		slog.Warn("orchestration: syncing rule subscriptions failed", "err", err)
+	}
 	interval := r.TickInterval
 	if interval <= 0 {
 		interval = ReactorTickInterval

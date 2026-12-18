@@ -319,17 +319,19 @@ const SUB_TONE: Record<string, Tone> = { open: 'info', fired: 'ok', cancelled: '
 export function SubscriptionsTable(props: { subs: EventSubscription[]; slug: string; onChanged: () => void; compact?: boolean }) {
   const [busy, cancel] = action(async (s: EventSubscription) => {
     const ok = await confirmAction({
-      title: 'Cancel this wait?',
+      title: s.owner_kind === 'rule' ? 'Disable this rule subscription?' : 'Cancel this wait?',
       body:
         s.owner_kind === 'run'
           ? 'If it is the run’s last open wait, the run is woken with a wait.cancelled event and carries on with its task.'
-          : 'The trigger stops matching events.',
-      confirm: 'Cancel wait',
+          : s.owner_kind === 'rule'
+            ? 'This server-side rule stops matching events; re-enable it in project settings to recreate it.'
+            : 'The trigger stops matching events.',
+      confirm: s.owner_kind === 'rule' ? 'Disable' : 'Cancel wait',
       danger: true,
     });
     if (!ok) return;
     await api.cancelSubscription(s.id);
-    toast('Wait cancelled');
+    toast(s.owner_kind === 'rule' ? 'Rule subscription disabled' : 'Wait cancelled');
     props.onChanged();
   });
   const canCancel = () => can('project:manage');
@@ -381,7 +383,7 @@ export function SubscriptionsTable(props: { subs: EventSubscription[]; slug: str
                   </Show>
                   <td class="sub-filter">
                     <Show when={s.note}>
-                      <div>{s.note}</div>
+                      <div>{s.note!.startsWith('rule:') ? `rule ${s.note!.slice('rule:'.length)}` : s.note}</div>
                     </Show>
                     <div class={`mono small ${s.note ? 'muted' : ''}`}>{describeFilter(s)}</div>
                     <Show when={s.where}>

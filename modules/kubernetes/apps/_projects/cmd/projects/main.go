@@ -180,6 +180,7 @@ func runServe(ctx context.Context) {
 	reactor.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	reactor.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 	matcherAction := orchestration.NewTriggerAction(st, subscriptions.WakeAction{}, time.Now)
+	matcherAction.Rules = orchestration.NewRuleAction(st, dp)
 	matcherAction.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	matcherAction.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 

@@ -7,7 +7,9 @@ import (
 
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/store"
+	"shamrock.systems/projects/internal/subscriptions"
 )
 
 // handleListSubscriptions serves GET /api/v1/subscriptions. Query params:
@@ -43,9 +45,10 @@ func (s *UIServer) handleListSubscriptions(w http.ResponseWriter, r *http.Reques
 }
 
 // handleCancelSubscription serves POST /api/v1/subscriptions/{id}/cancel:
-// the operator closes an open wait or trigger. It needs project:manage on
-// the subscription's project and the session's CSRF token (requireSession).
-// A parked run whose last wait this was is woken with wait.cancelled.
+// the operator closes an open wait, trigger or rule subscription. It needs
+// project:manage on the subscription's project and the session's CSRF token
+// (requireSession). A parked run whose last wait this was is woken with
+// wait.cancelled; cancelling a rule also disables that rule for the project.
 func (s *UIServer) handleCancelSubscription(w http.ResponseWriter, r *http.Request, c auth.Caller) {
 	sub, err := s.store.GetSubscription(r.Context(), r.PathValue("id"))
 	if errors.Is(err, store.ErrNotFound) {
@@ -72,6 +75,34 @@ func (s *UIServer) handleCancelSubscription(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// Cancelling a rule subscription from the table disables that rule for the
+	// project too, so the reconciler does not recreate it on the next sync.
+	if sub.OwnerKind == subscriptions.OwnerRule {
+		if rule, ok := orchestration.RuleFromNote(sub.Note); ok {
+			proj, err := s.store.GetProjectByID(r.Context(), sub.ProjectID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				apiErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if err == nil {
+				kept := make([]string, 0, len(proj.EventRules))
+				changed := false
+				for _, id := range proj.EventRules {
+					if id == rule {
+						changed = true
+						continue
+					}
+					kept = append(kept, id)
+				}
+				if changed {
+					if _, err := s.store.UpdateProject(r.Context(), proj.Slug, store.UpdateProjectParams{EventRules: &kept}); err != nil {
+						apiErr(w, http.StatusInternalServerError, err.Error())
+						return
+					}
+				}
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"subscription": got})
 }

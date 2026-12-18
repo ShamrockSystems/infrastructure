@@ -76,6 +76,7 @@ export interface Project {
   orchestrator_backend: string;
   orchestrator_prompt: string;
   orchestration_mode: 'scheduled' | 'reactive' | 'resident';
+  event_rules?: string[];
   repo_url: string;
   base_branch: string;
   discord_channel_id?: string;
@@ -371,7 +372,7 @@ export interface EventSubscription {
   id: string;
   project_id: string;
   project_slug?: string;
-  owner_kind: 'run' | 'trigger';
+  owner_kind: 'run' | 'trigger' | 'rule';
   run_id?: string;
   ticket_id?: string;
   ticket_key?: string;
@@ -552,9 +553,9 @@ export const api = {
   me: () => req<MeResponse>('/api/v1/me'),
   logout: () => req('/auth/logout', { method: 'POST' }),
   listProjects: () => req<Project[]>('/api/v1/projects'),
-  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive' | 'resident' }) =>
+  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive' | 'resident'; event_rules?: string[] }) =>
     req<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
-  updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive' | 'resident'; repo_url?: string; base_branch?: string }) =>
+  updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive' | 'resident'; event_rules?: string[]; repo_url?: string; base_branch?: string }) =>
     req<Project>(`/api/v1/projects/${slug}`, { method: 'PATCH', body: JSON.stringify(body) }),
   archiveProject: (slug: string) => req<Project>(`/api/v1/projects/${slug}/archive`, { method: 'POST' }),
   createProjectChannel: (slug: string) => req(`/api/v1/projects/${slug}/channel`, { method: 'POST' }),

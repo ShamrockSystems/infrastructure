@@ -190,12 +190,12 @@ func getProjectForResidentTx(ctx context.Context, tx pgx.Tx, projectID string) (
 	var p model.Project
 	err := tx.QueryRow(ctx, `
 		SELECT id, slug, key_prefix, name, description,
-		       orchestrator_backend, orchestrator_prompt, orchestration_mode, repo_url, base_branch,
+		       orchestrator_backend, orchestrator_prompt, orchestration_mode, event_rules, repo_url, base_branch,
 		       next_ticket_number, created_by, archived_at, created_at
 		FROM projects WHERE id = $1 FOR UPDATE
 	`, projectID).Scan(
 		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.EventRules, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -547,7 +547,7 @@ func (s *Store) ListResidentRunsDueForRotation(ctx context.Context, now time.Tim
 func (s *Store) ListResidentProjectsWithoutRun(ctx context.Context) ([]model.Project, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
-		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.repo_url, p.base_branch,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.event_rules, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
@@ -572,7 +572,7 @@ func (s *Store) ListResidentProjectsWithoutRun(ctx context.Context) ([]model.Pro
 	for rows.Next() {
 		var p model.Project
 		if err := rows.Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-			&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
+			&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.EventRules, &p.RepoURL, &p.BaseBranch,
 			&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID); err != nil {
 			return nil, err
 		}

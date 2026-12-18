@@ -158,22 +158,28 @@ func TriggerSpecs(projectSlug string) []TriggerSpec {
 	}
 }
 
-// triggerSpecMatches reports whether an open trigger subscription already
-// carries spec's exact filter and where expression. Normalized filters are
-// compared field by field so a filter change (for example adding a MinTrust
-// floor to review verdicts) is detected and reconciled.
-func triggerSpecMatches(sub subscriptions.Subscription, spec TriggerSpec) bool {
-	if sub.Note != spec.Note {
+// subscriptionMatchesSpec reports whether sub already carries filter and
+// where exactly. Normalized filters are compared field by field so a filter
+// change (for example adding a MinTrust floor to review verdicts) is detected
+// and reconciled.
+func subscriptionMatchesSpec(sub subscriptions.Subscription, filter subscriptions.Filter, where string) bool {
+	if strings.TrimSpace(sub.WhereExpr) != strings.TrimSpace(where) {
 		return false
 	}
-	if strings.TrimSpace(sub.WhereExpr) != strings.TrimSpace(spec.Where) {
-		return false
-	}
-	got, want := sub.Filter.Normalize(), spec.Filter.Normalize()
+	got, want := sub.Filter.Normalize(), filter.Normalize()
 	return slices.Equal(got.Types, want.Types) &&
 		got.Project == want.Project && got.Ticket == want.Ticket &&
 		got.Subject == want.Subject && got.Source == want.Source &&
 		got.MinTrust == want.MinTrust
+}
+
+// triggerSpecMatches reports whether an open trigger subscription already
+// carries spec's exact note, filter and where expression.
+func triggerSpecMatches(sub subscriptions.Subscription, spec TriggerSpec) bool {
+	if sub.Note != spec.Note {
+		return false
+	}
+	return subscriptionMatchesSpec(sub, spec.Filter, spec.Where)
 }
 
 // SyncProjectTriggers reconciles a project's open orchestration trigger

@@ -294,13 +294,14 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	var req struct {
-		Slug                string `json:"slug"`
-		KeyPrefix           string `json:"key_prefix"`
-		Name                string `json:"name"`
-		Description         string `json:"description"`
-		OrchestratorBackend string `json:"orchestrator_backend"`
-		OrchestratorPrompt  string `json:"orchestrator_prompt"`
-		OrchestrationMode   string `json:"orchestration_mode"`
+		Slug                string   `json:"slug"`
+		KeyPrefix           string   `json:"key_prefix"`
+		Name                string   `json:"name"`
+		Description         string   `json:"description"`
+		OrchestratorBackend string   `json:"orchestrator_backend"`
+		OrchestratorPrompt  string   `json:"orchestrator_prompt"`
+		OrchestrationMode   string   `json:"orchestration_mode"`
+		EventRules          []string `json:"event_rules"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -318,6 +319,14 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		apiErr(w, http.StatusBadRequest, "invalid orchestration_mode: want scheduled, reactive or resident")
 		return
 	}
+	if req.EventRules != nil {
+		rules, err := model.NormalizeEventRules(req.EventRules)
+		if err != nil {
+			apiErr(w, http.StatusBadRequest, "invalid event_rules: "+err.Error())
+			return
+		}
+		req.EventRules = rules
+	}
 	orchBackend := strings.TrimSpace(req.OrchestratorBackend)
 	if err := s.dispatch.ValidBackendSetting(r.Context(), orchBackend); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid orchestrator_backend: "+err.Error())
@@ -329,8 +338,18 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	params := store.UpdateProjectParams{}
+	needUpdate := false
 	if mode != model.OrchestrationModeScheduled {
-		if updated, err := s.store.UpdateProject(r.Context(), proj.Slug, store.UpdateProjectParams{OrchestrationMode: &mode}); err == nil {
+		params.OrchestrationMode = &mode
+		needUpdate = true
+	}
+	if req.EventRules != nil {
+		params.EventRules = &req.EventRules
+		needUpdate = true
+	}
+	if needUpdate {
+		if updated, err := s.store.UpdateProject(r.Context(), proj.Slug, params); err == nil {
 			proj = updated
 		} else {
 			apiErr(w, http.StatusBadRequest, err.Error())
@@ -339,6 +358,9 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 	}
 	if err := orchestration.SyncProjectTriggers(r.Context(), s.store, proj, time.Now()); err != nil {
 		slog.Warn("projects: syncing trigger subscriptions failed", "project", proj.Slug, "err", err)
+	}
+	if err := orchestration.SyncProjectRules(r.Context(), s.store, proj, time.Now()); err != nil {
+		slog.Warn("projects: syncing rule subscriptions failed", "project", proj.Slug, "err", err)
 	}
 	if s.discord != nil && s.discord.Enabled() {
 		if b, err := s.discord.EnsureBoardChannel(r.Context(), proj); err == nil {
@@ -355,13 +377,14 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	var req struct {
-		Name                *string `json:"name"`
-		Description         *string `json:"description"`
-		OrchestratorBackend *string `json:"orchestrator_backend"`
-		OrchestratorPrompt  *string `json:"orchestrator_prompt"`
-		OrchestrationMode   *string `json:"orchestration_mode"`
-		RepoURL             *string `json:"repo_url"`
-		BaseBranch          *string `json:"base_branch"`
+		Name                *string   `json:"name"`
+		Description         *string   `json:"description"`
+		OrchestratorBackend *string   `json:"orchestrator_backend"`
+		OrchestratorPrompt  *string   `json:"orchestrator_prompt"`
+		OrchestrationMode   *string   `json:"orchestration_mode"`
+		EventRules          *[]string `json:"event_rules"`
+		RepoURL             *string   `json:"repo_url"`
+		BaseBranch          *string   `json:"base_branch"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -374,6 +397,14 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 			return
 		}
 		req.OrchestrationMode = &mode
+	}
+	if req.EventRules != nil {
+		rules, err := model.NormalizeEventRules(*req.EventRules)
+		if err != nil {
+			apiErr(w, http.StatusBadRequest, "invalid event_rules: "+err.Error())
+			return
+		}
+		req.EventRules = &rules
 	}
 	if req.OrchestratorBackend != nil {
 		// "" means the catalog's orchestrator.
@@ -409,6 +440,7 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 		OrchestratorBackend: req.OrchestratorBackend,
 		OrchestratorPrompt:  req.OrchestratorPrompt,
 		OrchestrationMode:   req.OrchestrationMode,
+		EventRules:          req.EventRules,
 		RepoURL:             req.RepoURL,
 		BaseBranch:          req.BaseBranch,
 	})
@@ -418,6 +450,9 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 	}
 	if err := orchestration.SyncProjectTriggers(r.Context(), s.store, proj, time.Now()); err != nil {
 		slog.Warn("projects: syncing trigger subscriptions failed", "project", proj.Slug, "err", err)
+	}
+	if err := orchestration.SyncProjectRules(r.Context(), s.store, proj, time.Now()); err != nil {
+		slog.Warn("projects: syncing rule subscriptions failed", "project", proj.Slug, "err", err)
 	}
 	writeJSON(w, http.StatusOK, proj)
 }
@@ -432,6 +467,9 @@ func (s *UIServer) handleArchiveProject(w http.ResponseWriter, r *http.Request, 
 	if err != nil {
 		apiErr(w, http.StatusNotFound, err.Error())
 		return
+	}
+	if err := orchestration.SyncProjectRules(r.Context(), s.store, proj, time.Now()); err != nil {
+		slog.Warn("projects: syncing rule subscriptions failed", "project", proj.Slug, "err", err)
 	}
 	writeJSON(w, http.StatusOK, proj)
 }

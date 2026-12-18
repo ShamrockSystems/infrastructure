@@ -409,7 +409,7 @@ func (s *Store) GetActiveSTSSession(ctx context.Context, id string) (model.STSSe
 func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model.Project, error) {
 	q := `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
-		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.repo_url, p.base_branch,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.event_rules, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
@@ -428,7 +428,7 @@ func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model
 	for rows.Next() {
 		var p model.Project
 		if err := rows.Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-			&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
+			&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.EventRules, &p.RepoURL, &p.BaseBranch,
 			&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID); err != nil {
 			return nil, err
 		}
@@ -441,14 +441,14 @@ func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (model.Projec
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
-		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.repo_url, p.base_branch,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.event_rules, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
 		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active' AND cb.kind='channel'
 		WHERE p.slug = $1
 	`, slug).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.EventRules, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Project{}, ErrNotFound
@@ -460,14 +460,14 @@ func (s *Store) GetProjectByID(ctx context.Context, id string) (model.Project, e
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
-		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.repo_url, p.base_branch,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.event_rules, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
 		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active' AND cb.kind='channel'
 		WHERE p.id = $1
 	`, id).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.EventRules, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Project{}, ErrNotFound
@@ -480,10 +480,10 @@ func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc s
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO projects (slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, created_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, orchestration_mode, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
+		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, orchestration_mode, event_rules, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
 	`, strings.ToLower(slug), strings.ToUpper(keyPrefix), name, desc, orchBackend, orchPrompt, createdBy).Scan(
 		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.EventRules, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
 	if err == nil {
@@ -497,6 +497,7 @@ type UpdateProjectParams struct {
 	Name, Description                       *string
 	OrchestratorBackend, OrchestratorPrompt *string
 	OrchestrationMode                       *string
+	EventRules                              *[]string
 	RepoURL, BaseBranch                     *string
 }
 
@@ -508,6 +509,15 @@ func (s *Store) UpdateProject(ctx context.Context, slug string, p UpdateProjectP
 		}
 		p.OrchestrationMode = &mode
 	}
+	var rulesArg any
+	if p.EventRules != nil {
+		rules, err := model.NormalizeEventRules(*p.EventRules)
+		if err != nil {
+			return model.Project{}, err
+		}
+		p.EventRules = &rules
+		rulesArg = rules
+	}
 	res, err := s.pool.Exec(ctx, `
 		UPDATE projects
 		SET name = COALESCE($2, name),
@@ -516,9 +526,10 @@ func (s *Store) UpdateProject(ctx context.Context, slug string, p UpdateProjectP
 		    orchestrator_prompt = COALESCE($5, orchestrator_prompt),
 		    orchestration_mode = COALESCE($6, orchestration_mode),
 		    repo_url = COALESCE($7, repo_url),
-		    base_branch = COALESCE($8, base_branch)
+		    base_branch = COALESCE($8, base_branch),
+		    event_rules = COALESCE($9::text[], event_rules)
 		WHERE slug = $1
-	`, slug, p.Name, p.Description, p.OrchestratorBackend, p.OrchestratorPrompt, p.OrchestrationMode, p.RepoURL, p.BaseBranch)
+	`, slug, p.Name, p.Description, p.OrchestratorBackend, p.OrchestratorPrompt, p.OrchestrationMode, p.RepoURL, p.BaseBranch, rulesArg)
 	if err != nil {
 		return model.Project{}, err
 	}
@@ -541,10 +552,10 @@ func (s *Store) ArchiveProject(ctx context.Context, slug string) (model.Project,
 	err := s.pool.QueryRow(ctx, `
 		UPDATE projects SET archived_at = COALESCE(archived_at, now())
 		WHERE slug = $1
-		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, orchestration_mode, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
+		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, orchestration_mode, event_rules, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
 	`, slug).Scan(
 		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.EventRules, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1256,7 +1267,7 @@ func transitionTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, fr
 		ActorPrincipalID: ptrString(actorID),
 		TrustTier:        eventTrust(ctx, model.TrustInternal),
 		CausedByRunID:    eventCausedByRunID(ctx),
-		Data:             events.TicketTransitionedData{From: from, To: to},
+		Data:             events.TicketTransitionedData{From: from, To: to, PRURL: cur.PRURL},
 	}); err != nil {
 		return model.Ticket{}, nil, nil, err
 	}
@@ -1737,6 +1748,13 @@ func (s *Store) CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun
 	}
 	s.notifyRunsChanged()
 	return r, nil
+}
+
+// CreateRunTx inserts a run and emits run.queued in the caller's transaction.
+// The caller owns commit and its post-commit notifications; matcher actions
+// use it so the run and the event delivery commit atomically.
+func (s *Store) CreateRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun) (model.AgentRun, error) {
+	return createRunTx(ctx, tx, r)
 }
 
 // createRunTx inserts a run and emits run.queued in the caller's
