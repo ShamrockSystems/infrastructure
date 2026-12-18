@@ -47,11 +47,14 @@ type CreateSubscriptionParams struct {
 // Filter.Project (a slug) to project_id; WhereExpr is compiled now, so syntax
 // or type errors fail creation.
 func (s *Store) CreateSubscription(ctx context.Context, p CreateSubscriptionParams) (subscriptions.Subscription, error) {
-	if p.OwnerKind != subscriptions.OwnerRun && p.OwnerKind != subscriptions.OwnerTrigger {
-		return subscriptions.Subscription{}, fmt.Errorf("owner_kind must be %q or %q", subscriptions.OwnerRun, subscriptions.OwnerTrigger)
-	}
-	if p.OwnerKind == subscriptions.OwnerRun && strings.TrimSpace(p.RunID) == "" {
-		return subscriptions.Subscription{}, errors.New("run_id is required for owner_kind=run")
+	switch p.OwnerKind {
+	case subscriptions.OwnerRun:
+		if strings.TrimSpace(p.RunID) == "" {
+			return subscriptions.Subscription{}, errors.New("run_id is required for owner_kind=run")
+		}
+	case subscriptions.OwnerTrigger, subscriptions.OwnerRule:
+	default:
+		return subscriptions.Subscription{}, fmt.Errorf("owner_kind must be %q, %q or %q", subscriptions.OwnerRun, subscriptions.OwnerTrigger, subscriptions.OwnerRule)
 	}
 	if p.ExpiresAt.IsZero() {
 		return subscriptions.Subscription{}, errors.New("expires_at is required")

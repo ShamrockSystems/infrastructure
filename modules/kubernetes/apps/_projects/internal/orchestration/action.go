@@ -39,6 +39,9 @@ type TriggerAction struct {
 	// Wake handles subscriptions owned by a run (wait_for_event); nil just
 	// logs trigger deliveries.
 	Wake subscriptions.Action
+	// Rules handles owner_kind=rule subscriptions (server-side event rules,
+	// INFRA-62); nil just logs rule deliveries.
+	Rules subscriptions.Action
 	// Now is the clock for coalescing deadlines; nil uses time.Now.
 	Now func() time.Time
 	// Quiet and MaxWindow override CoalesceQuiet / CoalesceMaxWindow.
@@ -56,7 +59,7 @@ func NewTriggerAction(st *store.Store, wake subscriptions.Action, now func() tim
 		now = time.Now
 	}
 	return &TriggerAction{
-		Store: st, Wake: wake, Now: now,
+		Store: st, Wake: wake, Rules: &RuleAction{Store: st}, Now: now,
 		MaxDispatchesPerPass: 6, MaxConflictFixesPerPass: DefaultMaxConflictFixes,
 	}
 }
@@ -70,6 +73,14 @@ func (a *TriggerAction) currentTime() time.Time {
 
 // Deliver implements subscriptions.Action.
 func (a *TriggerAction) Deliver(ctx context.Context, tx pgx.Tx, sub subscriptions.Subscription, ev events.Event) error {
+	if sub.OwnerKind == subscriptions.OwnerRule {
+		if a.Rules != nil {
+			return a.Rules.Deliver(ctx, tx, sub, ev)
+		}
+		slog.Info("subscriptions: delivered",
+			"subscription_id", sub.ID, "event_seq", ev.Seq, "event_type", ev.Type, "rule", sub.Note)
+		return nil
+	}
 	if sub.OwnerKind == subscriptions.OwnerRun {
 		if sub.Note == subscriptions.ResidentWaitNote {
 			handled, err := a.deliverResidentWait(ctx, tx, sub, ev)

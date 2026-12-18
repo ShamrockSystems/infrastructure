@@ -21,6 +21,7 @@ import (
 	"shamrock.systems/projects/internal/db"
 	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/store"
 	"shamrock.systems/projects/internal/subscriptions"
 )
@@ -198,5 +199,44 @@ func TestEventsUIAgainstPostgres(t *testing.T) {
 	cancelled, _, err := st.ListEvents(ctx, store.EventFilter{TicketKey: tk.Key, Types: []string{"wait.cancelled"}})
 	if err != nil || len(cancelled) != 1 || cancelled[0].RunID != run.ID || cancelled[0].ActorPrincipalID != human.ID {
 		t.Fatalf("wait.cancelled event: %+v %v", cancelled, err)
+	}
+
+	// Cancelling a rule subscription also disables the rule for the project,
+	// so the reconciler does not recreate it.
+	rules := []string{model.EventRuleReviewOnInReview}
+	proj, err = st.UpdateProject(ctx, proj.Slug, store.UpdateProjectParams{EventRules: &rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := orchestration.SyncProjectRules(ctx, st, proj, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	open, err := st.ListSubscriptions(ctx, store.ListSubscriptionsFilter{Project: proj.Slug, Status: subscriptions.StatusOpen, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ruleSub subscriptions.Subscription
+	for _, s := range open {
+		if s.OwnerKind == subscriptions.OwnerRule {
+			ruleSub = s
+		}
+	}
+	if ruleSub.ID == "" {
+		t.Fatal("sync created no rule subscription")
+	}
+	rr := httptest.NewRequest(http.MethodPost, "/api/v1/subscriptions/"+ruleSub.ID+"/cancel", nil)
+	rr.SetPathValue("id", ruleSub.ID)
+	rw := httptest.NewRecorder()
+	ui.handleCancelSubscription(rw, rr, operator)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("operator cancel rule: %d %s", rw.Code, rw.Body.String())
+	}
+	projAfter, err := st.GetProjectBySlug(ctx, proj.Slug)
+	if err != nil || len(projAfter.EventRules) != 0 {
+		t.Fatalf("project event_rules after rule cancel = %#v, %v", projAfter.EventRules, err)
+	}
+	ruleAfter, err := st.GetSubscription(ctx, ruleSub.ID)
+	if err != nil || ruleAfter.Status != subscriptions.StatusCancelled {
+		t.Fatalf("rule subscription after cancel = %+v, %v", ruleAfter, err)
 	}
 }

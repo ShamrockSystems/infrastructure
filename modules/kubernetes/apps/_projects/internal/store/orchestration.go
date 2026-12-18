@@ -236,7 +236,7 @@ func (s *Store) DeleteOrchestrationPending(ctx context.Context, projectID string
 func (s *Store) ListDueOrchestrationPending(ctx context.Context, now time.Time) ([]OrchestrationPending, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT op.project_id, p.slug, p.orchestrator_backend, p.orchestrator_prompt,
-		       p.orchestration_mode, p.repo_url, p.base_branch,
+		       p.orchestration_mode, p.event_rules, p.repo_url, p.base_branch,
 		       op.first_event_at, op.last_event_at, op.due_at, op.events,
 		       op.event_count, op.deferred_capacity
 		FROM orchestration_pending op
@@ -256,7 +256,7 @@ func (s *Store) ListDueOrchestrationPending(ctx context.Context, now time.Time) 
 		var raw []byte
 		if err := rows.Scan(
 			&p.ProjectID, &p.Project.Slug, &p.Project.OrchestratorBackend, &p.Project.OrchestratorPrompt,
-			&p.Project.OrchestrationMode, &p.Project.RepoURL, &p.Project.BaseBranch,
+			&p.Project.OrchestrationMode, &p.Project.EventRules, &p.Project.RepoURL, &p.Project.BaseBranch,
 			&p.FirstEventAt, &p.LastEventAt, &p.DueAt, &raw,
 			&p.EventCount, &p.DeferredCapacity,
 		); err != nil {

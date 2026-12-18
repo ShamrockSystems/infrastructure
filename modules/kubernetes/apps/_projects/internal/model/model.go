@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -277,6 +278,7 @@ type Project struct {
 	OrchestratorBackend string     `json:"orchestrator_backend"`
 	OrchestratorPrompt  string     `json:"orchestrator_prompt"`
 	OrchestrationMode   string     `json:"orchestration_mode"`
+	EventRules          []string   `json:"event_rules,omitempty"`
 	RepoURL             string     `json:"repo_url"`
 	BaseBranch          string     `json:"base_branch"`
 	NextTicketNumber    int        `json:"next_ticket_number"`
@@ -299,6 +301,47 @@ const (
 
 func ValidOrchestrationMode(s string) bool {
 	return s == OrchestrationModeScheduled || s == OrchestrationModeReactive || s == OrchestrationModeResident
+}
+
+// Server-side event rules (projects.event_rules, migration 036): recurring
+// event subscriptions whose Action queues work without an orchestrator model.
+// EventRuleReviewOnInReview queues a reviewer run when a ticket carrying a PR
+// enters in_review. Rules only dispatch review runs; they never approve,
+// merge, enqueue or arm anything.
+const EventRuleReviewOnInReview = "review_on_in_review"
+
+// KnownEventRules lists the rule ids a project may enable.
+var KnownEventRules = []string{EventRuleReviewOnInReview}
+
+func ValidEventRule(s string) bool {
+	for _, id := range KnownEventRules {
+		if s == id {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeEventRules trims, drops empty entries, rejects unknown rule ids and
+// deduplicates preserving first-seen order, returning a non-nil slice.
+func NormalizeEventRules(ids []string) ([]string, error) {
+	out := make([]string, 0, len(ids))
+	seen := map[string]bool{}
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if !ValidEventRule(id) {
+			return nil, fmt.Errorf("unknown event rule %q", id)
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 type Epic struct {

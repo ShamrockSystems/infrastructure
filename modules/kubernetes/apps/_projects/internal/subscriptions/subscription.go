@@ -32,6 +32,9 @@ import (
 const (
 	OwnerRun     = "run"
 	OwnerTrigger = "trigger"
+	// OwnerRule is a server-side event rule subscription (INFRA-62): a
+	// recurring subscription whose Action dispatches work without a model.
+	OwnerRule = "rule"
 )
 
 // ResidentWaitNote is the note of the run subscription that backs a resident

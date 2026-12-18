@@ -18,7 +18,7 @@ func (s *Server) registerSubscriptionTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "list_subscriptions",
-		Description: "List durable event subscriptions in the session's project scope, newest first. Filter by project, run, ticket key or status; shows each subscription's filter, where expression, note, expiry and match state.",
+		Description: "List durable event subscriptions (run waits, orchestration triggers and server-side rules) in the session's project scope, newest first. Filter by project, run, ticket key or status; shows each subscription's filter, where expression, note, expiry and match state.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args listSubscriptionsArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {

@@ -133,7 +133,7 @@ function SubscriptionsView(props: { slug: string }) {
           <Show
             when={list().length}
             fallback={
-              <Show when={error()} fallback={<Empty title={status() === 'open' ? 'Nothing is waiting' : 'No subscriptions'}>Runs wait on events with wait_for_event; their waits show up here.</Empty>}>
+              <Show when={error()} fallback={<Empty title={status() === 'open' ? 'Nothing is waiting' : 'No subscriptions'}>Runs wait on events with wait_for_event; orchestration triggers and server-side rules show up here too.</Empty>}>
                 <Empty title="Couldn't load subscriptions">{error()}</Empty>
               </Show>
             }

@@ -33,6 +33,7 @@ function SettingsForm(props: { project: Project }) {
   const [branch, setBranch] = createSignal(p.base_branch || 'main');
   const [orchModel, setOrchModel] = createSignal(p.orchestrator_backend || '');
   const [orchMode, setOrchMode] = createSignal<'scheduled' | 'reactive' | 'resident'>(p.orchestration_mode === 'reactive' ? 'reactive' : p.orchestration_mode === 'resident' ? 'resident' : 'scheduled');
+  const [eventRules, setEventRules] = createSignal<string[]>(p.event_rules || []);
   const [customPrompt, setCustomPrompt] = createSignal(Boolean(p.orchestrator_prompt?.trim()));
   const [prompt, setPrompt] = createSignal(p.orchestrator_prompt || me()?.default_orchestrator_prompt || '');
   const manage = () => can('project:manage');
@@ -44,6 +45,7 @@ function SettingsForm(props: { project: Project }) {
     branch() !== (p.base_branch || 'main') ||
     orchModel() !== (p.orchestrator_backend || '') ||
     orchMode() !== (p.orchestration_mode === 'reactive' ? 'reactive' : p.orchestration_mode === 'resident' ? 'resident' : 'scheduled') ||
+    [...eventRules()].sort().join(',') !== [...(p.event_rules || [])].sort().join(',') ||
     (customPrompt() ? prompt() : '') !== (p.orchestrator_prompt || '');
 
   const [saving, save] = action(async () => {
@@ -54,6 +56,7 @@ function SettingsForm(props: { project: Project }) {
       base_branch: branch().trim() || 'main',
       orchestrator_backend: orchModel(),
       orchestration_mode: orchMode(),
+      event_rules: eventRules(),
       orchestrator_prompt: customPrompt() ? prompt() : '',
     });
     toast('Settings saved');
@@ -211,6 +214,29 @@ function SettingsForm(props: { project: Project }) {
               </Button>
             </div>
           </Show>
+        </section>
+
+        <section class="card-section">
+          <h2>Event rules</h2>
+          <p class="muted">
+            Server-side rules act directly on board events without an orchestrator pass. Each enabled rule appears as its own subscription in Events →
+            Subscriptions, where you can see its matches or cancel it. Rules only queue review runs: they never approve, merge, enqueue or arm a PR.
+          </p>
+          <label class="check">
+            <input
+              type="checkbox"
+              checked={eventRules().includes('review_on_in_review')}
+              onChange={(e) => {
+                const on = e.currentTarget.checked;
+                setEventRules((prev) => (on ? [...new Set([...prev, 'review_on_in_review'])] : prev.filter((r) => r !== 'review_on_in_review')));
+              }}
+            />
+            Queue a review when a ticket with a PR enters in_review
+          </label>
+          <p class="muted small">
+            When a ticket carrying a pull request moves into in_review, queue a reviewer run immediately (same model choice and delta review prompt as
+            dispatch_review). Skipped when the ticket already has an active run, is dependency-blocked, or no reviewer model has budget.
+          </p>
         </section>
       </fieldset>
 
