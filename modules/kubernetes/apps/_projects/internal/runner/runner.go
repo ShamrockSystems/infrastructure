@@ -1427,11 +1427,13 @@ func (r *Runner) ackSteering(ctx context.Context, id string, err error) {
 // untouched for workspace.StaleAfter. Scratch directories without a run go
 // too. Worktrees with a run on them, or queued for one, stay.
 //
-// It does not reconcile merged PRs: a merged PR's ticket is closed by the
-// server's MarkMerged path (the GitHub webhook, with failed deliveries
-// recovered by webhook_deliveries.go; INFRA-95), and its worktree goes on
-// a later sweep once the ticket is done. The sweep only reads ticket and PR state
-// and removes worktrees; the one API write it makes is the salvage note.
+// It no longer closes merged tickets or reconciles merged PRs: a merged PR's
+// ticket is closed only by the signed (or INFRA-93-recovered-and-redelivered)
+// github.pull_request.closed webhook, whose original payload keeps merge_sha
+// and actor with data.reconciled=true, while webhook_deliveries.go handles
+// failed-delivery recovery. The worktree goes on a later sweep once the
+// ticket is done. The sweep only reads ticket and PR state and removes
+// worktrees; the one API write it makes is the salvage note.
 func (r *Runner) sweepWorkspaces(ctx context.Context) {
 	worktrees, scratch := r.ws.List()
 	busy := map[string]bool{}
@@ -1506,7 +1508,8 @@ type sweepTicket struct {
 // it. st is its ticket's state, known false if the server doesn't know the
 // ticket. prState looks up an in_review ticket's PR (OPEN, MERGED, CLOSED);
 // only CLOSED (closed without merging) removes the worktree: a MERGED PR's
-// ticket is left to MarkMerged, and its worktree goes once the ticket is done.
+// ticket is left to the signed/recovered webhook's MarkMerged path, and its
+// worktree goes once the ticket is done.
 func sweepReason(wt workspace.Worktree, st sweepTicket, known bool, now time.Time, prState func(prURL string) string) string {
 	stale := now.Sub(wt.Touched) > workspace.StaleAfter
 	switch {

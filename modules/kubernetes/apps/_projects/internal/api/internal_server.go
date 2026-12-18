@@ -95,7 +95,6 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runner/heartbeat", s.withRunnerAuth(s.handleRunnerHeartbeat))
 	mux.HandleFunc("POST /v1/runner/usage", s.withRunnerAuth(s.handleRunnerUsage))
 	mux.HandleFunc("POST /v1/runner/tickets/state", s.withRunnerAuth(s.handleRunnerTicketState))
-	mux.HandleFunc("POST /v1/runner/tickets/{key}/merged", s.withRunnerAuth(s.handleRunnerTicketMerged))
 	mux.HandleFunc("POST /v1/runner/tickets/{key}/note", s.withRunnerAuth(s.handleRunnerTicketNote))
 	mux.HandleFunc("POST /v1/runner/prs/targets", s.withRunnerAuth(s.handleRunnerPRTargets))
 	mux.HandleFunc("POST /v1/runner/prs/arm-targets", s.withRunnerAuth(s.handleRunnerPRArmTargets))
@@ -618,33 +617,6 @@ func (s *InternalServer) handleRunnerTicketState(w http.ResponseWriter, r *http.
 		out[k] = state{Status: t.Status, PRURL: t.PRURL, ActiveRuns: t.ActiveRunCount}
 	}
 	writeJSON(w, http.StatusOK, out)
-}
-
-// handleRunnerTicketMerged is a deprecated compatibility shim for old herdr
-// runners whose worktree sweep called it after seeing a merged PR with
-// gh pr view. Merged PRs are now reported by the signed (or recovered and
-// redelivered) github.pull_request.closed webhook, which records the event and
-// drives MarkMerged; this endpoint only calls MarkMerged and writes no event.
-func (s *InternalServer) handleRunnerTicketMerged(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		PRURL string `json:"pr_url"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
-		apiErr(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	key := r.PathValue("key")
-	slog.Warn("deprecated runner ticket merged endpoint called; use the signed github.pull_request.closed webhook",
-		"endpoint", "POST /v1/runner/tickets/{key}/merged",
-		"ticket", key,
-		"pr_url", req.PRURL,
-	)
-	closed, err := s.lifecycle.MarkMerged(r.Context(), key, req.PRURL)
-	if err != nil {
-		apiErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"closed": closed})
 }
 
 func (s *InternalServer) handleRunnerTicketNote(w http.ResponseWriter, r *http.Request) {
