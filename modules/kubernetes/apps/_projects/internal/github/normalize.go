@@ -84,17 +84,21 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 		login := actorLogin(p.Sender, pr.User)
 		n.TrustTier = ClassifyTrust(login, pr.AuthorAssociation, operatorLogin)
 		mergeSHA := ""
+		mergedAt := ""
 		if pr.Merged {
 			mergeSHA = strings.TrimSpace(pr.MergeCommitSHA)
+			mergedAt = strings.TrimSpace(pr.MergedAt)
 		}
 		n.Data = events.PullRequestData{
-			Number:   n.Number,
-			Merged:   n.Merged,
-			HeadSHA:  pr.Head.SHA,
-			MergeSHA: mergeSHA,
-			Actor:    login,
-			Branch:   n.Branch,
-			Reason:   clipPullRequestReason(firstNonEmpty(p.Reason, pr.Reason)),
+			Number:         n.Number,
+			Merged:         n.Merged,
+			HeadSHA:        pr.Head.SHA,
+			MergeSHA:       mergeSHA,
+			MergeCommitSHA: mergeSHA,
+			MergedAt:       mergedAt,
+			Actor:          login,
+			Branch:         n.Branch,
+			Reason:         clipPullRequestReason(firstNonEmpty(p.Reason, pr.Reason)),
 		}
 		return n, true, nil
 
@@ -123,13 +127,19 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 		if err := unmarshalStrictType(raw, &p); err != nil {
 			return Normalized{}, false, err
 		}
-		if !strings.EqualFold(p.Action, "completed") {
+		var typ string
+		switch strings.ToLower(strings.TrimSpace(p.Action)) {
+		case "created":
+			typ = events.TypeGithubCheckRunCreated
+		case "completed":
+			typ = events.TypeGithubCheckRunCompleted
+		default:
 			return Normalized{}, false, nil
 		}
 		cr := p.CheckRun
 		n := base(p.Repository, eventName)
-		n.Type = events.TypeGithubCheckRunCompleted
-		n.Branch = cr.HeadBranch
+		n.Type = typ
+		n.Branch = strings.TrimSpace(cr.HeadBranch)
 		queueBranch := ""
 		if len(cr.PullRequests) > 0 {
 			n.Number = cr.PullRequests[0].Number
@@ -143,7 +153,18 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 		n.PRURL = BuildPRURL(n.Repo, n.Number)
 		n.Subject = subject(n.Repo, n.Number)
 		n.TrustTier = ClassifyTrust(p.Sender.Login, "", operatorLogin)
-		n.Data = events.CheckData{Name: cr.Name, Conclusion: cr.Conclusion, HeadSHA: cr.HeadSHA, QueueBranch: queueBranch}
+		n.Data = events.CheckData{
+			Name:        cr.Name,
+			Conclusion:  cr.Conclusion,
+			HeadSHA:     cr.HeadSHA,
+			HeadBranch:  n.Branch,
+			AppID:       cr.App.ID,
+			Status:      strings.ToLower(strings.TrimSpace(cr.Status)),
+			StartedAt:   strings.TrimSpace(cr.StartedAt),
+			CompletedAt: strings.TrimSpace(cr.CompletedAt),
+			DetailsURL:  strings.TrimSpace(cr.DetailsURL),
+			QueueBranch: queueBranch,
+		}
 		return n, true, nil
 
 	case EventCheckSuite:
@@ -151,13 +172,19 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 		if err := unmarshalStrictType(raw, &p); err != nil {
 			return Normalized{}, false, err
 		}
-		if !strings.EqualFold(p.Action, "completed") {
+		var typ string
+		switch strings.ToLower(strings.TrimSpace(p.Action)) {
+		case "requested":
+			typ = events.TypeGithubCheckSuiteRequested
+		case "completed":
+			typ = events.TypeGithubCheckSuiteCompleted
+		default:
 			return Normalized{}, false, nil
 		}
 		cs := p.CheckSuite
 		n := base(p.Repository, eventName)
-		n.Type = events.TypeGithubCheckSuiteCompleted
-		n.Branch = cs.HeadBranch
+		n.Type = typ
+		n.Branch = strings.TrimSpace(cs.HeadBranch)
 		queueBranch := ""
 		if len(cs.PullRequests) > 0 {
 			n.Number = cs.PullRequests[0].Number
@@ -171,7 +198,18 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 		n.PRURL = BuildPRURL(n.Repo, n.Number)
 		n.Subject = subject(n.Repo, n.Number)
 		n.TrustTier = ClassifyTrust(p.Sender.Login, "", operatorLogin)
-		n.Data = events.CheckData{Name: cs.App.Name, Conclusion: cs.Conclusion, HeadSHA: cs.HeadSHA, QueueBranch: queueBranch}
+		n.Data = events.CheckData{
+			Name:        cs.App.Name,
+			Conclusion:  cs.Conclusion,
+			HeadSHA:     cs.HeadSHA,
+			HeadBranch:  n.Branch,
+			AppID:       cs.App.ID,
+			Status:      strings.ToLower(strings.TrimSpace(cs.Status)),
+			StartedAt:   strings.TrimSpace(cs.StartedAt),
+			CompletedAt: strings.TrimSpace(cs.CompletedAt),
+			DetailsURL:  strings.TrimSpace(cs.DetailsURL),
+			QueueBranch: queueBranch,
+		}
 		return n, true, nil
 
 	case EventIssueComment:
@@ -482,6 +520,7 @@ type pullRequest struct {
 	HTMLURL           string `json:"html_url"`
 	Merged            bool   `json:"merged"`
 	MergeCommitSHA    string `json:"merge_commit_sha"`
+	MergedAt          string `json:"merged_at"`
 	AuthorAssociation string `json:"author_association"`
 	Reason            string `json:"reason"`
 	User              user   `json:"user"`
@@ -518,14 +557,19 @@ type prRef struct {
 }
 
 type app struct {
+	ID   int64  `json:"id"`
 	Name string `json:"name"`
 }
 
 type checkRun struct {
 	Name         string  `json:"name"`
+	Status       string  `json:"status"`
 	Conclusion   string  `json:"conclusion"`
 	HeadSHA      string  `json:"head_sha"`
 	HeadBranch   string  `json:"head_branch"`
+	StartedAt    string  `json:"started_at"`
+	CompletedAt  string  `json:"completed_at"`
+	DetailsURL   string  `json:"details_url"`
 	PullRequests []prRef `json:"pull_requests"`
 	App          app     `json:"app"`
 }
@@ -538,9 +582,13 @@ type checkRunPayload struct {
 }
 
 type checkSuite struct {
+	Status       string  `json:"status"`
 	Conclusion   string  `json:"conclusion"`
 	HeadSHA      string  `json:"head_sha"`
 	HeadBranch   string  `json:"head_branch"`
+	StartedAt    string  `json:"started_at"`
+	CompletedAt  string  `json:"completed_at"`
+	DetailsURL   string  `json:"details_url"`
 	PullRequests []prRef `json:"pull_requests"`
 	App          app     `json:"app"`
 }

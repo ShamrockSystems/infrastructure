@@ -285,7 +285,8 @@ func TestGitHubWebhookRecordsClosedMergedAndMapsTicket(t *testing.T) {
 		t.Fatalf("event data type = %T", ev.Data)
 	}
 	if data.Number != 135 || !data.Merged || data.HeadSHA != "abc123headsha456" ||
-		data.MergeSHA != "merge789mergedsha" || data.Actor != "GreenCappuccino" ||
+		data.MergeSHA != "merge789mergedsha" || data.MergeCommitSHA != "merge789mergedsha" ||
+		data.MergedAt != "2026-12-17T15:00:00Z" || data.Actor != "GreenCappuccino" ||
 		data.Branch != "agent/infra-55" || data.Reconciled {
 		t.Fatalf("event data: %+v", data)
 	}
@@ -297,8 +298,9 @@ func TestGitHubWebhookRecordsClosedMergedAndMapsTicket(t *testing.T) {
 	if err := json.Unmarshal(encoded, &fields); err != nil {
 		t.Fatal(err)
 	}
-	if fields["merge_sha"] != "merge789mergedsha" || fields["actor"] != "GreenCappuccino" {
-		t.Fatalf("merged event data JSON = %s, want merge_sha and actor", encoded)
+	if fields["merge_sha"] != "merge789mergedsha" || fields["merge_commit_sha"] != "merge789mergedsha" ||
+		fields["merged_at"] != "2026-12-17T15:00:00Z" || fields["actor"] != "GreenCappuccino" {
+		t.Fatalf("merged event data JSON = %s, want merge_sha, merge_commit_sha, merged_at and actor", encoded)
 	}
 	if len(merger.calls) != 1 || merger.calls[0] != "INFRA-55 "+prURL {
 		t.Fatalf("MarkMerged calls = %v", merger.calls)
@@ -376,8 +378,11 @@ func TestGitHubWebhookReconciledAcrossFixtures(t *testing.T) {
 		{"pull_request_auto_merge_enabled.json", "pull_request"},
 		{"pull_request_auto_merge_disabled.json", "pull_request"},
 		{"pull_request_review_submitted.json", "pull_request_review"},
+		{"check_run_created.json", "check_run"},
+		{"check_run_main_completed.json", "check_run"},
 		{"check_run_completed.json", "check_run"},
 		{"check_run_queue_failed.json", "check_run"},
+		{"check_suite_requested.json", "check_suite"},
 		{"check_suite_completed.json", "check_suite"},
 		{"check_suite_queue_completed.json", "check_suite"},
 		{"issue_comment_created.json", "issue_comment"},
@@ -430,8 +435,9 @@ func TestGitHubWebhookReconciledAcrossFixtures(t *testing.T) {
 					if err := json.Unmarshal(encoded, &fields); err != nil {
 						t.Fatal(err)
 					}
-					if fields["merge_sha"] != "merge789mergedsha" || fields["actor"] != "GreenCappuccino" {
-						t.Fatalf("merged provenance = %s, want merge_sha and actor", encoded)
+					if fields["merge_sha"] != "merge789mergedsha" || fields["merge_commit_sha"] != "merge789mergedsha" ||
+						fields["merged_at"] != "2026-12-17T15:00:00Z" || fields["actor"] != "GreenCappuccino" {
+						t.Fatalf("merged provenance = %s, want merge_sha, merge_commit_sha, merged_at and actor", encoded)
 					}
 				}
 				wantMergedCalls := 0
@@ -637,23 +643,27 @@ func TestGitHubWebhookIgnoresUnknownRepositoryAndUnsupported(t *testing.T) {
 func TestGitHubWebhookHandlesAllEventTypes(t *testing.T) {
 	prURL := "https://github.com/ShamrockSystems/infrastructure/pull/135"
 	cases := []struct {
-		fixture  string
-		event    string
-		wantType string
-		wantData any
+		fixture     string
+		event       string
+		wantType    string
+		wantData    any
+		wantNoPRURL bool
 	}{
-		{"pull_request_opened.json", "pull_request", events.TypeGithubPullRequestOpened, events.PullRequestData{}},
-		{"pull_request_enqueued.json", "pull_request", events.TypeGithubPullRequestEnqueued, events.PullRequestData{}},
-		{"pull_request_dequeued.json", "pull_request", events.TypeGithubPullRequestDequeued, events.PullRequestData{}},
-		{"pull_request_auto_merge_enabled.json", "pull_request", events.TypeGithubPullRequestAutoMergeEnabled, events.PullRequestData{}},
-		{"pull_request_auto_merge_disabled.json", "pull_request", events.TypeGithubPullRequestAutoMergeDisabled, events.PullRequestData{}},
-		{"pull_request_review_submitted.json", "pull_request_review", events.TypeGithubPullRequestReviewSubmitted, events.PullRequestReviewData{}},
-		{"check_run_completed.json", "check_run", events.TypeGithubCheckRunCompleted, events.CheckData{}},
-		{"check_run_queue_failed.json", "check_run", events.TypeGithubCheckRunCompleted, events.CheckData{}},
-		{"check_suite_completed.json", "check_suite", events.TypeGithubCheckSuiteCompleted, events.CheckData{}},
-		{"check_suite_queue_completed.json", "check_suite", events.TypeGithubCheckSuiteCompleted, events.CheckData{}},
-		{"issue_comment_created.json", "issue_comment", events.TypeGithubIssueCommentCreated, events.IssueCommentData{}},
-		{"push.json", "push", events.TypeGithubPush, events.PushData{}},
+		{"pull_request_opened.json", "pull_request", events.TypeGithubPullRequestOpened, events.PullRequestData{}, false},
+		{"pull_request_enqueued.json", "pull_request", events.TypeGithubPullRequestEnqueued, events.PullRequestData{}, false},
+		{"pull_request_dequeued.json", "pull_request", events.TypeGithubPullRequestDequeued, events.PullRequestData{}, false},
+		{"pull_request_auto_merge_enabled.json", "pull_request", events.TypeGithubPullRequestAutoMergeEnabled, events.PullRequestData{}, false},
+		{"pull_request_auto_merge_disabled.json", "pull_request", events.TypeGithubPullRequestAutoMergeDisabled, events.PullRequestData{}, false},
+		{"pull_request_review_submitted.json", "pull_request_review", events.TypeGithubPullRequestReviewSubmitted, events.PullRequestReviewData{}, false},
+		{"check_run_created.json", "check_run", events.TypeGithubCheckRunCreated, events.CheckData{}, true},
+		{"check_run_main_completed.json", "check_run", events.TypeGithubCheckRunCompleted, events.CheckData{}, true},
+		{"check_run_completed.json", "check_run", events.TypeGithubCheckRunCompleted, events.CheckData{}, false},
+		{"check_run_queue_failed.json", "check_run", events.TypeGithubCheckRunCompleted, events.CheckData{}, false},
+		{"check_suite_requested.json", "check_suite", events.TypeGithubCheckSuiteRequested, events.CheckData{}, true},
+		{"check_suite_completed.json", "check_suite", events.TypeGithubCheckSuiteCompleted, events.CheckData{}, false},
+		{"check_suite_queue_completed.json", "check_suite", events.TypeGithubCheckSuiteCompleted, events.CheckData{}, false},
+		{"issue_comment_created.json", "issue_comment", events.TypeGithubIssueCommentCreated, events.IssueCommentData{}, false},
+		{"push.json", "push", events.TypeGithubPush, events.PushData{}, false},
 	}
 	for i, tc := range cases {
 		st := &fakeGitHubStore{
@@ -678,8 +688,29 @@ func TestGitHubWebhookHandlesAllEventTypes(t *testing.T) {
 			if st.gotPRURL != "" {
 				t.Fatalf("%s push mapped by pr_url %q", tc.fixture, st.gotPRURL)
 			}
+		} else if tc.wantNoPRURL {
+			if st.gotPRURL != "" {
+				t.Fatalf("%s main check mapped by pr_url %q, want none", tc.fixture, st.gotPRURL)
+			}
 		} else if st.gotPRURL != prURL {
 			t.Fatalf("%s ticket mapping pr_url = %q, want %q", tc.fixture, st.gotPRURL, prURL)
+		}
+		encoded, err := json.Marshal(st.events[0].Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(encoded), "SECRET_") {
+			t.Fatalf("%s raw payload marker in event data: %s", tc.fixture, encoded)
+		}
+		for _, marker := range []string{"SECRET_CHECK_MARKER", "SECRET_CHECK_SUMMARY_MARKER", "SECRET_CHECK_TEXT_MARKER"} {
+			if strings.Contains(string(encoded), marker) {
+				t.Fatalf("%s check output sentinel %s leaked: %s", tc.fixture, marker, encoded)
+			}
+		}
+		for _, field := range []string{`"output"`, `"text"`, `"summary"`, `"title"`} {
+			if strings.Contains(string(encoded), field) {
+				t.Fatalf("%s raw output field %s in event data: %s", tc.fixture, field, encoded)
+			}
 		}
 		_ = i
 	}

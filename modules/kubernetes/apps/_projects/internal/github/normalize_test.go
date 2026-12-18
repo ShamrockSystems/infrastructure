@@ -28,7 +28,10 @@ func TestNormalizeFixtures(t *testing.T) {
 	const repoKey = "shamrocksystems/infrastructure"
 	const prURL = "https://github.com/ShamrockSystems/infrastructure/pull/135"
 	const mergedSHA = "merge789mergedsha"
+	const mergedAt = "2026-12-17T15:00:00Z"
 	const queueBranchFixture = "gh-readonly-queue/main/pr-135-abc123def456"
+	const mainSHA = "main123headsha789"
+	const ciAppID = int64(6092523)
 
 	tests := []struct {
 		fixture      string
@@ -37,6 +40,7 @@ func TestNormalizeFixtures(t *testing.T) {
 		wantTrust    model.TrustTier
 		wantData     any
 		wantMergeSHA string
+		wantMergedAt string
 		wantPRURL    string
 		wantBranch   string
 		wantNumber   int
@@ -51,8 +55,8 @@ func TestNormalizeFixtures(t *testing.T) {
 		{
 			fixture: "pull_request_closed_merged.json", event: EventPullRequest,
 			wantType: events.TypeGithubPullRequestClosed, wantTrust: model.TrustOperator,
-			wantData:     events.PullRequestData{Number: 135, Merged: true, HeadSHA: "abc123headsha456", MergeSHA: mergedSHA, Actor: "GreenCappuccino", Branch: "agent/infra-55"},
-			wantMergeSHA: mergedSHA, wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135, wantMerged: true,
+			wantData:     events.PullRequestData{Number: 135, Merged: true, HeadSHA: "abc123headsha456", MergeSHA: mergedSHA, MergeCommitSHA: mergedSHA, MergedAt: mergedAt, Actor: "GreenCappuccino", Branch: "agent/infra-55"},
+			wantMergeSHA: mergedSHA, wantMergedAt: mergedAt, wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135, wantMerged: true,
 		},
 		{
 			fixture: "pull_request_closed_unmerged.json", event: EventPullRequest,
@@ -109,27 +113,74 @@ func TestNormalizeFixtures(t *testing.T) {
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
+			fixture: "check_run_created.json", event: EventCheckRun,
+			wantType: events.TypeGithubCheckRunCreated, wantTrust: model.TrustInternal,
+			wantData: events.CheckData{
+				Name: "nixbot/nix-build", HeadSHA: mainSHA, HeadBranch: "main", AppID: ciAppID,
+				Status: "in_progress", StartedAt: "2026-12-17T15:05:00Z",
+				DetailsURL: "https://github.com/ShamrockSystems/infrastructure/runs/13505",
+			},
+			wantBranch: "main",
+		},
+		{
+			fixture: "check_run_main_completed.json", event: EventCheckRun,
+			wantType: events.TypeGithubCheckRunCompleted, wantTrust: model.TrustInternal,
+			wantData: events.CheckData{
+				Name: "nixbot/nix-build", Conclusion: "failure", HeadSHA: mainSHA, HeadBranch: "main", AppID: ciAppID,
+				Status: "completed", StartedAt: "2026-12-17T15:05:00Z", CompletedAt: "2026-12-17T15:07:00Z",
+				DetailsURL: "https://github.com/ShamrockSystems/infrastructure/runs/13506",
+			},
+			wantBranch: "main",
+		},
+		{
 			fixture: "check_run_completed.json", event: EventCheckRun,
 			wantType: events.TypeGithubCheckRunCompleted, wantTrust: model.TrustInternal,
-			wantData:  events.CheckData{Name: "build", Conclusion: "success", HeadSHA: "abc123headsha456"},
+			wantData: events.CheckData{
+				Name: "build", Conclusion: "success", HeadSHA: "abc123headsha456", HeadBranch: "agent/infra-55", AppID: ciAppID,
+				Status: "completed", StartedAt: "2026-12-17T14:55:00Z", CompletedAt: "2026-12-17T14:57:00Z",
+				DetailsURL: "https://github.com/ShamrockSystems/infrastructure/runs/13501",
+			},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
+		},
+		{
+			fixture: "check_suite_requested.json", event: EventCheckSuite,
+			wantType: events.TypeGithubCheckSuiteRequested, wantTrust: model.TrustInternal,
+			wantData: events.CheckData{
+				Name: "Shamrock CI", HeadSHA: mainSHA, HeadBranch: "main", AppID: ciAppID,
+				Status: "queued", DetailsURL: "https://github.com/ShamrockSystems/infrastructure/checks/13507",
+			},
+			wantBranch: "main",
 		},
 		{
 			fixture: "check_suite_completed.json", event: EventCheckSuite,
 			wantType: events.TypeGithubCheckSuiteCompleted, wantTrust: model.TrustInternal,
-			wantData:  events.CheckData{Name: "Shamrock CI", Conclusion: "failure", HeadSHA: "abc123headsha456"},
+			wantData: events.CheckData{
+				Name: "Shamrock CI", Conclusion: "failure", HeadSHA: "abc123headsha456", HeadBranch: "agent/infra-55", AppID: ciAppID,
+				Status: "completed", StartedAt: "2026-12-17T14:54:00Z", CompletedAt: "2026-12-17T14:58:00Z",
+				DetailsURL: "https://github.com/ShamrockSystems/infrastructure/checks/13503",
+			},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
 			fixture: "check_run_queue_failed.json", event: EventCheckRun,
 			wantType: events.TypeGithubCheckRunCompleted, wantTrust: model.TrustInternal,
-			wantData:  events.CheckData{Name: "nixbot/nix-build", Conclusion: "failure", HeadSHA: "abc123def456", QueueBranch: queueBranchFixture},
+			wantData: events.CheckData{
+				Name: "nixbot/nix-build", Conclusion: "failure", HeadSHA: "abc123def456", HeadBranch: queueBranchFixture, AppID: ciAppID,
+				Status: "completed", StartedAt: "2026-12-17T14:50:00Z", CompletedAt: "2026-12-17T14:58:00Z",
+				DetailsURL:  "https://github.com/ShamrockSystems/infrastructure/runs/13502",
+				QueueBranch: queueBranchFixture,
+			},
 			wantPRURL: prURL, wantBranch: queueBranchFixture, wantNumber: 135,
 		},
 		{
 			fixture: "check_suite_queue_completed.json", event: EventCheckSuite,
 			wantType: events.TypeGithubCheckSuiteCompleted, wantTrust: model.TrustInternal,
-			wantData:  events.CheckData{Name: "Shamrock CI", Conclusion: "failure", HeadSHA: "abc123def456", QueueBranch: queueBranchFixture},
+			wantData: events.CheckData{
+				Name: "Shamrock CI", Conclusion: "failure", HeadSHA: "abc123def456", HeadBranch: queueBranchFixture, AppID: ciAppID,
+				Status: "completed", StartedAt: "2026-12-17T14:51:00Z", CompletedAt: "2026-12-17T14:59:00Z",
+				DetailsURL:  "https://github.com/ShamrockSystems/infrastructure/checks/13504",
+				QueueBranch: queueBranchFixture,
+			},
 			wantPRURL: prURL, wantBranch: queueBranchFixture, wantNumber: 135,
 		},
 		{
@@ -186,11 +237,24 @@ func TestNormalizeFixtures(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.wantMergeSHA != "" {
-				if got, ok := fields["merge_sha"]; !ok || got != tc.wantMergeSHA {
-					t.Fatalf("data.merge_sha = %v (present %v), want %q: %s", got, ok, tc.wantMergeSHA, encoded)
+				for _, key := range []string{"merge_sha", "merge_commit_sha"} {
+					if got, ok := fields[key]; !ok || got != tc.wantMergeSHA {
+						t.Fatalf("data.%s = %v (present %v), want %q: %s", key, got, ok, tc.wantMergeSHA, encoded)
+					}
 				}
-			} else if _, ok := fields["merge_sha"]; ok {
-				t.Fatalf("normalized data unexpectedly has merge_sha: %s", encoded)
+			} else {
+				for _, key := range []string{"merge_sha", "merge_commit_sha"} {
+					if _, ok := fields[key]; ok {
+						t.Fatalf("normalized data unexpectedly has %s: %s", key, encoded)
+					}
+				}
+			}
+			if tc.wantMergedAt != "" {
+				if got, ok := fields["merged_at"]; !ok || got != tc.wantMergedAt {
+					t.Fatalf("data.merged_at = %v (present %v), want %q: %s", got, ok, tc.wantMergedAt, encoded)
+				}
+			} else if _, ok := fields["merged_at"]; ok {
+				t.Fatalf("normalized data unexpectedly has merged_at: %s", encoded)
 			}
 			if pr, ok := tc.wantData.(events.PullRequestData); ok {
 				if pr.Actor != "" {
@@ -224,8 +288,11 @@ func TestMarkReconciledFixtures(t *testing.T) {
 		{"pull_request_auto_merge_enabled.json", EventPullRequest},
 		{"pull_request_auto_merge_disabled.json", EventPullRequest},
 		{"pull_request_review_submitted.json", EventPullRequestReview},
+		{"check_run_created.json", EventCheckRun},
+		{"check_run_main_completed.json", EventCheckRun},
 		{"check_run_completed.json", EventCheckRun},
 		{"check_run_queue_failed.json", EventCheckRun},
+		{"check_suite_requested.json", EventCheckSuite},
 		{"check_suite_completed.json", EventCheckSuite},
 		{"check_suite_queue_completed.json", EventCheckSuite},
 		{"issue_comment_created.json", EventIssueComment},
@@ -285,12 +352,12 @@ func TestNormalizePingAndUnsupported(t *testing.T) {
 		event string
 		raw   string
 	}{
-		"unknown event":         {"installation", `{}`},
-		"pull_request labeled":  {EventPullRequest, `{"action":"labeled","pull_request":{"number":1},"repository":{"full_name":"ShamrockSystems/infrastructure"}}`},
-		"review dismissed":      {EventPullRequestReview, `{"action":"dismissed","review":{"state":"dismissed"}}`},
-		"check_run created":     {EventCheckRun, `{"action":"created","check_run":{"name":"build"}}`},
-		"check_suite requested": {EventCheckSuite, `{"action":"requested","check_suite":{"app":{"name":"CI"}}}`},
-		"issue_comment edited":  {EventIssueComment, `{"action":"edited","comment":{"body":"x"}}`},
+		"unknown event":           {"installation", `{}`},
+		"pull_request labeled":    {EventPullRequest, `{"action":"labeled","pull_request":{"number":1},"repository":{"full_name":"ShamrockSystems/infrastructure"}}`},
+		"review dismissed":        {EventPullRequestReview, `{"action":"dismissed","review":{"state":"dismissed"}}`},
+		"check_run rerequested":   {EventCheckRun, `{"action":"rerequested","check_run":{"name":"build"}}`},
+		"check_suite rerequested": {EventCheckSuite, `{"action":"rerequested","check_suite":{"app":{"name":"CI"}}}`},
+		"issue_comment edited":    {EventIssueComment, `{"action":"edited","comment":{"body":"x"}}`},
 	} {
 		_, handled, err := Normalize(tc.event, []byte(tc.raw), testOperatorLogin)
 		if err != nil {
@@ -431,8 +498,11 @@ func TestNormalizedDataHasNoRawPayload(t *testing.T) {
 		"pull_request_closed_merged.json":    EventPullRequest,
 		"pull_request_dequeued.json":         EventPullRequest,
 		"pull_request_review_submitted.json": EventPullRequestReview,
+		"check_run_created.json":             EventCheckRun,
+		"check_run_main_completed.json":      EventCheckRun,
 		"check_run_completed.json":           EventCheckRun,
 		"check_run_queue_failed.json":        EventCheckRun,
+		"check_suite_requested.json":         EventCheckSuite,
 		"check_suite_completed.json":         EventCheckSuite,
 		"check_suite_queue_completed.json":   EventCheckSuite,
 		"issue_comment_created.json":         EventIssueComment,
@@ -451,7 +521,12 @@ func TestNormalizedDataHasNoRawPayload(t *testing.T) {
 		if strings.Contains(string(encoded), "SECRET_") {
 			t.Fatalf("%s: raw payload marker leaked into data: %s", name, encoded)
 		}
-		for _, field := range []string{`"body"`, `"title"`, `"message"`, `"summary"`} {
+		for _, marker := range []string{"SECRET_CHECK_MARKER", "SECRET_CHECK_SUMMARY_MARKER", "SECRET_CHECK_TEXT_MARKER"} {
+			if strings.Contains(string(encoded), marker) || strings.Contains(n.Subject, marker) {
+				t.Fatalf("%s: check output sentinel %s leaked: %s", name, marker, encoded)
+			}
+		}
+		for _, field := range []string{`"body"`, `"title"`, `"message"`, `"summary"`, `"text"`, `"output"`} {
 			if strings.Contains(string(encoded), field) {
 				t.Fatalf("%s: raw payload field %s in data: %s", name, field, encoded)
 			}

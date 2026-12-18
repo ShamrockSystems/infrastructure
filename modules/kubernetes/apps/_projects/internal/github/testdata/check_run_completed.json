@@ -3,24 +3,42 @@
   "check_run": {
     "name": "build",
     "status": "completed",
-    "conclusion": "success",
     "head_sha": "abc123headsha456",
     "head_branch": "agent/infra-55",
+    "started_at": "2026-12-17T14:55:00Z",
     "pull_requests": [
-      {"number": 135, "head": {"ref": "agent/infra-55", "sha": "abc123headsha456"}}
+      {
+        "number": 135,
+        "head": {
+          "ref": "agent/infra-55",
+          "sha": "abc123headsha456"
+        }
+      }
     ],
-    "app": {"name": "Shamrock CI"},
+    "app": {
+      "id": 6092523,
+      "name": "Shamrock CI"
+    },
     "output": {
       "title": "SECRET_CHECK_MARKER",
-      "summary": "SECRET_CHECK_SUMMARY_MARKER"
-    }
+      "summary": "SECRET_CHECK_SUMMARY_MARKER",
+      "text": "SECRET_CHECK_TEXT_MARKER"
+    },
+    "conclusion": "success",
+    "completed_at": "2026-12-17T14:57:00Z",
+    "details_url": "https://github.com/ShamrockSystems/infrastructure/runs/13501"
   },
   "repository": {
     "name": "infrastructure",
     "full_name": "ShamrockSystems/infrastructure",
     "html_url": "https://github.com/ShamrockSystems/infrastructure",
     "url": "https://api.github.com/repos/ShamrockSystems/infrastructure",
-    "owner": {"login": "ShamrockSystems"}
+    "owner": {
+      "login": "ShamrockSystems"
+    }
   },
-  "sender": {"login": "shamrock-ci[bot]", "type": "Bot"}
+  "sender": {
+    "login": "shamrock-ci[bot]",
+    "type": "Bot"
+  }
 }

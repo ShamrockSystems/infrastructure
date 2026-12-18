@@ -3,17 +3,22 @@
   "check_run": {
     "name": "nixbot/nix-build",
     "status": "completed",
-    "conclusion": "failure",
     "head_sha": "abc123def456",
     "head_branch": "gh-readonly-queue/main/pr-135-abc123def456",
+    "started_at": "2026-12-17T14:50:00Z",
     "pull_requests": [],
     "app": {
+      "id": 6092523,
       "name": "Shamrock CI"
     },
     "output": {
       "title": "SECRET_CHECK_MARKER",
-      "summary": "SECRET_CHECK_SUMMARY_MARKER"
-    }
+      "summary": "SECRET_CHECK_SUMMARY_MARKER",
+      "text": "SECRET_CHECK_TEXT_MARKER"
+    },
+    "conclusion": "failure",
+    "completed_at": "2026-12-17T14:58:00Z",
+    "details_url": "https://github.com/ShamrockSystems/infrastructure/runs/13502"
   },
   "repository": {
     "name": "infrastructure",

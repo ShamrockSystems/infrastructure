@@ -1,13 +1,23 @@
 {
   "action": "completed",
   "check_suite": {
-    "conclusion": "failure",
+    "status": "completed",
     "head_sha": "abc123def456",
     "head_branch": "gh-readonly-queue/main/pr-135-abc123def456",
+    "started_at": "2026-12-17T14:51:00Z",
     "pull_requests": [],
     "app": {
+      "id": 6092523,
       "name": "Shamrock CI"
-    }
+    },
+    "output": {
+      "title": "SECRET_CHECK_MARKER",
+      "summary": "SECRET_CHECK_SUMMARY_MARKER",
+      "text": "SECRET_CHECK_TEXT_MARKER"
+    },
+    "conclusion": "failure",
+    "completed_at": "2026-12-17T14:59:00Z",
+    "details_url": "https://github.com/ShamrockSystems/infrastructure/checks/13504"
   },
   "repository": {
     "name": "infrastructure",
