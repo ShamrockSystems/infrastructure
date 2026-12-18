@@ -286,16 +286,19 @@ type Project struct {
 	DiscordChannelID    string     `json:"discord_channel_id,omitempty"`
 }
 
-// Orchestration modes (projects.orchestration_mode, migration 024). Reactive
-// installs trigger subscriptions and coalesces their events into passes;
-// scheduled keeps the cron and Orchestrate button only.
+// Orchestration modes (projects.orchestration_mode, migrations 024 and 028).
+// Reactive installs trigger subscriptions and coalesces their events into
+// passes; scheduled keeps the cron and Orchestrate button only; resident
+// keeps one long-lived orchestrator run parked on the orchestration filter
+// between event batches (INFRA-37-H).
 const (
 	OrchestrationModeScheduled = "scheduled"
 	OrchestrationModeReactive  = "reactive"
+	OrchestrationModeResident  = "resident"
 )
 
 func ValidOrchestrationMode(s string) bool {
-	return s == OrchestrationModeScheduled || s == OrchestrationModeReactive
+	return s == OrchestrationModeScheduled || s == OrchestrationModeReactive || s == OrchestrationModeResident
 }
 
 type Epic struct {
@@ -718,6 +721,14 @@ type AgentRun struct {
 	ActivityLine   string     `json:"activity_line,omitempty"`
 	ChildrenActive int        `json:"children_active,omitempty"`
 	ActivityAt     *time.Time `json:"activity_at,omitempty"`
+	// Resident marks a long-lived resident orchestrator run (INFRA-37-H).
+	// WakeCount counts the wake/agenda batches delivered to it; ResidentSeq is
+	// the event cursor of its last wake, so the next wait/wake carries every
+	// orchestration event since then. ResidentSeq is internal and not shown
+	// in the API.
+	Resident    bool  `json:"resident,omitempty"`
+	WakeCount   int   `json:"wake_count,omitempty"`
+	ResidentSeq int64 `json:"-"`
 	// WaitedSeconds and WaitStartedAt track time spent parked so max runtime
 	// excludes it. WaitingOn and WaitUntil project the run's earliest open
 	// wait (get_run, get_ticket, the brief): a subscription's note or filter

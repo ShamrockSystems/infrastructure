@@ -36,6 +36,7 @@ func (s *Server) registerWaitTools() {
 			"Otherwise registers a durable wait and returns parked: true; when it returns parked you MUST end your turn now (do not call finish_run, do not reply with a message) " +
 			"and you will be woken in this session with the event, including a wait.timeout event at the deadline. Requires at least one of types, ticket, subject or source; " +
 			"timeout defaults to 2h and is capped at 24h for workers/reviewers and 7d for the orchestrator; at most 3 open waits per run. " +
+			"A resident orchestrator run waits on its project's orchestration filter automatically, receives every event since its last wake as the agenda, and is rotated after 12h or 20 wakes. " +
 			"To sleep instead, give only after (a duration such as 10m): you are woken by a timer.fired event then.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args waitArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
@@ -75,6 +76,12 @@ func (s *Server) registerWaitTools() {
 		} else {
 			if timeout, err = parseWaitTimeout(args.Timeout, run.AssumedRole); err != nil {
 				return errResult(err.Error())
+			}
+			if run.Resident && run.AssumedRole == "orchestrator" {
+				// A resident orchestrator always waits on the project's
+				// orchestration filter (INFRA-37-H); the server fills in the
+				// filter, cursor and agenda batching.
+				return s.waitResident(ctx, c, run, timeout)
 			}
 			if err := filter.Validate(); err != nil {
 				// A project alone is not a valid prefilter: wait_for_event
