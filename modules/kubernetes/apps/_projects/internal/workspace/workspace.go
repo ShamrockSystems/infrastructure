@@ -202,6 +202,13 @@ func (m *Manager) Prepare(ctx context.Context, s Spec) (Workspace, error) {
 			return Workspace{}, err
 		}
 		dir := filepath.Join(m.projectDir(s.Project), "review", short(s.RunID))
+		// A cold-parked reviewer keeps its checkout for the wake; reusing it
+		// keeps the same cwd and session instead of failing worktree add.
+		if _, err := os.Stat(dir); err == nil {
+			if _, err := m.Git(ctx, dir, "rev-parse", "--git-dir"); err == nil {
+				return Workspace{Dir: dir, Repo: s.RepoURL, Base: base, Review: true, PR: n}, nil
+			}
+		}
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 			return Workspace{}, err
 		}
@@ -300,6 +307,47 @@ func (m *Manager) Release(ctx context.Context, ws Workspace) error {
 		m.Prune(ctx)
 	}
 	return err
+}
+
+// Locate finds the directory a run's workspace already has, without
+// fetching or creating anything. Cold parking (INFRA-37-J) uses it after a
+// runner/herdr restart to keep the kept worktree busy for the sweep and to
+// relaunch pi in the same cwd.
+func (m *Manager) Locate(s Spec) (Workspace, bool) {
+	if !slugRe.MatchString(s.Project) {
+		return Workspace{}, false
+	}
+	base := s.BaseBranch
+	if base == "" {
+		base = "main"
+	}
+	if s.RepoURL == "" || s.Role == "orchestrator" {
+		dir := filepath.Join(m.projectDir(s.Project), "scratch", short(s.RunID))
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return Workspace{Dir: dir, Scratch: true, Repo: s.RepoURL, Base: s.BaseBranch}, true
+		}
+		return Workspace{}, false
+	}
+	if s.Role == "reviewer" {
+		n := PRNumber(s.PRURL)
+		if n == "" {
+			return Workspace{}, false
+		}
+		dir := filepath.Join(m.projectDir(s.Project), "review", short(s.RunID))
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return Workspace{Dir: dir, Repo: s.RepoURL, Base: base, Review: true, PR: n}, true
+		}
+		return Workspace{}, false
+	}
+	name := s.TicketKey
+	if name == "" {
+		name = "run-" + short(s.RunID)
+	}
+	dir := filepath.Join(m.projectDir(s.Project), "wt", name)
+	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+		return Workspace{Dir: dir, Repo: s.RepoURL, Branch: BranchFor(s.TicketKey, s.RunID), Base: base, Reused: true}, true
+	}
+	return Workspace{}, false
 }
 
 // Prune drops git's records of worktrees whose directories are gone.

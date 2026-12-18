@@ -37,6 +37,7 @@ func (s *Server) registerWaitTools() {
 			"and you will be woken in this session with the event, including a wait.timeout event at the deadline. Requires at least one of types, ticket, subject or source; " +
 			"timeout defaults to 2h and is capped at 24h for workers/reviewers and 7d for the orchestrator; at most 3 open waits per run. " +
 			"A resident orchestrator run waits on its project's orchestration filter automatically, receives every event since its last wake as the agenda, and is rotated after 12h or 20 wakes. " +
+			"A long wait, or one above herdr's warm cap of parked processes, is cold-parked: the runner compacts the context with pi-vcc, exits pi and removes its terminal while keeping the worktree; the wake relaunches the same pi session, so still end your turn and wait for it. " +
 			"To sleep instead, give only after (a duration such as 10m): you are woken by a timer.fired event then.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args waitArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
@@ -178,15 +179,6 @@ func (s *Server) registerWaitTools() {
 			})
 		}
 
-		if n, err := s.store.CountParkedRuns(ctx, run.ID); err != nil {
-			_ = s.store.CancelSubscription(ctx, sub.ID)
-			cancelSleep()
-			return errResult(err.Error())
-		} else if n >= model.MaxWarmParkedRuns {
-			_ = s.store.CancelSubscription(ctx, sub.ID)
-			cancelSleep()
-			return errResult(fmt.Sprintf("warm parking is full: %d runs are already parked (limit %d); finish_run or retry after one wakes", n, model.MaxWarmParkedRuns))
-		}
 		waitingOn := sub.Note
 		if waitingOn == "" {
 			waitingOn = args.Ticket

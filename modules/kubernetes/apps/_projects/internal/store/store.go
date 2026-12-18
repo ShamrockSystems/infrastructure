@@ -1676,7 +1676,8 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
 		       p.repo_url, COALESCE(NULLIF(r.base_branch, ''), p.base_branch), r.model_note, r.parent_run_id, COALESCE(t.pr_url, ''),
 		       r.review_head_sha, r.purpose, r.agenda, r.waited_seconds, r.wait_started_at,
-		       r.resident, r.wake_count, r.resident_seq, r.stack_blocker_key, r.stack_blocker_pr_url`
+		       r.resident, r.wake_count, r.resident_seq, r.stack_blocker_key, r.stack_blocker_pr_url,
+		       r.cold_parked_at, r.cold_compacted`
 
 func runScanTargets(r *model.AgentRun) []any {
 	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.ScheduleID,
@@ -1685,7 +1686,8 @@ func runScanTargets(r *model.AgentRun) []any {
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
 		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL,
 		&r.ReviewHeadSHA, &r.Purpose, &r.Agenda, &r.WaitedSeconds, &r.WaitStartedAt,
-		&r.Resident, &r.WakeCount, &r.ResidentSeq, &r.StackBlockerKey, &r.StackBlockerPRURL}
+		&r.Resident, &r.WakeCount, &r.ResidentSeq, &r.StackBlockerKey, &r.StackBlockerPRURL,
+		&r.ColdParkedAt, &r.ColdCompacted}
 }
 
 // activeRunStatuses are the statuses of a run that is still alive. Keep in
@@ -2436,7 +2438,9 @@ func (s *Store) closeRunInTx(ctx context.Context, tx pgx.Tx, runID string, statu
 		    finished_at = COALESCE(finished_at, now()),
 		    waited_seconds = waited_seconds + CASE WHEN wait_started_at IS NOT NULL
 		        THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - wait_started_at))::bigint) ELSE 0 END,
-		    wait_started_at = NULL
+		    wait_started_at = NULL,
+		    cold_parked_at = NULL,
+		    cold_compacted = false
 		WHERE id = $1 AND outcome = '' AND status IN `+activeRunStatusesSQL+`
 		RETURNING project_id, ticket_id
 	`, runID, string(status), string(outcome), summary, lastErr).Scan(&projectID, &ticketID)
@@ -2580,7 +2584,10 @@ func (s *Store) RequeueOrphanedClaims(ctx context.Context) (int64, error) {
 }
 
 // ListStaleRuns returns launched runs the runner has not reported on since
-// cutoff (or, never seen, that started before it).
+// cutoff (or, never seen, that started before it). Waiting and waking runs
+// are left alone: their waits, subscriptions and wake rows are durable and
+// cold parking resumes them with `pi --session <run id>` when a runner comes
+// back, so a herdr restart or runner outage must not close them as lost.
 func (s *Store) ListStaleRuns(ctx context.Context, cutoff time.Time) ([]model.AgentRun, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+runColumns+`
@@ -2588,6 +2595,7 @@ func (s *Store) ListStaleRuns(ctx context.Context, cutoff time.Time) ([]model.Ag
 		JOIN projects p ON p.id = r.project_id
 		LEFT JOIN tickets t ON t.id = r.ticket_id
 		WHERE r.status IN `+launchedRunStatusesSQL+`
+		  AND r.status NOT IN ('waiting', 'waking')
 		  AND COALESCE(r.runner_seen_at, r.started_at, r.created_at) < $1
 	`, cutoff)
 	if err != nil {

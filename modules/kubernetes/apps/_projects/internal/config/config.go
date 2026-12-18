@@ -110,6 +110,16 @@ type Config struct {
 	WakeCompactMinTokens int
 	WakeCompactTimeout   time.Duration
 
+	// Cold parking for long waits (INFRA-37-J). A warm-parked pi run that
+	// waited at least ColdParkAfter, or that is over the warm cap of 6
+	// parked processes, is compacted with `/pi-vcc keep:1`, exited and its
+	// terminal removed; the worktree and pi session stay, and the wake
+	// relaunches `pi --session <run id>`. Default 30m: the longest catalog
+	// cache_ttl (DeepSeek), so a cold park at the time limit doesn't throw
+	// away a hot prompt cache; the warm cap still cold-parks earlier under
+	// memory pressure. The wait's timeout and the wake row do not change.
+	ColdParkAfter time.Duration
+
 	// Quota probes (internal/usage), posted to the server for model
 	// selection. Off where the runner has no subscription logins.
 	UsageProbeInterval time.Duration
@@ -290,6 +300,7 @@ func LoadRunner() Config {
 
 		WakeCompactMinTokens: envIntOr("PROJECTS_WAKE_COMPACT_MIN_TOKENS", 20000),
 		WakeCompactTimeout:   envDurationOr("PROJECTS_WAKE_COMPACT_TIMEOUT", 60*time.Second),
+		ColdParkAfter:        envDurationOr("PROJECTS_COLD_PARK_AFTER", 30*time.Minute),
 
 		UsageProbeInterval: envDurationOr("PROJECTS_USAGE_PROBE_INTERVAL", 5*time.Minute),
 		UsageProbes:        envOr("PROJECTS_USAGE_PROBES", "on") != "off",

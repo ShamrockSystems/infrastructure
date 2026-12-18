@@ -40,6 +40,25 @@ type Observer interface {
 	Poll(ctx context.Context, t Terminal, snap *model.RunActivity) error
 }
 
+// Resumer is implemented by an Observer whose CLI has a distinct resume flag
+// that reopens an existing session instead of creating one (plans pi uses
+// `--session <id>` on cold wake, where the session file must already exist).
+// Observers without it fall back to Prepare on wake.
+type Resumer interface {
+	PrepareResume(run model.AgentRun, ws workspace.Workspace) (extraArgv []string, env map[string]string)
+}
+
+// PrepareArgs runs a launch or cold-wake resume through the observer chain.
+// resume is true only when relaunching a cold-parked session.
+func PrepareArgs(obs Observer, run model.AgentRun, ws workspace.Workspace, resume bool) ([]string, map[string]string) {
+	if resume {
+		if r, ok := obs.(Resumer); ok {
+			return r.PrepareResume(run, ws)
+		}
+	}
+	return obs.Prepare(run, ws)
+}
+
 // HCClient is the slice of the runner's hc client the hc layer needs to list
 // terminals (for children by parent). The runner's full client satisfies it.
 type HCClient interface {
@@ -105,6 +124,28 @@ func (c chain) Prepare(run model.AgentRun, ws workspace.Workspace) ([]string, ma
 			continue
 		}
 		argv, e := l.Prepare(run, ws)
+		extra = append(extra, argv...)
+		for k, v := range e {
+			if env == nil {
+				env = map[string]string{}
+			}
+			env[k] = v
+		}
+	}
+	return extra, env
+}
+
+// PrepareResume combines the layers' resume preparation, falling back to
+// Prepare for a layer without Resumer (the shared hc layer contributes
+// nothing either way).
+func (c chain) PrepareResume(run model.AgentRun, ws workspace.Workspace) ([]string, map[string]string) {
+	var extra []string
+	var env map[string]string
+	for _, l := range c.layers {
+		if l == nil {
+			continue
+		}
+		argv, e := PrepareArgs(l, run, ws, true)
 		extra = append(extra, argv...)
 		for k, v := range e {
 			if env == nil {

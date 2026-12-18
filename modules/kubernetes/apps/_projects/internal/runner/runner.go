@@ -276,6 +276,17 @@ type activeRun struct {
 	wakeWaited  time.Duration
 	wakeClaimed bool
 
+	// Cold parking (INFRA-37-J): cold marks a waiting/waking run whose pi
+	// process was compacted, exited and hc terminal removed; its worktree and
+	// pi session stay for `pi --session <run id>` on wake. coldCompacted
+	// makes the first wake skip a second /pi-vcc and append the vcc_recall
+	// note; coldNotified means the server has cold_parked_at; coldResuming
+	// serialises a resume launch.
+	cold          bool
+	coldCompacted bool
+	coldNotified  bool
+	coldResuming  bool
+
 	tokenFile string
 	tokenExp  time.Time
 
@@ -551,8 +562,11 @@ func (r *Runner) step(ctx context.Context) {
 		r.reconciled = true
 	}
 
-	// 1. Poll the terminals and run the watchdog.
+	// 1. Poll the terminals and run the watchdog, then cold-park due warm
+	//    runs and resume any cold run the server already moved to working.
 	r.syncActiveRuns(ctx)
+	r.coldParkDue(ctx)
+	r.resumeColdDue(ctx)
 
 	// 2. Report to the server and learn which runs ended there.
 	if r.now().Sub(r.lastHeartbeat) >= heartbeatEvery {
@@ -590,8 +604,10 @@ func (r *Runner) step(ctx context.Context) {
 	if existing := r.active[run.ID]; existing != nil {
 		// A waking run already tracked here was served by the claim loop:
 		// it got its lane slot back, so deliver its pending wake steering
-		// row instead of launching a second terminal.
+		// row instead of launching a second terminal. A cold-parked run has
+		// no terminal: relaunch `pi --session` first, then deliver the wake.
 		r.mu.Lock()
+		cold := existing.cold || run.ColdParkedAt != nil
 		takeWaited(existing, run, r.now())
 		existing.waiting = false
 		existing.waking = false
@@ -601,6 +617,23 @@ func (r *Runner) step(ctx context.Context) {
 		existing.run.WaitStartedAt = run.WaitStartedAt
 		existing.run.WaitingOn = run.WaitingOn
 		existing.run.WaitUntil = run.WaitUntil
+		existing.run.ColdParkedAt = run.ColdParkedAt
+		existing.run.ColdCompacted = run.ColdCompacted
+		if run.ColdCompacted {
+			existing.coldCompacted = true
+		}
+		if cold {
+			existing.cold = true
+			if existing.coldResuming {
+				r.mu.Unlock()
+				return
+			}
+			existing.coldResuming = true
+			r.mu.Unlock()
+			slog.Info("runner: claimed cold wake", "run_id", run.ID, "backend", run.Backend, "ticket", run.TicketKey)
+			go r.resumeCold(ctx, existing)
+			return
+		}
 		// Local state stays idle until the woken terminal reports working,
 		// so the next poll doesn't POST idle and re-park the run mid-turn.
 		existing.state = model.RunIdle
@@ -872,7 +905,7 @@ const reportingContract = `## Reporting (required)
 - Nobody reads this terminal. Anything you only say here is lost: record progress, questions and results with the shamrock-projects MCP tools (whoami, get_ticket, claim_ticket, post_message, transition_ticket, page_operator, finish_run).
 - End the run by calling finish_run exactly once, as your last action, whatever happened. outcome: pr_opened (give pr_url) | done (deliverable posted without a PR) | no_change (nothing needed doing) | needs_info (numbered questions for the operator in the summary) | blocked (an external blocker) | failed (say what you tried). summary: what you did, what is left, and what the operator must decide.
 - finish_run moves the ticket and releases your lease; you don't need transition_ticket or release_ticket at the end.
-- Waiting: if you need to wait for an event (CI, another run, an operator reply) without polling or sitting idle, call wait_for_event with a filter (types/ticket/subject/source, optional CEL where) and a timeout (default 2h; max 24h for workers/reviewers, 7d for the orchestrator; at most 3 open waits). If it returns parked: true, END YOUR TURN immediately: do not call finish_run and do not reply with a message; your run is marked waiting, frees its model lane and keeps its ticket lease, and you will be woken in this session with the matching event (or wait.timeout when the deadline passes). Use cancel_wait to drop a wait you no longer need.
+- Waiting: if you need to wait for an event (CI, another run, an operator reply) without polling or sitting idle, call wait_for_event with a filter (types/ticket/subject/source, optional CEL where) and a timeout (default 2h; max 24h for workers/reviewers, 7d for the orchestrator; at most 3 open waits). If it returns parked: true, END YOUR TURN immediately: do not call finish_run and do not reply with a message; your run is marked waiting, frees its model lane and keeps its ticket lease, and you will be woken in this session with the matching event (or wait.timeout when the deadline passes). A long wait, or one above herdr's warm cap, may be cold-parked: the runner compacts the context with pi-vcc, exits pi and removes the terminal while keeping your worktree, then relaunches the same pi session on wake (use vcc_recall if it says the context was compacted). Use cancel_wait to drop a wait you no longer need.
 - If the MCP tools aren't available in this session, use the shell: ` + "`project-mcp call <tool> '<json arguments>'`" + `, and to finish: ` + "`project-mcp finish --outcome <outcome> [--pr-url <url>] <<'EOF'`" + ` with the summary on the following lines and EOF on the last.
 - A session that goes idle without finish_run (and without an open wait) is reminded, then closed as unreported and its ticket set aside for triage.`
 
@@ -1022,7 +1055,7 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 	r.mu.Lock()
 	list := make([]*activeRun, 0, len(r.active))
 	for _, a := range r.active {
-		if a.launched && a.hcAddr != "" {
+		if a.launched && (a.hcAddr != "" || a.cold || a.ended) {
 			list = append(list, a)
 		}
 	}
@@ -1030,6 +1063,15 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 
 	for _, a := range list {
 		now := r.now()
+		if a.coldResuming {
+			continue
+		}
+		if a.hcAddr == "" {
+			if a.ended {
+				r.cleanup(ctx, a, false)
+			}
+			continue
+		}
 		hs, err := r.hc.Get(ctx, a.hcAddr)
 		var st model.RunStatus
 		if err != nil {
@@ -1134,17 +1176,20 @@ func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStat
 	now := r.now()
 	snap := r.snapshot(a, now)
 	r.postSnapshot(ctx, a, snap, now, true)
-	cli := a.app
-	if cli == "" {
-		if hs, err := r.hc.Get(ctx, a.hcAddr); err == nil {
-			cli = hs.Status.App
+	tail := ""
+	if a.hcAddr != "" && !a.cold {
+		cli := a.app
+		if cli == "" {
+			if hs, err := r.hc.Get(ctx, a.hcAddr); err == nil {
+				cli = hs.Status.App
+			}
 		}
+		if cli == "" {
+			cli = observe.CLIForBackend(a.run.Backend)
+		}
+		rawTail, _ := r.hc.Read(ctx, a.hcAddr, 80)
+		tail = redact.Redact(cleanScreenTail(rawTail, cli))
 	}
-	if cli == "" {
-		cli = observe.CLIForBackend(a.run.Backend)
-	}
-	rawTail, _ := r.hc.Read(ctx, a.hcAddr, 80)
-	tail := redact.Redact(cleanScreenTail(rawTail, cli))
 	_, err := r.apiPost(ctx, "/v1/runner/runs/"+a.run.ID+"/abandon", map[string]any{
 		"status":          status,
 		"reason":          reason,
@@ -1236,6 +1281,18 @@ func (r *Runner) heartbeat(ctx context.Context) error {
 			a.run.WaitStartedAt = run.WaitStartedAt
 			a.run.WaitingOn = run.WaitingOn
 			a.run.WaitUntil = run.WaitUntil
+			a.run.ColdParkedAt = run.ColdParkedAt
+			a.run.ColdCompacted = run.ColdCompacted
+			if run.ColdParkedAt != nil {
+				// The server knows the run is cold (it may have been reported
+				// by this runner before a restart); keep the local marker and
+				// never let a later miscount make it warm again.
+				a.cold = true
+				a.coldNotified = true
+				if run.ColdCompacted {
+					a.coldCompacted = true
+				}
+			}
 			continue
 		}
 		a.ended = true
@@ -1291,8 +1348,50 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			waking:   run.Status == model.RunWaking,
 		}
 		noteWaitStart(a, run.WaitStartedAt)
-		t, ok := byAddr[run.HCAddr]
-		if run.HCAddr == "" || !ok || (run.HCName != "" && t.Name != run.HCName) {
+
+		adoptCold := func(compacted bool, notified bool, why string) {
+			a.cold = true
+			a.coldCompacted = compacted
+			a.coldNotified = notified
+			a.hcAddr = ""
+			a.hcName = ""
+			runAt := now
+			a.run.ColdParkedAt = &runAt
+			a.run.ColdCompacted = compacted
+			if ws, ok := r.ws.Locate(runWorkspaceSpec(run)); ok {
+				a.ws = ws
+				a.workDir = ws.Dir
+			}
+			r.mu.Lock()
+			r.active[run.ID] = a
+			r.mu.Unlock()
+			slog.Info("runner: adopted cold run", "run_id", run.ID, "status", run.Status, "reason", why)
+		}
+
+		if run.ColdParkedAt != nil {
+			adoptCold(run.ColdCompacted, true, "server marked it cold parked")
+			continue
+		}
+
+		t, hasTerm := byAddr[run.HCAddr]
+		usableTerm := run.HCAddr != "" && hasTerm && (run.HCName == "" || t.Name == run.HCName) && t.State != "finished"
+		if !usableTerm {
+			if (run.Status == model.RunWaiting || run.Status == model.RunWaking) && coldParkEligible(run.Backend) {
+				// A herdr restart kills the warm terminal. The wait and its
+				// session survive, so adopt it cold (without compaction; the
+				// next wake's normal compaction rule applies) instead of
+				// abandoning the waiting run as lost.
+				if hasTerm && t.Address != "" {
+					_ = r.hc.Rm(ctx, t.Address)
+				}
+				notified := true
+				if err := r.markColdParked(ctx, run.ID, false); err != nil {
+					notified = false
+					slog.Warn("runner: cold report for terminal-less waiting run failed", "run_id", run.ID, "err", err)
+				}
+				adoptCold(false, notified, "its hc terminal vanished while waiting")
+				continue
+			}
 			reason := "its hc terminal was gone when the runner restarted"
 			if run.HCAddr == "" {
 				reason = "the runner restarted while launching it"
@@ -1340,7 +1439,7 @@ func (r *Runner) processSteering(ctx context.Context) {
 	var runIDs []string
 	byID := map[string]*activeRun{}
 	for id, a := range r.active {
-		if a.hcAddr != "" && !a.ended {
+		if !a.ended && (a.hcAddr != "" || a.cold || a.coldResuming) {
 			runIDs = append(runIDs, id)
 			byID[id] = a
 		}
@@ -1360,8 +1459,22 @@ func (r *Runner) processSteering(ctx context.Context) {
 		if ar == nil {
 			continue
 		}
+		r.mu.Lock()
+		resuming := ar.coldResuming
+		r.mu.Unlock()
+		if resuming && m.Message != "__kill__" {
+			// Leave everything pending until the relaunched session exists;
+			// the resume goroutine calls processSteering once it is ready.
+			continue
+		}
 		switch m.Message {
 		case "__interrupt__":
+			if ar.hcAddr == "" {
+				// Cold-parked runs have no process to interrupt; the wake path
+				// resumes them. Ack so the stop row cannot stick.
+				r.ackSteering(ctx, m.ID, nil)
+				continue
+			}
 			r.ackSteering(ctx, m.ID, r.hc.Interrupt(ctx, ar.hcAddr))
 			continue
 		case "__kill__":
@@ -1384,6 +1497,11 @@ func (r *Runner) processSteering(ctx context.Context) {
 				// and moves the run to working.
 				continue
 			}
+			if ar.hcAddr == "" {
+				// Cold run between claim and resume: the resume goroutine
+				// calls processSteering once the terminal exists.
+				continue
+			}
 			if m.Mode == model.SteerInterrupt {
 				_ = r.hc.Interrupt(ctx, ar.hcAddr)
 				_ = r.hc.Wait(ctx, ar.hcAddr, 15)
@@ -1392,6 +1510,11 @@ func (r *Runner) processSteering(ctx context.Context) {
 			continue
 		}
 
+		if ar.hcAddr == "" {
+			// Cold-parked: leave ordinary steering pending for the resumed
+			// session rather than sending it nowhere.
+			continue
+		}
 		switch m.Mode {
 		case model.SteerQueue:
 			if ar.state != model.RunIdle {

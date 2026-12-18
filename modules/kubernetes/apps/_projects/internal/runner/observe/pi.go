@@ -170,6 +170,23 @@ func (l *PiLayer) Prepare(run model.AgentRun, ws workspace.Workspace) ([]string,
 	return []string{"--session-id", l.SessionID, "--tui-mode", "regular"}, nil
 }
 
+// PrepareResume reopens the existing session by exact id on a cold-wake
+// relaunch (INFRA-37-J). Unlike --session-id, pi's `--session <id>` fails
+// closed if the session file is missing instead of silently creating an
+// empty session that lost the conversation.
+func (l *PiLayer) PrepareResume(run model.AgentRun, ws workspace.Workspace) ([]string, map[string]string) {
+	if id := piSessionID(run.ID); id != "" {
+		l.SessionID = id
+	}
+	if ws.Dir != "" {
+		l.Cwd = ws.Dir
+	}
+	if l.SessionID == "" {
+		return nil, nil
+	}
+	return []string{"--session", l.SessionID, "--tui-mode", "regular"}, nil
+}
+
 // Poll tails the session JSONL and folds the transcript fields into snap.
 // Missing files, partial lines, malformed JSON and unknown record types are
 // ignored; an unsupported header version degrades to the hc layer. It always

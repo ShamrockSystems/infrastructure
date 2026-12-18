@@ -406,4 +406,35 @@ func TestWaitingRunsAgainstPostgres(t *testing.T) {
 	}); isErr || parked["parked"] != true {
 		t.Fatalf("7d orchestrator wait: err=%v %s", isErr, text)
 	}
+
+	// Above the warm cap, wait_for_event no longer refuses: the runner
+	// cold-parks excess parked runs instead (INFRA-37-J).
+	for i := 0; i < model.MaxWarmParkedRuns; i++ {
+		tw := newTicket(fmt.Sprintf("warm parked %d", i))
+		rw := newRun(tw, "worker", "qwen:high")
+		if _, err := st.CreateSubscription(ctx, store.CreateSubscriptionParams{
+			ProjectID: proj.ID, OwnerKind: subscriptions.OwnerRun, RunID: rw.ID,
+			Filter: subscriptions.Filter{Types: []string{"test.warm"}}, CreatedBy: principal.ID,
+			ExpiresAt: time.Now().Add(time.Hour), Note: "warm",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateRunStatus(ctx, rw.ID, model.RunIdle, "tw", "proj-warm", 1, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := st.GetRun(ctx, rw.ID); got.Status != model.RunWaiting {
+			t.Fatalf("warm run %d not waiting: %s", i, got.Status)
+		}
+	}
+	tCap := newTicket("waiting above warm cap")
+	rCap := newRun(tCap, "worker", "qwen:high")
+	callerCap := auth.Caller{
+		Principal: principal, Role: model.VirtualRole{Name: "worker"},
+		ProjectScope: []string{proj.Slug}, SessionRef: model.RunSessionRef(rCap.ID),
+	}
+	if isErr, text, parked := callTool(callerCap, "wait_for_event", map[string]any{
+		"types": []string{"test.cap"}, "timeout": "1h",
+	}); isErr || parked["parked"] != true {
+		t.Fatalf("wait above warm cap refused: err=%v %s", isErr, text)
+	}
 }

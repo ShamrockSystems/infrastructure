@@ -16,7 +16,6 @@ package mcp
 import (
 	"context"
 	"errors"
-	"strconv"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -106,12 +105,6 @@ func (s *Server) waitResident(ctx context.Context, c auth.Caller, run model.Agen
 	} else if n >= model.MaxOpenWaitsPerRun {
 		return errResult("run already has open waits; cancel_wait one before waiting again")
 	}
-	if n, err := s.store.CountParkedRuns(ctx, run.ID); err != nil {
-		return errResult(err.Error())
-	} else if n >= model.MaxWarmParkedRuns {
-		return errResult("warm parking is full: " + strconv.Itoa(n) + " runs are already parked; finish_run or retry after one wakes")
-	}
-
 	sub, err := s.store.CreateSubscription(ctx, store.CreateSubscriptionParams{
 		ProjectID: run.ProjectID,
 		OwnerKind: subscriptions.OwnerRun,
