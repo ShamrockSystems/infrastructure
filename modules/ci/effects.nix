@@ -43,8 +43,9 @@
 # The runIf below also keeps them off tags.
 #
 # Trust: an effect runs whatever main says, so a push to main is a deploy.
-# For the render that adds nothing new: whoever can push main (the
-# operator, and the agents' app while main is unprotected) could already run
+# main is protected by the ruleset and merge queue (operator approval before
+# enqueue, no bypass actors), so only reviewed merges reach effects. The
+# render adds nothing new: whoever can land a merge to main could already run
 # `just k8s render`, since herdr holds cluster-admin.
 #
 # The render:

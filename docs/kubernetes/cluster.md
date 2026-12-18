@@ -74,17 +74,22 @@ control plane and workloads.
   to attic and commits it to the orphan `manifests` branch (`<cluster>/`) as
   `shamrock-ci[bot]`, and Argo CD syncs it from there, within a second of the
   push (the webhook below). `just k8s render` does
-  the same by hand (CI down, or `--dry-run`).
+  the same by hand (CI down, or `--dry-run`); `manifests` is a protected
+  branch, pushed only by nixbot's `shamrock-ci` app and the operator's
+  by-hand render, never by the agents app.
   An app aspect must be included by the cluster aspect, not a host: a class
   key lands in the scope that includes it.
 - **Argo CD** (`modules/kubernetes/apps/argocd.nix`) is itself bootstrap,
   so it never depends on itself to exist. Its root Application (`apps`)
   syncs `<cluster>/apps/` on the `manifests` branch, where nixidy writes one
   Application per `k8s` app, all auto-synced with prune and self-heal. It
-  never manages the bootstrap set. The repository is private: Argo reads it
-  with a deploy key from `secrets/clusters/<cluster>.yaml`
-  (`argocd/repo-key`), enabled by `shamrock.kubernetes.argocd.repoKey`
-  (steps in `modules/kubernetes/node/bootstrap.nix`). No SSO, and the UI and API
+  never manages the bootstrap set. The repository is public; Argo still reads
+  it with the read-only SSH deploy key kept from when it was private
+  (`secrets/clusters/<cluster>.yaml`, `argocd/repo-key`), enabled by
+  `shamrock.kubernetes.argocd.repoKey` (steps in
+  `modules/kubernetes/node/bootstrap.nix`), targeting
+  `git@github.com:ShamrockSystems/infrastructure.git`
+  (`modules/kubernetes/clusters.nix`). No SSO, and the UI and API
   are not published: the admin path is a port-forward, and since the server runs
   with `server.insecure` (the webhook's TLS ends at the Gateway) it is
   `kubectl -n argocd port-forward svc/argocd-server 8080:80` and http. The one

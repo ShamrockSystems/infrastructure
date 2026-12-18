@@ -39,8 +39,9 @@
 # creates its namespace first if nothing else has, so a day-2 app's Secret
 # can exist before Argo syncs the app. Today there are these:
 #
-#   argocd/repo-infrastructure       Argo CD's credential for this (private)
-#                                    repository, a read-only GitHub deploy key
+#   argocd/repo-infrastructure       Argo CD's credential for this repository:
+#                                    a read-only GitHub deploy key, kept
+#                                    although the repository is public
 #                                    (`argocd/repo-key` in the cluster's
 #                                    secrets file)
 #   argocd/argocd-secret             merges only: Argo CD's GitHub webhook
@@ -77,7 +78,8 @@
 # Argo's key is off until it exists: turning it on before would fail every
 # build's sops validation. To enable, as the operator:
 #   ssh-keygen -t ed25519 -N "" -C argocd-<cluster> -f /tmp/argocd-<cluster>
-#   add the .pub as a read-only deploy key on the GitHub repository
+#   add the .pub as a read-only deploy key on the GitHub repository (kept
+#   although the repository is public; Argo targets git@github.com:...)
 #   just secrets-edit clusters/<cluster>.yaml   (argocd: repo-key: |, the private key)
 #   shred the files, and set shamrock.kubernetes.argocd.repoKey = true
 #   (modules/aspects/hellebore-node.nix)
@@ -231,7 +233,7 @@ in
       options.shamrock.kubernetes.argocd.repoKey = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Give Argo CD the repository deploy key from sops (`argocd/repo-key` in the cluster's secrets file). Turn on once the key is there.";
+        description = "Give Argo CD the repository's read-only deploy key from sops (`argocd/repo-key` in the cluster's secrets file), kept although the repository is public (Argo targets `git@github.com:...`). Turn on once the key is there.";
       };
 
       options.shamrock.kubernetes.bootstrapSecrets = lib.mkOption {

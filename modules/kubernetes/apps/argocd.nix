@@ -42,8 +42,10 @@
 # base64'd into the rendered manifest: the plaintext would land in the store and
 # on the `manifests` branch.
 #
-# The repository is private. Argo reads it with a read-only deploy key that
-# the nodes turn into Argo's repository Secret from sops, once
+# The repository is public. Argo still reads it with the read-only SSH deploy
+# key kept from when it was private (target
+# `git@github.com:ShamrockSystems/infrastructure.git`, ../clusters.nix); the
+# nodes turn it into Argo's repository Secret from sops, once
 # shamrock.kubernetes.argocd.repoKey is on (../node/bootstrap.nix).
 #
 # Monitoring: Argo's four component metrics listeners are enabled
