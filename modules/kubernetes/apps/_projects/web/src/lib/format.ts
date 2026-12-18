@@ -37,6 +37,12 @@ export function duration(from?: string | null, to?: string | null): string {
   return h < 24 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
 }
 
+// seconds formats a count of seconds like duration does.
+export function seconds(n?: number): string {
+  if (!n) return '';
+  return duration(new Date(0).toISOString(), new Date(n * 1000).toISOString());
+}
+
 export function fullDate(iso?: string | null): string {
   return iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
 }

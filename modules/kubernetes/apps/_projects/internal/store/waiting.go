@@ -349,6 +349,51 @@ func populateTicketWait(ctx context.Context, q querier, t *model.Ticket) error {
 	return rows.Err()
 }
 
+// populateTicketWaits is populateTicketWait for a list (the board), in one
+// query: the earliest open wait of an active run on each ticket.
+func populateTicketWaits(ctx context.Context, q querier, tickets []model.Ticket) error {
+	if len(tickets) == 0 {
+		return nil
+	}
+	ids := make([]string, len(tickets))
+	index := make(map[string]int, len(tickets))
+	for i := range tickets {
+		ids[i] = tickets[i].ID
+		index[tickets[i].ID] = i
+	}
+	rows, err := q.Query(ctx, `
+		SELECT DISTINCT ON (r.ticket_id) r.ticket_id, s.note, s.filter, s.expires_at
+		FROM event_subscriptions s
+		JOIN agent_runs r ON r.id = s.run_id
+		WHERE s.status = 'open' AND r.ticket_id = ANY($1) AND r.status IN `+activeRunStatusesSQL+`
+		ORDER BY r.ticket_id, s.expires_at ASC, s.created_at ASC
+	`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ticketID, note string
+		var raw []byte
+		var exp time.Time
+		if err := rows.Scan(&ticketID, &note, &raw, &exp); err != nil {
+			return err
+		}
+		i, ok := index[ticketID]
+		if !ok {
+			continue
+		}
+		var f subscriptions.Filter
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &f)
+		}
+		tickets[i].WaitingOn = waitDescription(note, f)
+		e := exp
+		tickets[i].WaitUntil = &e
+	}
+	return rows.Err()
+}
+
 func waitDescription(note string, f subscriptions.Filter) string {
 	if n := strings.TrimSpace(note); n != "" {
 		return n

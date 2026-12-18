@@ -37,8 +37,12 @@ const (
 	// conflicting files change. GitHub sends no webhook for that.
 	TypeGithubPullRequestMergeability = "github.pull_request.mergeability"
 
-	TypeTimerFired      = "timer.fired"
-	TypeWaitTimeout     = "wait.timeout"
+	TypeTimerFired  = "timer.fired"
+	TypeWaitTimeout = "wait.timeout"
+	// TypeWaitCancelled: the operator cancelled a subscription from the web
+	// UI (INFRA-37-I). A run's own cancel_wait emits nothing: it already
+	// knows.
+	TypeWaitCancelled   = "wait.cancelled"
 	TypeCapacityChanged = "capacity.changed"
 )
 
@@ -212,6 +216,12 @@ func ScheduleDedupeKey(scheduleID string, at time.Time) string {
 // WaitTimeoutData is the payload of wait.timeout.
 type WaitTimeoutData struct {
 	SubscriptionID string `json:"subscription_id"`
+}
+
+// WaitCancelledData is the payload of wait.cancelled.
+type WaitCancelledData struct {
+	SubscriptionID string `json:"subscription_id"`
+	CancelledBy    string `json:"cancelled_by,omitempty"`
 }
 
 // CapacityChangedData is the payload of capacity.changed: the model tiers

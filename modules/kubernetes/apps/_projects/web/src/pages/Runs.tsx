@@ -3,10 +3,11 @@
 // the watchdog did, what it reported), with ways to talk to it or stop it.
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { AgentRun, SteeringMessage, api, isActiveRun } from '../api';
-import { OutcomeBadge, RoleBadge, RunStatusBadge, runModel } from '../components/bits';
+import { OutcomeBadge, RoleBadge, RunStatusBadge, WaitingBadge, runModel } from '../components/bits';
+import { SubscriptionsTable, useSubscriptions } from '../components/Events';
 import { OrchestrateButton } from '../components/Orchestrate';
 import { RunActivitySections, RunActivitySummary } from '../components/RunActivity';
-import { duration, firstLine, fullDate, shortId } from '../lib/format';
+import { duration, firstLine, fullDate, seconds, shortId } from '../lib/format';
 import { A, navigate, query, setQuery } from '../lib/router';
 import { toast } from '../lib/toast';
 import { replaceStable } from '../lib/stable';
@@ -123,6 +124,7 @@ export function RunsPage(props: { slug: string; runId?: string }) {
                                 </Badge>
                               </Show>
                             </div>
+                            <WaitingBadge on={r.waiting_on} until={r.wait_until} />
                             <RunActivitySummary run={r} />
                           </div>
                         </td>
@@ -293,6 +295,16 @@ export function RunPanel(props: { runId: string; slug: string; onClose: () => vo
                   <span>Why this model</span>
                   <span class="muted">{r().model_note}</span>
                 </Show>
+                <Show when={r().waiting_on || r().wait_until}>
+                  <span>Waiting on</span>
+                  <span>
+                    <WaitingBadge on={r().waiting_on} until={r().wait_until} />
+                  </span>
+                </Show>
+                <Show when={(r().waited_seconds || 0) > 0}>
+                  <span>Time parked</span>
+                  <span class="muted">{seconds(r().waited_seconds)}</span>
+                </Show>
                 <Show when={r().parent_run_id}>
                   <span>Started by</span>
                   <span>
@@ -310,6 +322,8 @@ export function RunPanel(props: { runId: string; slug: string; onClose: () => vo
                   <pre class="brief">{r().agenda}</pre>
                 </section>
               </Show>
+
+              <RunWaits runId={r().id} slug={props.slug} onChanged={() => void load()} />
 
               <Show when={r().outcome || r().outcome_summary}>
                 <section class="section">
@@ -478,5 +492,28 @@ export function RunPanel(props: { runId: string; slug: string; onClose: () => vo
         }}
       </Show>
     </Dialog>
+  );
+}
+
+// RunWaits lists a run's event subscriptions (its wait_for_event calls),
+// open ones first, with the operator's cancel.
+function RunWaits(props: { runId: string; slug: string; onChanged: () => void }) {
+  const { subs, reload } = useSubscriptions(() => ({ run: props.runId }));
+  const sorted = () => [...(subs() || [])].sort((a, b) => Number(b.status === 'open') - Number(a.status === 'open'));
+  return (
+    <Show when={sorted().length}>
+      <section class="section">
+        <h3>Waits</h3>
+        <SubscriptionsTable
+          subs={sorted()}
+          slug={props.slug}
+          compact
+          onChanged={() => {
+            void reload();
+            props.onChanged();
+          }}
+        />
+      </section>
+    </Show>
   );
 }

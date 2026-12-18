@@ -119,6 +119,9 @@ export interface Ticket {
   active_run_count: number;
   discord_thread_id?: string;
   discord_url?: string;
+  // The earliest open wait of an active run on the ticket (INFRA-37-C).
+  waiting_on?: string;
+  wait_until?: string;
 }
 
 export interface TicketEvent {
@@ -241,7 +244,72 @@ export interface AgentRun {
   activity_line?: string;
   children_active?: number;
   activity_at?: string;
+  // Open event waits: what the run is parked on and the earliest deadline.
+  waiting_on?: string;
+  wait_until?: string;
+  waited_seconds?: number;
 }
+
+// An entry of the event log (internal/events.Event): CloudEvents 1.0
+// attribute names plus Projects' extensions. data is the typed, normalized
+// payload; it never holds raw webhook bodies or message text.
+export interface ProjectEvent {
+  seq: number;
+  specversion: string;
+  id: string;
+  source: string;
+  type: string;
+  subject?: string;
+  time: string;
+  data?: Record<string, unknown>;
+  schema_version?: number;
+  project_id?: string;
+  ticket_id?: string;
+  run_id?: string;
+  actor_principal_id?: string;
+  trust_tier?: TrustTier;
+  caused_by_run_id?: string;
+  recorded_at: string;
+}
+
+export interface EventFilter {
+  project?: string;
+  ticket?: string;
+  types?: string;
+}
+
+export type SubscriptionStatus = 'open' | 'fired' | 'cancelled' | 'expired';
+
+// A durable event subscription (internal/subscriptions.Subscription): a
+// run's wait_for_event, or a trigger.
+export interface EventSubscription {
+  id: string;
+  project_id: string;
+  project_slug?: string;
+  owner_kind: 'run' | 'trigger';
+  run_id?: string;
+  ticket_id?: string;
+  ticket_key?: string;
+  filter: { types?: string[]; project?: string; ticket?: string; subject?: string; source?: string; min_trust?: TrustTier };
+  where?: string;
+  after_seq: number;
+  created_by?: string;
+  created_at: string;
+  expires_at: string;
+  status: SubscriptionStatus;
+  fired_seq?: number;
+  match_count: number;
+  note?: string;
+}
+
+const eventQuery = (f: EventFilter, extra: Record<string, string | number | undefined> = {}) => {
+  const q = new URLSearchParams();
+  if (f.project) q.set('project', f.project);
+  if (f.ticket) q.set('ticket', f.ticket);
+  if (f.types) q.set('types', f.types);
+  for (const [k, v] of Object.entries(extra)) if (v !== undefined && v !== '') q.set(k, String(v));
+  return q;
+};
 
 export type RunStatus = 'queued' | 'booting' | 'working' | 'idle' | 'blocked' | 'waiting' | 'waking' | 'finished' | 'lost' | 'failed' | 'abandoned';
 export const ACTIVE_RUN_STATUSES: RunStatus[] = ['queued', 'booting', 'working', 'idle', 'blocked', 'waiting', 'waking'];
@@ -458,6 +526,20 @@ export const api = {
     if (nth) q.set('nth', `${nth.nth}:${nth.weekday}`);
     return req<{ next: string[]; error?: string }>(`/api/v1/schedules/preview?${q}`);
   },
+  // The newest events matching f (latest), or the page before before_seq.
+  listEvents: (f: EventFilter, page: { before_seq?: number; limit?: number } = {}) =>
+    req<{ events: ProjectEvent[]; cursor: number }>(
+      `/api/v1/events?${eventQuery(f, { latest: page.before_seq ? undefined : 1, before_seq: page.before_seq, limit: page.limit })}`,
+    ),
+  // The SSE live tail after a cursor (EventSource, same-origin cookie).
+  eventStreamURL: (f: EventFilter, afterSeq: number) => `/api/v1/events/stream?${eventQuery(f, { after_seq: afterSeq })}`,
+  listSubscriptions: (f: { project?: string; run?: string; ticket?: string; status?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(f)) if (v !== undefined && v !== '') q.set(k, String(v));
+    return req<{ subscriptions: EventSubscription[]; count: number }>(`/api/v1/subscriptions?${q}`);
+  },
+  cancelSubscription: (id: string) =>
+    req<{ subscription: EventSubscription }>(`/api/v1/subscriptions/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
   getRBAC: () => req<{ principals: Principal[]; roles: VirtualRole[]; bindings: RoleBinding[] }>('/api/v1/admin/rbac'),
   createPrincipal: (body: Record<string, unknown>) =>
     req<Principal>('/api/v1/admin/principals', { method: 'POST', body: JSON.stringify(body) }),

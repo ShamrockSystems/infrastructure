@@ -4,6 +4,7 @@
 //   /p/:slug                board (filters in the query string)
 //   /p/:slug/t/:key         a ticket, over the board
 //   /p/:slug/runs[/:id]     runs, and one run
+//   /p/:slug/events         event log (live tail) and subscriptions
 //   /p/:slug/schedules      schedules
 //   /p/:slug/settings       project settings
 //   /admin                  access (principals and roles)
@@ -20,6 +21,7 @@ import { startCapacityPolling } from './models';
 import { AdminPage } from './pages/Admin';
 import { BoardPage } from './pages/Board';
 import { BudgetPage } from './pages/Budget';
+import { EventsPage } from './pages/Events';
 import { RunsPage } from './pages/Runs';
 import { SchedulesPage } from './pages/Schedules';
 import { SettingsPage } from './pages/Settings';
@@ -99,6 +101,7 @@ const route = () => {
   if ((m = match('/p/:slug/t/:key', p))) return { page: 'board' as const, slug: m.slug, ticket: m.key };
   if ((m = match('/p/:slug/runs/:id', p))) return { page: 'runs' as const, slug: m.slug, run: m.id };
   if ((m = match('/p/:slug/runs', p))) return { page: 'runs' as const, slug: m.slug };
+  if ((m = match('/p/:slug/events', p))) return { page: 'events' as const, slug: m.slug };
   if ((m = match('/p/:slug/schedules', p))) return { page: 'schedules' as const, slug: m.slug };
   if ((m = match('/p/:slug/settings', p))) return { page: 'settings' as const, slug: m.slug };
   if ((m = match('/p/:slug', p))) return { page: 'board' as const, slug: m.slug };
@@ -172,7 +175,7 @@ function Shell() {
                     {p().name}
                   </A>
                   <span class="crumb-sep">/</span>
-                  <span>{{ board: 'Board', runs: 'Runs', schedules: 'Schedules', settings: 'Settings' }[route().page as string] || ''}</span>
+                  <span>{{ board: 'Board', runs: 'Runs', events: 'Events', schedules: 'Schedules', settings: 'Settings' }[route().page as string] || ''}</span>
                 </>
               )}
             </Show>
@@ -205,6 +208,9 @@ function Shell() {
             </Match>
             <Match when={route().page === 'runs' && route().slug}>
               <RunsPage slug={route().slug} runId={route().run} />
+            </Match>
+            <Match when={route().page === 'events' && route().slug}>
+              <EventsPage slug={route().slug} />
             </Match>
             <Match when={route().page === 'schedules' && route().slug}>
               <SchedulesPage slug={route().slug} />
@@ -255,8 +261,10 @@ function NavItem(props: { href: string; active: boolean; children: JSX.Element; 
 
 function Sidebar(props: { slug: string }) {
   const page = () => route().page;
-  const running = () => activeRuns().filter((r) => r.project_slug === props.slug && r.status !== 'queued').length;
+  // Parked runs (waiting, waking) hold no model lane: counted on Events.
+  const running = () => activeRuns().filter((r) => r.project_slug === props.slug && !['queued', 'waiting', 'waking'].includes(r.status)).length;
   const queued = () => activeRuns().filter((r) => r.project_slug === props.slug && r.status === 'queued').length;
+  const waiting = () => activeRuns().filter((r) => r.project_slug === props.slug && (r.status === 'waiting' || r.status === 'waking')).length;
   const openCount = (epicId: string) => tickets().filter((t) => t.epic_id === epicId && !['done', 'wontfix'].includes(t.status)).length;
   const epicParam = () => query().get('epic');
   const logout = async () => {
@@ -300,6 +308,19 @@ function Sidebar(props: { slug: string }) {
                     }
                   >
                     Runs
+                  </NavItem>
+                  <NavItem
+                    href={`/p/${p.slug}/events`}
+                    active={page() === 'events'}
+                    badge={
+                      <Show when={waiting()}>
+                        <span class="nav-badge" title={`${waiting()} run${waiting() === 1 ? '' : 's'} waiting on events`}>
+                          ⏸ {waiting()}
+                        </span>
+                      </Show>
+                    }
+                  >
+                    Events
                   </NavItem>
                   <NavItem href={`/p/${p.slug}/schedules`} active={page() === 'schedules'}>
                     Schedules

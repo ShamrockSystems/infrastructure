@@ -603,3 +603,19 @@ details summary { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Events and waits (INFRA-37-I) */
+.card-wait { display: flex; min-width: 0; }
+.waiting-badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
+.waiting-until { opacity: 0.8; }
+.event-filters { margin-bottom: 12px; }
+.event-filters .search { width: 220px; }
+.event-log { display: flex; flex-direction: column; gap: 8px; }
+.event-log-head { min-height: 20px; }
+.live-indicator { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.live-indicator.live { color: var(--accent); }
+.table.events td.event-details { max-width: 520px; word-break: break-word; }
+.table.events.compact td { padding: 6px 10px; }
+.table.events tr.event-json td { padding-top: 0; }
+.table.events tr.event-json pre { max-height: 300px; }
+.table.subscriptions td.sub-filter { max-width: 420px; word-break: break-word; }

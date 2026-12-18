@@ -5,7 +5,7 @@
 // drag between columns; each is a link, so it opens with the keyboard too.
 import { For, Show, createMemo, createSignal } from 'solid-js';
 import { Epic, PRIORITIES, Ticket, TicketStatus } from '../api';
-import { FLAG_LABELS, PriorityIcon, TicketFlags } from '../components/bits';
+import { FLAG_LABELS, PriorityIcon, TicketFlags, WaitingBadge } from '../components/bits';
 import { openCreate } from '../components/CreateDialogs';
 import { moveTicket } from '../components/move';
 import { OrchestrateButton } from '../components/Orchestrate';
@@ -62,7 +62,8 @@ export function BoardPage(props: { slug: string }) {
   });
   const runsByTicket = createMemo(() => {
     const m = new Map<string, string[]>();
-    for (const r of activeRuns()) if (r.ticket_key) m.set(r.ticket_key, [...(m.get(r.ticket_key) || []), modelLabel(r.backend)]);
+    // Parked runs show as a waiting badge instead.
+    for (const r of activeRuns()) if (r.ticket_key && r.status !== 'waiting' && r.status !== 'waking') m.set(r.ticket_key, [...(m.get(r.ticket_key) || []), modelLabel(r.backend)]);
     return m;
   });
 
@@ -170,6 +171,11 @@ export function BoardPage(props: { slug: string }) {
             <Show when={tags().length > 3}>
               <span class="tag muted">+{tags().length - 3}</span>
             </Show>
+          </div>
+        </Show>
+        <Show when={t().waiting_on || t().wait_until}>
+          <div class="card-wait">
+            <WaitingBadge on={t().waiting_on} until={t().wait_until} />
           </div>
         </Show>
         <Show when={running() || t().lease}>

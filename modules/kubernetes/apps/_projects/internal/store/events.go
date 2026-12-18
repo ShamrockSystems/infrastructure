@@ -35,6 +35,12 @@ type EventFilter struct {
 	Types []string
 	// AfterSeq returns events with seq strictly greater than this cursor.
 	AfterSeq int64
+	// BeforeSeq, when positive, returns events with seq strictly less than
+	// it (the web UI's "older" page).
+	BeforeSeq int64
+	// Latest returns the newest Limit matching events instead of the oldest
+	// after AfterSeq; the page is still in seq order. BeforeSeq implies it.
+	Latest bool
 	// Limit caps the page (default DefaultEventLimit, max MaxEventLimit).
 	Limit int
 }
@@ -63,6 +69,13 @@ func (s *Store) ListEvents(ctx context.Context, f EventFilter) ([]events.Event, 
 	}
 
 	add("e.seq > $%d", after)
+	if f.BeforeSeq > 0 {
+		add("e.seq < $%d", f.BeforeSeq)
+	}
+	order := "ASC"
+	if f.Latest || f.BeforeSeq > 0 {
+		order = "DESC"
+	}
 	if len(f.Scope) > 0 {
 		add("e.project_id IN (SELECT id FROM projects WHERE slug = ANY($%d))", f.Scope)
 	}
@@ -99,9 +112,9 @@ func (s *Store) ListEvents(ctx context.Context, f EventFilter) ([]events.Event, 
 		       COALESCE(e.dedupe_key, ''), e.occurred_at, e.recorded_at
 		FROM events e
 		WHERE %s
-		ORDER BY e.seq ASC
+		ORDER BY e.seq %s
 		LIMIT $%d
-	`, strings.Join(conds, " AND "), len(args))
+	`, strings.Join(conds, " AND "), order, len(args))
 
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
@@ -127,13 +140,28 @@ func (s *Store) ListEvents(ctx context.Context, f EventFilter) ([]events.Event, 
 		} else {
 			ev.Data = json.RawMessage(`{}`)
 		}
-		cursor = ev.Seq
+		if ev.Seq > cursor {
+			cursor = ev.Seq
+		}
 		out = append(out, ev)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
+	if order == "DESC" {
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+	}
 	return out, cursor, nil
+}
+
+// HeadEventSeq is the newest event's seq (0 for an empty log): where a live
+// tail that wants only new events starts.
+func (s *Store) HeadEventSeq(ctx context.Context) (int64, error) {
+	var seq int64
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(max(seq), 0) FROM events`).Scan(&seq)
+	return seq, err
 }
 
 // PruneEvents deletes events that occurred before olderThan and returns how
