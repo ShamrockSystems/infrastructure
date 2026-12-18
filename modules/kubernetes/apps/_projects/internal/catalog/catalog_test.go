@@ -318,3 +318,33 @@ func TestTiersWithBudget(t *testing.T) {
 		t.Fatalf("all spent: %v", got)
 	}
 }
+
+func TestCommandCodeMonthlyWindowUsesOpenCodeGoSemantics(t *testing.T) {
+	c := mustParse(t)
+	st := healthy()
+	monthly := Window{Name: "monthly", UsedPct: 85, ResetsAt: at(9 * 24 * time.Hour)}
+	st.Usage["commandcode"] = &ProviderUsage{Provider: "commandcode", FetchedAt: now, Windows: []Window{
+		{Name: "5h", UsedPct: 0, ResetsAt: at(5 * time.Hour)},
+		{Name: "weekly", UsedPct: 10, ResetsAt: at(5 * 24 * time.Hour)},
+		monthly,
+	}}
+	st.Usage["opencode-go"] = &ProviderUsage{Provider: "opencode-go", FetchedAt: now, Windows: []Window{
+		{Name: "5h", UsedPct: 0, ResetsAt: at(5 * time.Hour)},
+		monthly,
+	}}
+	for _, provider := range []string{"commandcode", "opencode-go"} {
+		ok, known, why := c.Budget(st.Usage[provider], now)
+		if ok || !known || !strings.Contains(why, "monthly window ahead of pace: 85% used, 70% elapsed") {
+			t.Fatalf("%s monthly pace: ok=%v known=%v why=%q", provider, ok, known, why)
+		}
+	}
+	// Exhausted monthly (used 100 or limited) spends the provider budget.
+	st.Usage["commandcode"].Windows[2] = Window{Name: "monthly", UsedPct: 100, ResetsAt: at(9 * 24 * time.Hour)}
+	if ok, known, why := c.Budget(st.Usage["commandcode"], now); ok || !known || !strings.Contains(why, "monthly window spent") {
+		t.Fatalf("commandcode monthly spent: ok=%v known=%v why=%q", ok, known, why)
+	}
+	st.Usage["commandcode"].Windows[2] = Window{Name: "monthly", UsedPct: 50, Limited: true, ResetsAt: at(9 * 24 * time.Hour)}
+	if ok, known, why := c.Budget(st.Usage["commandcode"], now); ok || !known || !strings.Contains(why, "monthly window spent") {
+		t.Fatalf("commandcode monthly limited: ok=%v known=%v why=%q", ok, known, why)
+	}
+}

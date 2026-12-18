@@ -91,6 +91,86 @@ func TestParseCommandCode(t *testing.T) {
 	}
 }
 
+func TestParseCommandCodeUsageMonthly(t *testing.T) {
+	const model = "deepseek/deepseek-v4.1-flash"
+	const periodEnd = "2027-01-17T23:02:55.000Z"
+	wantReset := time.Date(2027, 1, 17, 23, 2, 55, 0, time.UTC)
+	credits := `{"credits":{"monthlyCredits":60,"purchasedCredits":15,"freeCredits":5},"windowLimits":{"fiveHour":{"used":1,"cap":4,"resetAt":1797465600},"weekly":{"used":2,"cap":10,"resetAt":1797984000000}}}`
+	summary := `{"totalMonthlyCredits":10,"totalPurchasedCredits":3,"totalFreeCredits":2,"totalCredits":15,"periodBasis":"billing-period"}`
+	subscription := `{"data":{"planId":"individual-goat","currentPeriodStart":"2026-12-17T23:02:55.000Z","currentPeriodEnd":"` + periodEnd + `"}}`
+
+	ws, err := ParseCommandCodeUsage([]byte(credits), []byte(summary), []byte(subscription), model)
+	if err != nil {
+		t.Fatalf("ParseCommandCodeUsage: %v", err)
+	}
+	if len(ws) != 3 || ws[0].Name != "5h" || ws[0].UsedPct != 25 || ws[1].Name != "weekly" || ws[1].UsedPct != 20 {
+		t.Fatalf("5h/weekly changed: %+v", ws)
+	}
+	m := ws[2]
+	// Mapped pools: remaining 60+15+5=80, spent 10+3+2=15, cap=95, used=15.789%.
+	if m.Name != "monthly" || !almostEqual(m.UsedPct, 100*15.0/95.0) || m.Limited || m.ResetsAt == nil || !m.ResetsAt.Equal(wantReset) {
+		t.Fatalf("monthly window = %+v", m)
+	}
+
+	// MOAT/purchased and free credits count without a monthly plan grant, so a
+	// model metered against them still reports a real used percentage.
+	ws, err = ParseCommandCodeUsage(
+		[]byte(`{"credits":{"monthlyCredits":0,"purchasedCredits":20,"freeCredits":5}}`),
+		[]byte(`{"totalMonthlyCredits":0,"totalPurchasedCredits":5,"totalFreeCredits":5}`),
+		[]byte(subscription),
+		model,
+	)
+	if err != nil || len(ws) != 1 || ws[0].Name != "monthly" || !almostEqual(ws[0].UsedPct, 100*10.0/35.0) || ws[0].Limited {
+		t.Fatalf("MOAT/free monthly = %+v, %v", ws, err)
+	}
+
+	// Absent or zero cap is skipped; malformed/missing summary or subscription
+	// leaves 5h/weekly untouched.
+	for _, tc := range []struct {
+		name, credits, summary, sub string
+		wantWindows                 int
+	}{
+		{"zero cap", `{"credits":{"monthlyCredits":0,"purchasedCredits":0,"freeCredits":0},"windowLimits":{"fiveHour":{"used":1,"cap":4}}}`, `{"totalMonthlyCredits":0,"totalPurchasedCredits":0,"totalFreeCredits":0}`, subscription, 1},
+		{"no credits fields", `{"windowLimits":{"fiveHour":{"used":1,"cap":4}}}`, `{"totalMonthlyCredits":5}`, subscription, 1},
+		{"nil summary", credits, ``, subscription, 2},
+		{"malformed summary", credits, `not json`, subscription, 2},
+		{"malformed subscription", credits, summary, `not json`, 3},
+	} {
+		ws, err := ParseCommandCodeUsage([]byte(tc.credits), []byte(tc.summary), []byte(tc.sub), model)
+		if err != nil || len(ws) != tc.wantWindows {
+			t.Errorf("%s: ws=%+v err=%v, want %d windows", tc.name, ws, err, tc.wantWindows)
+			continue
+		}
+		if tc.name == "malformed subscription" && (ws[2].Name != "monthly" || ws[2].ResetsAt != nil) {
+			t.Errorf("%s: monthly reset should be nil: %+v", tc.name, ws[2])
+		}
+	}
+
+	// Exhausted monthly plan: zero remaining with spend gives cap=spend and 100%.
+	ws, err = ParseCommandCodeUsage(
+		[]byte(`{"windowLimits":{"fiveHour":{"used":0,"cap":4}},"credits":{"monthlyCredits":0,"purchasedCredits":0,"freeCredits":0}}`),
+		[]byte(`{"totalMonthlyCredits":70,"totalPurchasedCredits":0,"totalFreeCredits":0}`),
+		[]byte(subscription),
+		model,
+	)
+	if err != nil || len(ws) != 2 || ws[1].Name != "monthly" || ws[1].UsedPct != 100 || !ws[1].Limited || ws[1].ResetsAt == nil || !ws[1].ResetsAt.Equal(wantReset) {
+		t.Fatalf("exhausted monthly = %+v, %v", ws, err)
+	}
+
+	// Free models draw no credits; the mapping still tracks the account's monthly plan.
+	if got := commandCodeCreditPoolsFor("deepseek/deepseek-v4.1-flash:free"); got != commandCodePoolMonthly {
+		t.Fatalf("free model pools = %v", got)
+	}
+	if got := commandCodeCreditPoolsFor("commandcode/deepseek/deepseek-v4.1-flash:max"); got != commandCodePoolMonthly|commandCodePoolPurchased|commandCodePoolFree {
+		t.Fatalf("deepseek model pools = %v", got)
+	}
+}
+
+func almostEqual(a, b float64) bool {
+	d := a - b
+	return d > -1e-9 && d < 1e-9
+}
+
 func mustCC(t *testing.T, raw string) []catalog.Window {
 	t.Helper()
 	ws, err := ParseCommandCode([]byte(raw))
@@ -162,6 +242,18 @@ func TestCommandCodeProbe(t *testing.T) {
 				return
 			}
 			io.WriteString(w, `{"credits":{"monthlyCredits":1},"windowLimits":{"fiveHour":{"used":1,"cap":4,"resetAt":"2026-12-18T05:00:00Z"},"weekly":{"used":2,"cap":10,"resetAt":1797465600}}}`)
+		case "/alpha/billing/subscriptions":
+			if r.URL.Query().Get("orgId") != "org_1" {
+				http.Error(w, "no org", http.StatusBadRequest)
+				return
+			}
+			io.WriteString(w, `{"success":true,"data":{"planId":"individual-goat","status":"active","currentPeriodStart":"2026-12-17T23:02:55.000Z","currentPeriodEnd":"2027-01-17T23:02:55.000Z"}}`)
+		case "/alpha/usage/summary":
+			if r.URL.Query().Get("orgId") != "org_1" || r.URL.Query().Get("since") != "2026-12-17T23:02:55.000Z" {
+				http.Error(w, "bad query", http.StatusBadRequest)
+				return
+			}
+			io.WriteString(w, `{"totalMonthlyCredits":3,"totalPurchasedCredits":0,"totalFreeCredits":0}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -179,8 +271,11 @@ func TestCommandCodeProbe(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, ".pi/agent"), 0o700)
 	os.WriteFile(p.PiAuth, []byte(`{"commandcode":{"type":"oauth","access":"`+key+`"}}`), 0o600)
 	ws, err := p.CommandCode()
-	if err != nil || len(ws) != 2 || ws[0].UsedPct != 25 || ws[1].UsedPct != 20 || ws[0].ResetsAt == nil || ws[1].ResetsAt == nil {
+	if err != nil || len(ws) != 3 || ws[0].UsedPct != 25 || ws[1].UsedPct != 20 || ws[0].ResetsAt == nil || ws[1].ResetsAt == nil {
 		t.Fatalf("probe = %+v, %v", ws, err)
+	}
+	if ws[2].Name != "monthly" || ws[2].UsedPct != 75 || ws[2].Limited || ws[2].ResetsAt == nil || !ws[2].ResetsAt.Equal(time.Date(2027, 1, 17, 23, 2, 55, 0, time.UTC)) {
+		t.Fatalf("monthly probe = %+v", ws[2])
 	}
 	status = http.StatusForbidden
 	if _, err := p.CommandCode(); err == nil || err.Error() != "commandcode whoami: HTTP 403" {

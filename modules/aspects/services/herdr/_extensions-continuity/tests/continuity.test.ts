@@ -267,7 +267,113 @@ test("usage-probe parses Command Code credits windows and never zero-fills malfo
 	assert.equal(parseCommandCodeCreditsPayload({ windowLimits: { weekly: { used: null, cap: 100 } } }), undefined);
 });
 
-test("probeProviderQuota resolves Command Code token and GETs whoami then credits", async () => {
+test("usage-probe derives Command Code monthly window and includes MOAT/purchased/free credits", () => {
+	const resetSec = 1796796600;
+	const periodEnd = "2027-01-17T23:02:55.000Z";
+	const periodEndMs = Date.parse(periodEnd);
+	const base = {
+		windowLimits: {
+			fiveHour: { used: 25, cap: 100, resetAt: resetSec },
+			weekly: { used: 50, cap: 100, resetAt: resetSec },
+		},
+		credits: { monthlyCredits: 60, purchasedCredits: 15, freeCredits: 5 },
+	};
+	const subscription = { data: { planId: "individual-goat", currentPeriodEnd: periodEnd } };
+	const summary = { totalMonthlyCredits: 10, totalPurchasedCredits: 3, totalFreeCredits: 2 };
+
+	const snap = parseCommandCodeCreditsPayload(base, "commandcode", {
+		summary,
+		subscription,
+		model: { id: "deepseek/deepseek-v4.1-flash" },
+	});
+	assert.equal(snap?.status, "available");
+	assert.equal(snap?.windows.length, 3);
+	const monthly = snap?.windows.find((w) => w.id === "monthly");
+	// remaining 60+15+5=80, spent 10+3+2=15, cap 95.
+	assert.ok(monthly);
+	assert.equal(monthly.label, "Monthly");
+	assert.equal(monthly.isMonthly, true);
+	assert.ok(Math.abs((monthly.usedPercent ?? 0) - (15 / 95) * 100) < 1e-9);
+	assert.equal(monthly.exhausted, false);
+	assert.equal(monthly.resetAtMs, periodEndMs);
+	assert.equal(snap?.windows.find((w) => w.id === "fiveHour")?.usedPercent, 25);
+	assert.equal(snap?.windows.find((w) => w.id === "weekly")?.usedPercent, 50);
+
+	// MOAT/purchased and free credits alone still make a real monthly window.
+	const moat = parseCommandCodeCreditsPayload(
+		{ credits: { monthlyCredits: 0, purchasedCredits: 20, freeCredits: 5 } },
+		"commandcode",
+		{
+			summary: { totalMonthlyCredits: 0, totalPurchasedCredits: 5, totalFreeCredits: 5 },
+			subscription,
+			model: { id: "deepseek/deepseek-v4.1-flash" },
+		},
+	);
+	assert.equal(moat?.windows.length, 1);
+	const moatMonthly = moat?.windows[0];
+	assert.equal(moatMonthly?.isMonthly, true);
+	assert.ok(Math.abs((moatMonthly?.usedPercent ?? 0) - (10 / 35) * 100) < 1e-9);
+	assert.equal(moatMonthly?.exhausted, false);
+
+	// Zero/absent cap is skipped; malformed summary or subscription leaves 5h/weekly intact.
+	for (const [label, payload, extras, wantWindows] of [
+		[
+			"zero cap",
+			{ windowLimits: { fiveHour: { used: 1, cap: 4 } }, credits: { monthlyCredits: 0 } },
+			{ summary: { totalMonthlyCredits: 0 }, subscription },
+			1,
+		],
+		[
+			"missing credits",
+			{ windowLimits: { fiveHour: { used: 1, cap: 4 } } },
+			{ summary: { totalMonthlyCredits: 5 }, subscription },
+			1,
+		],
+		[
+			"missing summary",
+			base,
+			{ subscription },
+			2,
+		],
+		[
+			"malformed subscription",
+			base,
+			{ summary, subscription: { data: { currentPeriodEnd: "not-a-date" } } },
+			3,
+		],
+	] as const) {
+		const got = parseCommandCodeCreditsPayload(payload, "commandcode", extras as any);
+		assert.equal(got?.windows.length, wantWindows, label);
+		if (label === "malformed subscription") {
+			const m = got?.windows.find((w) => w.id === "monthly");
+			assert.equal(m?.resetAtMs, undefined);
+		}
+	}
+
+	// Exhausted monthly plan: zero remaining with spend gives 100% and blocks.
+	const exhausted = parseCommandCodeCreditsPayload(
+		{
+			windowLimits: { fiveHour: { used: 0, cap: 100, resetAt: resetSec } },
+			credits: { monthlyCredits: 0, purchasedCredits: 0, freeCredits: 0 },
+		},
+		"commandcode",
+		{
+			summary: { totalMonthlyCredits: 70, totalPurchasedCredits: 0, totalFreeCredits: 0 },
+			subscription,
+			model: { id: "deepseek/deepseek-v4.1-flash" },
+		},
+	);
+	assert.equal(exhausted?.status, "exhausted");
+	assert.equal(exhausted?.windows.length, 2);
+	const exhaustedMonthly = exhausted?.windows.find((w) => w.id === "monthly");
+	assert.equal(exhaustedMonthly?.usedPercent, 100);
+	assert.equal(exhaustedMonthly?.exhausted, true);
+	assert.equal(exhaustedMonthly?.isMonthly, true);
+	assert.equal(exhausted?.blockingWindow?.id, "monthly");
+	assert.equal(exhausted?.resetAtMs, periodEndMs);
+});
+
+test("probeProviderQuota resolves Command Code token and GETs whoami then credits/subscriptions/summary", async () => {
 	const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cont-cc-probe-"));
 	try {
 		fs.mkdirSync(path.join(tmpHome, ".pi", "agent"), { recursive: true });
@@ -289,11 +395,35 @@ test("probeProviderQuota resolves Command Code token and GETs whoami then credit
 			if (url === "https://api.commandcode.ai/alpha/billing/credits?orgId=org-123") {
 				return new Response(
 					JSON.stringify({
+						credits: { monthlyCredits: 50, purchasedCredits: 10, freeCredits: 0 },
 						windowLimits: {
 							fiveHour: { used: 40, cap: 100, resetAt: 1796796600 },
 							weekly: { used: 20, cap: 100, resetAt: "2026-12-14T00:00:00Z" },
 						},
 					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (url === "https://api.commandcode.ai/alpha/billing/subscriptions?orgId=org-123") {
+				return new Response(
+					JSON.stringify({
+						success: true,
+						data: {
+							planId: "individual-goat",
+							status: "active",
+							currentPeriodStart: "2026-12-17T23:02:55.000Z",
+							currentPeriodEnd: "2027-01-17T23:02:55.000Z",
+						},
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (
+				url ===
+				"https://api.commandcode.ai/alpha/usage/summary?orgId=org-123&since=2026-12-17T23%3A02%3A55.000Z"
+			) {
+				return new Response(
+					JSON.stringify({ totalMonthlyCredits: 20, totalPurchasedCredits: 5, totalFreeCredits: 0 }),
 					{ status: 200, headers: { "content-type": "application/json" } },
 				);
 			}
@@ -315,10 +445,79 @@ test("probeProviderQuota resolves Command Code token and GETs whoami then credit
 				method: "GET",
 				auth: "Bearer cc-file-token",
 			},
+			{
+				url: "https://api.commandcode.ai/alpha/billing/subscriptions?orgId=org-123",
+				method: "GET",
+				auth: "Bearer cc-file-token",
+			},
+			{
+				url: "https://api.commandcode.ai/alpha/usage/summary?orgId=org-123&since=2026-12-17T23%3A02%3A55.000Z",
+				method: "GET",
+				auth: "Bearer cc-file-token",
+			},
 		]);
 		assert.equal(snap?.status, "available");
 		assert.equal(snap?.source, "commandcode-api");
-		assert.equal(snap?.windows.length, 2);
+		assert.equal(snap?.windows.length, 3);
+		const monthly = snap?.windows.find((w) => w.id === "monthly");
+		assert.equal(monthly?.isMonthly, true);
+		assert.equal(monthly?.resetAtMs, Date.parse("2027-01-17T23:02:55.000Z"));
+		assert.ok(Math.abs((monthly?.usedPercent ?? 0) - (25 / 85) * 100) < 1e-9);
+	} finally {
+		fs.rmSync(tmpHome, { recursive: true, force: true });
+	}
+});
+
+test("Command Code probe queries personal accounts without orgId", async () => {
+	const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cont-cc-noorg-"));
+	try {
+		fs.mkdirSync(path.join(tmpHome, ".pi", "agent"), { recursive: true });
+		fs.writeFileSync(
+			path.join(tmpHome, ".pi", "agent", "auth.json"),
+			JSON.stringify({ commandcode: { type: "oauth", access: "cc-personal-token" } }),
+		);
+		const urls: string[] = [];
+		const fetchFn = (async (input: any) => {
+			const url = String(input);
+			urls.push(url);
+			if (url === "https://api.commandcode.ai/alpha/whoami") {
+				return new Response(JSON.stringify({ org: null, user: { userName: "tester" } }), { status: 200 });
+			}
+			if (url === "https://api.commandcode.ai/alpha/billing/credits") {
+				return new Response(
+					JSON.stringify({
+						credits: { monthlyCredits: 67, purchasedCredits: 0, freeCredits: 0 },
+						windowLimits: { fiveHour: { used: 1, cap: 14, resetAt: 1796796600 } },
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === "https://api.commandcode.ai/alpha/billing/subscriptions") {
+				return new Response(
+					JSON.stringify({
+						success: true,
+						data: { planId: "individual-goat", currentPeriodEnd: "2027-01-17T23:02:55.000Z" },
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === "https://api.commandcode.ai/alpha/usage/summary") {
+				return new Response(JSON.stringify({ totalMonthlyCredits: 3 }), { status: 200 });
+			}
+			throw new Error(`unexpected URL ${url}`);
+		}) as typeof fetch;
+		const snap = await probeProviderQuota(
+			"commandcode",
+			{ id: "deepseek/deepseek-v4.1-flash" },
+			undefined,
+			undefined,
+			{ homeDir: tmpHome, fetchFn },
+		);
+		assert.ok(urls.every((u) => !u.includes("orgId=")));
+		assert.equal(snap?.status, "available");
+		const monthly = snap?.windows.find((w) => w.id === "monthly");
+		assert.ok(Math.abs((monthly?.usedPercent ?? 0) - (3 / 70) * 100) < 1e-9);
+		assert.equal(monthly?.isMonthly, true);
 	} finally {
 		fs.rmSync(tmpHome, { recursive: true, force: true });
 	}

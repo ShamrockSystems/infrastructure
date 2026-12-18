@@ -15,15 +15,25 @@
 //     from pi's auth.json; the rolling (5 h), weekly and monthly windows the
 //     OpenCode console shows.
 //   - commandcode: GET https://api.commandcode.ai/alpha/whoami for the org
-//     id, then /alpha/billing/credits?orgId=..., with the Command Code key
-//     from pi's auth.json (where pi-commandcode-provider's /login stores it)
-//     or ~/.commandcode/auth.json; the credits response's windowLimits
+//     id, then /alpha/billing/credits?orgId=..., /alpha/billing/subscriptions
+//     and /alpha/usage/summary, with the Command Code key from pi's auth.json
+//     (where pi-commandcode-provider's /login stores it) or
+//     ~/.commandcode/auth.json; the credits response's windowLimits
 //     {fiveHour,weekly} {used,cap,resetAt} are what the provider's
 //     /commandcode-quota shows. Undocumented alpha endpoints, read the same
 //     way that extension (0.8.10) reads them. The key is only read, never
-//     refreshed or written. The response also carries monthly credit
-//     balances, but no monthly cap, so no monthly window is reported: a
-//     percentage would need a cap we would have to invent.
+//     refreshed or written. The API carries no monthly cap or
+//     monthlyCreditsGranted (CommandCodeAI/command-code#675), so the monthly
+//     window is derived from the mapped credit balances in credits (monthly
+//     plan plus any MOAT/purchased/free pools that fund the mapped model) plus
+//     /alpha/usage/summary billing-period spend, resetting at the
+//     subscription's currentPeriodEnd. Verified 2026-12-18 against Studio's
+//     monthly meter: monthlyCredits + totalMonthlyCredits = 70.0000000000,
+//     matching Studio's individual-goat tier totalCredits ($70). Absent or
+//     zero cap is skipped; subscription/summary failures skip only the
+//     monthly window and leave the 5h/weekly result unchanged. The model ->
+//     credit-pool mapping lives in commandCodeCreditPoolsByModel, so switching
+//     models later is a mapping update, not a parser change.
 package usage
 
 import (
@@ -54,6 +64,7 @@ type Prober struct {
 	OpencodeGoURL     string
 	CommandCodeAuth   string // ~/.commandcode/auth.json, after PiAuth
 	CommandCodeURL    string // API base, no trailing slash
+	CommandCodeModel  string // model id for the credit-pool mapping
 }
 
 func NewProber(home string) *Prober {
@@ -66,6 +77,7 @@ func NewProber(home string) *Prober {
 		OpencodeGoURL:     "https://opencode.ai/zen/go/v1/usage",
 		CommandCodeAuth:   home + "/.commandcode/auth.json",
 		CommandCodeURL:    "https://api.commandcode.ai",
+		CommandCodeModel:  commandCodeModel,
 	}
 }
 
@@ -259,8 +271,8 @@ func (p *Prober) OpencodeGo() ([]catalog.Window, error) {
 	return ws, nil
 }
 
-// CommandCode reads the Command Code subscription's 5-hour and weekly
-// windows. Errors name the step, never the key or the response body.
+// CommandCode reads the Command Code subscription's 5-hour, weekly and
+// monthly windows. Errors name the step, never the key or the response body.
 func (p *Prober) CommandCode() ([]catalog.Window, error) {
 	key := commandCodeKey(p.PiAuth, p.CommandCodeAuth)
 	if key == "" {
@@ -275,15 +287,46 @@ func (p *Prober) CommandCode() ([]catalog.Window, error) {
 		return nil, fmt.Errorf("commandcode whoami: %w", quietErr(err))
 	}
 	// Like the provider, an account without an org asks without orgId.
-	creditsURL := p.CommandCodeURL + "/alpha/billing/credits"
-	if who.Org != nil && who.Org.ID != "" {
-		creditsURL += "?" + url.Values{"orgId": {who.Org.ID}}.Encode()
+	orgID := ""
+	if who.Org != nil {
+		orgID = who.Org.ID
+	}
+	withOrg := func(path string, extra url.Values) string {
+		q := url.Values{}
+		if orgID != "" {
+			q.Set("orgId", orgID)
+		}
+		for k, vs := range extra {
+			for _, v := range vs {
+				q.Set(k, v)
+			}
+		}
+		u := p.CommandCodeURL + path
+		if enc := q.Encode(); enc != "" {
+			u += "?" + enc
+		}
+		return u
 	}
 	var raw json.RawMessage
-	if err := p.getJSON(creditsURL, key, nil, &raw); err != nil {
+	if err := p.getJSON(withOrg("/alpha/billing/credits", nil), key, nil, &raw); err != nil {
 		return nil, fmt.Errorf("commandcode credits: %w", quietErr(err))
 	}
-	return ParseCommandCode(raw)
+	// Monthly enrichment is best-effort: these alpha endpoints are
+	// undocumented, so a subscription/summary failure must leave the 5h/weekly
+	// windows working.
+	var subRaw json.RawMessage
+	if err := p.getJSON(withOrg("/alpha/billing/subscriptions", nil), key, nil, &subRaw); err != nil {
+		subRaw = nil
+	}
+	extra := url.Values{}
+	if start := parseSubscriptionPeriodStart(subRaw); start != "" {
+		extra.Set("since", start)
+	}
+	var sumRaw json.RawMessage
+	if err := p.getJSON(withOrg("/alpha/usage/summary", extra), key, nil, &sumRaw); err != nil {
+		sumRaw = nil
+	}
+	return ParseCommandCodeUsage(raw, sumRaw, subRaw, p.CommandCodeModel)
 }
 
 // quietErr keeps a probe error to its kind: a decode error can quote a
@@ -366,43 +409,215 @@ func usableCommandCodeKey(k string) string {
 	return k
 }
 
-// ParseCommandCode turns /alpha/billing/credits into windows. A window
-// whose cap is missing or not positive is skipped (the provider reports 0/0
-// for a plan without that limit); a response with neither window is an
-// error, so the quota reads as unknown rather than as unused.
-func ParseCommandCode(raw []byte) ([]catalog.Window, error) {
-	type limit struct {
-		Used    *float64        `json:"used"`
-		Cap     *float64        `json:"cap"`
-		ResetAt json.RawMessage `json:"resetAt"`
+// commandCodeCreditPools selects which credit ledgers count toward the
+// monthly window for a model.
+type commandCodeCreditPools uint8
+
+const (
+	commandCodePoolMonthly   commandCodeCreditPools = 1 << iota
+	commandCodePoolPurchased                        // MOAT membership and top-up credits (roll over)
+	commandCodePoolFree
+)
+
+const commandCodeModel = "deepseek/deepseek-v4.1-flash"
+
+// commandCodeCreditPoolsByModel maps each Command Code model the runners use
+// to the credit pools that fund it. The monthly window sums the mapped pools'
+// remaining balances plus billing-period spend, so a model metered against
+// MOAT/purchased or free credits (not only the plan's monthly grant) still
+// reports a correct percentage. Current mapping (2026-12-18):
+//   - deepseek/deepseek-v4.1-flash on GOAT draws the monthly plan pool first,
+//     then purchased (MOAT/top-up) and free credits for overflow, so all three
+//     pools count;
+//   - free/unlimited models (*:free) cost $0 and never draw credits, while the
+//     account's monthly plan window still applies unchanged.
+//
+// Switching to a model that only draws a subset (for example a premium or
+// MOAT-only model paid from purchased credits) only needs an entry here.
+var commandCodeCreditPoolsByModel = map[string]commandCodeCreditPools{
+	"deepseek/deepseek-v4.1-flash": commandCodePoolMonthly | commandCodePoolPurchased | commandCodePoolFree,
+	"*:free":                       commandCodePoolMonthly,
+}
+
+func commandCodeCreditPoolsFor(model string) commandCodeCreditPools {
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = strings.TrimPrefix(m, "commandcode/")
+	for _, suffix := range []string{":low", ":medium", ":high", ":max", ":xhigh"} {
+		m = strings.TrimSuffix(m, suffix)
 	}
+	if m == "" {
+		m = commandCodeModel
+	}
+	if strings.HasSuffix(m, ":free") {
+		return commandCodeCreditPoolsByModel["*:free"]
+	}
+	if p, ok := commandCodeCreditPoolsByModel[m]; ok {
+		return p
+	}
+	return commandCodeCreditPoolsByModel[commandCodeModel]
+}
+
+type commandCodeLimit struct {
+	Used    *float64        `json:"used"`
+	Cap     *float64        `json:"cap"`
+	ResetAt json.RawMessage `json:"resetAt"`
+}
+
+type commandCodeCredits struct {
+	MonthlyCredits   *float64 `json:"monthlyCredits"`
+	PurchasedCredits *float64 `json:"purchasedCredits"`
+	FreeCredits      *float64 `json:"freeCredits"`
+}
+
+// ParseCommandCode turns /alpha/billing/credits into its 5h and weekly
+// windows. A window whose cap is missing or not positive is skipped (the
+// provider reports 0/0 for a plan without that limit); a response with neither
+// window is an error, so the quota reads as unknown rather than as unused.
+func ParseCommandCode(raw []byte) ([]catalog.Window, error) {
+	return parseCommandCode(raw, nil, nil, 0, false)
+}
+
+// ParseCommandCodeUsage is ParseCommandCode plus the derived monthly window
+// from /alpha/usage/summary and /alpha/billing/subscriptions. A malformed or
+// missing summary/subscription skips only the monthly window; the 5h/weekly
+// parsing and errors stay the same as ParseCommandCode. model selects the
+// credit-pool mapping in commandCodeCreditPoolsByModel.
+func ParseCommandCodeUsage(credits, summary, subscription []byte, model string) ([]catalog.Window, error) {
+	return parseCommandCode(credits, summary, subscription, commandCodeCreditPoolsFor(model), true)
+}
+
+func parseCommandCode(raw, summaryRaw, subscriptionRaw []byte, pools commandCodeCreditPools, withMonthly bool) ([]catalog.Window, error) {
 	var res struct {
+		Credits      *commandCodeCredits `json:"credits"`
 		WindowLimits *struct {
-			FiveHour *limit `json:"fiveHour"`
-			Weekly   *limit `json:"weekly"`
+			FiveHour *commandCodeLimit `json:"fiveHour"`
+			Weekly   *commandCodeLimit `json:"weekly"`
 		} `json:"windowLimits"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, errors.New("commandcode credits: malformed response")
 	}
-	if res.WindowLimits == nil {
+	if res.WindowLimits == nil && !withMonthly {
 		return nil, errors.New("commandcode credits: no windowLimits")
 	}
 	var ws []catalog.Window
-	for _, x := range []struct {
-		name string
-		l    *limit
-	}{{"5h", res.WindowLimits.FiveHour}, {"weekly", res.WindowLimits.Weekly}} {
-		if x.l == nil || x.l.Used == nil || x.l.Cap == nil || *x.l.Cap <= 0 || *x.l.Used < 0 {
-			continue
+	if res.WindowLimits != nil {
+		for _, x := range []struct {
+			name string
+			l    *commandCodeLimit
+		}{{"5h", res.WindowLimits.FiveHour}, {"weekly", res.WindowLimits.Weekly}} {
+			if x.l == nil || x.l.Used == nil || x.l.Cap == nil || *x.l.Cap <= 0 || *x.l.Used < 0 {
+				continue
+			}
+			used := 100 * *x.l.Used / *x.l.Cap
+			ws = append(ws, catalog.Window{Name: x.name, UsedPct: used, ResetsAt: parseResetAt(x.l.ResetAt), Limited: used >= 100})
 		}
-		used := 100 * *x.l.Used / *x.l.Cap
-		ws = append(ws, catalog.Window{Name: x.name, UsedPct: used, ResetsAt: parseResetAt(x.l.ResetAt), Limited: used >= 100})
+	}
+	if withMonthly {
+		if w := parseCommandCodeMonthly(res.Credits, summaryRaw, subscriptionRaw, pools); w != nil {
+			ws = append(ws, *w)
+		}
 	}
 	if len(ws) == 0 {
+		if res.WindowLimits == nil {
+			return nil, errors.New("commandcode credits: no windowLimits")
+		}
 		return nil, errors.New("commandcode credits: no usable windows")
 	}
 	return ws, nil
+}
+
+// parseCommandCodeMonthly derives the monthly window from the mapped credit
+// balances plus billing-period spend: remaining + spent = cap, so a plan at
+// zero remaining with spend still reports 100% used instead of being skipped.
+// The window resets at the subscription's currentPeriodEnd.
+func parseCommandCodeMonthly(credits *commandCodeCredits, summaryRaw, subscriptionRaw []byte, pools commandCodeCreditPools) *catalog.Window {
+	if credits == nil || pools == 0 || len(summaryRaw) == 0 {
+		return nil
+	}
+	var sum struct {
+		TotalMonthlyCredits   *float64 `json:"totalMonthlyCredits"`
+		TotalPurchasedCredits *float64 `json:"totalPurchasedCredits"`
+		TotalFreeCredits      *float64 `json:"totalFreeCredits"`
+	}
+	if err := json.Unmarshal(summaryRaw, &sum); err != nil {
+		return nil
+	}
+	var remaining, spent float64
+	have := false
+	add := func(rem, used *float64) {
+		if rem == nil && used == nil {
+			return
+		}
+		have = true
+		if rem != nil && *rem > 0 {
+			remaining += *rem
+		}
+		if used != nil && *used > 0 {
+			spent += *used
+		}
+	}
+	if pools&commandCodePoolMonthly != 0 {
+		add(credits.MonthlyCredits, sum.TotalMonthlyCredits)
+	}
+	if pools&commandCodePoolPurchased != 0 {
+		add(credits.PurchasedCredits, sum.TotalPurchasedCredits)
+	}
+	if pools&commandCodePoolFree != 0 {
+		add(credits.FreeCredits, sum.TotalFreeCredits)
+	}
+	capacity := remaining + spent
+	if !have || capacity <= 0 {
+		return nil
+	}
+	used := 100 * spent / capacity
+	return &catalog.Window{
+		Name:     "monthly",
+		UsedPct:  used,
+		ResetsAt: parseSubscriptionPeriodEnd(subscriptionRaw),
+		Limited:  used >= 100,
+	}
+}
+
+func parseSubscriptionPeriodStart(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var sub struct {
+		Data *struct {
+			CurrentPeriodStart json.RawMessage `json:"currentPeriodStart"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &sub) != nil || sub.Data == nil {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(sub.Data.CurrentPeriodStart, &s) == nil && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	var n float64
+	if json.Unmarshal(sub.Data.CurrentPeriodStart, &n) == nil && n > 0 {
+		if n >= 1e12 {
+			return time.UnixMilli(int64(n)).UTC().Format(time.RFC3339Nano)
+		}
+		return time.Unix(int64(n), 0).UTC().Format(time.RFC3339Nano)
+	}
+	return ""
+}
+
+func parseSubscriptionPeriodEnd(raw []byte) *time.Time {
+	if len(raw) == 0 {
+		return nil
+	}
+	var sub struct {
+		Data *struct {
+			CurrentPeriodEnd json.RawMessage `json:"currentPeriodEnd"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &sub) != nil || sub.Data == nil {
+		return nil
+	}
+	return parseResetAt(sub.Data.CurrentPeriodEnd)
 }
 
 // parseResetAt reads an epoch (seconds or milliseconds, as a number or a
