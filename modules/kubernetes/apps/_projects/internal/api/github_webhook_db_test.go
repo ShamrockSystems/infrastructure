@@ -179,15 +179,17 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	if prData.Number != 135 || !prData.Merged || prData.Reconciled || prData.Branch != "agent/infra-55" ||
-		prData.MergeSHA != "merge789mergedsha" || prData.Actor != "GreenCappuccino" {
+		prData.MergeSHA != "merge789mergedsha" || prData.MergeCommitSHA != "merge789mergedsha" ||
+		prData.MergedAt != "2026-12-17T15:00:00Z" || prData.Actor != "GreenCappuccino" {
 		t.Fatalf("closed merged data: %+v (%s)", prData, raw)
 	}
 	var prFields map[string]any
 	if err := json.Unmarshal(raw, &prFields); err != nil {
 		t.Fatal(err)
 	}
-	if prFields["merge_sha"] != "merge789mergedsha" || prFields["actor"] != "GreenCappuccino" {
-		t.Fatalf("stored merged JSON = %s, want merge_sha and actor", raw)
+	if prFields["merge_sha"] != "merge789mergedsha" || prFields["merge_commit_sha"] != "merge789mergedsha" ||
+		prFields["merged_at"] != "2026-12-17T15:00:00Z" || prFields["actor"] != "GreenCappuccino" {
+		t.Fatalf("stored merged JSON = %s, want merge_sha, merge_commit_sha, merged_at and actor", raw)
 	}
 	if strings.Contains(string(raw), "SECRET_") {
 		t.Fatalf("raw payload text stored in event data: %s", raw)
@@ -368,8 +370,14 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 	if err := json.Unmarshal(reconciledRaw, &checkData); err != nil {
 		t.Fatal(err)
 	}
-	if !checkData.Reconciled || checkData.Name != "build" || checkData.Conclusion != "success" {
+	if !checkData.Reconciled || checkData.Name != "build" || checkData.Conclusion != "success" ||
+		checkData.HeadBranch != "agent/infra-55" || checkData.AppID != 6092523 || checkData.Status != "completed" ||
+		checkData.StartedAt != "2026-12-17T14:55:00Z" || checkData.CompletedAt != "2026-12-17T14:57:00Z" ||
+		checkData.DetailsURL != "https://github.com/ShamrockSystems/infrastructure/runs/13501" {
 		t.Fatalf("reconciled check data: %+v (%s)", checkData, reconciledRaw)
+	}
+	if strings.Contains(string(reconciledRaw), "SECRET_") {
+		t.Fatalf("check output leaked into stored event data: %s", reconciledRaw)
 	}
 	var reconciledFields map[string]any
 	if err := json.Unmarshal(reconciledRaw, &reconciledFields); err != nil {

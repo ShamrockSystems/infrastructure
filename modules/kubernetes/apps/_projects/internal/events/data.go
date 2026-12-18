@@ -32,7 +32,9 @@ const (
 	TypeGithubPullRequestAutoMergeEnabled  = "github.pull_request.auto_merge_enabled"
 	TypeGithubPullRequestAutoMergeDisabled = "github.pull_request.auto_merge_disabled"
 	TypeGithubPullRequestReviewSubmitted   = "github.pull_request_review.submitted"
+	TypeGithubCheckRunCreated              = "github.check_run.created"
 	TypeGithubCheckRunCompleted            = "github.check_run.completed"
+	TypeGithubCheckSuiteRequested          = "github.check_suite.requested"
 	TypeGithubCheckSuiteCompleted          = "github.check_suite.completed"
 	TypeGithubIssueCommentCreated          = "github.issue_comment.created"
 	TypeGithubPush                         = "github.push"
@@ -132,20 +134,24 @@ type MessagePostedData struct {
 }
 
 // PullRequestData is the payload of github.pull_request.*. MergeSHA is the
-// merge commit SHA from pull_request.merge_commit_sha, set on merged PRs;
-// Actor is the webhook sender login (falling back to the PR author).
-// Reason is the merge-queue removal reason (bounded by normalize, INFRA-124).
-// Reconciled marks a recovered event recorded from a reconciler-requested
-// redelivery (INFRA-98).
+// merge commit SHA from pull_request.merge_commit_sha under its original
+// merge_sha key; MergeCommitSHA carries the same value under GitHub's field
+// name (INFRA-133) for best-effort culprit mapping on merged closes. MergedAt
+// is pull_request.merged_at on merged PRs. Actor is the webhook sender login
+// (falling back to the PR author). Reason is the merge-queue removal reason
+// (bounded by normalize, INFRA-124). Reconciled marks a recovered event
+// recorded from a reconciler-requested redelivery (INFRA-98).
 type PullRequestData struct {
-	Number     int    `json:"number,omitempty"`
-	Merged     bool   `json:"merged,omitempty"`
-	HeadSHA    string `json:"head_sha,omitempty"`
-	MergeSHA   string `json:"merge_sha,omitempty"`
-	Actor      string `json:"actor,omitempty"`
-	Branch     string `json:"branch,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-	Reconciled bool   `json:"reconciled,omitempty"`
+	Number         int    `json:"number,omitempty"`
+	Merged         bool   `json:"merged,omitempty"`
+	HeadSHA        string `json:"head_sha,omitempty"`
+	MergeSHA       string `json:"merge_sha,omitempty"`
+	MergeCommitSHA string `json:"merge_commit_sha,omitempty"`
+	MergedAt       string `json:"merged_at,omitempty"`
+	Actor          string `json:"actor,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	Reconciled     bool   `json:"reconciled,omitempty"`
 }
 
 // PullRequestMergeabilityData is the payload of
@@ -169,15 +175,25 @@ type PullRequestReviewData struct {
 	Reconciled bool   `json:"reconciled,omitempty"`
 }
 
-// CheckData is the payload of github.check_run.completed and
-// github.check_suite.completed. QueueBranch is set when the check ran on a
-// gh-readonly-queue/<base>/pr-<N>-<sha> merge-group branch (INFRA-124), so
-// queue failures can be tied to the PR and its ticket. Reconciled is true when
-// the event came from a reconciler-requested webhook redelivery.
+// CheckData is the payload of github.check_run.created/completed and
+// github.check_suite.requested/completed (INFRA-133). HeadBranch separates
+// main from PR and merge-queue checks; AppID is GitHub's app.id (only Shamrock
+// CI counts for main CI); Status is queued, in_progress or completed with the
+// GitHub timestamps and details_url. QueueBranch is set when the check ran on
+// a gh-readonly-queue/<base>/pr-<N>-<sha> merge-group branch (INFRA-124), so
+// queue failures can be tied to the PR and its ticket. Build output
+// (output.text/summary/title) is never decoded into this data. Reconciled is
+// true when the event came from a reconciler-requested webhook redelivery.
 type CheckData struct {
 	Name        string `json:"name,omitempty"`
 	Conclusion  string `json:"conclusion,omitempty"`
 	HeadSHA     string `json:"head_sha,omitempty"`
+	HeadBranch  string `json:"head_branch,omitempty"`
+	AppID       int64  `json:"app_id,omitempty"`
+	Status      string `json:"status,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"`
+	CompletedAt string `json:"completed_at,omitempty"`
+	DetailsURL  string `json:"details_url,omitempty"`
 	QueueBranch string `json:"queue_branch,omitempty"`
 	Reconciled  bool   `json:"reconciled,omitempty"`
 }
