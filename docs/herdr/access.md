@@ -85,6 +85,11 @@ webhook by its exact payload URL, lists deliveries through `gh`, reports them
 to the Projects server, and redelivers those the server schedules. Projects
 Postgres owns retry state, backoff and attempt caps, and a redelivery is
 recorded with `data.reconciled=true` unless the same GUID was already stored
-(that event stays `reconciled=false` and is not duplicated). The reconciler
+(that event stays `reconciled=false` and is not duplicated). Merged
+`pull_request.closed` is recovered through this redelivery with its original
+payload (`merge_sha`, `actor`, `data.reconciled=true`) and closes the ticket;
+the worktree sweep no longer closes merged tickets, legacy
+`runner-reconciled:<prURL>` synthetic events are historical only, and the
+legacy `/v1/runner/tickets/{key}/merged` route is retired. The reconciler
 never reads the webhook secret: the runner decodes only hook id, active flag,
 events and config URL, never `config.secret`.

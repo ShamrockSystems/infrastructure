@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,7 +20,6 @@ import (
 
 	"shamrock.systems/projects/internal/db"
 	"shamrock.systems/projects/internal/events"
-	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
 )
@@ -66,7 +64,6 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := store.New(pool)
-	lc := lifecycle.New(st, nil)
 
 	proj, err := st.CreateProject(ctx, "gh-test", "GH", "GitHub webhook test", "", nil, "", "")
 	if err != nil {
@@ -106,18 +103,6 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 	if _, err := st.TransitionTicket(ctx, tMarker.ID, model.StatusReady, model.StatusInReview, pr200, nil, "system"); err != nil {
 		t.Fatal(err)
 	}
-	// Ticket for the deprecated runner /merged compatibility shim.
-	tShim, err := st.CreateTicket(ctx, store.CreateTicketParams{
-		ProjectID: proj.ID, Title: "Deprecated merged shim PR", Status: model.StatusReady, SourceTrust: model.TrustInternal,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const pr201 = "https://github.com/ShamrockSystems/infrastructure/pull/201"
-	if _, err := st.TransitionTicket(ctx, tShim.ID, model.StatusReady, model.StatusInReview, pr201, nil, "system"); err != nil {
-		t.Fatal(err)
-	}
-
 	secret := "db-test-github-webhook-secret"
 	ui := &UIServer{store: st}
 	ui.ConfigureGitHubWebhook([]byte(secret), "GreenCappuccino")
@@ -458,126 +443,6 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 	}
 	if _, _, ok := eventByDedupe("db-delivery-unknown"); ok {
 		t.Fatal("event stored for repository no project names")
-	}
-
-	// ── Deprecated runner /merged shim closes without writing an event ──
-	internal := NewInternalServer(st, nil, nil, nil, lc, nil)
-	postMergedShim := func() *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/v1/runner/tickets/"+tShim.Key+"/merged",
-			bytes.NewBufferString(`{"pr_url":"`+pr201+`"}`))
-		req.SetPathValue("key", tShim.Key)
-		rec := httptest.NewRecorder()
-		internal.handleRunnerTicketMerged(rec, req)
-		return rec
-	}
-	countShimEvents := func() int {
-		t.Helper()
-		var n int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE ticket_id = $1`, tShim.ID).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	countShimGitHubEvents := func() int {
-		t.Helper()
-		var n int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE ticket_id = $1 AND source = $2`,
-			tShim.ID, events.SourceGitHub).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	countShimDedupedEvents := func() int {
-		t.Helper()
-		var n int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE ticket_id = $1 AND COALESCE(dedupe_key, '') <> ''`,
-			tShim.ID).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	if got := countShimGitHubEvents(); got != 0 {
-		t.Fatalf("merged shim ticket already has %d github event(s)", got)
-	}
-	if got := countShimDedupedEvents(); got != 0 {
-		t.Fatalf("merged shim ticket already has %d deduped event(s)", got)
-	}
-	oldLogger := slog.Default()
-	defer slog.SetDefault(oldLogger)
-	var shimLogs bytes.Buffer
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&shimLogs, nil)))
-
-	firstShim := postMergedShim()
-	if firstShim.Code != http.StatusOK || !strings.Contains(firstShim.Body.String(), `"closed":true`) {
-		t.Fatalf("merged shim status = %d %s", firstShim.Code, firstShim.Body.String())
-	}
-	tkShim, err := st.GetTicketByKey(ctx, tShim.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tkShim.Status != model.StatusDone || tkShim.ClosedAt == nil {
-		t.Fatalf("merged shim ticket = %s (closed %v), want done", tkShim.Status, tkShim.ClosedAt != nil)
-	}
-	if got := countShimGitHubEvents(); got != 0 {
-		t.Fatalf("merged shim stored %d github event(s) on first call, want 0", got)
-	}
-	if got := countShimDedupedEvents(); got != 0 {
-		t.Fatalf("merged shim stored %d deduped event(s) on first call, want 0", got)
-	}
-	shimEventsAfterFirst := countShimEvents()
-	msgs, err := st.ListMessages(ctx, model.OwnerTicket, tShim.ID, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(msgs) != 1 || !strings.Contains(msgs[0].Content, "**PR merged:** "+pr201) {
-		t.Fatalf("merged shim system note = %+v, want one merge note", msgs)
-	}
-
-	secondShim := postMergedShim()
-	if secondShim.Code != http.StatusOK || !strings.Contains(secondShim.Body.String(), `"closed":false`) {
-		t.Fatalf("repeated merged shim status = %d %s", secondShim.Code, secondShim.Body.String())
-	}
-	if got := countShimGitHubEvents(); got != 0 {
-		t.Fatalf("merged shim stored %d github event(s) on repeated call, want 0", got)
-	}
-	if got := countShimDedupedEvents(); got != 0 {
-		t.Fatalf("merged shim stored %d deduped event(s) on repeated call, want 0", got)
-	}
-	if got := countShimEvents(); got != shimEventsAfterFirst {
-		t.Fatalf("merged shim repeated call added ticket events: %d -> %d", shimEventsAfterFirst, got)
-	}
-	tkShim, err = st.GetTicketByKey(ctx, tShim.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tkShim.Status != model.StatusDone {
-		t.Fatalf("merged shim repeated call changed ticket to %s, want done", tkShim.Status)
-	}
-	if msgs, err := st.ListMessages(ctx, model.OwnerTicket, tShim.ID, 10); err != nil || len(msgs) != 1 {
-		t.Fatalf("merged shim repeated call notes = %d err=%v, want 1", len(msgs), err)
-	}
-
-	warnings := 0
-	for _, line := range strings.Split(strings.TrimSpace(shimLogs.String()), "\n") {
-		if line == "" {
-			continue
-		}
-		var entry map[string]any
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			t.Fatalf("merged shim log line = %q: %v", line, err)
-		}
-		msg, _ := entry["msg"].(string)
-		if entry["level"] != "WARN" || !strings.Contains(msg, "deprecated") {
-			continue
-		}
-		if entry["endpoint"] != "POST /v1/runner/tickets/{key}/merged" ||
-			entry["ticket"] != tShim.Key || entry["pr_url"] != pr201 {
-			t.Fatalf("merged shim deprecation log fields = %v", entry)
-		}
-		warnings++
-	}
-	if warnings != 2 {
-		t.Fatalf("merged shim deprecation warnings = %d, want 2: %s", warnings, shimLogs.String())
 	}
 
 	// The webhook secret never appears in any stored event.

@@ -99,9 +99,14 @@
 # workflows or administration). Redeliveries are re-signed by GitHub and
 # recorded with `data.reconciled=true` when the server scheduled them (an
 # event already recorded before a timeout stays `reconciled=false` and is not
-# duplicated). The reconciler never reads the webhook secret: the server only
-# mounts its path for signature verification, and the runner decodes only
-# hook id, active flag, events and config URL, never `config.secret`.
+# duplicated). Merged `pull_request.closed` is closed only through this
+# signed/recovered flow with the original payload (`merge_sha`, `actor`,
+# `data.reconciled=true`); the worktree sweep no longer closes merged tickets,
+# the legacy `/v1/runner/tickets/{key}/merged` route is retired, and
+# `runner-reconciled:<prURL>` synthetic events are historical only. The
+# reconciler never reads the webhook secret: the server only mounts its path
+# for signature verification, and the runner decodes only hook id, active
+# flag, events and config URL, never `config.secret`.
 #
 # Merge-queue auto-merge arming (INFRA-126, part C of INFRA-122): once the
 # agent reviewer approves a PR, the herdr runner enables auto-merge (merge

@@ -495,12 +495,14 @@ func repoFromPRURL(raw string) string {
 	return parts[0] + "/" + strings.TrimSuffix(parts[1], ".git")
 }
 
-// MarkMerged closes a ticket in review whose PR merged. It is driven by a
-// signed (or recovered-and-redelivered) github.pull_request.closed {merged:true}
-// event recorded by the webhook handler; the deprecated
-// POST /v1/runner/tickets/{key}/merged shim still calls it for old runners
-// without writing an event. It does nothing if the ticket moved on or carries
-// another PR.
+// MarkMerged closes a ticket in review whose PR merged. It is driven only by
+// a signed github.pull_request.closed {merged:true} webhook event, or by the
+// same delivery recovered through INFRA-93 redelivery (which preserves the
+// original payload: merge_sha, actor, data.reconciled=true). There is no
+// runner/sweep endpoint for merged closes: sweepWorkspaces no longer closes
+// merged tickets, and legacy runner-reconciled:<prURL> synthetic events are
+// historical only. It does nothing if the ticket moved on or carries another
+// PR.
 func (s *Service) MarkMerged(ctx context.Context, key, prURL string) (bool, error) {
 	t, err := s.store.GetTicketByKey(ctx, key)
 	if err != nil {

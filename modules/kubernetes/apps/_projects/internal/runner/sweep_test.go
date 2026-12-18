@@ -1,16 +1,15 @@
 package runner
 
-// Worktree sweep decisions (INFRA-111): merged-PR reconciliation moved to
-// the server's MarkMerged path, so the sweep must never call
-// /v1/runner/tickets/{key}/merged, while done tickets and closed unmerged
-// PRs still lose their worktrees.
+// Worktree sweep decisions (INFRA-111/112): merged-PR reconciliation lives
+// on the server's signed/recovered webhook MarkMerged path, so the sweep
+// makes no API writes and never closes merged tickets, while done tickets
+// and closed unmerged PRs still lose their worktrees.
 
 import (
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -52,9 +51,9 @@ func TestSweepReason(t *testing.T) {
 }
 
 // TestSweepWorkspacesNeverMarksMerged runs the real sweep over a workspace
-// root with fake API and gh: a merged PR on an in_review ticket makes no
-// /merged call (nor any other write) and keeps its worktree; a done ticket's
-// and a closed unmerged PR's worktrees are removed.
+// root with fake API and gh: a merged PR on an in_review ticket makes no API
+// write and keeps its worktree; a done ticket's and a closed unmerged PR's
+// worktrees are removed.
 func TestSweepWorkspacesNeverMarksMerged(t *testing.T) {
 	root := t.TempDir()
 	// The fake worktrees are plain directories: stop git from finding a
@@ -103,7 +102,7 @@ func TestSweepWorkspacesNeverMarksMerged(t *testing.T) {
 	r.sweepWorkspaces(context.Background())
 
 	for _, c := range calls {
-		if strings.HasSuffix(c, "/merged") || c != "/v1/runner/tickets/state" {
+		if c != "/v1/runner/tickets/state" {
 			t.Errorf("sweep made API call %s; want only the ticket state read", c)
 		}
 	}

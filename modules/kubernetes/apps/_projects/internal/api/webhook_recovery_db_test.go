@@ -193,6 +193,14 @@ func TestWebhookRecoveryAgainstPostgres(t *testing.T) {
 			t.Fatalf("%s without bearer = %d, want 401", path, rec.Code)
 		}
 	}
+	// Register a non-herdr workload so auth reaches the runner scope check.
+	if _, err := st.CreatePrincipal(ctx, model.Principal{
+		Kind: model.PrincipalWorkload, Issuer: "https://id.example/realms/x",
+		Subject: "workload:cve-scanner", Azp: "cve-scanner",
+		DisplayName: "CVE Scanner", TrustTier: model.TrustInternal,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	otherSrv := NewInternalServer(st, otherWorkloadVerifier{}, nil, nil, nil, nil)
 	otherSrv.ConfigureWebhookRecovery(true, publicURL, 2)
 	if code, msg := post(otherSrv.Handler(), "/v1/runner/webhook-deliveries/targets", map[string]any{}, nil); code != http.StatusForbidden {

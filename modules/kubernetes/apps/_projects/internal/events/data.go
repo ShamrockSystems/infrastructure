@@ -145,7 +145,11 @@ type MessagePostedData struct {
 // is pull_request.merged_at on merged PRs. Actor is the webhook sender login
 // (falling back to the PR author). Reason is the merge-queue removal reason
 // (bounded by normalize, INFRA-124). Reconciled marks a recovered event
-// recorded from a reconciler-requested redelivery (INFRA-98).
+// recorded from a reconciler-requested redelivery (INFRA-93/98): merged
+// pull_request.closed is recovered by redelivering the original signed
+// payload, so merge_sha and actor are preserved and data.reconciled=true.
+// Legacy runner-reconciled:<prURL> synthetic events are historical only; no
+// producer remains.
 type PullRequestData struct {
 	Number         int    `json:"number,omitempty"`
 	Merged         bool   `json:"merged,omitempty"`
