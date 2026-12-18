@@ -335,12 +335,20 @@ type TicketRef struct {
 // either something this ticket is blocked by (blocked_by) or something it
 // blocks (blocks). InFlight marks a related ticket with an active run;
 // Resolved is computed from its status and is true only for done/wontfix.
+// Stacked and Stack* carry opt-in stacked dependency metadata (INFRA-148):
+// StackSatisfied is true only while the blocker is in_review with a matching
+// open, non-draft, non-conflicting agent PR on StackBaseRef.
 type TicketDependency struct {
-	Key      string       `json:"key"`
-	Title    string       `json:"title"`
-	Status   TicketStatus `json:"status"`
-	InFlight bool         `json:"in_flight"`
-	Resolved bool         `json:"resolved"`
+	Key             string       `json:"key"`
+	Title           string       `json:"title"`
+	Status          TicketStatus `json:"status"`
+	InFlight        bool         `json:"in_flight"`
+	Resolved        bool         `json:"resolved"`
+	Stacked         bool         `json:"stacked,omitempty"`
+	StackSatisfied  bool         `json:"stack_satisfied,omitempty"`
+	StackBaseRef    string       `json:"stack_base_ref,omitempty"`
+	StackBasePRURL  string       `json:"stack_base_pr_url,omitempty"`
+	StackLinkStatus string       `json:"stack_link_status,omitempty"`
 }
 
 type Ticket struct {
@@ -703,8 +711,10 @@ type AgentRun struct {
 	RunnerSeenAt           *time.Time `json:"runner_seen_at,omitempty"`
 	LastMCPAt              *time.Time `json:"last_mcp_at,omitempty"`
 	// The project's repository, for the runner's worktree.
-	RepoURL    string `json:"repo_url,omitempty"`
-	BaseBranch string `json:"base_branch,omitempty"`
+	RepoURL           string `json:"repo_url,omitempty"`
+	BaseBranch        string `json:"base_branch,omitempty"`
+	StackBlockerKey   string `json:"stack_blocker_key,omitempty"`
+	StackBlockerPRURL string `json:"stack_blocker_pr_url,omitempty"`
 	// ModelNote says why the run got its model (catalog selection).
 	ModelNote string `json:"model_note,omitempty"`
 	// ParentRunID is the run (an orchestrator pass) that dispatched it.

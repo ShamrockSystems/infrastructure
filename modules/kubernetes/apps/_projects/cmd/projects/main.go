@@ -29,6 +29,7 @@ import (
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
 	"shamrock.systems/projects/internal/metrics"
+	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/runner"
 	"shamrock.systems/projects/internal/runner/observe"
@@ -170,6 +171,10 @@ func runServe(ctx context.Context) {
 	sched.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 
 	lc := lifecycle.New(st, bot)
+	st.StackedDispatch = cfg.StackedDispatch
+	st.SetTicketNoteHook(func(ctx context.Context, ticketID, ticketKey, content string) {
+		lc.Note(ctx, model.Ticket{ID: ticketID, Key: ticketKey}, content)
+	})
 
 	reactor := orchestration.NewReactor(st, dp)
 	reactor.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches

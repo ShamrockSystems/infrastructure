@@ -533,12 +533,58 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 	ch.LabelAdded, ch.LabelRemoved, ch.ManualLabelRemoved = added, removed, manualRemoved
 	ch.QueueLabelAdded, ch.QueueLabelRemoved = queueAdded, queueRemoved
 	ch.QueueEjected = firstEject && t.open()
+
+	var stackedNotices []StackedDepNotice
+	var stackedTouched []string
+	if t.open() {
+		if o.Draft && (!hadRow || !prev.Draft) {
+			ns, ts, err := stackedBlockerPRNoticesTx(ctx, tx, t.ID, t.Key, url, func(dep stackedDependentRow) string {
+				return fmt.Sprintf("Stacked blocker %s PR %s became a draft. Dependent %s is re-blocked for new dispatches and forward transitions until it is ready for review again (or unstack). In-flight runs continue.", t.Key, url, dep.Key)
+			})
+			if err != nil {
+				return PRChange{}, "", "", err
+			}
+			stackedNotices = append(stackedNotices, ns...)
+			stackedTouched = append(stackedTouched, ts...)
+		}
+		if hadRow && o.BaseRef != "" && prev.BaseRef != "" && o.BaseRef != prev.BaseRef {
+			expectedBase, err := expectedBlockerBaseTx(ctx, tx, t.ID)
+			if err != nil {
+				return PRChange{}, "", "", err
+			}
+			if o.BaseRef != expectedBase {
+				ns, ts, err := stackedBlockerPRNoticesTx(ctx, tx, t.ID, t.Key, url, func(dep stackedDependentRow) string {
+					return fmt.Sprintf("Stacked blocker %s PR %s retargeted from %s to %s (expected %s). Dependent %s is re-blocked until this is inspected or unstacked. In-flight runs continue.", t.Key, url, prev.BaseRef, o.BaseRef, expectedBase, dep.Key)
+				})
+				if err != nil {
+					return PRChange{}, "", "", err
+				}
+				stackedNotices = append(stackedNotices, ns...)
+				stackedTouched = append(stackedTouched, ts...)
+			}
+		}
+		if o.Mergeable == model.MergeableConflicting && (!hadRow || prev.Mergeable != model.MergeableConflicting) {
+			ns, ts, err := stackedBlockerPRNoticesTx(ctx, tx, t.ID, t.Key, url, func(dep stackedDependentRow) string {
+				return fmt.Sprintf("Stacked blocker %s PR %s is now conflicting with %s. Dependent %s is re-blocked for new dispatches and forward transitions until resolved. In-flight runs continue.", t.Key, url, o.BaseRef, dep.Key)
+			})
+			if err != nil {
+				return PRChange{}, "", "", err
+			}
+			stackedNotices = append(stackedNotices, ns...)
+			stackedTouched = append(stackedTouched, ts...)
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return PRChange{}, "", "", err
 	}
 	if added || removed || manualRemoved || queueAdded || queueRemoved {
 		s.notifyTicketsChanged(t.ID)
 	}
+	for _, id := range stackedTouched {
+		s.notifyTicketsChanged(id)
+	}
+	s.postStackedDepNotices(ctx, stackedNotices)
 	return ch, t.ID, "", nil
 }
 
@@ -577,12 +623,26 @@ func (s *Store) closePullRequest(ctx context.Context, projectID, raw string) (PR
 	if err != nil {
 		return PRChange{}, "", false, err
 	}
+	var stackedNotices []StackedDepNotice
+	var stackedTouched []string
+	if t.open() {
+		stackedNotices, stackedTouched, err = stackedBlockerPRNoticesTx(ctx, tx, t.ID, t.Key, url, func(dep stackedDependentRow) string {
+			return fmt.Sprintf("Stacked blocker %s PR %s closed. Dependent %s is re-blocked for new dispatches and forward transitions until a new PR is stacked or the edge is unstacked. In-flight runs continue.", t.Key, url, dep.Key)
+		})
+		if err != nil {
+			return PRChange{}, "", false, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return PRChange{}, "", false, err
 	}
 	if added || removed || manualRemoved {
 		s.notifyTicketsChanged(t.ID)
 	}
+	for _, id := range stackedTouched {
+		s.notifyTicketsChanged(id)
+	}
+	s.postStackedDepNotices(ctx, stackedNotices)
 	return PRChange{TicketKey: t.Key, PRURL: url, LabelAdded: added, LabelRemoved: removed, ManualLabelRemoved: manualRemoved}, t.ID, true, nil
 }
 

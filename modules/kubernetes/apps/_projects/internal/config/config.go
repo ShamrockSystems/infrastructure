@@ -40,6 +40,10 @@ type Config struct {
 	// false. Dormant until the operator turns it on after INFRA-121's merge
 	// queue and ruleset are live.
 	ArmAutoMerge bool
+	// StackedDispatch enables opt-in stacked dependency dispatch
+	// (INFRA-148), from PROJECTS_STACKED_DISPATCH, default false (off).
+	// Unstacking/detaching remains allowed when false for clean rollback.
+	StackedDispatch bool
 
 	// Main-branch CI state from webhooks (INFRA-134). CIAppID is the
 	// Shamrock CI GitHub App id (keys/default.nix via PROJECTS_CI_APP_ID);
@@ -215,6 +219,7 @@ func LoadServer() Config {
 		GitHubOperatorLogin:        envOr("PROJECTS_GITHUB_OPERATOR_LOGIN", ""),
 		WebhookRecoveryMaxAttempts: envIntOr("PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS", 5),
 		ArmAutoMerge:               envBoolOr("PROJECTS_ARM_AUTO_MERGE", false),
+		StackedDispatch:            envBoolOr("PROJECTS_STACKED_DISPATCH", false),
 		ModelCatalog:               os.Getenv("PROJECTS_MODEL_CATALOG"),
 
 		CIAppID:             envInt64Or("PROJECTS_CI_APP_ID", 0),
