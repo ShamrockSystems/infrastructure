@@ -28,7 +28,7 @@ spec:
             - name: PROJECTS_API_LISTEN
               value: :8081
             - name: PROJECTS_ARM_AUTO_MERGE
-              value: "off"
+              value: "on"
             - name: PROJECTS_CI_APP_ID
               value: "6092523"
             - name: PROJECTS_CI_BUILD_STUCK_AFTER
