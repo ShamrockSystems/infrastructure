@@ -167,29 +167,73 @@ func New(cfg config.Config, st *store.Store) *Bot {
 	return b
 }
 
-// PresenceStatus maps the current runs to the bot's Discord presence text:
-// "Orchestrating" while an orchestrator run is active (it takes precedence
-// over whatever agents it dispatched), "Running N agents" (singular for one)
-// when only agent runs are active, and "Idle" when nothing is running. Runs in
-// a terminal status are ignored, so callers may pass an unfiltered listing.
+// PresenceStatus maps the current runs to the bot's Discord presence text.
+// While an orchestrator run is active it emits one combined line: the most
+// active orchestrator state verb ("Working" over "Waiting"), then " - ",
+// then the active non-orchestrator count (e.g. "Waiting - 5 agents running").
+// With no active orchestrator it keeps "Running N agents" (singular for one),
+// and "Idle" when nothing is running. Runs in a terminal status are ignored,
+// so callers may pass an unfiltered listing.
 func PresenceStatus(runs []model.AgentRun) string {
 	agents := 0
+	bestVerb := ""
+	bestRank := -1
 	for _, r := range runs {
 		if !r.Status.IsActive() {
 			continue
 		}
 		if r.AssumedRole == "orchestrator" {
-			return "Orchestrating"
+			verb, rank := orchestratorState(r.Status)
+			if rank > bestRank {
+				bestVerb, bestRank = verb, rank
+			}
+			continue
 		}
 		agents++
 	}
-	switch agents {
-	case 0:
+	if bestVerb != "" {
+		return bestVerb + " - " + agentsRunning(agents)
+	}
+	if agents == 0 {
 		return "Idle"
-	case 1:
+	}
+	if agents == 1 {
 		return "Running 1 agent"
+	}
+	return fmt.Sprintf("Running %d agents", agents)
+}
+
+// agentsRunning formats the count of active non-orchestrator runs for the
+// combined orchestrator line.
+func agentsRunning(n int) string {
+	if n == 1 {
+		return "1 agent running"
+	}
+	return fmt.Sprintf("%d agents running", n)
+}
+
+// orchestratorState maps an active orchestrator run status to its presence
+// verb and an activity rank. Multiple orchestrator runs (across projects)
+// collapse to the highest-ranked verb: working is most active and waiting,
+// which frees its model lane, is least active.
+func orchestratorState(status model.RunStatus) (verb string, rank int) {
+	switch status {
+	case model.RunWorking:
+		return "Working", 7
+	case model.RunWaking:
+		return "Waking", 6
+	case model.RunBooting:
+		return "Booting", 5
+	case model.RunQueued:
+		return "Queued", 4
+	case model.RunBlocked:
+		return "Blocked", 3
+	case model.RunIdle:
+		return "Idle", 2
+	case model.RunWaiting:
+		return "Waiting", 1
 	default:
-		return fmt.Sprintf("Running %d agents", agents)
+		return "Active", 0
 	}
 }
 
@@ -350,8 +394,8 @@ func (b *Bot) runPresenceLoop(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		// Bots can't show Discord's activity type 4 (custom status); the
-		// "Playing <text>" activity is the closest presence bots render.
+		// Discord renders bot activity text as-is (no "Playing " prefix) and
+		// displays it correctly, so UpdateGameStatus carries the status line.
 		if err := s.UpdateGameStatus(0, text); err != nil {
 			if ctx.Err() == nil {
 				slog.Warn("discord: presence update failed", "err", err)
