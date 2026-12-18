@@ -13,15 +13,35 @@
 effects_on_pull_requests = false
 
 # Base-branch PR refresh (modules/hosts/nixbot/nixbot-base-refresh.patch,
-# INFRA-129). Off by default: only a green non-PR build of the default
-# branch schedules a debounced scan when enabled, and the scan queues open
+# INFRA-129 + INFRA-130). Off by default: when enabled, a green non-PR
+# build of the default branch schedules a debounced scan that queues open
 # same-repository PRs one at a time against the latest base (skipping
 # closed/merged/draft/fork PRs, reusable merge trees, and failed
-# head+base+tree fingerprints).
+# head+base+tree fingerprints). Automatic scope is controlled by `mode`:
+# `off` (on-demand only), `near` (default when enabled: near-merge PRs
+# only, ordered near-merge first/oldest ready first), or `all` (every
+# eligible open PR, near-merge first, others after). A near-merge PR
+# carries the configured GitHub label `ci:ready` (Projects adds it on
+# ticket `review-approved` and removes it on `changes-requested`; the
+# exact label name is the contract for INFRA-131), and/or an approving
+# trusted review. Drafts and closed PRs are excluded. On-demand refresh
+# works in any mode for an authorized actor (repo
+# writer/owner/member/collaborator, PR author, nixbot admin) via a signed
+# GitHub `/refresh` PR comment or
+# `POST /api/repos/<forge>/<owner>/<name>/pulls/<n>/refresh`: it coalesces
+# into the same one-per-PR queue, bypasses the automatic filters and
+# failed-refresh cache, and records/returns a skip reason when closed,
+# draft, disabled or already current. No new secret.
 #
 # [base_refresh]
 # # Opt in on the default branch's copy only (PRs cannot grant this).
 # enabled = true
+# # off | near | all (default near when enabled).
+# mode = "near"
+# # Near-merge PR label; "" disables the label signal.
+# label = "ci:ready"
+# # An approving trusted GitHub review also marks a PR near-merge.
+# approving_review = true
 # # Quiet period after the latest green main build, and the cap from the
 # # first pending request while main keeps moving (seconds).
 # quiet_seconds = 90

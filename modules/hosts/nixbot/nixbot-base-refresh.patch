@@ -1,19 +1,20 @@
-Coalesced base-branch PR refresh scheduler (opt-in via the default
-branch's nixbot.toml `[base_refresh] enabled = true`; default off).
-Applied to the pinned nixbot after ./nixbot-ignore-fork-prs.patch by
-./nixbot.nix; see the note there.
+Coalesced base-branch PR refresh scheduler, near-merge priority, and
+on-demand refresh (opt-in via the default branch's nixbot.toml
+`[base_refresh] enabled = true`; default off). Applied to the pinned
+nixbot after ./nixbot-ignore-fork-prs.patch by ./nixbot.nix; see the
+note there.
 
 What it does / why: GitHub emits no event when a PR's base branch moves,
 so open PRs keep green check runs against an old main and `main` pushes
 only build `main` (reusing the merged PR's tree by tree hash). A green
-non-PR default-branch build now schedules one debounced scan per
+non-PR default-branch build schedules one debounced scan per
 project+base (quiet 90 s after the latest build, capped at 600 s from the
 first; both configurable in `[base_refresh]`). Scans list open
 same-repository PRs targeting the default branch, skip closed/merged/
 draft/fork PRs, merge-conflict PRs, PRs whose current merge tree already
 has a reusable build, and PRs whose failed head+base+tree fingerprint
 matches, then persist one pending intent per PR keyed project+PR with no
-base SHA (migration 0039). The loop starts at most one refresh per
+base SHA (migrations 0039/0040). The loop starts at most one refresh per
 project at a time, pauses while a non-refresh default-branch build or a
 deploy/render (kind=push) effect is pending/running, fetches the latest
 base when the refresh starts, and submits a normal PR `ChangeRequest`
@@ -24,8 +25,28 @@ intent and active refresh; a main move during an active refresh
 cancels/supersedes it and leaves one follow-up pending intent for the
 newest base. A failed refresh records its fingerprint and is not
 auto-retried for the same head+base+tree until the tree changes (or an
-on-demand request, added separately). Pending intents and scan debounce
-state live in local Postgres tables, so they survive restarts.
+on-demand request). Pending intents and scan debounce state live in
+local Postgres tables, so they survive restarts.
+
+Near-merge and on-demand (INFRA-130): `[base_refresh] mode` is
+`off` (on-demand only), `near` (default when enabled: only near-merge
+PRs), or `all` (every eligible open PR, near-merge first, others
+after). Near-merge means the configurable PR `label` (default
+`ci:ready`; Projects adds it on ticket `review-approved` and removes it
+on `changes-requested`; empty disables) and/or an approving trusted
+GitHub review from an owner/member/collaborator (`approving_review`,
+default true); drafts/closed are always excluded. Pending intents are
+ordered near-merge first, oldest ready (oldest pending request) first.
+On-demand triggers: signed GitHub `/refresh` PR comments (reusing the
+existing `issue_comment` webhook) and
+`POST /api/repos/<forge>/<owner>/<name>/pulls/<n>/refresh`, authorized
+for repo writers/owner/member/collaborator, the PR author and nixbot
+admins/operator. Requests coalesce into the same one-per-PR queue (even
+in mode off), bypass automatic mode filters and the failed-fingerprint
+cache, and skip with a recorded reason when closed/draft/already
+current; unauthorized or fork PRs are rejected. `GET .../refreshes`
+and the repo/build UI show why a refresh is pending/active, skipped or
+failed. No new token or secret.
 
 Tried/rejected: pushing a merge into every PR branch mutates agent
 branches and creates bot merge commits; a GitHub Actions fan-out has no
@@ -33,18 +54,15 @@ fresh merge-tree evaluation API; `nbo build restart`/GitHub Re-run reuses
 the old recorded commit/eval and is not a base refresh. Triggering from
 raw `push` events without a green build would refresh against a red
 main; scheduling every main push would stack obsolete refreshes, so only
-green default-branch builds feed a coalesced debounced scan.
-
-Scope: this patch is the scheduler/queue only (INFRA-129). Near-merge
-selection/priority and the on-demand `/refresh` comment + endpoint are
-the follow-up patch (INFRA-130); the operator-approved rollout defaults
-to near-merge when that lands (mode near), with mode all opt-in only.
+green default-branch builds feed a coalesced debounced scan. Refreshing
+every open PR by default would still surge; mode near plus on-demand is
+the default, mode all opt-in only.
 
 Upstream: github:Mic92/nixbot has no opt-in base-refresh scheduler yet;
 the follow-up to propose this upstream is tracked in INFRA-132. Drop
 this patch when upstream implements opt-in PR base refresh with
-equivalent coalescing/caps (re-check at each bump of the nixbot input:
-the patch failing to apply is the reminder).
+equivalent coalescing/caps/priority (re-check at each bump of the
+nixbot input: the patch failing to apply is the reminder).
 
 diff --git a/nixbot/nixbot/after_build.py b/nixbot/nixbot/after_build.py
 index 0ac9ad2..9b5a22f 100644
@@ -81,10 +99,10 @@ index 0ac9ad2..9b5a22f 100644
  
 diff --git a/nixbot/nixbot/base_refresh.py b/nixbot/nixbot/base_refresh.py
 new file mode 100644
-index 0000000..eb45dd5
+index 0000000..44b2bd3
 --- /dev/null
 +++ b/nixbot/nixbot/base_refresh.py
-@@ -0,0 +1,719 @@
+@@ -0,0 +1,1030 @@
 +"""Coalesced pull-request base-branch refresh scheduler.
 +
 +Opt-in through `[base_refresh] enabled = true` in the default branch's
@@ -106,8 +124,17 @@ index 0000000..eb45dd5
 +fingerprint and is not auto-retried until the tree changes (or an
 +on-demand request arrives in a later patch).
 +
-+This is the opt-in part of the base-refresh scheduler; near-merge
-+selection, priority and on-demand `/refresh` are separate follow-ups.
++Near-merge policy and on-demand requests (INFRA-130): the default
++branch's `nixbot.toml` `[base_refresh]` chooses automatic scope `mode =
++"off" | "near" | "all"` (default near when enabled), with a configurable
++near-merge PR label (default `ci:ready`) and/or an approving trusted
++review. Scans queue near-merge PRs first (oldest ready first); other
++open PRs only in mode all. A signed GitHub `/refresh` PR comment or
++`POST /api/repos/<forge>/<owner>/<name>/pulls/<n>/refresh` from an
++authorized actor (repo writer/owner/member/collaborator, PR author,
++nixbot admin) queues the same one-per-PR intent even in mode off,
++coalesced with any pending/active refresh and skipped with a recorded
++reason when closed/draft/already current. No new secret or webhook.
 +"""
 +
 +from __future__ import annotations
@@ -115,7 +142,7 @@ index 0000000..eb45dd5
 +import asyncio
 +import logging
 +import uuid
-+from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Any
 +
 +import asyncpg
 +
@@ -128,7 +155,7 @@ index 0000000..eb45dd5
 +from .webhooks import ChangeRequest
 +
 +if TYPE_CHECKING:
-+    from .db_gen.models import BaseRefreshScan, Project
++    from .db_gen.models import BaseRefresh, BaseRefreshScan, Project
 +    from .events import ChangeEvent, RepoInfo
 +    from .forge_pr import ForgePrClient, PullRequestInfo
 +    from .gitrepo import FetchCredentials
@@ -143,6 +170,67 @@ index 0000000..eb45dd5
 +# When a scan fails transiently (forge/network), leave it dirty and
 +# retry after this delay instead of spinning every tick.
 +SCAN_RETRY_DELAY = 30.0
++# Associations that authorize a `/refresh` comment without a forge API
++# permission lookup (repo owner/member/collaborator). Repo writers are
++# still checked through the forge permission endpoint.
++_TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
++
++
++def _outcome(
++    row: BaseRefresh | None,
++    *,
++    pr_number: int,
++    status: str,
++    reason: str | None = None,
++    coalesced: bool = False,
++) -> dict[str, Any]:
++    """JSON/UI-friendly refresh state for the API and comment log."""
++    if row is None:
++        return {
++            "pr_number": pr_number,
++            "status": status,
++            "reason": reason,
++            "pending": False,
++            "active": False,
++            "near_merge": False,
++            "on_demand": False,
++            "skip_reason": None,
++            "failed_error": None,
++            "requested_at": None,
++            "updated_at": None,
++            "coalesced": coalesced,
++        }
++    return {
++        "pr_number": pr_number,
++        "status": status,
++        "reason": reason if reason is not None else row.request_reason,
++        "pending": row.pending,
++        "active": row.active_token is not None,
++        "near_merge": row.near_merge,
++        "on_demand": row.on_demand,
++        "skip_reason": row.skip_reason,
++        "failed_error": row.failed_error,
++        "requested_at": row.requested_at,
++        "updated_at": row.updated_at,
++        "coalesced": coalesced,
++    }
++
++
++async def _is_near_merge(
++    service: CIService,
++    info: RepoInfo,
++    pull: PullRequestInfo,
++    config: Any,
++    forge: ForgePrClient,
++) -> bool:
++    label = config.base_refresh.label.strip()
++    if label and label in pull.labels:
++        return True
++    if config.base_refresh.approving_review:
++        check = getattr(forge, "has_approving_review", None)
++        if check is not None:
++            return bool(await check(info, pull.number))
++    return False
 +
 +
 +async def loop(service: CIService) -> None:
@@ -191,7 +279,7 @@ index 0000000..eb45dd5
 +    config = await o.default_branch_repo_config(
 +        event.repo, credentials=credentials
 +    )
-+    if not config.base_refresh.enabled:
++    if not config.base_refresh.enabled or config.base_refresh.mode == "off":
 +        return
 +    superseded = await supersede_active_for_main_move(
 +        o.pool, event.repo.id, event.commit_sha
@@ -432,11 +520,11 @@ index 0000000..eb45dd5
 +        config = await service.orchestrator.default_branch_repo_config(
 +            info, credentials=credentials
 +        )
-+        if not config.base_refresh.enabled:
++        if not config.base_refresh.enabled or config.base_refresh.mode == "off":
 +            await _finish_scan(service, scan)
 +            return
 +        pulls = await forge.open_pull_requests(info)
-+        eligible: list[PullRequestInfo] = []
++        eligible: list[tuple[PullRequestInfo, bool]] = []
 +        for pull in pulls:
 +            reason = _pull_skip_reason(pull, info.default_branch)
 +            if reason is not None:
@@ -448,10 +536,22 @@ index 0000000..eb45dd5
 +                        skip_reason=reason,
 +                    )
 +                continue
-+            eligible.append(pull)
++            near_merge = await _is_near_merge(
++                service, info, pull, config, forge
++            )
++            if config.base_refresh.mode == "near" and not near_merge:
++                await q.clear_auto_base_refresh_pending(
++                    pool,
++                    project_id=project.id_,
++                    pr_number=pull.number,
++                    skip_reason="not near-merge",
++                )
++                continue
++            eligible.append((pull, near_merge))
 +        if eligible:
 +            refspecs = ["+refs/heads/*:refs/heads/*"] + [
-+                pr_refspec(info.forge, pull.number) for pull in eligible
++                pr_refspec(info.forge, pull.number)
++                for pull, _near in eligible
 +            ]
 +            await service.orchestrator.repos.fetch(
 +                info.key, info.clone_url, refspecs, credentials
@@ -459,13 +559,14 @@ index 0000000..eb45dd5
 +            base_sha = await service.orchestrator.repos.rev_parse(
 +                info.key, f"refs/heads/{info.default_branch}"
 +            )
-+            for pull in eligible:
++            for pull, near_merge in eligible:
 +                await _scan_pull(
 +                    service,
 +                    info,
 +                    pull,
 +                    base_sha=base_sha,
 +                    credentials=credentials,
++                    near_merge=near_merge,
 +                )
 +    await _finish_scan(service, scan)
 +
@@ -491,6 +592,7 @@ index 0000000..eb45dd5
 +    *,
 +    base_sha: str,
 +    credentials: FetchCredentials,
++    near_merge: bool = False,
 +) -> None:
 +    pool = service.pool
 +    try:
@@ -539,11 +641,16 @@ index 0000000..eb45dd5
 +            pool,
 +            project_id=info.id,
 +            pr_number=pull.number,
-+            skip_reason="reusable build",
++            skip_reason="already current",
 +        )
 +        return
 +    await q.upsert_base_refresh_pending(
-+        pool, project_id=info.id, pr_number=pull.number
++        pool,
++        project_id=info.id,
++        pr_number=pull.number,
++        near_merge=near_merge,
++        on_demand=False,
++        request_reason="near-merge" if near_merge else "main-move",
 +    )
 +
 +
@@ -640,6 +747,8 @@ index 0000000..eb45dd5
 +                    row.pr_number,
 +                    credentials=credentials,
 +                    forge=forge,
++                    near_merge=row.near_merge,
++                    on_demand=row.on_demand,
 +                )
 +        except ForgeError:
 +            logger.warning(
@@ -674,6 +783,8 @@ index 0000000..eb45dd5
 +    *,
 +    credentials: FetchCredentials,
 +    forge: ForgePrClient,
++    near_merge: bool = False,
++    on_demand: bool = False,
 +) -> bool:
 +    pool = service.pool
 +    repos = service.orchestrator.repos
@@ -692,6 +803,22 @@ index 0000000..eb45dd5
 +            project_id=project.id_,
 +            pr_number=pr_number,
 +            skip_reason="base refresh disabled",
++        )
++        return False
++    if config.base_refresh.mode == "off" and not on_demand:
++        await q.clear_base_refresh_pending(
++            pool,
++            project_id=project.id_,
++            pr_number=pr_number,
++            skip_reason="base refresh mode is off",
++        )
++        return False
++    if config.base_refresh.mode == "near" and not on_demand and not near_merge:
++        await q.clear_base_refresh_pending(
++            pool,
++            project_id=project.id_,
++            pr_number=pr_number,
++            skip_reason="not near-merge",
 +        )
 +        return False
 +    pull = await forge.pull_request(info, pr_number)
@@ -736,7 +863,7 @@ index 0000000..eb45dd5
 +            skip_reason="merge conflict",
 +        )
 +        return False
-+    if await _failed_fingerprint_matches(
++    if not on_demand and await _failed_fingerprint_matches(
 +        pool,
 +        project.id_,
 +        pr_number,
@@ -751,17 +878,17 @@ index 0000000..eb45dd5
 +            skip_reason="failed refresh recorded",
 +        )
 +        return False
-+    if (
-+        await builds_q.find_reusable_build(
-+            pool, project_id=project.id_, tree_hash=tree_hash
-+        )
-+        is not None
++    reusable = await builds_q.find_reusable_build(
++        pool, project_id=project.id_, tree_hash=tree_hash
++    )
++    if reusable is not None and not (
++        on_demand and reusable.status == BuildStatus.FAILED
 +    ):
 +        await q.clear_base_refresh_pending(
 +            pool,
 +            project_id=project.id_,
 +            pr_number=pr_number,
-+            skip_reason="reusable build",
++            skip_reason="already current",
 +        )
 +        return False
 +    token = uuid.uuid4().hex
@@ -804,6 +931,208 @@ index 0000000..eb45dd5
 +        )
 +        raise
 +    return True
++
++async def request_on_demand(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915
++    service: CIService,
++    project: Project,
++    info: RepoInfo,
++    pr_number: int,
++    *,
++    actor: str | None,
++    authorized: bool = False,
++    author_association: str | None = None,
++    pull: PullRequestInfo | None = None,
++) -> dict[str, Any]:
++    """Queue one on-demand refresh for a PR (API or `/refresh` comment).
++
++    Authorizes repo writers (precomputed by the REST route, or checked
++    through the forge API here), owners/members/collaborators, the PR
++    author and nixbot admins. Requests are coalesced into the existing
++    one-per-PR pending/active queue; already current, closed, draft and
++    disabled requests record and return a skip reason, while
++    unauthorized or foreign PRs are rejected without queueing.
++    """
++    pool = service.pool
++    forge = service.forge_pr
++    repos = service.orchestrator.repos
++    async with service.fetch_credentials(info) as credentials:
++        await repos.fetch(
++            info.key,
++            info.clone_url,
++            [f"+refs/heads/{info.default_branch}:refs/heads/{info.default_branch}"],
++            credentials,
++        )
++        config = await service.orchestrator.default_branch_repo_config(
++            info, credentials=credentials
++        )
++        if pull is None:
++            pull = await forge.pull_request(info, pr_number)
++        if not authorized:
++            if actor and actor in service.config.admins:
++                authorized = True
++            elif actor and pull.author is not None and actor == pull.author:
++                authorized = True
++            elif actor and author_association in _TRUSTED_ASSOCIATIONS:
++                authorized = True
++            elif actor and ":" in actor:
++                login = actor.split(":", 1)[1]
++                check = getattr(forge, "user_can_write", None)
++                if check is not None:
++                    authorized = bool(await check(info, login))
++            if not authorized:
++                return _outcome(
++                    None,
++                    pr_number=pr_number,
++                    status="rejected",
++                    reason="not authorized",
++                )
++        if pull.is_fork:
++            return _outcome(
++                None,
++                pr_number=pr_number,
++                status="rejected",
++                reason="foreign pull request",
++            )
++        if not config.base_refresh.enabled:
++            row = await q.record_base_refresh_skip(
++                pool,
++                project_id=project.id_,
++                pr_number=pr_number,
++                near_merge=False,
++                on_demand=True,
++                request_reason="on-demand",
++                skip_reason="base refresh disabled",
++            )
++            return _outcome(
++                row,
++                pr_number=pr_number,
++                status="skipped",
++                reason="base refresh disabled",
++            )
++        reason = _pull_skip_reason(pull, info.default_branch)
++        if reason is not None:
++            row = await q.record_base_refresh_skip(
++                pool,
++                project_id=project.id_,
++                pr_number=pr_number,
++                near_merge=False,
++                on_demand=True,
++                request_reason="on-demand",
++                skip_reason=reason,
++            )
++            return _outcome(
++                row, pr_number=pr_number, status="skipped", reason=reason
++            )
++        near_merge = await _is_near_merge(service, info, pull, config, forge)
++        existing = await q.get_base_refresh(
++            pool, project_id=project.id_, pr_number=pr_number
++        )
++        if existing is not None and existing.active_token is not None:
++            return _outcome(
++                existing,
++                pr_number=pr_number,
++                status="active",
++                reason=existing.request_reason or "refresh active",
++                coalesced=True,
++            )
++        if existing is not None and existing.pending:
++            row = await q.upsert_base_refresh_pending(
++                pool,
++                project_id=project.id_,
++                pr_number=pr_number,
++                near_merge=near_merge,
++                on_demand=True,
++                request_reason="on-demand",
++            )
++            return _outcome(
++                row or existing,
++                pr_number=pr_number,
++                status="pending",
++                reason="on-demand",
++                coalesced=True,
++            )
++        refspecs = [
++            "+refs/heads/*:refs/heads/*",
++            pr_refspec(info.forge, pr_number),
++        ]
++        await repos.fetch(info.key, info.clone_url, refspecs, credentials)
++        base_sha = await repos.rev_parse(
++            info.key, f"refs/heads/{info.default_branch}"
++        )
++        try:
++            tree_hash = await _merge_tree(
++                service.orchestrator,
++                info,
++                pr_number,
++                base_sha=base_sha,
++                head_sha=pull.head_rev,
++                credentials=credentials,
++            )
++        except MergeConflictError as e:
++            row = await q.record_base_refresh_skip(
++                pool,
++                project_id=project.id_,
++                pr_number=pr_number,
++                near_merge=near_merge,
++                on_demand=True,
++                request_reason="on-demand",
++                skip_reason="merge conflict",
++            )
++            return _outcome(
++                row,
++                pr_number=pr_number,
++                status="skipped",
++                reason=str(e),
++            )
++        reusable = await builds_q.find_reusable_build(
++            pool, project_id=project.id_, tree_hash=tree_hash
++        )
++        if reusable is not None and reusable.status != BuildStatus.FAILED:
++            row = await q.record_base_refresh_skip(
++                pool,
++                project_id=project.id_,
++                pr_number=pr_number,
++                near_merge=near_merge,
++                on_demand=True,
++                request_reason="on-demand",
++                skip_reason="already current",
++            )
++            return _outcome(
++                row,
++                pr_number=pr_number,
++                status="skipped",
++                reason="already current",
++            )
++        row = await q.upsert_base_refresh_pending(
++            pool,
++            project_id=project.id_,
++            pr_number=pr_number,
++            near_merge=near_merge,
++            on_demand=True,
++            request_reason="on-demand",
++        )
++        if row is None:
++            current = await q.get_base_refresh(
++                pool, project_id=project.id_, pr_number=pr_number
++            )
++            if current is not None and current.active_token is not None:
++                return _outcome(
++                    current,
++                    pr_number=pr_number,
++                    status="active",
++                    reason=current.request_reason or "refresh active",
++                    coalesced=True,
++                )
++            return _outcome(
++                current,
++                pr_number=pr_number,
++                status="pending",
++                reason="on-demand",
++                coalesced=True,
++            )
++        return _outcome(
++            row, pr_number=pr_number, status="pending", reason="on-demand"
++        )
 diff --git a/nixbot/nixbot/bootstrap.py b/nixbot/nixbot/bootstrap.py
 index 20c47d3..c2f908c 100644
 --- a/nixbot/nixbot/bootstrap.py
@@ -861,10 +1190,10 @@ index 477c0a9..3118966 100644
          await o.deliver_events(event, refreshed)
 diff --git a/nixbot/nixbot/db_gen/base_refresh.py b/nixbot/nixbot/db_gen/base_refresh.py
 new file mode 100644
-index 0000000..d0ebd8d
+index 0000000..bd02a8c
 --- /dev/null
 +++ b/nixbot/nixbot/db_gen/base_refresh.py
-@@ -0,0 +1,737 @@
+@@ -0,0 +1,894 @@
 +# Code generated by sqlc. DO NOT EDIT.
 +# versions:
 +#   sqlc v1.31.1
@@ -878,7 +1207,9 @@ index 0000000..d0ebd8d
 +    "active_base_refreshes_for_project",
 +    "attach_base_refresh_build",
 +    "base_refresh_change_queued",
++    "base_refreshes_for_project",
 +    "claim_base_refresh_active",
++    "clear_auto_base_refresh_pending",
 +    "clear_base_refresh",
 +    "clear_base_refresh_pending",
 +    "defer_base_refresh_scan",
@@ -894,6 +1225,7 @@ index 0000000..d0ebd8d
 +    "project_has_active_main_build",
 +    "project_has_active_push_effects",
 +    "project_has_dirty_base_refresh_scan",
++    "record_base_refresh_skip",
 +    "refresh_token_active",
 +    "release_base_refresh_active",
 +    "request_base_refresh_scan",
@@ -970,13 +1302,13 @@ index 0000000..d0ebd8d
 +"""
 +
 +GET_BASE_REFRESH: typing.Final[str] = """-- name: GetBaseRefresh :one
-+SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason FROM base_refreshes
 +WHERE project_id = $1::bigint
 +  AND pr_number = $2::bigint
 +"""
 +
 +GET_BASE_REFRESH_FOR_UPDATE: typing.Final[str] = """-- name: GetBaseRefreshForUpdate :one
-+SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason FROM base_refreshes
 +WHERE project_id = $1::bigint
 +  AND pr_number = $2::bigint
 +FOR UPDATE
@@ -984,19 +1316,67 @@ index 0000000..d0ebd8d
 +
 +UPSERT_BASE_REFRESH_PENDING: typing.Final[str] = """-- name: UpsertBaseRefreshPending :one
 +INSERT INTO base_refreshes (project_id, pr_number, pending, requested_at,
++                            near_merge, on_demand, request_reason,
 +                            skip_reason, updated_at)
 +VALUES ($1::bigint, $2::bigint,
-+        TRUE, now(), NULL, now())
++        TRUE, now(), $3::boolean,
++        $4::boolean, $5::text,
++        NULL, now())
 +ON CONFLICT (project_id, pr_number) DO UPDATE SET
 +    pending = TRUE,
 +    requested_at = CASE
 +        WHEN base_refreshes.pending THEN base_refreshes.requested_at
 +        ELSE now()
 +    END,
++    near_merge = CASE
++        WHEN EXCLUDED.on_demand OR base_refreshes.on_demand
++            THEN base_refreshes.near_merge OR EXCLUDED.near_merge
++        ELSE EXCLUDED.near_merge
++    END,
++    on_demand = base_refreshes.on_demand OR EXCLUDED.on_demand,
++    request_reason = CASE
++        WHEN EXCLUDED.on_demand THEN EXCLUDED.request_reason
++        WHEN base_refreshes.on_demand THEN base_refreshes.request_reason
++        ELSE EXCLUDED.request_reason
++    END,
 +    skip_reason = NULL,
 +    updated_at = now()
 +WHERE base_refreshes.active_token IS NULL
-+RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason
++"""
++
++CLEAR_AUTO_BASE_REFRESH_PENDING: typing.Final[str] = """-- name: ClearAutoBaseRefreshPending :exec
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    skip_reason = COALESCE($1::text, skip_reason),
++    updated_at = now()
++WHERE project_id = $2::bigint
++  AND pr_number = $3::bigint
++  AND pending = TRUE
++  AND active_token IS NULL
++  AND NOT on_demand
++"""
++
++RECORD_BASE_REFRESH_SKIP: typing.Final[str] = """-- name: RecordBaseRefreshSkip :one
++INSERT INTO base_refreshes (project_id, pr_number, pending, near_merge,
++                            on_demand, request_reason, skip_reason,
++                            updated_at)
++VALUES ($1::bigint, $2::bigint,
++        FALSE, $3::boolean, $4::boolean,
++        $5::text, $6::text, now())
++ON CONFLICT (project_id, pr_number) DO UPDATE SET
++    near_merge = CASE
++        WHEN base_refreshes.on_demand OR EXCLUDED.on_demand
++            THEN base_refreshes.near_merge OR EXCLUDED.near_merge
++        ELSE EXCLUDED.near_merge
++    END,
++    on_demand = base_refreshes.on_demand OR EXCLUDED.on_demand,
++    request_reason = EXCLUDED.request_reason,
++    skip_reason = EXCLUDED.skip_reason,
++    updated_at = now()
++WHERE base_refreshes.pending = FALSE
++  AND base_refreshes.active_token IS NULL
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason
 +"""
 +
 +CLEAR_BASE_REFRESH_PENDING: typing.Final[str] = """-- name: ClearBaseRefreshPending :exec
@@ -1025,7 +1405,7 @@ index 0000000..d0ebd8d
 +  AND pr_number = $6::bigint
 +  AND pending = TRUE
 +  AND active_token IS NULL
-+RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason
 +"""
 +
 +ATTACH_BASE_REFRESH_BUILD: typing.Final[str] = """-- name: AttachBaseRefreshBuild :execrows
@@ -1064,7 +1444,7 @@ index 0000000..d0ebd8d
 +WHERE project_id = $2::bigint
 +  AND pr_number = $3::bigint
 +  AND active_token = $4::text
-+RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason
 +"""
 +
 +FINISH_BASE_REFRESH_SUCCESS: typing.Final[str] = """-- name: FinishBaseRefreshSuccess :one
@@ -1075,9 +1455,10 @@ index 0000000..d0ebd8d
 +    failed_head_sha = NULL, failed_base_sha = NULL,
 +    failed_tree_hash = NULL, failed_at = NULL, failed_error = NULL,
 +    pending = FALSE, requested_at = NULL,
++    near_merge = FALSE, on_demand = FALSE, request_reason = NULL,
 +    skip_reason = NULL, updated_at = now()
 +WHERE active_build_id = $1::bigint
-+RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason
 +"""
 +
 +FINISH_BASE_REFRESH_FAILURE: typing.Final[str] = """-- name: FinishBaseRefreshFailure :one
@@ -1091,9 +1472,10 @@ index 0000000..d0ebd8d
 +    active_head_sha = NULL, active_base_sha = NULL,
 +    active_tree_hash = NULL, active_started_at = NULL,
 +    pending = FALSE, requested_at = NULL,
++    near_merge = FALSE, on_demand = FALSE, request_reason = NULL,
 +    updated_at = now()
 +WHERE active_build_id = $2::bigint
-+RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason
 +"""
 +
 +FAIL_PENDING_BASE_REFRESH: typing.Final[str] = """-- name: FailPendingBaseRefresh :one
@@ -1103,13 +1485,14 @@ index 0000000..d0ebd8d
 +    failed_base_sha = $2::text,
 +    failed_tree_hash = $3::text,
 +    failed_at = now(), failed_error = $4::text,
++    near_merge = FALSE, on_demand = FALSE, request_reason = NULL,
 +    skip_reason = $5::text,
 +    updated_at = now()
 +WHERE project_id = $6::bigint
 +  AND pr_number = $7::bigint
 +  AND pending = TRUE
 +  AND active_token IS NULL
-+RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason
 +"""
 +
 +CLEAR_BASE_REFRESH: typing.Final[str] = """-- name: ClearBaseRefresh :execrows
@@ -1118,6 +1501,7 @@ index 0000000..d0ebd8d
 +    active_token = NULL, active_build_id = NULL,
 +    active_head_sha = NULL, active_base_sha = NULL,
 +    active_tree_hash = NULL, active_started_at = NULL,
++    near_merge = FALSE, on_demand = FALSE, request_reason = NULL,
 +    skip_reason = $1::text,
 +    updated_at = now()
 +WHERE project_id = $2::bigint
@@ -1125,13 +1509,13 @@ index 0000000..d0ebd8d
 +"""
 +
 +ACTIVE_BASE_REFRESHES: typing.Final[str] = """-- name: ActiveBaseRefreshes :many
-+SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason FROM base_refreshes
 +WHERE active_token IS NOT NULL
 +ORDER BY updated_at, project_id, pr_number
 +"""
 +
 +ACTIVE_BASE_REFRESHES_FOR_PROJECT: typing.Final[str] = """-- name: ActiveBaseRefreshesForProject :many
-+SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason FROM base_refreshes
 +WHERE project_id = $1::bigint
 +  AND active_token IS NOT NULL
 +FOR UPDATE
@@ -1149,13 +1533,19 @@ index 0000000..d0ebd8d
 +WHERE project_id = $1::bigint
 +  AND pr_number = $2::bigint
 +  AND active_token IS NOT NULL
-+RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason
 +"""
 +
 +PENDING_BASE_REFRESHES: typing.Final[str] = """-- name: PendingBaseRefreshes :many
-+SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason FROM base_refreshes
 +WHERE pending
-+ORDER BY requested_at, pr_number
++ORDER BY near_merge DESC, requested_at NULLS LAST, pr_number
++"""
++
++BASE_REFRESHES_FOR_PROJECT: typing.Final[str] = """-- name: BaseRefreshesForProject :many
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at, near_merge, on_demand, request_reason FROM base_refreshes
++WHERE project_id = $1::bigint
++ORDER BY updated_at DESC, pr_number
 +"""
 +
 +PROJECT_HAS_ACTIVE_BASE_REFRESH: typing.Final[str] = """-- name: ProjectHasActiveBaseRefresh :one
@@ -1277,6 +1667,9 @@ index 0000000..d0ebd8d
 +        failed_error=row[14],
 +        skip_reason=row[15],
 +        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
 +    )
 +
 +
@@ -1302,11 +1695,14 @@ index 0000000..d0ebd8d
 +        failed_error=row[14],
 +        skip_reason=row[15],
 +        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
 +    )
 +
 +
-+async def upsert_base_refresh_pending(conn: ConnectionLike, *, project_id: int, pr_number: int) -> models.BaseRefresh | None:
-+    row = await conn.fetchrow(UPSERT_BASE_REFRESH_PENDING, project_id, pr_number)
++async def upsert_base_refresh_pending(conn: ConnectionLike, *, project_id: int, pr_number: int, near_merge: bool, on_demand: bool, request_reason: str | None) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(UPSERT_BASE_REFRESH_PENDING, project_id, pr_number, near_merge, on_demand, request_reason)
 +    if row is None:
 +        return None
 +    return models.BaseRefresh(
@@ -1327,6 +1723,41 @@ index 0000000..d0ebd8d
 +        failed_error=row[14],
 +        skip_reason=row[15],
 +        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
++    )
++
++
++async def clear_auto_base_refresh_pending(conn: ConnectionLike, *, skip_reason: str | None, project_id: int, pr_number: int) -> None:
++    await conn.execute(CLEAR_AUTO_BASE_REFRESH_PENDING, skip_reason, project_id, pr_number)
++
++
++async def record_base_refresh_skip(conn: ConnectionLike, *, project_id: int, pr_number: int, near_merge: bool, on_demand: bool, request_reason: str | None, skip_reason: str | None) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(RECORD_BASE_REFRESH_SKIP, project_id, pr_number, near_merge, on_demand, request_reason, skip_reason)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
 +    )
 +
 +
@@ -1356,6 +1787,9 @@ index 0000000..d0ebd8d
 +        failed_error=row[14],
 +        skip_reason=row[15],
 +        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
 +    )
 +
 +
@@ -1400,6 +1834,9 @@ index 0000000..d0ebd8d
 +        failed_error=row[14],
 +        skip_reason=row[15],
 +        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
 +    )
 +
 +
@@ -1425,6 +1862,9 @@ index 0000000..d0ebd8d
 +        failed_error=row[14],
 +        skip_reason=row[15],
 +        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
 +    )
 +
 +
@@ -1450,6 +1890,9 @@ index 0000000..d0ebd8d
 +        failed_error=row[14],
 +        skip_reason=row[15],
 +        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
 +    )
 +
 +
@@ -1475,6 +1918,9 @@ index 0000000..d0ebd8d
 +        failed_error=row[14],
 +        skip_reason=row[15],
 +        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
 +    )
 +
 +
@@ -1503,6 +1949,9 @@ index 0000000..d0ebd8d
 +            failed_error=row[14],
 +            skip_reason=row[15],
 +            updated_at=row[16],
++            near_merge=row[17],
++            on_demand=row[18],
++            request_reason=row[19],
 +        )
 +
 +    return QueryResults(conn, ACTIVE_BASE_REFRESHES, _decode_hook)
@@ -1528,6 +1977,9 @@ index 0000000..d0ebd8d
 +            failed_error=row[14],
 +            skip_reason=row[15],
 +            updated_at=row[16],
++            near_merge=row[17],
++            on_demand=row[18],
++            request_reason=row[19],
 +        )
 +
 +    return QueryResults(conn, ACTIVE_BASE_REFRESHES_FOR_PROJECT, _decode_hook, project_id)
@@ -1555,6 +2007,9 @@ index 0000000..d0ebd8d
 +        failed_error=row[14],
 +        skip_reason=row[15],
 +        updated_at=row[16],
++        near_merge=row[17],
++        on_demand=row[18],
++        request_reason=row[19],
 +    )
 +
 +
@@ -1578,9 +2033,40 @@ index 0000000..d0ebd8d
 +            failed_error=row[14],
 +            skip_reason=row[15],
 +            updated_at=row[16],
++            near_merge=row[17],
++            on_demand=row[18],
++            request_reason=row[19],
 +        )
 +
 +    return QueryResults(conn, PENDING_BASE_REFRESHES, _decode_hook)
++
++
++def base_refreshes_for_project(conn: ConnectionLike, *, project_id: int) -> QueryResults[models.BaseRefresh]:
++    def _decode_hook(row: asyncpg.Record) -> models.BaseRefresh:
++        return models.BaseRefresh(
++            project_id=row[0],
++            pr_number=row[1],
++            pending=row[2],
++            requested_at=row[3],
++            active_token=row[4],
++            active_build_id=row[5],
++            active_head_sha=row[6],
++            active_base_sha=row[7],
++            active_tree_hash=row[8],
++            active_started_at=row[9],
++            failed_head_sha=row[10],
++            failed_base_sha=row[11],
++            failed_tree_hash=row[12],
++            failed_at=row[13],
++            failed_error=row[14],
++            skip_reason=row[15],
++            updated_at=row[16],
++            near_merge=row[17],
++            on_demand=row[18],
++            request_reason=row[19],
++        )
++
++    return QueryResults(conn, BASE_REFRESHES_FOR_PROJECT, _decode_hook, project_id)
 +
 +
 +async def project_has_active_base_refresh(conn: ConnectionLike, *, project_id: int) -> int | None:
@@ -1603,7 +2089,7 @@ index 0000000..d0ebd8d
 +        return None
 +    return row[0]
 diff --git a/nixbot/nixbot/db_gen/models.py b/nixbot/nixbot/db_gen/models.py
-index c5b1f64..4fd3716 100644
+index c5b1f64..d16137f 100644
 --- a/nixbot/nixbot/db_gen/models.py
 +++ b/nixbot/nixbot/db_gen/models.py
 @@ -5,6 +5,8 @@
@@ -1615,7 +2101,7 @@ index c5b1f64..4fd3716 100644
      "Build",
      "BuildAttribute",
      "EffectEvalError",
-@@ -22,6 +24,37 @@ if typing.TYPE_CHECKING:
+@@ -22,6 +24,40 @@ if typing.TYPE_CHECKING:
      import uuid
  
  
@@ -1638,6 +2124,9 @@ index c5b1f64..4fd3716 100644
 +    failed_error: str | None
 +    skip_reason: str | None
 +    updated_at: datetime.datetime
++    near_merge: bool
++    on_demand: bool
++    request_reason: str | None
 +
 +
 +@dataclasses.dataclass()
@@ -1668,7 +2157,7 @@ index 7908295..c898378 100644
  
  def event_for_build(repo: RepoInfo, build: BuildRecord) -> ChangeEvent:
 diff --git a/nixbot/nixbot/forge_pr.py b/nixbot/nixbot/forge_pr.py
-index 74b3a51..4b20cd5 100644
+index 74b3a51..9410b75 100644
 --- a/nixbot/nixbot/forge_pr.py
 +++ b/nixbot/nixbot/forge_pr.py
 @@ -58,6 +58,24 @@ def _raise(response: Any, forge: str, what: str) -> None:
@@ -1696,7 +2185,7 @@ index 74b3a51..4b20cd5 100644
  def _github_like(forge: str, pr: dict[str, Any]) -> PullRequestInfo:
      """GitHub and Gitea share the pulls/:n response shape."""
      head = pr.get("head") or {}
-@@ -140,22 +158,38 @@ class ForgePrClient:
+@@ -140,22 +158,117 @@ class ForgePrClient:
                  headers=gl.auth_headers(),
              )
              _raise(response, "GitLab", "merge request lookup")
@@ -1718,6 +2207,85 @@ index 74b3a51..4b20cd5 100644
 +            return _gitlab_like(response.json())
 +        msg = f"no {info.forge} client configured"
 +        raise ForgeError(msg)
++
++    async def has_approving_review(self, info: RepoInfo, number: int) -> bool:
++        """Whether the PR currently has an approving review from a trusted
++        repository owner/member/collaborator and no outstanding trusted
++        changes-requested review. Other forges return False (no review
++        signal configured there)."""
++        if info.forge == "github" and self.github is not None:
++            c = self.github
++            installation = await c.installation_for_repo(info.name)
++            if installation is None:
++                msg = f"no GitHub installation for {info.name}"
++                raise ForgeError(msg)
++            token = await c.installation_token(installation, (info.repo,))
++            reviews = await c.paginated(
++                f"{c.api_url}/repos/{info.name}/pulls/{number}/reviews?per_page=100",
++                token,
++            )
++            trusted = {"OWNER", "MEMBER", "COLLABORATOR"}
++            latest: dict[str, str] = {}
++            for review in reviews:
++                state = review.get("state")
++                if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
++                    continue
++                association = review.get("author_association")
++                if association is not None and association not in trusted:
++                    continue
++                login = (review.get("user") or {}).get("login") or ""
++                latest[login] = state
++            return "APPROVED" in latest.values() and "CHANGES_REQUESTED" not in (
++                latest.values()
++            )
++        if info.forge == "gitea" and self.gitea is not None:
++            g = self.gitea
++            response = await g.http.get(
++                f"{g.instance_url}/api/v1/repos/{info.name}/pulls/{number}/reviews",
++                headers=g.auth_headers(),
++            )
++            if response.status_code == 404:  # noqa: PLR2004
++                return False
++            _raise(response, "Gitea", "review lookup")
++            return any(
++                review.get("state") == "APPROVED" for review in response.json()
++            )
++        return False
++
++    async def user_can_write(self, info: RepoInfo, username: str) -> bool:
++        """Whether a forge user has write/admin permission on the repo."""
++        if info.forge == "github" and self.github is not None:
++            c = self.github
++            installation = await c.installation_for_repo(info.name)
++            if installation is None:
++                return False
++            token = await c.installation_token(installation, (info.repo,))
++            response = await c.http.get(
++                f"{c.api_url}/repos/{info.name}/collaborators/{username}/permission",
++                headers={
++                    "Authorization": f"Bearer {token}",
++                    "Accept": "application/vnd.github+json",
++                },
++            )
++            if response.status_code in (403, 404):
++                return False
++            _raise(response, "GitHub", "permission lookup")
++            data = response.json()
++            return data.get("permission") in ("admin", "write", "maintain") or data.get(
++                "role_name"
++            ) in ("admin", "maintain", "write")
++        if info.forge == "gitea" and self.gitea is not None:
++            g = self.gitea
++            response = await g.http.get(
++                f"{g.instance_url}/api/v1/repos/{info.name}"
++                f"/collaborators/{username}/permission",
++                headers=g.auth_headers(),
++            )
++            if response.status_code in (403, 404):
++                return False
++            _raise(response, "Gitea", "permission lookup")
++            return response.json().get("permission") in ("admin", "write", "owner")
++        return False
 +
 +    async def open_pull_requests(self, info: RepoInfo) -> list[PullRequestInfo]:
 +        """All open pull requests of a repository, for the base-refresh
@@ -1802,6 +2370,21 @@ index 0000000..6f1bcef
 +CREATE INDEX base_refreshes_pending_idx
 +    ON base_refreshes (project_id, requested_at)
 +    WHERE pending;
+diff --git a/nixbot/nixbot/migrations/0040_base_refresh_policy.sql b/nixbot/nixbot/migrations/0040_base_refresh_policy.sql
+new file mode 100644
+index 0000000..0db20e8
+--- /dev/null
++++ b/nixbot/nixbot/migrations/0040_base_refresh_policy.sql
+@@ -0,0 +1,9 @@
++-- Near-merge selection/priority and on-demand requests (base_refresh.py).
++-- Existing rows from 0039 keep their pending/active state; the new
++-- fields let the queue order near-merge PRs first (oldest ready first)
++-- and let an explicit on-demand request bypass automatic mode filters
++-- and the failed-fingerprint cache.
++ALTER TABLE base_refreshes
++    ADD COLUMN near_merge BOOLEAN NOT NULL DEFAULT FALSE,
++    ADD COLUMN on_demand BOOLEAN NOT NULL DEFAULT FALSE,
++    ADD COLUMN request_reason TEXT;
 diff --git a/nixbot/nixbot/orchestrator.py b/nixbot/nixbot/orchestrator.py
 index d2dfda7..d780324 100644
 --- a/nixbot/nixbot/orchestrator.py
@@ -1916,10 +2499,10 @@ index d2dfda7..d780324 100644
              await build_reuse.attach_linked_event(self, event, build)
 diff --git a/nixbot/nixbot/queries/base_refresh.sql b/nixbot/nixbot/queries/base_refresh.sql
 new file mode 100644
-index 0000000..214cbd5
+index 0000000..9e189b7
 --- /dev/null
 +++ b/nixbot/nixbot/queries/base_refresh.sql
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,322 @@
 +-- Base-branch refresh scheduler queries (base_refresh.py).
 +
 +-- name: RequestBaseRefreshScan :one
@@ -1988,20 +2571,75 @@ index 0000000..214cbd5
 +
 +-- name: UpsertBaseRefreshPending :one
 +-- One pending intent per project+PR. No-op while the PR already has an
-+-- active refresh; requested_at stays the oldest pending time.
++-- active refresh; requested_at stays the oldest pending time. An
++-- on-demand request upgrades the intent (bypasses automatic mode
++-- filters and the failed-fingerprint cache) and is never downgraded by
++-- a later automatic scan.
 +INSERT INTO base_refreshes (project_id, pr_number, pending, requested_at,
++                            near_merge, on_demand, request_reason,
 +                            skip_reason, updated_at)
 +VALUES (sqlc.arg(project_id)::bigint, sqlc.arg(pr_number)::bigint,
-+        TRUE, now(), NULL, now())
++        TRUE, now(), sqlc.arg(near_merge)::boolean,
++        sqlc.arg(on_demand)::boolean, sqlc.narg(request_reason)::text,
++        NULL, now())
 +ON CONFLICT (project_id, pr_number) DO UPDATE SET
 +    pending = TRUE,
 +    requested_at = CASE
 +        WHEN base_refreshes.pending THEN base_refreshes.requested_at
 +        ELSE now()
 +    END,
++    near_merge = CASE
++        WHEN EXCLUDED.on_demand OR base_refreshes.on_demand
++            THEN base_refreshes.near_merge OR EXCLUDED.near_merge
++        ELSE EXCLUDED.near_merge
++    END,
++    on_demand = base_refreshes.on_demand OR EXCLUDED.on_demand,
++    request_reason = CASE
++        WHEN EXCLUDED.on_demand THEN EXCLUDED.request_reason
++        WHEN base_refreshes.on_demand THEN base_refreshes.request_reason
++        ELSE EXCLUDED.request_reason
++    END,
 +    skip_reason = NULL,
 +    updated_at = now()
 +WHERE base_refreshes.active_token IS NULL
++RETURNING *;
++
++-- name: ClearAutoBaseRefreshPending :exec
++-- An automatic scan no longer selects this PR (e.g. mode near and it is
++-- not near-merge): drop the automatic intent, but keep an explicit
++-- on-demand request queued.
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    skip_reason = COALESCE(sqlc.narg(skip_reason)::text, skip_reason),
++    updated_at = now()
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint
++  AND pending = TRUE
++  AND active_token IS NULL
++  AND NOT on_demand;
++
++-- name: RecordBaseRefreshSkip :one
++-- Record why an on-demand request or a skipped scan did not queue (e.g.
++-- already current, draft, closed, disabled, merge conflict) for the API
++-- and UI. Never overwrites a pending intent or active refresh.
++INSERT INTO base_refreshes (project_id, pr_number, pending, near_merge,
++                            on_demand, request_reason, skip_reason,
++                            updated_at)
++VALUES (sqlc.arg(project_id)::bigint, sqlc.arg(pr_number)::bigint,
++        FALSE, sqlc.arg(near_merge)::boolean, sqlc.arg(on_demand)::boolean,
++        sqlc.narg(request_reason)::text, sqlc.narg(skip_reason)::text, now())
++ON CONFLICT (project_id, pr_number) DO UPDATE SET
++    near_merge = CASE
++        WHEN base_refreshes.on_demand OR EXCLUDED.on_demand
++            THEN base_refreshes.near_merge OR EXCLUDED.near_merge
++        ELSE EXCLUDED.near_merge
++    END,
++    on_demand = base_refreshes.on_demand OR EXCLUDED.on_demand,
++    request_reason = EXCLUDED.request_reason,
++    skip_reason = EXCLUDED.skip_reason,
++    updated_at = now()
++WHERE base_refreshes.pending = FALSE
++  AND base_refreshes.active_token IS NULL
 +RETURNING *;
 +
 +-- name: ClearBaseRefreshPending :exec
@@ -2076,6 +2714,7 @@ index 0000000..214cbd5
 +    failed_head_sha = NULL, failed_base_sha = NULL,
 +    failed_tree_hash = NULL, failed_at = NULL, failed_error = NULL,
 +    pending = FALSE, requested_at = NULL,
++    near_merge = FALSE, on_demand = FALSE, request_reason = NULL,
 +    skip_reason = NULL, updated_at = now()
 +WHERE active_build_id = sqlc.arg(build_id)::bigint
 +RETURNING *;
@@ -2091,6 +2730,7 @@ index 0000000..214cbd5
 +    active_head_sha = NULL, active_base_sha = NULL,
 +    active_tree_hash = NULL, active_started_at = NULL,
 +    pending = FALSE, requested_at = NULL,
++    near_merge = FALSE, on_demand = FALSE, request_reason = NULL,
 +    updated_at = now()
 +WHERE active_build_id = sqlc.arg(build_id)::bigint
 +RETURNING *;
@@ -2104,6 +2744,7 @@ index 0000000..214cbd5
 +    failed_base_sha = sqlc.arg(base_sha)::text,
 +    failed_tree_hash = sqlc.narg(tree_hash)::text,
 +    failed_at = now(), failed_error = sqlc.arg(error)::text,
++    near_merge = FALSE, on_demand = FALSE, request_reason = NULL,
 +    skip_reason = sqlc.narg(skip_reason)::text,
 +    updated_at = now()
 +WHERE project_id = sqlc.arg(project_id)::bigint
@@ -2118,6 +2759,7 @@ index 0000000..214cbd5
 +    active_token = NULL, active_build_id = NULL,
 +    active_head_sha = NULL, active_base_sha = NULL,
 +    active_tree_hash = NULL, active_started_at = NULL,
++    near_merge = FALSE, on_demand = FALSE, request_reason = NULL,
 +    skip_reason = sqlc.narg(skip_reason)::text,
 +    updated_at = now()
 +WHERE project_id = sqlc.arg(project_id)::bigint
@@ -2151,9 +2793,17 @@ index 0000000..214cbd5
 +RETURNING *;
 +
 +-- name: PendingBaseRefreshes :many
++-- Near-merge PRs first, oldest ready (oldest pending requested_at)
++-- first; all other pending intents (mode=all, or on-demand) follow in
++-- request order.
 +SELECT * FROM base_refreshes
 +WHERE pending
-+ORDER BY requested_at, pr_number;
++ORDER BY near_merge DESC, requested_at NULLS LAST, pr_number;
++
++-- name: BaseRefreshesForProject :many
++SELECT * FROM base_refreshes
++WHERE project_id = sqlc.arg(project_id)::bigint
++ORDER BY updated_at DESC, pr_number;
 +
 +-- name: ProjectHasActiveBaseRefresh :one
 +SELECT 1 AS one FROM base_refreshes
@@ -2176,29 +2826,44 @@ index 0000000..214cbd5
 +  AND (kind = 'push' OR name LIKE 'deploy-%' OR name LIKE '%render%')
 +LIMIT 1;
 diff --git a/nixbot/nixbot/repo_config.py b/nixbot/nixbot/repo_config.py
-index accdb08..5b493b5 100644
+index accdb08..051c831 100644
 --- a/nixbot/nixbot/repo_config.py
 +++ b/nixbot/nixbot/repo_config.py
-@@ -6,7 +6,7 @@ from __future__ import annotations
+@@ -4,9 +4,9 @@ build worktree instead of via a buildbot remote command."""
+ from __future__ import annotations
+ 
  import tomllib
- from typing import TYPE_CHECKING, Self
+-from typing import TYPE_CHECKING, Self
++from typing import TYPE_CHECKING, Literal, Self
  
 -from pydantic import BaseModel, ValidationError
 +from pydantic import BaseModel, ConfigDict, ValidationError
  
  if TYPE_CHECKING:
      from pathlib import Path
-@@ -29,6 +29,19 @@ def _validate_flake_dir(flake_dir: str, repo_root: Path) -> None:
+@@ -29,6 +29,31 @@ def _validate_flake_dir(flake_dir: str, repo_root: Path) -> None:
          raise RepoConfigError(msg)
  
  
 +class BaseRefreshConfig(BaseModel):
-+    """Base-branch refresh scheduler (see base_refresh.py). Off unless
-+    the default branch's nixbot.toml opts in."""
++    """Base-branch refresh scheduler and near-merge/on-demand policy (see
++    base_refresh.py). Off unless the default branch's nixbot.toml opts in.
++    On-demand `/refresh` and the REST endpoint still work when enabled
++    even if automatic mode is `off`."""
 +
 +    model_config = ConfigDict(extra="forbid")
 +
 +    enabled: bool = False
++    # Automatic selection: off = on-demand only, near = only near-merge
++    # PRs, all = every eligible open PR (near-merge first).
++    mode: Literal["off", "near", "all"] = "near"
++    # PR label marking near-merge (Projects adds it on a ticket's
++    # review-approved and removes it on changes-requested). Empty
++    # disables the label signal.
++    label: str = "ci:ready"
++    # Also treat an approving GitHub review from a trusted reviewer as a
++    # near-merge signal.
++    approving_review: bool = True
 +    # Quiet period after the last green default-branch build, and the
 +    # maximum wait from the first one while main keeps moving.
 +    quiet_seconds: float = 90.0
@@ -2208,7 +2873,7 @@ index accdb08..5b493b5 100644
  class BranchConfig(BaseModel):
      flake_dir: str = "."
      lock_file: str = "flake.lock"
-@@ -41,6 +54,8 @@ class BranchConfig(BaseModel):
+@@ -41,6 +66,8 @@ class BranchConfig(BaseModel):
      build_branches: list[str] | None = None
      # False opts out of the instance-wide contributor approval gate.
      require_approval: bool = True
@@ -2218,7 +2883,7 @@ index accdb08..5b493b5 100644
      @classmethod
      def loads(cls, text: str | None) -> Self:
 diff --git a/nixbot/nixbot/service.py b/nixbot/nixbot/service.py
-index 55f90d2..ef06f47 100644
+index 55f90d2..6429f2e 100644
 --- a/nixbot/nixbot/service.py
 +++ b/nixbot/nixbot/service.py
 @@ -16,7 +16,14 @@ from datetime import UTC, datetime
@@ -2237,7 +2902,15 @@ index 55f90d2..ef06f47 100644
  from .config import ScheduleWhen
  from .db import BuildStatus
  from .db_gen import approvals as approvals_q
-@@ -219,10 +226,14 @@ class CIService:
+@@ -36,6 +43,7 @@ from .events import (
+     effects_event_for_build,
+     event_for_build,
+ )
++from .forge import ForgeError
+ from .forge_pr import ForgePrClient
+ from .gitrepo import (
+     CredentialsProvider,
+@@ -219,10 +227,14 @@ class CIService:
      # rows started after this are live deploys, not crash leftovers.
      _started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
      event_listings: EventListingCache = field(default_factory=EventListingCache)
@@ -2253,7 +2926,23 @@ index 55f90d2..ef06f47 100644
  
      def credentials_provider(self, forge: str) -> CredentialsProvider:
          return self.credentials_providers.get(forge, _STATIC_CREDENTIALS)
-@@ -280,12 +291,21 @@ class CIService:
+@@ -263,9 +275,12 @@ class CIService:
+         if isinstance(event, PrClosed):
+             await self._submit_pr_closed(event)
+         elif isinstance(event, PrComment):
+-            await self._deliver_for_pr(
+-                event, "comment", command=event.command, args=event.args
+-            )
++            if event.command == "refresh":
++                await self._submit_refresh_comment(event)
++            else:
++                await self._deliver_for_pr(
++                    event, "comment", command=event.command, args=event.args
++                )
+         elif isinstance(event, PrLabeled):
+             await self._deliver_for_pr(event, "pull_request")
+         elif isinstance(event, CheckRerequested):
+@@ -280,12 +295,21 @@ class CIService:
              await self._submit_change(event)
  
      async def _submit_pr_closed(self, event: PrClosed) -> None:
@@ -2278,7 +2967,80 @@ index 55f90d2..ef06f47 100644
              if project is not None:
                  self.orchestrator.canceller.cancel_pr(project.id_, event.pr_number)
                  await approvals_q.drop_pending_approval(
-@@ -372,6 +392,22 @@ class CIService:
+@@ -300,6 +324,72 @@ class CIService:
+             )
+         await self._deliver_for_pr(event, "pull_request_closed")
+ 
++    async def _submit_refresh_comment(self, event: PrComment) -> None:
++        """A `/refresh` PR comment: authorize and coalesce into the
++        base-refresh queue (no event effect delivery)."""
++        project = await self.repo_store.by_forge_id(
++            event.forge, event.forge_repo_id
++        )
++        if project is None or not project.enabled:
++            return
++        try:
++            result = await self.request_refresh(
++                project.id_,
++                event.pr_number,
++                actor=event.actor,
++                authorized=False,
++                author_association=event.author_association,
++            )
++        except ForgeError:
++            logger.exception(
++                "refresh comment lookup failed",
++                extra={
++                    "project_id": project.id_,
++                    "pr": event.pr_number,
++                    "actor": event.actor,
++                },
++            )
++            return
++        extra = {
++            "project_id": project.id_,
++            "pr": event.pr_number,
++            "actor": event.actor,
++            "status": result["status"],
++            "reason": result["reason"],
++        }
++        if result["status"] == "rejected":
++            logger.warning("refresh comment rejected", extra=extra)
++        else:
++            logger.info("refresh comment handled", extra=extra)
++
++    async def request_refresh(
++        self,
++        project_id: int,
++        pr_number: int,
++        *,
++        actor: str | None,
++        authorized: bool = False,
++        author_association: str | None = None,
++    ) -> dict[str, Any]:
++        """Queue or skip a PR base refresh (API and `/refresh` comment)."""
++        project = await self.repo_store.by_id(project_id)
++        if project is None:
++            return {
++                "pr_number": pr_number,
++                "status": "rejected",
++                "reason": "unknown project",
++            }
++        info = repo_info(project)
++        return await base_refresh.request_on_demand(
++            self,
++            project,
++            info,
++            pr_number,
++            actor=actor,
++            authorized=authorized,
++            author_association=author_association,
++        )
++
+     async def _deliver_for_pr(
+         self,
+         event: PrClosed | PrComment | PrLabeled,
+@@ -372,6 +462,22 @@ class CIService:
          supersede needs newer commits to run concurrently."""
          if self._ignored_fork(change):
              return
@@ -2301,7 +3063,7 @@ index 55f90d2..ef06f47 100644
          await self.enqueue_work(
              "change",
              f"change-{change.forge}-{change.forge_repo_id}-{change.commit_sha}",
-@@ -465,6 +501,17 @@ class CIService:
+@@ -465,6 +571,17 @@ class CIService:
          *,
          last_attempt: bool,
      ) -> None:
@@ -2319,7 +3081,7 @@ index 55f90d2..ef06f47 100644
          if change.pr_number is not None and await self._gated(
              project.id_, change.pr_number, info, change, credentials
          ):
-@@ -510,6 +557,7 @@ class CIService:
+@@ -510,6 +627,7 @@ class CIService:
              commit_message=change.commit_message,
              actor=change.actor,
              tag=change.tag,
@@ -2329,10 +3091,10 @@ index 55f90d2..ef06f47 100644
  
 diff --git a/nixbot/nixbot/tests/test_base_refresh.py b/nixbot/nixbot/tests/test_base_refresh.py
 new file mode 100644
-index 0000000..1909789
+index 0000000..72e8da3
 --- /dev/null
 +++ b/nixbot/nixbot/tests/test_base_refresh.py
-@@ -0,0 +1,960 @@
+@@ -0,0 +1,1478 @@
 +"""Coalesced base-branch refresh scheduler (base_refresh.py)."""
 +
 +# ruff: noqa: ARG002, PLR0913, PLR2004, RUF059, F841
@@ -2346,18 +3108,22 @@ index 0000000..1909789
 +from typing import TYPE_CHECKING, Any
 +
 +import asyncpg
++import httpx
 +import pytest
 +
 +from nixbot import base_refresh
 +from nixbot.after_build import after_build
++from nixbot.auth import User
 +from nixbot.build_scheduler import BuildOutcome
 +from nixbot.db import BuildStatus
 +from nixbot.events import BuildResult, ChangeEvent, EvalReport, NullStatusReporter
 +from nixbot.forge_pr import PullRequestInfo
 +from nixbot.nix_eval import EvalResult
++from nixbot.db_gen import base_refresh as br_q
 +from nixbot.repo_config import BranchConfig
 +from nixbot.repos import repo_info
-+from nixbot.webhooks import ChangeRequest, PrClosed
++from nixbot.web.auth_routes import SESSION_COOKIE
++from nixbot.webhooks import ChangeRequest, PrClosed, PrComment
 +
 +from .support import (
 +    git,
@@ -2382,6 +3148,7 @@ index 0000000..1909789
 +    "effects_on_pull_requests = false\n"
 +    "[base_refresh]\n"
 +    "enabled = true\n"
++    "mode = \"all\"\n"
 +    "quiet_seconds = 90\n"
 +    "max_delay_seconds = 600\n"
 +)
@@ -2391,13 +3158,23 @@ index 0000000..1909789
 +class FakeForgePr:
 +    pulls: dict[int, PullRequestInfo] = field(default_factory=dict)
 +    open_calls: int = 0
++    approvals: set[int] = field(default_factory=set)
++    writers: set[str] = field(default_factory=set)
++    pull_calls: int = 0
 +
 +    async def open_pull_requests(self, _info: RepoInfo) -> list[PullRequestInfo]:
 +        self.open_calls += 1
 +        return list(self.pulls.values())
 +
 +    async def pull_request(self, _info: RepoInfo, number: int) -> PullRequestInfo:
++        self.pull_calls += 1
 +        return self.pulls[number]
++
++    async def has_approving_review(self, _info: RepoInfo, number: int) -> bool:
++        return number in self.approvals
++
++    async def user_can_write(self, _info: RepoInfo, username: str) -> bool:
++        return username in self.writers
 +
 +
 +class RecordingReporter(NullStatusReporter):
@@ -2465,6 +3242,8 @@ index 0000000..1909789
 +    is_fork: bool = False,
 +    open_: bool = True,
 +    merged: bool = False,
++    labels: tuple[str, ...] = (),
++    author: str = "github:alice",
 +) -> PullRequestInfo:
 +    return PullRequestInfo(
 +        number=number,
@@ -2475,8 +3254,8 @@ index 0000000..1909789
 +        head_rev=head_rev,
 +        head_ref=head_ref or f"pr-{number}",
 +        base_ref=base_ref,
-+        labels=(),
-+        author="github:alice",
++        labels=labels,
++        author=author,
 +        merged=merged,
 +        open=open_,
 +    )
@@ -3293,8 +4072,840 @@ index 0000000..1909789
 +    # effects_on_pull_requests stays false: no PR effect checks ran.
 +    effects = service.orchestrator.effects
 +    assert getattr(effects, "ran", []) == []
++
++def policy_config(
++    *,
++    mode: str = "near",
++    label: str = "ci:ready",
++    approving_review: bool = True,
++    enabled: bool = True,
++) -> str:
++    return (
++        "effects_on_pull_requests = false\n"
++        "[base_refresh]\n"
++        f"enabled = {str(enabled).lower()}\n"
++        f"mode = \"{mode}\"\n"
++        f"label = \"{label}\"\n"
++        f"approving_review = {str(approving_review).lower()}\n"
++        "quiet_seconds = 0\n"
++        "max_delay_seconds = 0\n"
++    )
++
++
++async def _settle_active(
++    service: CIService, project_id: int, pr_number: int, status: str
++) -> None:
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE project_id = $1 AND pr_number = $2",
++        project_id,
++        pr_number,
++    )
++    assert row is not None and row["active_token"] is not None
++    number = await service.pool.fetchval(
++        "SELECT coalesce(max(number), 0) + 1 FROM builds WHERE project_id = $1",
++        project_id,
++    )
++    build_id = await insert_build(
++        service.pool,
++        project_id,
++        number=number,
++        branch="main",
++        commit_sha="refresh-head",
++        status="succeeded" if status == BuildStatus.SUCCEEDED else "failed",
++        tree_hash=row["active_tree_hash"],
++        pr_number=pr_number,
++    )
++    assert await base_refresh.attach_build(
++        service.pool,
++        project_id=project_id,
++        pr_number=pr_number,
++        token=row["active_token"],
++        build_id=build_id,
++    )
++    await base_refresh.build_settled(
++        service.pool,
++        build_id,
++        status,
++        tree_hash=row["active_tree_hash"],
++        error=None if status == BuildStatus.SUCCEEDED else "red",
++    )
++
++
++def test_repo_config_refresh_policy_defaults_and_parsing(tmp_path: Path) -> None:
++    defaults = BranchConfig()
++    assert defaults.base_refresh.enabled is False
++    assert defaults.base_refresh.mode == "near"
++    assert defaults.base_refresh.label == "ci:ready"
++    assert defaults.base_refresh.approving_review is True
++    for mode in ("off", "near", "all"):
++        cfg = BranchConfig.loads(
++            f"[base_refresh]\nenabled = true\nmode = \"{mode}\"\n"
++        )
++        assert cfg.base_refresh.mode == mode
++    cfg = BranchConfig.loads(
++        "[base_refresh]\nenabled = true\nmode = \"all\"\n"
++        "label = \"ci:custom\"\napproving_review = false\n"
++    )
++    assert cfg.base_refresh.mode == "all"
++    assert cfg.base_refresh.label == "ci:custom"
++    assert cfg.base_refresh.approving_review is False
++    assert BranchConfig.loads(
++        "[base_refresh]\nmode = \"bogus\"\n"
++    ).base_refresh.mode == "near"
++
++
++async def test_mode_near_selects_label_or_review_and_excludes_draft_closed(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path, policy_config(mode="near"))
++    project, info = await make_project(service, repo)
++    heads = {n: add_pr(repo, n) for n in range(1, 7)}
++    forge = FakeForgePr(
++        {
++            1: pr_info(1, heads[1], labels=("ci:ready",)),
++            2: pr_info(2, heads[2]),
++            3: pr_info(3, heads[3]),
++            4: pr_info(4, heads[4], draft=True, labels=("ci:ready",)),
++            5: pr_info(
++                5, heads[5], open_=False, merged=True, labels=("ci:ready",)
++            ),
++            6: pr_info(6, heads[6]),
++        },
++        approvals={2},
++    )
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    submissions = capture_submissions(service)
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    rows = await service.pool.fetch(
++        "SELECT pr_number, pending, active_token, near_merge, request_reason"
++        " FROM base_refreshes ORDER BY pr_number"
++    )
++    assert [r["pr_number"] for r in rows] == [1, 2]
++    assert all(r["near_merge"] for r in rows)
++    assert [r["request_reason"] for r in rows] == ["near-merge", "near-merge"]
++    # Oldest ready first: PR 1 is active, PR 2 remains pending.
++    assert len(submissions) == 1
++    assert submissions[0].pr_number == 1
++    assert rows[0]["active_token"] is not None
++    assert rows[1]["pending"] is True
++    assert rows[1]["active_token"] is None
++
++
++async def test_priority_near_merge_first_oldest_ready(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path, policy_config(mode="all"))
++    project, info = await make_project(service, repo)
++    heads = {n: add_pr(repo, n) for n in (10, 11, 12)}
++    forge = FakeForgePr(
++        {
++            10: pr_info(10, heads[10]),
++            11: pr_info(11, heads[11]),
++            12: pr_info(12, heads[12]),
++        }
++    )
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    # PR 10 (other) asked first; PR 11 near newer; PR 12 near oldest.
++    await service.pool.execute(
++        "INSERT INTO base_refreshes (project_id, pr_number, pending,"
++        " requested_at, near_merge, on_demand, request_reason)"
++        " VALUES"
++        " ($1, 10, TRUE, now() - interval '10 minutes', FALSE, FALSE, 'main-move'),"
++        " ($1, 11, TRUE, now() - interval '5 minutes', TRUE, FALSE, 'near-merge'),"
++        " ($1, 12, TRUE, now() - interval '8 minutes', TRUE, FALSE, 'near-merge')",
++        project.id_,
++    )
++    pending = await br_q.pending_base_refreshes(service.pool)
++    assert [r.pr_number for r in pending] == [12, 11, 10]
++    submissions = capture_submissions(service)
++    await base_refresh.run_once(service)
++    assert [s.pr_number for s in submissions] == [12]
++    await _settle_active(service, project.id_, 12, BuildStatus.SUCCEEDED)
++    await base_refresh.run_once(service)
++    assert [s.pr_number for s in submissions] == [12, 11]
++    await _settle_active(service, project.id_, 11, BuildStatus.SUCCEEDED)
++    await base_refresh.run_once(service)
++    assert [s.pr_number for s in submissions] == [12, 11, 10]
++
++
++async def test_mode_off_skips_automatic_but_on_demand_queues(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path, policy_config(mode="off"))
++    project, info = await make_project(service, repo)
++    head = add_pr(repo, 1)
++    forge = FakeForgePr({1: pr_info(1, head, labels=("ci:ready",))})
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    submissions = capture_submissions(service)
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    assert submissions == []
++    assert (
++        await service.pool.fetchval("SELECT count(*) FROM base_refreshes") == 0
++    )
++    result = await service.request_refresh(
++        project.id_, 1, actor="github:alice", authorized=False
++    )
++    assert result["status"] == "pending"
++    assert result["reason"] == "on-demand"
++    await base_refresh.run_once(service)
++    assert [s.pr_number for s in submissions] == [1]
++
++
++async def test_on_demand_authorization_coalescing_and_foreign_rejected(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path, policy_config(mode="near"))
++    project, info = await make_project(service, repo)
++    h1 = add_pr(repo, 1)
++    h2 = add_pr(repo, 2)
++    h3 = add_pr(repo, 3)
++    forge = FakeForgePr(
++        {
++            1: pr_info(1, h1, author="github:alice"),
++            2: pr_info(2, h2, author="github:alice"),
++            3: pr_info(3, h3, author="github:alice", is_fork=True),
++        },
++        writers={"frank"},
++    )
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    # Unauthorized actor (not author, admin, association or writer).
++    rejected = await service.request_refresh(
++        project.id_, 1, actor="github:mallory", authorized=False
++    )
++    assert rejected["status"] == "rejected"
++    assert rejected["reason"] == "not authorized"
++    assert await service.pool.fetchval("SELECT count(*) FROM base_refreshes") == 0
++
++    # PR author is authorized; duplicate requests coalesce into one row.
++    first = await service.request_refresh(
++        project.id_, 1, actor="github:alice", authorized=False
++    )
++    assert first["status"] == "pending"
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 1"
++    )
++    requested_at = row["requested_at"]
++    again = await service.request_refresh(
++        project.id_, 1, actor="github:alice", authorized=False
++    )
++    assert again["status"] == "pending"
++    assert again["coalesced"] is True
++    rows = await service.pool.fetch("SELECT * FROM base_refreshes")
++    assert len(rows) == 1
++    assert rows[0]["requested_at"] == requested_at
++
++    # Repo owner/member/collaborator association authorizes.
++    member = await service.request_refresh(
++        project.id_,
++        2,
++        actor="github:bob",
++        authorized=False,
++        author_association="MEMBER",
++    )
++    assert member["status"] == "pending"
++    # Forge repo writer authorizes without association/PR authorship.
++    writer = await service.request_refresh(
++        project.id_, 1, actor="github:frank", authorized=False
++    )
++    assert writer["status"] == "pending"
++    # Nixbot admin (configured qualified admin) authorizes.
++    service.config.admins.append("github:root")
++    admin = await service.request_refresh(
++        project.id_, 1, actor="github:root", authorized=False
++    )
++    assert admin["status"] == "pending"
++
++    # Foreign PR is rejected, not queued.
++    foreign = await service.request_refresh(
++        project.id_, 3, actor="github:alice", authorized=False
++    )
++    assert foreign["status"] == "rejected"
++    assert foreign["reason"] == "foreign pull request"
++    assert (
++        await service.pool.fetchval(
++            "SELECT count(*) FROM base_refreshes WHERE pr_number = 3"
++        )
++        == 0
++    )
++
++
++async def test_on_demand_skips_draft_closed_current_and_disabled(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path, policy_config(mode="near"))
++    project, info = await make_project(service, repo)
++    base = git(repo, "rev-parse", "HEAD")
++    h1 = add_pr(repo, 1)
++    h2 = add_pr(repo, 2)
++    h3 = add_pr(repo, 3)
++    forge = FakeForgePr(
++        {
++            1: pr_info(1, h1, draft=True),
++            2: pr_info(2, h2, open_=False, merged=True),
++            3: pr_info(3, h3),
++        }
++    )
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    draft = await service.request_refresh(
++        project.id_, 1, actor="github:alice", authorized=False
++    )
++    assert draft["status"] == "skipped"
++    assert draft["reason"] == "draft"
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 1"
++    )
++    assert row["skip_reason"] == "draft"
++    assert row["pending"] is False
++
++    closed = await service.request_refresh(
++        project.id_, 2, actor="github:alice", authorized=False
++    )
++    assert closed["status"] == "skipped"
++    assert closed["reason"] == "closed-or-merged"
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 2"
++    )
++    assert row["skip_reason"] == "closed-or-merged"
++
++    # Already-current merge tree has a reusable build: no-op with reason.
++    tree = await merge_tree(service, info, 3, base, h3)
++    await insert_build(
++        service.pool,
++        project.id_,
++        branch="main",
++        commit_sha=h3,
++        tree_hash=tree,
++        status="succeeded",
++        pr_number=3,
++    )
++    current = await service.request_refresh(
++        project.id_, 3, actor="github:alice", authorized=False
++    )
++    assert current["status"] == "skipped"
++    assert current["reason"] == "already current"
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 3"
++    )
++    assert row["skip_reason"] == "already current"
++
++    # Enabled=false reports disabled.
++    no_repo = init_upstream(
++        tmp_path / "norepo",
++        {"flake.nix": "{ outputs = _: { }; }", "nixbot.toml": policy_config(
++            mode="near", enabled=False
++        )},
++    )
++    no_project, _no_info = await make_project(service, no_repo, name="disabled")
++    no_head = add_pr(no_repo, 4)
++    forge.pulls[4] = pr_info(4, no_head)
++    disabled = await service.request_refresh(
++        no_project.id_, 4, actor="github:alice", authorized=False
++    )
++    assert disabled["status"] == "skipped"
++    assert disabled["reason"] == "base refresh disabled"
++
++
++async def test_on_demand_bypasses_failed_fingerprint(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path, policy_config(mode="near"))
++    project, info = await make_project(service, repo)
++    head = add_pr(repo, 4)
++    forge = FakeForgePr({4: pr_info(4, head, labels=("ci:ready",))})
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    submissions = capture_submissions(service)
++    await service.request_refresh(
++        project.id_, 4, actor="github:alice", authorized=False
++    )
++    await base_refresh.run_once(service)
++    assert [s.pr_number for s in submissions] == [4]
++    await _settle_active(service, project.id_, 4, BuildStatus.FAILED)
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 4"
++    )
++    assert row["failed_at"] is not None
++    assert row["failed_tree_hash"] is not None
++    # Automatic scan does not retry the same failed fingerprint.
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    assert [s.pr_number for s in submissions] == [4]
++    # An explicit on-demand request retries it.
++    result = await service.request_refresh(
++        project.id_, 4, actor="github:alice", authorized=False
++    )
++    assert result["status"] == "pending"
++    await base_refresh.run_once(service)
++    assert [s.pr_number for s in submissions] == [4, 4]
++
++
++async def test_refresh_comment_authorizes_and_coalesces(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path, policy_config(mode="near"))
++    project, info = await make_project(service, repo)
++    head = add_pr(repo, 1)
++    forge = FakeForgePr({1: pr_info(1, head, author="github:alice")})
++    service.forge_pr_override = forge  # type: ignore[assignment]
++
++    await service.submit(
++        PrComment(
++            forge="github",
++            forge_repo_id=project.forge_repo_id,
++            pr_number=1,
++            actor="github:mallory",
++            command="refresh",
++            args="",
++            author_association="NONE",
++        )
++    )
++    assert await service.pool.fetchval("SELECT count(*) FROM base_refreshes") == 0
++
++    await service.submit(
++        PrComment(
++            forge="github",
++            forge_repo_id=project.forge_repo_id,
++            pr_number=1,
++            actor="github:alice",
++            command="refresh",
++            args="",
++        )
++    )
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 1"
++    )
++    assert row["pending"] is True
++    assert row["on_demand"] is True
++    assert row["request_reason"] == "on-demand"
++    requested_at = row["requested_at"]
++    await service.submit(
++        PrComment(
++            forge="github",
++            forge_repo_id=project.forge_repo_id,
++            pr_number=1,
++            actor="github:owner",
++            command="refresh",
++            args="",
++            author_association="OWNER",
++        )
++    )
++    rows = await service.pool.fetch("SELECT * FROM base_refreshes")
++    assert len(rows) == 1
++    assert rows[0]["requested_at"] == requested_at
++    # `/refresh` is handled as refresh, not delivered to event effects.
++    assert (
++        await service.pool.fetchval(
++            "SELECT count(*) FROM work_queue WHERE kind = 'deliver'"
++        )
++        == 0
++    )
++
++
++async def test_refresh_api_and_ui_show_reason(
++    postgres_dsn: str, tmp_path: Path
++) -> None:
++    from nixbot.bootstrap import build_service  # noqa: PLC0415
++
++    repo = make_repo(tmp_path, policy_config(mode="near"))
++    config = make_config(
++        postgres_dsn, tmp_path / "state", admins=["github:root"]
++    )
++    service, app = await build_service(config)
++    try:
++        project_id = await insert_project(
++            service.pool,
++            name="widget",
++            forge_repo_id=f"br-{uuid.uuid4().hex}",
++            url=f"file://{repo}",
++        )
++        head = add_pr(repo, 1)
++        forge = FakeForgePr({1: pr_info(1, head, author="github:alice")})
++        service.forge_pr_override = forge  # type: ignore[assignment]
++        signer = app.state.web_context.signer
++        alice = signer.session_for(User(provider="github", username="alice"))
++        mallory = signer.session_for(
++            User(provider="github", username="mallory")
++        )
++        base_url = "http://ci.test"
++        url = "/api/repos/github/acme/widget/pulls/1/refresh"
++        async with httpx.AsyncClient(
++            transport=httpx.ASGITransport(app=app), base_url=base_url
++        ) as client:
++            rejected = await client.post(
++                url,
++                headers={
++                    "cookie": f"{SESSION_COOKIE}={mallory}",
++                    "Origin": base_url,
++                },
++            )
++            assert rejected.status_code == 403
++            ok = await client.post(
++                url,
++                headers={
++                    "cookie": f"{SESSION_COOKIE}={alice}",
++                    "Origin": base_url,
++                },
++            )
++            assert ok.status_code == 200
++            body = ok.json()
++            assert body["status"] == "pending"
++            assert body["reason"] == "on-demand"
++            assert body["on_demand"] is True
++            listed = await client.get(
++                "/api/repos/github/acme/widget/refreshes",
++                headers={"cookie": f"{SESSION_COOKIE}={alice}"},
++            )
++            assert listed.status_code == 200
++            assert listed.json()[0]["pr_number"] == 1
++            assert listed.json()[0]["status"] == "pending"
++            page = await client.get(
++                "/repos/github/acme/widget",
++                headers={"cookie": f"{SESSION_COOKIE}={alice}"},
++            )
++            assert page.status_code == 200
++            assert "Base refresh" in page.text
++            assert "PR #1" in page.text
++            assert "on-demand" in page.text
++    finally:
++        await service.aclose()
++        await service.pool.close()
+diff --git a/nixbot/nixbot/web/app.py b/nixbot/nixbot/web/app.py
+index 74e3aec..fa36cb7 100644
+--- a/nixbot/nixbot/web/app.py
++++ b/nixbot/nixbot/web/app.py
+@@ -407,6 +407,7 @@ class _PageRoutes:
+             pending_approvals=await approvals_q.pending_approvals(
+                 ctx.pool, project_id=project["id"]
+             ),
++            refreshes=await ctx.queries.project_refreshes(project["id"]),
+             can_approve=await self._can_approve(request, project["id"]),
+             badge_markdown=self._badge_markdown(request, project),
+         )
+@@ -543,6 +544,11 @@ class _PageRoutes:
+             prev_number=prev_number,
+             next_number=next_number,
+             can_control=await ctx.can_control(request, build),
++            refresh=(
++                await ctx.queries.pr_refresh(project["id"], build["pr_number"])
++                if build.get("pr_number")
++                else None
++            ),
+         )
+ 
+     async def effects_page(  # noqa: PLR0913
+diff --git a/nixbot/nixbot/web/control_routes.py b/nixbot/nixbot/web/control_routes.py
+index 1ffa8f4..9d85e93 100644
+--- a/nixbot/nixbot/web/control_routes.py
++++ b/nixbot/nixbot/web/control_routes.py
+@@ -12,7 +12,8 @@ where the orchestrator lives.
+ 
+ from __future__ import annotations
+ 
+-from typing import TYPE_CHECKING, Annotated, Protocol
++from datetime import datetime  # noqa: TC003 (pydantic needs the runtime type)
++from typing import TYPE_CHECKING, Annotated, Any, Protocol
+ from urllib.parse import quote
+ 
+ from fastapi import APIRouter, Form, HTTPException, Query, Request
+@@ -62,6 +63,16 @@ class ControlBackend(Protocol):
+         self, project_id: int, pr_number: int, actor: str | None
+     ) -> None: ...
+ 
++    async def request_refresh(
++        self,
++        project_id: int,
++        pr_number: int,
++        *,
++        actor: str | None,
++        authorized: bool = False,
++        author_association: str | None = None,
++    ) -> dict[str, Any]: ...
++
+ 
+ class ScheduleRunResult(BaseModel):
+     run_id: int
+@@ -73,6 +84,71 @@ class ApproveResult(BaseModel):
+     action: str
+ 
+ 
++class RefreshState(BaseModel):
++    """Why a PR's base refresh is pending/active, skipped, or failed."""
++
++    pr_number: int
++    status: str  # pending | active | skipped | failed | idle | rejected
++    reason: str | None = None
++    pending: bool = False
++    active: bool = False
++    near_merge: bool = False
++    on_demand: bool = False
++    skip_reason: str | None = None
++    failed_error: str | None = None
++    requested_at: datetime | None = None
++    updated_at: datetime | None = None
++    coalesced: bool = False
++
++
++def _refresh_state(row: dict[str, Any]) -> dict[str, Any]:
++    if row.get("active_token"):
++        status = "active"
++        reason = row.get("request_reason") or "refresh active"
++    elif row.get("pending"):
++        status = "pending"
++        reason = row.get("request_reason") or "queued"
++    elif row.get("skip_reason"):
++        status = "skipped"
++        reason = row["skip_reason"]
++    elif row.get("failed_at"):
++        status = "failed"
++        reason = row.get("failed_error")
++    else:
++        status = "idle"
++        reason = row.get("request_reason")
++    return {
++        "pr_number": row["pr_number"],
++        "status": status,
++        "reason": reason,
++        "pending": bool(row.get("pending")),
++        "active": bool(row.get("active_token")),
++        "near_merge": bool(row.get("near_merge")),
++        "on_demand": bool(row.get("on_demand")),
++        "skip_reason": row.get("skip_reason"),
++        "failed_error": row.get("failed_error"),
++        "requested_at": row.get("requested_at"),
++        "updated_at": row.get("updated_at"),
++    }
++
++
++def _refresh_outcome(outcome: dict[str, Any]) -> dict[str, Any]:
++    return {
++        "pr_number": outcome.get("pr_number", 0),
++        "status": outcome.get("status", "idle"),
++        "reason": outcome.get("reason"),
++        "pending": bool(outcome.get("pending")),
++        "active": bool(outcome.get("active")),
++        "near_merge": bool(outcome.get("near_merge")),
++        "on_demand": bool(outcome.get("on_demand")),
++        "skip_reason": outcome.get("skip_reason"),
++        "failed_error": outcome.get("failed_error"),
++        "requested_at": outcome.get("requested_at"),
++        "updated_at": outcome.get("updated_at"),
++        "coalesced": bool(outcome.get("coalesced")),
++    }
++
++
+ class ControlAction(BaseModel):
+     """Acknowledgement of a restart/cancel request."""
+ 
+@@ -275,6 +351,48 @@ class _ControlRoutes:
+         await self.api_approve_pr(request, forge, owner, name, pr_number)
+         return RedirectResponse(f"/repos/{forge}/{owner}/{name}", status_code=303)
+ 
++    async def api_refresh_pr(
++        self,
++        request: Request,
++        forge: str,
++        owner: str,
++        name: str,
++        pr_number: int,
++    ) -> dict[str, Any]:
++        """Request a PR base refresh on demand. Authz: nixbot admins,
++        forge-side repo writers, or the PR author (checked in the
++        backend after fetching the PR); foreign PRs are rejected."""
++        if not same_origin(request, self.own_url):
++            raise HTTPException(status_code=403, detail="cross-origin request")
++        user = await self.ctx.request_user(request)
++        if user is None:
++            raise HTTPException(status_code=403, detail="login required")
++        project = await self.ctx.repo_or_404(forge, owner, name, request)
++        authorized = is_admin(user, self.authz)
++        if not authorized:
++            controllable = await self.ctx.controllable_repo_ids(request)
++            authorized = controllable is None or project["id"] in controllable
++        outcome = await self.backend.request_refresh(
++            project["id"],
++            pr_number,
++            actor=user.qualified,
++            authorized=authorized,
++        )
++        if outcome.get("status") == "rejected":
++            raise HTTPException(
++                status_code=403,
++                detail=outcome.get("reason") or "not authorized",
++            )
++        return _refresh_outcome(outcome)
++
++    async def api_list_refreshes(
++        self, request: Request, forge: str, owner: str, name: str
++    ) -> list[dict[str, Any]]:
++        """Last base-refresh state per PR of the project (for API/UI)."""
++        project = await self.ctx.repo_or_404(forge, owner, name, request)
++        rows = await self.ctx.queries.project_refreshes(project["id"])
++        return [_refresh_state(row) for row in rows]
++
+     async def _require_repo_admin(self, request: Request, project_id: int) -> None:
+         """Instance admins, or forge-side admins of this repo."""
+         if not same_origin(request, self.own_url):
+@@ -545,4 +663,10 @@ def create_control_api_router(
+     router.post(f"{base}/pulls/{{pr_number}}/approve", response_model=ApproveResult)(
+         routes.api_approve_pr
+     )
++    router.post(
++        f"{base}/pulls/{{pr_number}}/refresh", response_model=RefreshState
++    )(routes.api_refresh_pr)
++    router.get(f"{base}/refreshes", response_model=list[RefreshState])(
++        routes.api_list_refreshes
++    )
+     return router
+diff --git a/nixbot/nixbot/web/queries.py b/nixbot/nixbot/web/queries.py
+index 8cd67ae..2aa0ca5 100644
+--- a/nixbot/nixbot/web/queries.py
++++ b/nixbot/nixbot/web/queries.py
+@@ -7,6 +7,7 @@ import re
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any
+ 
++from ..db_gen import base_refresh as base_refresh_q  # noqa: TID252
+ from ..db_gen import builds as builds_gen  # noqa: TID252
+ from ..db_gen import web as gen  # noqa: TID252
+ from ..sql_util import row_dict, row_dicts  # noqa: TID252
+@@ -292,6 +293,22 @@ class WebQueries:
+         )
+         return (row.prev, row.next) if row else (None, None)
+ 
++    async def project_refreshes(self, project_id: int) -> list[dict[str, Any]]:
++        """Base-refresh state rows for a project's PRs (newest updated first)."""
++        return _dicts(
++            await base_refresh_q.base_refreshes_for_project(
++                self.pool, project_id=project_id
++            )
++        )
++
++    async def pr_refresh(
++        self, project_id: int, pr_number: int
++    ) -> dict[str, Any] | None:
++        row = await base_refresh_q.get_base_refresh(
++            self.pool, project_id=project_id, pr_number=pr_number
++        )
++        return row_dict(row) if row else None
++
+     async def queue(self, project_ids: list[int] | None = None) -> list[dict[str, Any]]:
+         """Pending (FIFO position by id) and running builds.
+ 
+diff --git a/nixbot/nixbot/web/routing.py b/nixbot/nixbot/web/routing.py
+index 7780008..364d12b 100644
+--- a/nixbot/nixbot/web/routing.py
++++ b/nixbot/nixbot/web/routing.py
+@@ -3,7 +3,7 @@
+ GitLab nested groups put "/" into the owner (e.g. "group/sub"), which
+ plain `{owner}` parameters cannot match. The `owner` convertor accepts
+ one or more path segments, but never segments that start a fixed route
+-suffix (builds/rows/attrs/schedules/effects). Otherwise a multi-segment owner
++suffix (builds/rows/attrs/schedules/effects/refreshes). Otherwise a multi-segment owner
+ would swallow `/builds/{number}` and misroute deeper URLs to the repo
+ page. The `segment` convertor is the single-segment variant for the
+ project name: without it, `/repos/f/a/b/rows` would parse as
+@@ -17,7 +17,7 @@ from __future__ import annotations
+ from starlette.convertors import Convertor, register_url_convertor
+ 
+ # Literal segments that follow {name} in project routes.
+-_RESERVED = ("builds", "rows", "attrs", "schedules", "effects", r"badge\.svg")
++_RESERVED = ("builds", "rows", "attrs", "schedules", "effects", "refreshes", r"badge\.svg")
+ _SEGMENT = r"(?:(?!(?:" + "|".join(_RESERVED) + r")(?:/|$))[^/]+)"
+ 
+ 
+diff --git a/nixbot/nixbot/web/templates/build.html b/nixbot/nixbot/web/templates/build.html
+index 105dfd9..79e55c3 100644
+--- a/nixbot/nixbot/web/templates/build.html
++++ b/nixbot/nixbot/web/templates/build.html
+@@ -72,6 +72,23 @@
+           {% endif %}
+         </div>
+       </div>
++      {% if refresh %}
++        <p class="build-meta">
++          base refresh:
++          {% if refresh.active_token %}
++            active ({{ refresh.request_reason or "refresh" }}{% if refresh.near_merge %}, near-merge{% endif %})
++          {% elif refresh.pending %}
++            pending ({{ refresh.request_reason or "queued" }}{% if refresh.near_merge %}, near-merge{% endif %})
++          {% elif refresh.skip_reason %}
++            skipped ({{ refresh.skip_reason }})
++          {% elif refresh.failed_at %}
++            failed ({{ refresh.failed_error or "unknown error" }})
++          {% else %}
++            idle
++          {% endif %}
++        </p>
++      {% endif %}
++      {% if build.error %}<pre class="error">{{ build.error | excerpt(2000) | ansi }}</pre>{% endif %}
+       {% if build.error %}<pre class="error">{{ build.error | excerpt(2000) | ansi }}</pre>{% endif %}
+       {% if build.eval_queue %}
+         <p class="build-meta">
+diff --git a/nixbot/nixbot/web/templates/repo.html b/nixbot/nixbot/web/templates/repo.html
+index 51f190f..2e2ee3c 100644
+--- a/nixbot/nixbot/web/templates/repo.html
++++ b/nixbot/nixbot/web/templates/repo.html
+@@ -120,6 +120,54 @@
+           {% endfor %}
+         </table>
+       {% endif %}
++      {% if refreshes %}
++        <h2 class="section" id="refreshes">Base refresh</h2>
++        <table class="attrs">
++          <caption class="visually-hidden">background base-branch refreshes for pull requests</caption>
++          <thead>
++            <tr>
++              <th scope="col">pull request</th>
++              <th scope="col">state</th>
++              <th scope="col">why</th>
++              <th scope="col">when</th>
++            </tr>
++          </thead>
++          {% for r in refreshes %}
++            <tr>
++              <td class="attr-name">
++                <a href="{{ pr_url(project, r.pr_number) }}">PR #{{ r.pr_number }}</a>
++              </td>
++              <td class="attr-status">
++                {% if r.active_token %}
++                  <span class="status building">active</span>
++                {% elif r.pending %}
++                  <span class="status pending">pending</span>
++                {% elif r.skip_reason %}
++                  <span class="status skipped">skipped</span>
++                {% elif r.failed_at %}
++                  <span class="status failed">failed</span>
++                {% else %}
++                  idle
++                {% endif %}
++              </td>
++              <td class="muted attr-status">
++                {% if r.active_token or r.pending %}
++                  {{ r.request_reason or "queued" }}
++                  {% if r.near_merge %} · near-merge{% endif %}
++                  {% if r.on_demand %} · on-demand{% endif %}
++                {% elif r.skip_reason %}
++                  skipped: {{ r.skip_reason }}
++                  {% if r.failed_error %} ({{ r.failed_error }}){% endif %}
++                {% elif r.failed_at %}
++                  failed: {{ r.failed_error or "unknown error" }}
++                {% endif %}
++              </td>
++              <td class="muted attr-status">{{ r.updated_at | timeago }}</td>
++            </tr>
++          {% endfor %}
++        </table>
++      {% endif %}
++      {% set rows_url = repo_path(project) ~ "/rows?status=" ~ (status or "") ~ "&ref=" ~ ((ref or "") | urlencode) %}
+       {% set rows_url = repo_path(project) ~ "/rows?status=" ~ (status or "") ~ "&ref=" ~ ((ref or "") | urlencode) %}
+       <div class="table-scroll">
+         <table class="builds">
 diff --git a/nixbot/nixbot/webhooks.py b/nixbot/nixbot/webhooks.py
-index ec7244c..c9995e3 100644
+index ec7244c..1ce2c90 100644
 --- a/nixbot/nixbot/webhooks.py
 +++ b/nixbot/nixbot/webhooks.py
 @@ -147,6 +147,10 @@ class ChangeRequest:
@@ -3308,3 +4919,39 @@ index ec7244c..c9995e3 100644
  
  
  def _actor(forge: str, payload: dict[str, Any]) -> str | None:
+@@ -193,10 +197,18 @@ class PrComment:
+     actor: str
+     command: str
+     args: str
++    # GitHub/Gitea comment.author_association (OWNER/MEMBER/COLLABORATOR
++    # authorize a `/refresh` without an extra permission lookup).
++    author_association: str | None = None
+ 
+ 
+ def _pr_comment(
+-    forge: str, repo_id: str, pr_number: int | None, actor: str | None, body: str
++    forge: str,
++    repo_id: str,
++    pr_number: int | None,
++    actor: str | None,
++    body: str,
++    author_association: str | None = None,
+ ) -> PrComment | None:
+     first = body.split("\n", 1)[0].strip()
+     m = _COMMAND_RE.match(first)
+@@ -209,6 +221,7 @@ def _pr_comment(
+         actor=actor,
+         command=m.group(1),
+         args=(m.group(2) or "").strip(),
++        author_association=author_association,
+     )
+ 
+ 
+@@ -231,6 +244,7 @@ def _parse_issue_comment(
+         issue.get("number"),
+         _actor(forge, payload),
+         comment.get("body") or "",
++        comment.get("author_association"),
+     )
+ 
+ 
