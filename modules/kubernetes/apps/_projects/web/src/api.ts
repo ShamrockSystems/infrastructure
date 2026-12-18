@@ -168,6 +168,7 @@ export interface RunActivityCounters {
   output_tokens: number;
   cache_read_tokens: number;
   context_pct: number;
+  context_tokens?: number;
   cost_usd: number;
 }
 

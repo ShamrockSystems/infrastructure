@@ -120,3 +120,18 @@ func TestLoadRunnerWebhookRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadRunnerWakeCompact(t *testing.T) {
+	t.Setenv("PROJECTS_WAKE_COMPACT_MIN_TOKENS", "")
+	t.Setenv("PROJECTS_WAKE_COMPACT_TIMEOUT", "")
+	cfg := LoadRunner()
+	if cfg.WakeCompactMinTokens != 20000 || cfg.WakeCompactTimeout != time.Minute {
+		t.Fatalf("defaults: min tokens %d, timeout %v", cfg.WakeCompactMinTokens, cfg.WakeCompactTimeout)
+	}
+	t.Setenv("PROJECTS_WAKE_COMPACT_MIN_TOKENS", "50000")
+	t.Setenv("PROJECTS_WAKE_COMPACT_TIMEOUT", "90s")
+	cfg = LoadRunner()
+	if cfg.WakeCompactMinTokens != 50000 || cfg.WakeCompactTimeout != 90*time.Second {
+		t.Fatalf("overrides: min tokens %d, timeout %v", cfg.WakeCompactMinTokens, cfg.WakeCompactTimeout)
+	}
+}

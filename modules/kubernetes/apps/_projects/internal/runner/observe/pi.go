@@ -941,6 +941,7 @@ func (l *PiLayer) apply(snap *model.RunActivity) {
 	}
 	c := l.counters
 	c.ContextPct = l.contextPct()
+	c.ContextTokens = l.contextTokens
 	snap.Counters = c
 	if l.lastText != "" {
 		snap.LastText = truncateRunes(redact.Redact(l.lastText), piLastTextMax)
