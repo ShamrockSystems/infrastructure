@@ -221,7 +221,7 @@ let
   #          pace independently: the runner probes Command Code's 5h and
   #          weekly windows (INFRA-117); a failed probe reads as quota
   #          unknown and counts as available, like any provider.
-  #   max_concurrent: Hydrogen is held to one at a time: the antigravity
+  #   max_concurrent: Helium is held to one at a time: the antigravity
   #          bridge warns that automation beyond one person's normal use
   #          risks the account. Flash Next is Strata's single request lane.
   #          Command Code is held to 2 per entry (4 across both): it is an
@@ -235,7 +235,7 @@ let
   #          wait longer than this, with more than 20K tokens of context,
   #          is compacted with pi-vcc before the wake. Nix-only like quota:
   #          the database can't override it (internal/catalog/overrides.go).
-  #   Tier 3 has two fallbacks after Hydrogen (2026-12-17): deepseek-max
+  #   Tier 3 has two fallbacks after Helium (2026-12-17): deepseek-max
   #   (Go's DeepSeek at max thinking) and deepseek-cc-max (Command Code).
   # Go is listed before Command Code at each tier so today's OpenCode Go
   # dispatch stays first and Command Code is the overflow fallback; both
@@ -253,10 +253,10 @@ let
         notes = "Claude Pro, through Claude Code's login";
       }
       {
-        id = "hydrogen";
-        label = "Gemini 4 Hydrogen · high";
+        id = "helium";
+        label = "Gemini Helium · high";
         tier = 3;
-        backend = "pi:antigravity/gemini-4-hydrogen:high";
+        backend = "pi:antigravity/gemini-helium-high:high";
         quota = "antigravity";
         cache_ttl = "5m";
         max_concurrent = 1;

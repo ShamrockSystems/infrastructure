@@ -20,8 +20,8 @@ Launch children with `scripts/spawn.sh`, not `hc run pi ...`.
 | pi + **OpenCode Go (free)** | `go:muse-ember-1.1-free:high` | free on Go, parallel | default parallel delegated coding |
 | pi + OpenCode Go (DeepSeek) | `go:deepseek-v4.1-flash:high` | Go subscription quota, parallel | fast open worker when free tier isn't enough |
 | pi + **Command Code (DeepSeek)** | `pi:commandcode/deepseek/deepseek-v4.1-flash:high` | Command Code subscription (Provider API plan), parallel | fast hosted worker; only this Command Code model is allowed |
-| pi + any provider | `pi:PROVIDER/MODEL[:LEVEL]`, e.g. `pi:antigravity/gemini-4-hydrogen` | varies | anything allowed below |
-| Antigravity CLI | `agy:gemini-4-hydrogen-high` | Google subscription | Gemini second opinion (prompts for approvals) |
+| pi + any provider | `pi:PROVIDER/MODEL[:LEVEL]`, e.g. `pi:antigravity/gemini-helium-high:high` | varies | anything allowed below |
+| Antigravity CLI | `agy:gemini-helium-high` | Google subscription | Gemini second opinion (prompts for approvals) |
 | hc templates | `hc run --bg --name X --cwd D pi\|claude\|agy "task"` | | `pi` = Strata Qwen `low`; takes no extra CLI flags |
 
 - **Model policy, providers and templates:** `docs/herdr/models.md` in the

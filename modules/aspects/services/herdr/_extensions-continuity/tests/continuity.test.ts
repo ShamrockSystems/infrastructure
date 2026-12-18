@@ -193,7 +193,7 @@ test("usage-probe parses Anthropic OAuth usage, Claude CLI usage, Agy JSON, Open
 					groups: [
 						{
 							name: "Gemini Models",
-							description: "Models within this group: Gemini 4 Hydrogen",
+							description: "Models within this group: Gemini Helium (High)",
 							buckets: [
 								{ window: "weekly", remaining_fraction: 0.8, reset_time: "2026-12-14T03:50:42Z" },
 								{ window: "5h", remaining_fraction: 0.0, reset_time: "2026-12-09T06:30:00Z" },
@@ -203,7 +203,7 @@ test("usage-probe parses Anthropic OAuth usage, Claude CLI usage, Agy JSON, Open
 				},
 			},
 		}),
-		{ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+		{ id: "gemini-helium-high", name: "Gemini Helium (High)" },
 	);
 	assert.equal(agySnap?.status, "exhausted");
 	assert.equal(agySnap?.resetAtMs, Date.parse("2026-12-09T06:30:00Z"));
@@ -929,7 +929,7 @@ test("e2e: antigravity transient capacity notice (probe says available) uses sho
 	const start = Date.now();
 	const ctx = await createTestSession({
 		providerId: "antigravity",
-		modelId: "gemini-4-hydrogen",
+		modelId: "gemini-helium-high",
 		retryEnabled: false,
 		capacityDelayMs: 40,
 		probeOverride: async () => ({
@@ -966,7 +966,7 @@ test("e2e: antigravity transient capacity notice (probe says available) uses sho
 test("e2e: short cooldown recovers across claude-bridge, antigravity, and native providers", async () => {
 	const ctx = await createTestSession({
 		providerId: "antigravity",
-		modelId: "gemini-4-hydrogen",
+		modelId: "gemini-helium-high",
 		probeOverride: async () => ({
 			provider: "antigravity",
 			status: "unknown",
@@ -1000,7 +1000,7 @@ test("e2e: antigravity huge cooldown (153h) fails fast without waiting", async (
 	const start = Date.now();
 	const ctx = await createTestSession({
 		providerId: "antigravity",
-		modelId: "gemini-4-hydrogen",
+		modelId: "gemini-helium-high",
 		retryEnabled: false,
 		probeOverride: async () => undefined,
 		respond: async () => ({
@@ -1052,7 +1052,7 @@ test("e2e: claude-bridge Retry-After header takes priority over wall-clock error
 test("e2e: permanent auth error fails fast with zero extension retries", async () => {
 	const ctx = await createTestSession({
 		providerId: "antigravity",
-		modelId: "gemini-4-hydrogen",
+		modelId: "gemini-helium-high",
 		respond: async () => ({
 			stopReason: "error",
 			errorMessage: "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn.",
@@ -1244,7 +1244,7 @@ test("e2e: /continuity usage text includes Command Code", async () => {
 	process.env.PATH = emptyHome;
 	const ctx = await createTestSession({
 		providerId: "antigravity",
-		modelId: "gemini-4-hydrogen",
+		modelId: "gemini-helium-high",
 		respond: async () => ({
 			stopReason: "stop",
 			content: [{ type: "text", text: "ok" }],
@@ -1271,7 +1271,7 @@ test("e2e: /continuity usage text includes Command Code", async () => {
 test("e2e: /continuity command controls off/on/max-wait/status", async () => {
 	const ctx = await createTestSession({
 		providerId: "antigravity",
-		modelId: "gemini-4-hydrogen",
+		modelId: "gemini-helium-high",
 		respond: async () => ({
 			stopReason: "stop",
 			content: [{ type: "text", text: "ok" }],

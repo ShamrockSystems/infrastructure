@@ -14,7 +14,7 @@ package catalog
 // not a dispatch policy, so there is nothing for the operator to tune live. A max_concurrent override may go
 // above the Nix default (Apply warns about it); it can't be 0, which in Nix
 // means unlimited, so an edit can't silently lift a cap such as
-// Hydrogen's.
+// Helium's.
 //
 // Every field is a pointer: nil means "use the Nix default", so a
 // legitimate zero (pace_slack_pct = 0) is not mistaken for unset.
