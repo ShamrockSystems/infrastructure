@@ -1,0 +1,44 @@
+{
+  "action": "edited",
+  "number": 135,
+  "changes": {
+    "title": {
+      "from": "SECRET_OLD_TITLE_MARKER"
+    }
+  },
+  "pull_request": {
+    "number": 135,
+    "html_url": "https://github.com/ShamrockSystems/infrastructure/pull/135",
+    "state": "open",
+    "title": "SECRET_TITLE_MARKER",
+    "body": "SECRET_BODY_MARKER",
+    "merged": false,
+    "author_association": "NONE",
+    "user": {
+      "login": "shamrock-agents[bot]",
+      "type": "Bot"
+    },
+    "head": {
+      "ref": "agent/infra-55",
+      "sha": "abc123",
+      "label": "ShamrockSystems:agent/infra-55"
+    },
+    "base": {
+      "ref": "main",
+      "sha": "def456"
+    }
+  },
+  "repository": {
+    "name": "infrastructure",
+    "full_name": "ShamrockSystems/infrastructure",
+    "html_url": "https://github.com/ShamrockSystems/infrastructure",
+    "url": "https://api.github.com/repos/ShamrockSystems/infrastructure",
+    "owner": {
+      "login": "ShamrockSystems"
+    }
+  },
+  "sender": {
+    "login": "GreenCappuccino",
+    "type": "User"
+  }
+}

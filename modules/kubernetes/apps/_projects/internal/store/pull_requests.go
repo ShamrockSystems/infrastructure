@@ -163,6 +163,10 @@ type PRQueueEjection struct {
 	TicketKey string `json:"ticket_key"`
 	PRURL     string `json:"pr_url"`
 	Number    int    `json:"number"`
+	// Reason is the dequeue reason for the note; empty means
+	// QueueMissedWebhookReason. A lower stack layer ejected with its armed
+	// upper layer carries StackEjectedReason (INFRA-142).
+	Reason string `json:"reason,omitempty"`
 }
 
 // PRReportResult summarizes RecordPullRequests.
@@ -205,6 +209,19 @@ func (s *Store) RecordPullRequests(ctx context.Context, r model.PRReport) (PRRep
 				TicketKey: ch.TicketKey, PRURL: ch.PRURL, Number: ch.Number,
 			})
 		}
+	}
+	// An ejected armed stack layer takes the layers below it that its arm
+	// covered (INFRA-142): label those no longer queued as well.
+	stackEjections, err := s.fanOutStackEjections(ctx, project.ID, r, res.QueueEjections)
+	if err != nil {
+		return res, err
+	}
+	for _, ej := range stackEjections {
+		res.QueueEjections = append(res.QueueEjections, ej)
+		res.Changes = append(res.Changes, PRChange{
+			TicketKey: ej.TicketKey, PRURL: ej.PRURL, Number: ej.Number,
+			QueueLabelAdded: true, QueueEjected: true,
+		})
 	}
 	for _, raw := range r.Closed {
 		ch, ticketID, ok, err := s.closePullRequest(ctx, project.ID, raw)
@@ -446,6 +463,20 @@ func (s *Store) recordPullRequest(ctx context.Context, projectID string, o model
 		}
 	}
 
+	// Stack membership (INFRA-142) follows the probe only when it read it;
+	// an older runner or a failed stack read keeps the stored membership.
+	if o.StackKnown {
+		var want *model.PRStack
+		if o.Stack != nil {
+			want = o.Stack.Clean()
+		}
+		if !hadRow || !prev.Stack.Equal(want) {
+			if err := writePullRequestStackTx(ctx, tx, url, want); err != nil {
+				return PRChange{}, "", "", err
+			}
+		}
+	}
+
 	// Remember the head GitHub reports armed as the last armed head even if
 	// the runner's arm report was lost (backstop for a missed report), so a
 	// later ejection on that head can still be detected.
@@ -623,6 +654,22 @@ func reconcileLabelTx(ctx context.Context, tx pgx.Tx, t lockedTicket) (added, re
 	return want && !has, has && !want, clearManual, nil
 }
 
+// writePullRequestStackTx stores st as the row's stack membership, or clears
+// it (stack_number 0) when st is nil.
+func writePullRequestStackTx(ctx context.Context, tx pgx.Tx, url string, st *model.PRStack) error {
+	var s model.PRStack
+	if st != nil {
+		s = *st
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE pull_requests
+		SET stack_number = $2, stack_position = $3, stack_size = $4, stack_base_ref = $5, stack_base_sha = $6,
+		    updated_at = now()
+		WHERE pr_url = $1
+	`, url, s.Number, s.Position, s.Size, s.BaseRef, s.BaseSHA)
+	return err
+}
+
 // normalizeLabels trims, drops empties and duplicates, and sorts GitHub PR
 // labels, so equal sets compare equal.
 func normalizeLabels(in []string) []string {
@@ -656,16 +703,22 @@ const pullRequestColumns = `
 	pr.cross_repo, pr.author, pr.draft, pr.mergeable, COALESCE(pr.github_labels, '{}'), pr.conflict_files,
 	pr.conflict_since, pr.checked_at,
 	pr.attempts, pr.last_attempt_head, pr.last_attempt_base, COALESCE(pr.last_attempt_run_id, ''),
-	pr.manual_reason, pr.armed_head_sha, pr.armed_at, pr.queue_state, pr.updated_at`
+	pr.manual_reason, pr.armed_head_sha, pr.armed_at, pr.queue_state, pr.updated_at,
+	pr.stack_number, pr.stack_position, pr.stack_size, pr.stack_base_ref, pr.stack_base_sha`
 
 func scanPullRequest(row pgx.Row) (model.PullRequest, error) {
 	var pr model.PullRequest
+	var st model.PRStack
 	err := row.Scan(&pr.PRURL, &pr.TicketID, &pr.TicketKey, &pr.Number, &pr.HeadRef, &pr.HeadSHA, &pr.BaseRef, &pr.BaseSHA,
 		&pr.CrossRepo, &pr.Author, &pr.Draft, &pr.Mergeable, &pr.GitHubLabels, &pr.ConflictFiles, &pr.ConflictSince, &pr.CheckedAt,
 		&pr.Attempts, &pr.LastAttemptHead, &pr.LastAttemptBase, &pr.LastAttemptRunID,
-		&pr.ManualReason, &pr.ArmedHeadSHA, &pr.ArmedAt, &pr.QueueState, &pr.UpdatedAt)
+		&pr.ManualReason, &pr.ArmedHeadSHA, &pr.ArmedAt, &pr.QueueState, &pr.UpdatedAt,
+		&st.Number, &st.Position, &st.Size, &st.BaseRef, &st.BaseSHA)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pr, ErrNotFound
+	}
+	if st.Number > 0 {
+		pr.Stack = &st
 	}
 	if pr.ConflictFiles == nil {
 		pr.ConflictFiles = []string{}

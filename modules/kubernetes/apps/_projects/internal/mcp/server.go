@@ -182,7 +182,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_board",
-		Description: "Get a compact Kanban summary for a project (epics + ticket keys, statuses, labels, leases, active run counts, parent keys, subtask progress and dependency-blocked state with blocker keys, plus each open PR's stored number, head/base SHA, draft, mergeable state and GitHub labels).",
+		Description: "Get a compact Kanban summary for a project (epics + ticket keys, statuses, labels, leases, active run counts, parent keys, subtask progress and dependency-blocked state with blocker keys, plus each open PR's stored number, head/base SHA, draft, mergeable state, GitHub labels and native stack layer; stacks lists the stacked-PR groups with positions, needs_stack_rebase and stack_conflict).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args boardArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -203,6 +203,11 @@ func (s *Server) registerTools() {
 		if err != nil {
 			return errResult(err.Error())
 		}
+		prList := make([]model.PullRequest, 0, len(prs))
+		for _, pr := range prs {
+			prList = append(prList, pr)
+		}
+		stacks := model.StackGroups(prList)
 		columns := map[model.TicketStatus][]model.TicketSummary{}
 		for _, st := range model.AllStatuses {
 			columns[st] = []model.TicketSummary{}
@@ -231,6 +236,7 @@ func (s *Server) registerTools() {
 			}
 			if pr, ok := prs[t.ID]; ok {
 				summary.PR = pr.Summary()
+				summary.PR.Stack = model.StackSummaryFor(stacks, pr)
 			}
 			columns[t.Status] = append(columns[t.Status], summary)
 		}
@@ -238,6 +244,8 @@ func (s *Server) registerTools() {
 			"project": proj,
 			"epics":   epics,
 			"columns": columns,
+			// Native GitHub stacked-PR groups (INFRA-142): read-only.
+			"stacks": stacks,
 		})
 	})
 
@@ -296,7 +304,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_ticket",
-		Description: "Get full ticket details, relations (parent, subtasks, blocked_by, blocks, dependency_blocked), lease status, active runs (each with activity_line, children_active and activity_at), audit events, and recent messages from its ticket thread. For tickets labelled ci-main it also returns a read-only derived ci section: the project/branch main-CI state (state, why, head_sha, red_since, last_green_sha, stuck_since, unknown_reason) and each CI-Fingerprint line's status (failing/covered/cleared, current head sha, age), computed on read from ci_status/ci_failures; the ticket body keeps the static evidence.",
+		Description: "Get full ticket details, relations (parent, subtasks, blocked_by, blocks, dependency_blocked), lease status, active runs (each with activity_line, children_active and activity_at), audit events, and recent messages from its ticket thread. For tickets labelled ci-main it also returns a read-only derived ci section: the project/branch main-CI state (state, why, head_sha, red_since, last_green_sha, stuck_since, unknown_reason) and each CI-Fingerprint line's status (failing/covered/cleared, current head sha, age), computed on read from ci_status/ci_failures; the ticket body keeps the static evidence. A PR in a native GitHub stack has pull_request.stack (its layer) and a stack section (the whole group, bottom first).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args keyArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -320,6 +328,18 @@ func (s *Server) registerTools() {
 		}
 		if got, err := s.store.GetPullRequestForTicket(ctx, t.ID); err == nil {
 			resp["pull_request"] = got
+			// A stacked PR also gets its whole stack group (INFRA-142).
+			if got.IsStacked() {
+				if groups, err := s.store.ListStackGroups(ctx, t.ProjectSlug); err == nil {
+					for _, g := range groups {
+						if g.Number == got.Stack.Number {
+							resp["stack"] = g
+						}
+					}
+				} else {
+					return errResult(err.Error())
+				}
+			}
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return errResult(err.Error())
 		}
@@ -959,7 +979,8 @@ func (s *Server) registerOrchestrationTools() {
 			"too long for a review, plus in-review PRs changed since their last review for a delta re-review; conflicted tickets are left out), changes_requested (a review asked for changes; conflict:true when its PR " +
 			"conflicts), ready (free to dispatch), unreported (runs that ended without reporting or failed), in_flight (active runs, each with activity_line, " +
 			"children_active and activity_at from the run's latest activity snapshot). " +
-			"Items carry parent_key and subtask_total/subtask_done when the ticket is a subtask or parent. Leased tickets and tickets with active " +
+			"Items carry parent_key and subtask_total/subtask_done when the ticket is a subtask or parent; a native stacked PR's pr.stack has its number, position, size, " +
+			"base and needs_stack_rebase/stack_conflict, and stacks lists the stack groups (information only: stacked PRs are never conflict-fixed or armed automatically). Leased tickets and tickets with active " +
 			"runs are left out. Also includes ci: main-branch CI state (branch, head_sha, head_age_min, state, why, red_since, last_green_sha, " +
 			"last_finished_sha, stuck_since, updated_at, unknown_reason) and items: only confirmed actionable failures (fingerprint, kind, name, " +
 			"conclusion, details_url, head_sha, first_bad_sha, first_seen_at, confirmed, culprit_pr, culprit_ticket) with covered_by from the open " +

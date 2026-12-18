@@ -710,9 +710,13 @@ func (s *InternalServer) handleRunnerPRs(w http.ResponseWriter, r *http.Request)
 	// has labelled the ticket queue-failed and marked the head ejected; post
 	// the same kind of thread note once per ejected head.
 	for _, ej := range res.QueueEjections {
+		reason := ej.Reason
+		if reason == "" {
+			reason = store.QueueMissedWebhookReason
+		}
 		if s.lifecycle != nil {
 			if _, err := s.lifecycle.MarkQueueFailed(r.Context(), ej.TicketKey, ej.PRURL, "", ej.Number,
-				store.QueueMissedWebhookReason, nil); err != nil {
+				reason, nil); err != nil {
 				slog.Warn("runner: queue ejection label/note failed", "ticket", ej.TicketKey, "err", err)
 			}
 			continue
@@ -722,7 +726,7 @@ func (s *InternalServer) handleRunnerPRs(w http.ResponseWriter, r *http.Request)
 			slog.Warn("runner: queue ejection note: ticket lookup failed", "ticket", ej.TicketKey, "err", err)
 			continue
 		}
-		s.noteTicket(r.Context(), t, lifecycle.QueueFailedMessage(ej.Number, store.QueueMissedWebhookReason, nil, ""))
+		s.noteTicket(r.Context(), t, lifecycle.QueueFailedMessage(ej.Number, reason, nil, ""))
 	}
 	writeJSON(w, http.StatusOK, res)
 }

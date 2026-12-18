@@ -31,13 +31,20 @@ const (
 	TypeGithubPullRequestDequeued          = "github.pull_request.dequeued"
 	TypeGithubPullRequestAutoMergeEnabled  = "github.pull_request.auto_merge_enabled"
 	TypeGithubPullRequestAutoMergeDisabled = "github.pull_request.auto_merge_disabled"
-	TypeGithubPullRequestReviewSubmitted   = "github.pull_request_review.submitted"
-	TypeGithubCheckRunCreated              = "github.check_run.created"
-	TypeGithubCheckRunCompleted            = "github.check_run.completed"
-	TypeGithubCheckSuiteRequested          = "github.check_suite.requested"
-	TypeGithubCheckSuiteCompleted          = "github.check_suite.completed"
-	TypeGithubIssueCommentCreated          = "github.issue_comment.created"
-	TypeGithubPush                         = "github.push"
+	// TypeGithubPullRequestStacked: the PR joined a native GitHub stack
+	// (the webhook's "stacked" action, INFRA-142).
+	TypeGithubPullRequestStacked = "github.pull_request.stacked"
+	// TypeGithubPullRequestEdited is recorded only for a base retarget (the
+	// "edited" action with changes.base); title/body edits are ignored and
+	// never carried (INFRA-142).
+	TypeGithubPullRequestEdited          = "github.pull_request.edited"
+	TypeGithubPullRequestReviewSubmitted = "github.pull_request_review.submitted"
+	TypeGithubCheckRunCreated            = "github.check_run.created"
+	TypeGithubCheckRunCompleted          = "github.check_run.completed"
+	TypeGithubCheckSuiteRequested        = "github.check_suite.requested"
+	TypeGithubCheckSuiteCompleted        = "github.check_suite.completed"
+	TypeGithubIssueCommentCreated        = "github.issue_comment.created"
+	TypeGithubPush                       = "github.push"
 	// TypeGithubPullRequestMergeability is synthetic: the runner's PR probe
 	// (INFRA-73) saw a PR start or stop conflicting with its base, or its
 	// conflicting files change. GitHub sends no webhook for that.
@@ -150,6 +157,13 @@ type MessagePostedData struct {
 // payload, so merge_sha and actor are preserved and data.reconciled=true.
 // Legacy runner-reconciled:<prURL> synthetic events are historical only; no
 // producer remains.
+//
+// BaseRef/BaseSHA are the PR's direct base (a lower layer's branch for a
+// stacked PR); PreviousBaseRef/PreviousBaseSHA are set on an edited base
+// retarget. Stack is the native GitHub stack membership from
+// pull_request.stack (or the stacked action's top-level stack), nil for a
+// standalone PR (INFRA-142). They are normalized fields only: no title,
+// body or other payload text.
 type PullRequestData struct {
 	Number         int    `json:"number,omitempty"`
 	Merged         bool   `json:"merged,omitempty"`
@@ -161,6 +175,12 @@ type PullRequestData struct {
 	Branch         string `json:"branch,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 	Reconciled     bool   `json:"reconciled,omitempty"`
+
+	BaseRef         string         `json:"base_ref,omitempty"`
+	BaseSHA         string         `json:"base_sha,omitempty"`
+	PreviousBaseRef string         `json:"previous_base_ref,omitempty"`
+	PreviousBaseSHA string         `json:"previous_base_sha,omitempty"`
+	Stack           *model.PRStack `json:"stack,omitempty"`
 }
 
 // PullRequestMergeabilityData is the payload of

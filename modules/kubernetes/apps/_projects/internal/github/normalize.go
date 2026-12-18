@@ -73,6 +73,20 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 		if typ == "" {
 			return Normalized{}, false, nil
 		}
+		// edited is only recorded as a base retarget (a stack layer
+		// retargeted after the layer below merged, or a manual change of
+		// base); title and body edits are not events here (INFRA-142).
+		prevBaseRef, prevBaseSHA := "", ""
+		if typ == events.TypeGithubPullRequestEdited {
+			if p.Changes.Base == nil {
+				return Normalized{}, false, nil
+			}
+			prevBaseRef = clipRef(p.Changes.Base.Ref.From)
+			prevBaseSHA = clipSHA(p.Changes.Base.SHA.From)
+			if prevBaseRef == "" && prevBaseSHA == "" {
+				return Normalized{}, false, nil
+			}
+		}
 		pr := p.PullRequest
 		n := base(p.Repository, eventName)
 		n.Type = typ
@@ -90,15 +104,20 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 			mergedAt = strings.TrimSpace(pr.MergedAt)
 		}
 		n.Data = events.PullRequestData{
-			Number:         n.Number,
-			Merged:         n.Merged,
-			HeadSHA:        pr.Head.SHA,
-			MergeSHA:       mergeSHA,
-			MergeCommitSHA: mergeSHA,
-			MergedAt:       mergedAt,
-			Actor:          login,
-			Branch:         n.Branch,
-			Reason:         clipPullRequestReason(firstNonEmpty(p.Reason, pr.Reason)),
+			Number:          n.Number,
+			Merged:          n.Merged,
+			HeadSHA:         pr.Head.SHA,
+			MergeSHA:        mergeSHA,
+			MergeCommitSHA:  mergeSHA,
+			MergedAt:        mergedAt,
+			Actor:           login,
+			Branch:          n.Branch,
+			Reason:          clipPullRequestReason(firstNonEmpty(p.Reason, pr.Reason)),
+			BaseRef:         clipRef(pr.Base.Ref),
+			BaseSHA:         clipSHA(pr.Base.SHA),
+			PreviousBaseRef: prevBaseRef,
+			PreviousBaseSHA: prevBaseSHA,
+			Stack:           normalizeStack(pr.Stack, p.Stack),
 		}
 		return n, true, nil
 
@@ -399,6 +418,10 @@ func pullRequestType(action string) string {
 		return events.TypeGithubPullRequestAutoMergeEnabled
 	case "auto_merge_disabled":
 		return events.TypeGithubPullRequestAutoMergeDisabled
+	case "stacked":
+		return events.TypeGithubPullRequestStacked
+	case "edited":
+		return events.TypeGithubPullRequestEdited
 	default:
 		return ""
 	}
@@ -418,15 +441,67 @@ func clipPullRequestReason(raw string) string {
 	return string(s)
 }
 
+// maxRefLen bounds a branch name taken from a payload (git allows long
+// refs; ours are short). SHAs are 40 or 64 hex characters.
+const (
+	maxRefLen = 255
+	maxSHALen = 64
+)
+
+// clipRef trims a ref name and drops one longer than maxRefLen or with
+// control characters, so only a plausible branch name reaches the log.
+func clipRef(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) > maxRefLen || strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return ""
+	}
+	return s
+}
+
+var shaPattern = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+
+// clipSHA keeps a hex commit SHA and drops anything else.
+func clipSHA(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > maxSHALen || !shaPattern.MatchString(s) {
+		return ""
+	}
+	return strings.ToLower(s)
+}
+
+// normalizeStack turns the payload's stack object into the stored shape:
+// pull_request.stack first (present on every lifecycle event while the PR
+// is in a stack), else the stacked action's top-level stack. nil for a
+// standalone PR or an object without a stack number and position.
+func normalizeStack(objs ...*stackObject) *model.PRStack {
+	for _, s := range objs {
+		if s == nil {
+			continue
+		}
+		st := &model.PRStack{
+			Number: s.Number, Position: s.Position, Size: s.Size,
+			BaseRef: clipRef(s.Base.Ref), BaseSHA: clipSHA(s.Base.SHA),
+		}
+		if st.Valid() {
+			return st
+		}
+	}
+	return nil
+}
+
 var mergeQueueBranchPattern = regexp.MustCompile(`^gh-readonly-queue/(.+)/pr-([0-9]+)-([0-9a-fA-F]+)$`)
 
-// mergeQueuePRNumber parses PR N from a merge-group head branch
-// gh-readonly-queue/<base>/pr-<N>-<sha>. The branch names the merge group's
-// last PR, which is exact only while the queue's maximum group size is 1
-// (INFRA-121's initial setting); larger groups cannot be mapped from the
-// branch alone. A check_run/check_suite on the queue commit arrives with an
-// empty pull_requests list, so this is how its result attaches to PR N and
-// its ticket. No merge_group webhook subscription is needed for that.
+// mergeQueuePRNumber parses PR N from a merge-queue entry's head branch
+// gh-readonly-queue/<base>/pr-<N>-<sha>. Every queue entry gets its own
+// branch built on the previous entry's head, so the branch names exactly
+// one PR. That holds for native stacks too: the INFRA-141 pilot saw a
+// 3-layer stack enter as 3 entries on pr-220-<main>, pr-221-<head of 220's
+// entry> and pr-222-<head of 221's entry>, each with its own nixbot checks
+// (max_entries_to_build=1), so a queue check maps to the layer it ran for
+// and its ticket. A failure on layer N's branch is attributed to N, not to
+// the whole group. A check_run/check_suite on the queue commit arrives with
+// an empty pull_requests list, so this is how its result attaches to PR N
+// and its ticket. No merge_group webhook subscription is needed for that.
 func mergeQueuePRNumber(branch string) int {
 	m := mergeQueueBranchPattern.FindStringSubmatch(strings.TrimSpace(branch))
 	if len(m) != 4 {
@@ -522,16 +597,37 @@ type head struct {
 	SHA string `json:"sha"`
 }
 
+// stackObject is GitHub's stack membership on a pull request (REST and
+// webhooks): {"id", "number", "position", "size", "base": {"ref", "sha"}}.
+// The id is not decoded: REST/webhooks and GraphQL use different ids for
+// one stack, so the per-repository number is the key.
+type stackObject struct {
+	Number   int `json:"number"`
+	Position int `json:"position"`
+	Size     int `json:"size"`
+	Base     struct {
+		Ref string `json:"ref"`
+		SHA string `json:"sha"`
+	} `json:"base"`
+}
+
 type pullRequest struct {
-	Number            int    `json:"number"`
-	HTMLURL           string `json:"html_url"`
-	Merged            bool   `json:"merged"`
-	MergeCommitSHA    string `json:"merge_commit_sha"`
-	MergedAt          string `json:"merged_at"`
-	AuthorAssociation string `json:"author_association"`
-	Reason            string `json:"reason"`
-	User              user   `json:"user"`
-	Head              head   `json:"head"`
+	Number            int          `json:"number"`
+	HTMLURL           string       `json:"html_url"`
+	Merged            bool         `json:"merged"`
+	MergeCommitSHA    string       `json:"merge_commit_sha"`
+	MergedAt          string       `json:"merged_at"`
+	AuthorAssociation string       `json:"author_association"`
+	Reason            string       `json:"reason"`
+	User              user         `json:"user"`
+	Head              head         `json:"head"`
+	Base              head         `json:"base"`
+	Stack             *stackObject `json:"stack"`
+}
+
+// fromChange is one changed field of an edited payload: only `from`.
+type fromChange struct {
+	From string `json:"from"`
 }
 
 type pullRequestPayload struct {
@@ -539,8 +635,18 @@ type pullRequestPayload struct {
 	Number      int         `json:"number"`
 	Reason      string      `json:"reason"`
 	PullRequest pullRequest `json:"pull_request"`
-	Repository  repository  `json:"repository"`
-	Sender      user        `json:"sender"`
+	// Stack is the stacked action's top-level stack object.
+	Stack *stackObject `json:"stack"`
+	// Changes is decoded for the base retarget only; title/body changes
+	// are left out so their text never reaches an event.
+	Changes struct {
+		Base *struct {
+			Ref fromChange `json:"ref"`
+			SHA fromChange `json:"sha"`
+		} `json:"base"`
+	} `json:"changes"`
+	Repository repository `json:"repository"`
+	Sender     user       `json:"sender"`
 }
 
 type review struct {

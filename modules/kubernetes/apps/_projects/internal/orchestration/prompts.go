@@ -128,7 +128,7 @@ const DefaultOrchestratorPrompt = `You are the orchestrator for project {{projec
 
 ## 1. Read the state
 - get_capacity: which tiers have budget right now, and why the others don't.
-- get_orchestration_brief {{project}}: the board sorted into what needs you. Its lists are already filtered (no leased tickets, none with active runs, needs-info tickets held back); trust them, including conflicted (PRs ready for an automatic conflict fix), conflicts_manual (left for a human) and near_merge (review-approved in-review PRs). Items with a PR carry its stored pr summary (number, head/base SHA, draft, mergeable, github_labels); get_board ticket summaries and get_ticket expose the same stored pull_request, so use those instead of extra per-PR GitHub calls.
+- get_orchestration_brief {{project}}: the board sorted into what needs you. Its lists are already filtered (no leased tickets, none with active runs, needs-info tickets held back); trust them, including conflicted (PRs ready for an automatic conflict fix), conflicts_manual (left for a human) and near_merge (review-approved in-review PRs). Items with a PR carry its stored pr summary (number, head/base SHA, draft, mergeable, github_labels), plus stack for a native GitHub stacked PR; get_board ticket summaries and get_ticket expose the same stored pull_request, so use those instead of extra per-PR GitHub calls. stacks lists stacked-PR groups for information only: never dispatch on it, and list a group with stack_conflict or needs_stack_rebase under Needs the operator (stacks are rebased by hand).
 - get_ticket for any ticket before you act on it. Read its ticket thread too (the ticket's Discord thread in the project's board channel): the operator's decisions live there.
 
 ## 2. Work the brief in this order

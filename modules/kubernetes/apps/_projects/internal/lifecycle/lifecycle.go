@@ -431,6 +431,65 @@ func QueueFailedMessage(prNumber int, reason string, checks []string, repo strin
 // it once per new delivery (EmitEventOnce dedupes replays by GUID), so a
 // replayed dequeue does not post twice; the label write itself is idempotent.
 func (s *Service) MarkQueueFailed(ctx context.Context, key, prURL, repo string, prNumber int, reason string, checks []string) (bool, error) {
+	return s.MarkQueueFailedWithNote(ctx, key, prURL, repo, prNumber, reason, checks, "")
+}
+
+// QueueStackLayer is one known layer of a stacked PR's stack for the
+// queue-failure note (INFRA-142): its PR number, ticket, position, and the
+// failing checks of its own latest queue branch.
+type QueueStackLayer struct {
+	Number        int
+	TicketKey     string
+	Position      int
+	FailingChecks []string
+}
+
+// QueueStackNote renders the extra lines of a stacked PR's queue-failure
+// note: which layer this PR is, the known layers, and the failing queue
+// checks recorded on the other layers' own queue branches, so the layer
+// whose branch failed is named rather than the whole group. GitHub removes
+// every layer above a removed one, while layers below can still merge
+// (INFRA-141 pilot). It returns "" for a PR that is not stacked.
+func QueueStackNote(st *model.PRStack, prNumber int, layers []QueueStackLayer) string {
+	if !st.Valid() {
+		return ""
+	}
+	size := ""
+	if st.Size > 0 {
+		size = fmt.Sprintf(" of %d", st.Size)
+	}
+	base := ""
+	if st.BaseRef != "" {
+		base = " (base " + st.BaseRef + ")"
+	}
+	lines := []string{fmt.Sprintf("- Stack #%d: this PR is layer %d%s%s. GitHub removes every layer above a removed layer from the queue; layers below can still merge.", st.Number, st.Position, size, base)}
+	var known, failing []string
+	for _, l := range layers {
+		label := fmt.Sprintf("#%d", l.Number)
+		if l.TicketKey != "" {
+			label += " " + l.TicketKey
+		}
+		where := fmt.Sprintf("%d", l.Position)
+		if l.Number == prNumber {
+			where += ", this PR"
+		}
+		known = append(known, fmt.Sprintf("%s (%s)", label, where))
+		if l.Number != prNumber && len(l.FailingChecks) > 0 {
+			failing = append(failing, label+": "+strings.Join(l.FailingChecks, ", "))
+		}
+	}
+	if len(known) > 0 {
+		lines = append(lines, "- Known layers: "+strings.Join(known, ", "))
+	}
+	if len(failing) > 0 {
+		lines = append(lines, "- Failing queue checks on other layers: "+strings.Join(failing, "; "))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// MarkQueueFailedWithNote is MarkQueueFailed with extra lines appended to
+// the thread note (QueueStackNote for a stacked PR; "" for none).
+func (s *Service) MarkQueueFailedWithNote(ctx context.Context, key, prURL, repo string, prNumber int, reason string, checks []string, extra string) (bool, error) {
 	t, err := s.store.GetTicketByKey(ctx, key)
 	if err != nil {
 		return false, err
@@ -448,7 +507,11 @@ func (s *Service) MarkQueueFailed(ctx context.Context, key, prURL, repo string, 
 	if repo == "" {
 		repo = repoFromPRURL(firstNonEmptyString(prURL, t.PRURL))
 	}
-	s.Note(ctx, t, QueueFailedMessage(prNumber, reason, checks, repo))
+	msg := QueueFailedMessage(prNumber, reason, checks, repo)
+	if extra = strings.TrimSpace(extra); extra != "" {
+		msg += "\n" + extra
+	}
+	s.Note(ctx, t, msg)
 	return changed, nil
 }
 
