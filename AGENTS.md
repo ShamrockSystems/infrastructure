@@ -54,11 +54,19 @@ Root: `flake.nix`; shared data `ipam/default.nix` (address plan),
 - **Remote login shell:** `shamrock` (`<host>-ops`) uses `nushell` (`ls` is a
   table; wrap POSIX pipelines in `bash -c '...'`); `agent-ro` (`ssh <host>`)
   uses POSIX `bash`. ssh commands print one plain line.
+- **Public repository and protected branches.** The repository is public:
+  nothing sensitive in commits, docs, issues or PR bodies. `main` and
+  `manifests` are enforced protected branches (GitHub rulesets, applied by
+  the operator, not this repo). Merges to `main` go only through the merge
+  queue after the operator's approval, as normal merge commits, with no
+  bypass actors; the `shamrock-agents` app is not a bypass actor, cannot edit
+  protections and cannot approve. nixbot builds same-repo PRs automatically
+  and ignores fork PRs.
 - **Commits:** imperative subject stating the outcome, wrapped body explaining
   why; match `git log`.
 - **PRs:** open one for finished work without asking, with the commit's why;
-  never push to `main`, merge or approve a PR. The operator merges; changes
-  deploy once merged—say so while a deploy waits. Treat `main` as protected.
+  never push to `main`, merge, approve, or bypass protections. The operator
+  approves; changes deploy once merged—say so while a deploy waits.
   Rebase onto `origin/main` before pushing; force-push only your own unmerged
   topic branch (`--force-with-lease`), never `main` or others'. Push after
   `nix eval` or `just build` succeeds, never secrets or decrypted output.
@@ -74,9 +82,9 @@ These machines are live, and greennet is the router for the home network.
   `just check`, `just tofu plan <stack>`, `just arista diff`,
   `just easysmart diff`, `just k8s render --dry-run`, `just build <h>`,
   committing, pushing topic branches and opening PRs (see Conventions).
-- **Never:** pushing to `main`, merging your own PR, or approving a PR;
-  running `just bao` recipes (OpenBao's shares and root token are the
-  operator's, on their workstation).
+- **Never:** pushing to `main`, merging your own PR, approving a PR, or
+  bypassing branch protections; running `just bao` recipes (OpenBao's shares
+  and root token are the operator's, on their workstation).
 - **Ask the operator first:** `just test` / `switch` / `offline-*` /
   `pi-switch`, `arista apply`, `easysmart apply`, `tofu apply`,
   `secrets-rekey`, `ha-provision`, `mtls *`, `k8s render` (Argo deploys

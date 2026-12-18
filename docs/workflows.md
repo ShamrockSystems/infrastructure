@@ -20,10 +20,28 @@ it.
 | Agent Kubernetes admin grant | the same with `herdr-grant k8s`. Break-glass: `just k8s agent-grant [ttl=30m] [cluster]`, `just k8s agent-revoke [cluster]` |
 | Kubernetes PKI and kubeconfigs | `just k8s pki-init [cluster]` (once), `just k8s kubeconfig <name>`, `just k8s agent-kubeconfig` |
 | OpenBao unseal shares, root token, operator login | `just bao init` (once), `just bao rekey` (then bump `unsealGeneration`), `just bao unseal`, `just bao root` (break-glass subshell), `just bao bootstrap`: operator workstation only |
-| Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect and open a PR; once merged, CI renders it into `manifests`. By hand: `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
+| Kubernetes day-2 apps (Argo CD) | add the app aspect to the cluster's aspect and open a PR; once merged, CI renders it into the protected `manifests` branch that Argo CD syncs (Argo reads the public repository with its retained read-only SSH deploy key, `git@github.com:ShamrockSystems/infrastructure.git`). By hand: `just k8s render [cluster]` (`--dry-run` to see the diff; a real render first pushes the environment's Nix images to the cluster's cache) |
 | Push day-2 Nix images to the cluster's cache | `just k8s cache-push [cluster]` |
-| CI (nixbot) | open a PR: nixbot posts a check run per `checks` attribute. Run the same set locally with `nix flake check`, or one with `nix build .#checks.x86_64-linux.<name>` |
+| CI (nixbot) | open a same-repo PR: nixbot posts a check run per `checks` attribute automatically; PRs from forks are ignored (no eval, build, checks or effects). Run the same set locally with `nix flake check`, or one with `nix build .#checks.x86_64-linux.<name>` |
+| Merge a PR | the operator reviews and approves; merges to `main` go only through the merge queue, as normal merge commits, with the operator's approval required before enqueue and no bypass actors (`main` and `manifests` are GitHub rulesets applied by the operator, not this repo) |
 | Inspect generated configs | `nix build .#arista-startup-config`, `nix build .#easysmart-config`, `nix build .#tofu-cloudflare.config`, `nix eval .#ipam...` |
+
+## CI, PRs and merging
+
+The repository is public. `main` and `manifests` are enforced protected
+branches (GitHub rulesets applied by the operator, not in this repo).
+Merges to `main` go only through the merge queue: an approving review from
+the operator is required before a PR can enter the queue, the queue builds
+`gh-readonly-queue/main/*` with nixbot, and entries land as normal merge
+commits. The `main` ruleset has no bypass actors; the `manifests` ruleset
+allows nixbot's `shamrock-ci` app and the operator's by-hand `just k8s
+render`. The `shamrock-agents` app is not a bypass actor on either ruleset,
+cannot edit protections and cannot approve PRs.
+
+nixbot builds same-repository PRs automatically (including agent branches
+and merge-queue groups) and ignores pull requests from forks: no eval,
+build, check run or effect. Argo CD reads the public repository with the
+read-only SSH deploy key kept from when it was private.
 
 ## Checklists
 

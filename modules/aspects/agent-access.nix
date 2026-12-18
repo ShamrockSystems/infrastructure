@@ -76,8 +76,8 @@ in
 
             # nixbot (../hosts/nixbot/) keeps its logs under its 0700 state
             # directory, which agent-ro can't read, and its web socket
-            # without a login shows nothing of a private repository. These
-            # print the newest ones, read-only, newest last. Effect logs are
+            # without a login shows no build or effect logs. These print the
+            # newest ones, read-only, newest last. Effect logs are
             # stored after nixbot redacts the secrets it injected (effects
             # secrets, git and task tokens; redact.py), the same text the
             # web UI serves; an effect that prints a secret it derived

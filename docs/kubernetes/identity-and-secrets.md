@@ -77,7 +77,9 @@
 - **Kubernetes builds need their secrets.** A hellebore build fails sops
   validation until `secrets/clusters/hellebore.yaml` holds `pki/` (`just
   k8s pki-init`) and, with `shamrock.kubernetes.argocd.repoKey` on (it is,
-  for hellebore), `argocd/repo-key`; a new cluster turns that option on only
-  after its deploy key is in sops. A herdr build fails until
+  for hellebore), `argocd/repo-key` (the read-only SSH deploy key Argo still
+  uses for the now-public repository, `git@github.com:...`); a new cluster
+  turns that option on only after its deploy key is in sops. A herdr build
+  fails until
   `secrets/hosts/herdr.yaml` holds `kubeconfig-<cluster>` for every
   cluster (`just k8s agent-kubeconfig <cluster>`).
