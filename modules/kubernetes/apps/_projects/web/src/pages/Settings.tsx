@@ -32,7 +32,7 @@ function SettingsForm(props: { project: Project }) {
   const [repo, setRepo] = createSignal(p.repo_url || '');
   const [branch, setBranch] = createSignal(p.base_branch || 'main');
   const [orchModel, setOrchModel] = createSignal(p.orchestrator_backend || '');
-  const [orchMode, setOrchMode] = createSignal<'scheduled' | 'reactive'>(p.orchestration_mode === 'reactive' ? 'reactive' : 'scheduled');
+  const [orchMode, setOrchMode] = createSignal<'scheduled' | 'reactive' | 'resident'>(p.orchestration_mode === 'reactive' ? 'reactive' : p.orchestration_mode === 'resident' ? 'resident' : 'scheduled');
   const [customPrompt, setCustomPrompt] = createSignal(Boolean(p.orchestrator_prompt?.trim()));
   const [prompt, setPrompt] = createSignal(p.orchestrator_prompt || me()?.default_orchestrator_prompt || '');
   const manage = () => can('project:manage');
@@ -43,7 +43,7 @@ function SettingsForm(props: { project: Project }) {
     repo() !== (p.repo_url || '') ||
     branch() !== (p.base_branch || 'main') ||
     orchModel() !== (p.orchestrator_backend || '') ||
-    orchMode() !== (p.orchestration_mode === 'reactive' ? 'reactive' : 'scheduled') ||
+    orchMode() !== (p.orchestration_mode === 'reactive' ? 'reactive' : p.orchestration_mode === 'resident' ? 'resident' : 'scheduled') ||
     (customPrompt() ? prompt() : '') !== (p.orchestrator_prompt || '');
 
   const [saving, save] = action(async () => {
@@ -158,16 +158,18 @@ function SettingsForm(props: { project: Project }) {
           </p>
           <Field
             label="Passes"
-            hint={orchMode() === 'reactive'
-              ? 'Reactive: board events queue passes, coalesced (2 min quiet, 10 min at most) and limited to 6 per hour; the existing cron schedule stays as a safety sweep.'
-              : 'Scheduled: passes start from the Orchestrate button and cron schedules only.'}
+            hint={orchMode() === 'resident'
+              ? 'Resident: one long-lived orchestrator run waits on the orchestration filter between event batches, compacted on wake and rotated after 12h or 20 wakes; triggers fall back to reactive passes if it dies.'
+              : orchMode() === 'reactive'
+                ? 'Reactive: board events queue passes, coalesced (2 min quiet, 10 min at most) and limited to 6 per hour; the existing cron schedule stays as a safety sweep.'
+                : 'Scheduled: passes start from the Orchestrate button and cron schedules only.'}
           >
             <Select
               value={orchMode()}
-              items={['scheduled', 'reactive'] as const}
+              items={['scheduled', 'reactive', 'resident'] as const}
               valueOf={(v) => v}
-              labelOf={(v) => (v === 'reactive' ? 'Reactive (events + cron safety sweep)' : 'Scheduled (button and cron)')}
-              onChange={(v) => setOrchMode(v === 'reactive' ? 'reactive' : 'scheduled')}
+              labelOf={(v) => (v === 'resident' ? 'Resident (long-lived orchestrator)' : v === 'reactive' ? 'Reactive (events + cron safety sweep)' : 'Scheduled (button and cron)')}
+              onChange={(v) => setOrchMode(v === 'resident' ? 'resident' : v === 'reactive' ? 'reactive' : 'scheduled')}
             />
           </Field>
           <Field label="Model">
@@ -200,7 +202,7 @@ function SettingsForm(props: { project: Project }) {
               </details>
             }
           >
-            <Field label="Prompt" hint="{{project}}, {{agenda}}, {{max_dispatches}} and {{max_conflict_fixes}} are filled in for each pass. Name tools and tiers, not models.">
+            <Field label="Prompt" hint="{{project}}, {{agenda}}, {{max_dispatches}} and {{max_conflict_fixes}} are filled in for each pass; resident mode appends a 4. Wait section automatically. Name tools and tiers, not models.">
               <textarea class="mono" rows={18} value={prompt()} onInput={(e) => setPrompt(e.currentTarget.value)} />
             </Field>
             <div>

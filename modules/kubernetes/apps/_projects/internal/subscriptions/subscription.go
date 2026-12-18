@@ -34,6 +34,13 @@ const (
 	OwnerTrigger = "trigger"
 )
 
+// ResidentWaitNote is the note of the run subscription that backs a resident
+// orchestrator's wait on the orchestration filter (INFRA-37-H). It is
+// identified by this note so the matcher action can batch every orchestration
+// event since the last wake into one agenda instead of waking on the first
+// one, and so the UI shows what the run is waiting on.
+const ResidentWaitNote = "orchestration events"
+
 // Subscription statuses.
 const (
 	StatusOpen      = "open"

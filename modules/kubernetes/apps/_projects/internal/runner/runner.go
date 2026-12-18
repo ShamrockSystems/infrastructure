@@ -914,8 +914,14 @@ type decision struct {
 	reason string          // for actAbandon
 }
 
-func (r *Runner) maxRuntime(role string) time.Duration {
-	if role == "orchestrator" {
+func (r *Runner) maxRuntime(run model.AgentRun) time.Duration {
+	// A resident orchestrator is a long-lived session: the server rotates it
+	// after 12h (INFRA-37-H), and waiting time is excluded anyway, so the
+	// 30m one-shot pass cap must not abandon it between passes.
+	if run.Resident {
+		return 0
+	}
+	if run.AssumedRole == "orchestrator" {
 		return r.cfg.OrchestratorMaxRuntime
 	}
 	return r.cfg.WorkerMaxRuntime
@@ -961,7 +967,7 @@ func (r *Runner) decide(ar *activeRun, st model.RunStatus, errMsg string, now ti
 		return abandon(model.RunAbandoned, fmt.Sprintf("it had been idle for %s without calling finish_run when the runner restarted", now.Sub(ar.idleSince).Round(time.Minute)))
 	}
 
-	if limit := r.maxRuntime(ar.run.AssumedRole); limit > 0 && ar.run.StartedAt != nil {
+	if limit := r.maxRuntime(ar.run); limit > 0 && ar.run.StartedAt != nil {
 		elapsed := now.Sub(*ar.run.StartedAt) - time.Duration(ar.run.WaitedSeconds)*time.Second
 		if ar.run.WaitStartedAt != nil {
 			if d := now.Sub(*ar.run.WaitStartedAt); d > 0 {
@@ -1082,7 +1088,7 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 			r.postActivity(ctx, a, true)
 		case actOvertime:
 			a.overtimeAt = now
-			limit := r.maxRuntime(a.run.AssumedRole)
+			limit := r.maxRuntime(a.run)
 			addRecentEntry(a, model.ActivityRecent{
 				At:      now,
 				Kind:    model.RecentNudge,

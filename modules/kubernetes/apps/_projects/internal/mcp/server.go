@@ -39,6 +39,9 @@ type Server struct {
 	ConflictSettleAfter time.Duration
 	// MaxDispatchesPerPass caps the runs one orchestrator pass may queue.
 	MaxDispatchesPerPass int
+	// MaxConflictFixesPerPass fills {{max_conflict_fixes}} in a resident
+	// replacement run's prompt (INFRA-37-H).
+	MaxConflictFixesPerPass int
 }
 
 func NewServer(st *store.Store, dc discord.ChannelManager, lc *lifecycle.Service, dp *dispatch.Dispatcher, publicURL string) *Server {

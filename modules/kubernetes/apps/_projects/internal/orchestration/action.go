@@ -27,9 +27,12 @@ const (
 )
 
 // TriggerAction is the matcher action for reactive orchestration passes
-// (INFRA-37-G): it records matching trigger events in the project's
-// coalescing agenda, guards against an orchestrator's own echoes, and
-// delegates run waits to the wake action.
+// (INFRA-37-G) and resident orchestrator sessions (INFRA-37-H): it records
+// matching trigger events in the project's coalescing agenda, guards against
+// an orchestrator's own echoes, skips the reactive agenda while a resident
+// run is alive (the resident's own wait covers the log, and its death falls
+// back to triggers), batches resident wakes, and delegates ordinary run waits
+// to the wake action.
 type TriggerAction struct {
 	Store *store.Store
 	// Wake handles subscriptions owned by a run (wait_for_event); nil just
@@ -40,6 +43,10 @@ type TriggerAction struct {
 	// Quiet and MaxWindow override CoalesceQuiet / CoalesceMaxWindow.
 	Quiet     time.Duration
 	MaxWindow time.Duration
+	// MaxDispatchesPerPass and MaxConflictFixesPerPass fill the resident
+	// replacement prompt when a wake rotates the run (INFRA-37-H).
+	MaxDispatchesPerPass    int
+	MaxConflictFixesPerPass int
 }
 
 // NewTriggerAction builds the combined matcher action for the server.
@@ -47,7 +54,10 @@ func NewTriggerAction(st *store.Store, wake subscriptions.Action, now func() tim
 	if now == nil {
 		now = time.Now
 	}
-	return &TriggerAction{Store: st, Wake: wake, Now: now}
+	return &TriggerAction{
+		Store: st, Wake: wake, Now: now,
+		MaxDispatchesPerPass: 6, MaxConflictFixesPerPass: DefaultMaxConflictFixes,
+	}
 }
 
 func (a *TriggerAction) currentTime() time.Time {
@@ -60,6 +70,12 @@ func (a *TriggerAction) currentTime() time.Time {
 // Deliver implements subscriptions.Action.
 func (a *TriggerAction) Deliver(ctx context.Context, tx pgx.Tx, sub subscriptions.Subscription, ev events.Event) error {
 	if sub.OwnerKind == subscriptions.OwnerRun {
+		if sub.Note == subscriptions.ResidentWaitNote {
+			handled, err := a.deliverResidentWait(ctx, tx, sub, ev)
+			if handled {
+				return err
+			}
+		}
 		if a.Wake != nil {
 			return a.Wake.Deliver(ctx, tx, sub, ev)
 		}
@@ -83,7 +99,7 @@ func (a *TriggerAction) Deliver(ctx context.Context, tx pgx.Tx, sub subscription
 	if err != nil {
 		return err
 	}
-	if mode != model.OrchestrationModeReactive {
+	if mode != model.OrchestrationModeReactive && mode != model.OrchestrationModeResident {
 		return nil
 	}
 
@@ -96,8 +112,36 @@ func (a *TriggerAction) Deliver(ctx context.Context, tx pgx.Tx, sub subscription
 			return err
 		}
 		if isOrch {
-			slog.Info("orchestration: loop guard skipped event",
-				"project_id", sub.ProjectID, "trigger", sub.Note, "event_seq", ev.Seq, "caused_by_run_id", ev.CausedByRunID)
+			skip := true
+			// A resident orchestrator's own finish/abandon is how its
+			// session dies; let it through so the triggers fall back to a
+			// reactive pass. A normal rotation already has its replacement
+			// active, so the resident-active check below skips it.
+			if ev.Type == events.TypeRunFinished || ev.Type == events.TypeRunAbandoned {
+				resident, err := a.Store.IsResidentRunTx(ctx, tx, ev.CausedByRunID)
+				if err != nil {
+					return err
+				}
+				skip = !resident
+			}
+			if skip {
+				slog.Info("orchestration: loop guard skipped event",
+					"project_id", sub.ProjectID, "trigger", sub.Note, "event_seq", ev.Seq, "caused_by_run_id", ev.CausedByRunID)
+				return nil
+			}
+		}
+	}
+
+	// Resident mode keeps its triggers as the fallback path: while the
+	// resident run is alive it consumes events through its own wait cursor,
+	// so triggers must not also queue a pending reactive agenda. Once it dies
+	// no active resident run exists and triggers coalesce a fallback pass.
+	if mode == model.OrchestrationModeResident {
+		active, err := a.Store.HasActiveResidentOrchestratorTx(ctx, tx, sub.ProjectID)
+		if err != nil {
+			return err
+		}
+		if active {
 			return nil
 		}
 	}

@@ -480,7 +480,7 @@ func (s *Store) UpdateProject(ctx context.Context, slug string, p UpdateProjectP
 	if p.OrchestrationMode != nil {
 		mode := strings.TrimSpace(*p.OrchestrationMode)
 		if !model.ValidOrchestrationMode(mode) {
-			return model.Project{}, fmt.Errorf("invalid orchestration_mode %q: want %s or %s", mode, model.OrchestrationModeScheduled, model.OrchestrationModeReactive)
+			return model.Project{}, fmt.Errorf("invalid orchestration_mode %q: want %s, %s or %s", mode, model.OrchestrationModeScheduled, model.OrchestrationModeReactive, model.OrchestrationModeResident)
 		}
 		p.OrchestrationMode = &mode
 	}
@@ -1502,7 +1502,8 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
 		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, ''),
-		       r.review_head_sha, r.purpose, r.agenda, r.waited_seconds, r.wait_started_at`
+		       r.review_head_sha, r.purpose, r.agenda, r.waited_seconds, r.wait_started_at,
+		       r.resident, r.wake_count, r.resident_seq`
 
 func runScanTargets(r *model.AgentRun) []any {
 	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.ScheduleID,
@@ -1510,7 +1511,8 @@ func runScanTargets(r *model.AgentRun) []any {
 		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
 		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL,
-		&r.ReviewHeadSHA, &r.Purpose, &r.Agenda, &r.WaitedSeconds, &r.WaitStartedAt}
+		&r.ReviewHeadSHA, &r.Purpose, &r.Agenda, &r.WaitedSeconds, &r.WaitStartedAt,
+		&r.Resident, &r.WakeCount, &r.ResidentSeq}
 }
 
 // activeRunStatuses are the statuses of a run that is still alive. Keep in
@@ -1577,10 +1579,10 @@ func createRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun) (model.AgentR
 		}
 	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, agenda, status, model_note, parent_run_id, review_head_sha, purpose)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, agenda, status, model_note, parent_run_id, review_head_sha, purpose, resident, wake_count, resident_seq)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, r.Agenda, string(r.Status), r.ModelNote, r.ParentRunID, r.ReviewHeadSHA, string(r.Purpose)).Scan(&r.ID, &r.CreatedAt); err != nil {
+	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, r.Agenda, string(r.Status), r.ModelNote, r.ParentRunID, r.ReviewHeadSHA, string(r.Purpose), r.Resident, r.WakeCount, r.ResidentSeq).Scan(&r.ID, &r.CreatedAt); err != nil {
 		return model.AgentRun{}, err
 	}
 
@@ -2226,9 +2228,28 @@ func (s *Store) CloseRunWithEffects(ctx context.Context, runID string, status mo
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	closed, effectsTx, err := s.closeRunInTx(ctx, tx, runID, status, outcome, summary, lastErr, effects, verdict...)
+	if err != nil {
+		return model.AgentRun{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.AgentRun{}, err
+	}
+	for _, id := range effectsTx.touched {
+		s.notifyTicketsChanged(id)
+	}
+	s.notifyRunsChanged()
+	return closed, nil
+}
+
+// closeRunInTx is CloseRunWithEffects' body inside the caller's transaction.
+// It returns the closed run and the Tx handle carrying the ticket ids whose
+// post-commit hooks must fire. Resident rotation uses it to close the old
+// resident run and queue its replacement in one transaction.
+func (s *Store) closeRunInTx(ctx context.Context, tx pgx.Tx, runID string, status model.RunStatus, outcome model.RunOutcome, summary, lastErr string, effects func(ctx context.Context, tx *Tx, closed model.AgentRun) error, verdict ...model.ReviewVerdict) (model.AgentRun, *Tx, error) {
 	var projectID string
 	var ticketID *string
-	err = tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		UPDATE agent_runs
 		SET status = $2,
 		    outcome = $3,
@@ -2243,10 +2264,10 @@ func (s *Store) CloseRunWithEffects(ctx context.Context, runID string, status mo
 		RETURNING project_id, ticket_id
 	`, runID, string(status), string(outcome), summary, lastErr).Scan(&projectID, &ticketID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return model.AgentRun{}, ErrConflict
+		return model.AgentRun{}, nil, ErrConflict
 	}
 	if err != nil {
-		return model.AgentRun{}, err
+		return model.AgentRun{}, nil, err
 	}
 
 	subject := ""
@@ -2273,32 +2294,25 @@ func (s *Store) CloseRunWithEffects(ctx context.Context, runID string, status mo
 		ev.Data = events.RunAbandonedData{Status: status, Reason: lastErr}
 	}
 	if _, err := events.Emit(ctx, tx, ev); err != nil {
-		return model.AgentRun{}, err
+		return model.AgentRun{}, nil, err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE event_subscriptions SET status = 'cancelled'
 		WHERE owner_kind = 'run' AND run_id = $1 AND status = 'open'
 	`, runID); err != nil {
-		return model.AgentRun{}, err
+		return model.AgentRun{}, nil, err
 	}
 	closed, err := getRun(ctx, tx, runID)
 	if err != nil {
-		return model.AgentRun{}, err
+		return model.AgentRun{}, nil, err
 	}
 	effectsTx := &Tx{tx: tx}
 	if effects != nil {
 		if err := effects(ctx, effectsTx, closed); err != nil {
-			return model.AgentRun{}, &EffectError{Err: err}
+			return model.AgentRun{}, nil, &EffectError{Err: err}
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return model.AgentRun{}, err
-	}
-	for _, id := range effectsTx.touched {
-		s.notifyTicketsChanged(id)
-	}
-	s.notifyRunsChanged()
-	return closed, nil
+	return closed, effectsTx, nil
 }
 
 // EffectError reports a failure inside a CloseRunWithEffects transaction.

@@ -173,6 +173,8 @@ func runServe(ctx context.Context) {
 	reactor.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	reactor.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 	matcherAction := orchestration.NewTriggerAction(st, subscriptions.WakeAction{}, time.Now)
+	matcherAction.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
+	matcherAction.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 
 	var workers sync.WaitGroup
 	startWorker := func(fn func(context.Context)) {
@@ -195,6 +197,7 @@ func runServe(ctx context.Context) {
 	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter
 	mcpSrv.ConflictSettleAfter = cfg.ConflictSettleAfter
 	mcpSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
+	mcpSrv.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp, bot)
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)
 	uiSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches

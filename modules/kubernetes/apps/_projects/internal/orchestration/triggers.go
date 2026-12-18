@@ -107,11 +107,12 @@ func TriggerSpecs(projectSlug string) []TriggerSpec {
 }
 
 // SyncProjectTriggers reconciles a project's open orchestration trigger
-// subscriptions with its mode: reactive projects get the full recurring set
-// (created from the latest event seq, so enabling reactive does not replay
-// old history), scheduled or archived projects lose them and their pending
-// agenda. It is idempotent and safe to call on startup and after a settings
-// change.
+// subscriptions with its mode: reactive and resident projects get the full
+// recurring set (created from the latest event seq, so enabling the mode
+// does not replay old history), scheduled or archived projects lose them and
+// their pending agenda. Resident keeps the triggers as the fallback path if
+// its long-lived run dies. It is idempotent and safe to call on startup and
+// after a settings change.
 func SyncProjectTriggers(ctx context.Context, st *store.Store, proj model.Project, now time.Time) error {
 	subs, err := st.ListSubscriptions(ctx, store.ListSubscriptionsFilter{
 		Project: proj.Slug,
@@ -129,7 +130,7 @@ func SyncProjectTriggers(ctx context.Context, st *store.Store, proj model.Projec
 		open[sub.Note]++
 	}
 
-	reactive := proj.OrchestrationMode == model.OrchestrationModeReactive && proj.ArchivedAt == nil
+	reactive := (proj.OrchestrationMode == model.OrchestrationModeReactive || proj.OrchestrationMode == model.OrchestrationModeResident) && proj.ArchivedAt == nil
 	wanted := map[string]bool{}
 	if reactive {
 		latest, err := st.LatestEventSeq(ctx, proj.ID)
