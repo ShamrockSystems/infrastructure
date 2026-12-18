@@ -2,6 +2,7 @@ package github
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -534,5 +535,33 @@ func TestNormalizedDataHasNoRawPayload(t *testing.T) {
 		if strings.Contains(n.Subject, "SECRET_") {
 			t.Fatalf("%s: raw payload marker in subject: %q", name, n.Subject)
 		}
+	}
+}
+
+// TestCheckRunHeadBranchFromSuite: a real check_run payload has no
+// head_branch of its own; GitHub sends it on check_run.check_suite. Every
+// check_run event recorded before INFRA-134 had an empty head_branch for
+// that reason, so neither the main-CI filter nor the queue mapping matched.
+func TestCheckRunHeadBranchFromSuite(t *testing.T) {
+	body := `{"action":"completed","check_run":{"name":"nixbot/effects","status":"completed","conclusion":"success","head_sha":"f019cde5","pull_requests":[],"app":{"id":6092523,"name":"Shamrock CI"},"check_suite":{"id":1,"head_branch":"main","head_sha":"f019cde5"},"output":{"title":"SECRET_CHECK_MARKER","text":"SECRET_CHECK_TEXT_MARKER"}},"repository":{"full_name":"ShamrockSystems/infrastructure"},"sender":{"login":"shamrock-ci[bot]"}}`
+	n, handled, err := Normalize(EventCheckRun, []byte(body), testOperatorLogin)
+	if err != nil || !handled {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	d := n.Data.(events.CheckData)
+	if d.HeadBranch != "main" || n.Branch != "main" || n.Number != 0 || d.QueueBranch != "" {
+		t.Fatalf("main check_run: branch %q data %+v", n.Branch, d)
+	}
+	queue := strings.Replace(body, `"head_branch":"main"`, `"head_branch":"gh-readonly-queue/main/pr-222-c3c020898f8d"`, 1)
+	n, _, err = Normalize(EventCheckRun, []byte(queue), testOperatorLogin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d = n.Data.(events.CheckData)
+	if d.HeadBranch != "gh-readonly-queue/main/pr-222-c3c020898f8d" || d.QueueBranch != d.HeadBranch || n.Number != 222 {
+		t.Fatalf("queue check_run: number %d data %+v", n.Number, d)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", n.Data), "SECRET_") {
+		t.Fatalf("check output leaked: %+v", n.Data)
 	}
 }

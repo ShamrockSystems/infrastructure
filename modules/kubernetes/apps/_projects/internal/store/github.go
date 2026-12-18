@@ -83,6 +83,16 @@ func (s *Store) FindGitHubTicket(ctx context.Context, projectID, prURL, branch s
 // events.Emit before checking, so concurrent replays cannot both insert and
 // the unique dedupe_key cannot turn a replay into an error.
 func (s *Store) EmitEventOnce(ctx context.Context, ev events.Event) (events.Event, bool, error) {
+	return s.EmitEventOnceWith(ctx, ev, nil)
+}
+
+// EmitEventOnceWith is EmitEventOnce plus then, run inside the same
+// transaction after the insert with the recorded event (seq and time set).
+// The webhook uses it to apply the CI reducer (INFRA-134) so the github.*
+// event, the derived CI rows and any ci.main.changed event commit or roll
+// back together. A duplicate delivery (inserted=false) never runs then; an
+// error from then rolls the insert back too.
+func (s *Store) EmitEventOnceWith(ctx context.Context, ev events.Event, then func(context.Context, pgx.Tx, events.Event) error) (events.Event, bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return events.Event{}, false, err
@@ -105,6 +115,11 @@ func (s *Store) EmitEventOnce(ctx context.Context, ev events.Event) (events.Even
 	out, err := events.Emit(ctx, tx, ev)
 	if err != nil {
 		return events.Event{}, false, err
+	}
+	if then != nil {
+		if err := then(ctx, tx, out); err != nil {
+			return events.Event{}, false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return events.Event{}, false, err

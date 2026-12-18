@@ -137,6 +137,13 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 			return Normalized{}, false, nil
 		}
 		cr := p.CheckRun
+		// A real check_run payload has no head_branch of its own: GitHub
+		// puts it on the run's check_suite (seen in every check_run event
+		// recorded since INFRA-55; INFRA-134). The top-level field is kept
+		// first for older fixtures and in case GitHub adds it.
+		if strings.TrimSpace(cr.HeadBranch) == "" {
+			cr.HeadBranch = cr.CheckSuite.HeadBranch
+		}
 		n := base(p.Repository, eventName)
 		n.Type = typ
 		n.Branch = strings.TrimSpace(cr.HeadBranch)
@@ -572,6 +579,9 @@ type checkRun struct {
 	DetailsURL   string  `json:"details_url"`
 	PullRequests []prRef `json:"pull_requests"`
 	App          app     `json:"app"`
+	CheckSuite   struct {
+		HeadBranch string `json:"head_branch"`
+	} `json:"check_suite"`
 }
 
 type checkRunPayload struct {

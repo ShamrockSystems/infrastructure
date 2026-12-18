@@ -41,6 +41,23 @@ type Config struct {
 	// queue and ruleset are live.
 	ArmAutoMerge bool
 
+	// Main-branch CI state from webhooks (INFRA-134). CIAppID is the
+	// Shamrock CI GitHub App id (keys/default.nix via PROJECTS_CI_APP_ID);
+	// 0 disables the reducer. CIFailureConfirm is the grace before a seen
+	// failure counts (a rerun that goes green inside it never reports);
+	// CINoChecksAfter, CIBuildStuckAfter and CIEffectsStuckAfter are the
+	// stuck rules; CIReconcileInterval is the confirmation/stuck ticker;
+	// CIHistoryRetention prunes old heads, runs and cleared failures;
+	// CIMaxRunsPerHead caps recorded check runs per head.
+	CIAppID             int64
+	CIFailureConfirm    time.Duration
+	CINoChecksAfter     time.Duration
+	CIBuildStuckAfter   time.Duration
+	CIEffectsStuckAfter time.Duration
+	CIReconcileInterval time.Duration
+	CIHistoryRetention  time.Duration
+	CIMaxRunsPerHead    int
+
 	// ModelCatalog is the JSON model catalog (internal/catalog), from Nix.
 	ModelCatalog string
 	// ReviewStaleAfter: a PR in review this long without a review is
@@ -142,6 +159,18 @@ func envIntOr(k string, def int) int {
 	return n
 }
 
+func envInt64Or(k string, def int64) int64 {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
+}
+
 func envDurationOr(k string, def time.Duration) time.Duration {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
@@ -187,6 +216,15 @@ func LoadServer() Config {
 		WebhookRecoveryMaxAttempts: envIntOr("PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS", 5),
 		ArmAutoMerge:               envBoolOr("PROJECTS_ARM_AUTO_MERGE", false),
 		ModelCatalog:               os.Getenv("PROJECTS_MODEL_CATALOG"),
+
+		CIAppID:             envInt64Or("PROJECTS_CI_APP_ID", 0),
+		CIFailureConfirm:    envDurationOr("PROJECTS_CI_FAILURE_CONFIRM", 10*time.Minute),
+		CINoChecksAfter:     envDurationOr("PROJECTS_CI_NO_CHECKS_AFTER", 15*time.Minute),
+		CIBuildStuckAfter:   envDurationOr("PROJECTS_CI_BUILD_STUCK_AFTER", 30*time.Minute),
+		CIEffectsStuckAfter: envDurationOr("PROJECTS_CI_EFFECTS_STUCK_AFTER", time.Hour),
+		CIReconcileInterval: envDurationOr("PROJECTS_CI_RECONCILE_INTERVAL", 60*time.Second),
+		CIHistoryRetention:  envDurationOr("PROJECTS_CI_HISTORY_RETENTION", 7*24*time.Hour),
+		CIMaxRunsPerHead:    envIntOr("PROJECTS_CI_MAX_RUNS_PER_HEAD", 300),
 
 		ReviewStaleAfter:             envDurationOr("PROJECTS_REVIEW_STALE_AFTER", 24*time.Hour),
 		OrchestratorMaxDispatches:    envIntOr("PROJECTS_ORCHESTRATOR_MAX_DISPATCHES", 6),

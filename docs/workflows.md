@@ -44,6 +44,20 @@ and merge-queue groups) and ignores pull requests from forks: no eval,
 build, check run or effect. Argo CD reads the public repository with the
 read-only SSH deploy key kept from when it was private.
 
+Projects tracks main's CI state from the repository webhook alone
+(INFRA-134; no GitHub API call, no Checks permission): push, check_run and
+check_suite events of the Shamrock CI app (`keys.shamrockCiGithubAppId`)
+on main, its merge-queue branches or a sha pushed to main. Main's head is
+the merge-queue commit, so its eval/build finish on the queue branch before
+the push and only effects run after it. The state is `running`, `green`,
+`failing`, `effects_failing`, `stuck` or `unknown` (until the first push
+after a deploy); a failure counts after 10 minutes, and stuck means no
+check 15 minutes after the push, eval/build unfinished after 30 minutes, or
+effects unfinished an hour after the build went green. Each change emits
+one `ci.main.changed` event with stable `ci:<owner/repo>:<branch>:<kind>:<name>`
+fingerprints; the thresholds and their rationale are in the header of
+`modules/kubernetes/apps/projects.nix`.
+
 ## Checklists
 
 - **New host:** add it to `modules/hosts.nix` (pick a platform aspect; set

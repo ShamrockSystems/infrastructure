@@ -13,6 +13,9 @@ import (
 	"os"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
+	"shamrock.systems/projects/internal/ci"
 	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/github"
 	"shamrock.systems/projects/internal/lifecycle"
@@ -30,6 +33,13 @@ type githubEventStore interface {
 	WebhookDeliveryRedeliveryRequested(ctx context.Context, projectID, guid string) (bool, error)
 	EmitEventOnce(ctx context.Context, ev events.Event) (events.Event, bool, error)
 	QueueCheckFailures(ctx context.Context, ticketID string, limit int) ([]string, error)
+}
+
+// githubEventTxStore is the optional transactional insert the CI reducer
+// needs (*store.Store implements it): the event insert and the reducer's
+// writes share one transaction. A fake without it records events alone.
+type githubEventTxStore interface {
+	EmitEventOnceWith(ctx context.Context, ev events.Event, then func(context.Context, pgx.Tx, events.Event) error) (events.Event, bool, error)
 }
 
 // githubTicketMerger is the lifecycle action a merged pull_request.closed
@@ -66,6 +76,13 @@ func LoadWebhookSecret(path string) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimRight(raw, "\r\n"), nil
+}
+
+// ConfigureCI enables the main-branch CI reducer (INFRA-134) on push and
+// check webhooks. A nil or disabled reducer (no PROJECTS_CI_APP_ID) leaves
+// the webhook recording events only.
+func (s *UIServer) ConfigureCI(r *ci.Reducer) {
+	s.ciReducer = r
 }
 
 func (s *UIServer) webhookStore() githubEventStore {
@@ -200,7 +217,26 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		ev.TicketID = ticket.ID
 		ticketKey = ticket.Key
 	}
-	_, inserted, err := st.EmitEventOnce(r.Context(), ev)
+	var inserted bool
+	txStore, canTx := st.(githubEventTxStore)
+	if s.ciReducer.Enabled() && canTx && ci.Handles(normalized.Type) {
+		// One transaction: the github.* event, the CI rows and any
+		// ci.main.changed event. A duplicate GUID never reapplies (then is
+		// not called); a reducer error rolls the event back and answers 500
+		// so the delivery is retried (INFRA-93 recovery marks it
+		// reconciled).
+		_, inserted, err = txStore.EmitEventOnceWith(r.Context(), ev, func(ctx context.Context, tx pgx.Tx, recorded events.Event) error {
+			res, err := s.ciReducer.ApplyEvent(ctx, tx, ci.EventInput{
+				Project: proj, Repo: normalized.Repo, Event: recorded, Data: normalized.Data,
+			})
+			if err == nil && res.Ignored != "" {
+				slog.Debug("github webhook: ci reducer skipped event", "type", normalized.Type, "why", res.Ignored)
+			}
+			return err
+		})
+	} else {
+		_, inserted, err = st.EmitEventOnce(r.Context(), ev)
+	}
 	if err != nil {
 		slog.Error("github webhook: event insert failed", "type", normalized.Type, "project", proj.Slug, "err", err)
 		apiErr(w, http.StatusInternalServerError, "could not record event")

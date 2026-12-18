@@ -15,6 +15,7 @@ import (
 
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/catalog"
+	"shamrock.systems/projects/internal/ci"
 	"shamrock.systems/projects/internal/discord"
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/events"
@@ -49,6 +50,9 @@ type UIServer struct {
 	// endpoint answers 404.
 	githubWebhookSecret []byte
 	githubOperatorLogin string
+	// ciReducer derives main-branch CI state from push/check webhooks
+	// (INFRA-134); nil disables it.
+	ciReducer *ci.Reducer
 	// Test overrides for the store/lifecycle dependencies.
 	githubStore  githubEventStore
 	githubMerger githubTicketMerger
