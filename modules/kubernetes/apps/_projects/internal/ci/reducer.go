@@ -274,13 +274,17 @@ func (r *Reducer) finish(ctx context.Context, tx pgx.Tx, projectID string, st St
 	if !d.Changed {
 		return Result{}, nil
 	}
+	uncovered, err := countUncovered(ctx, tx, projectID, next.Fingerprints, now)
+	if err != nil {
+		return Result{}, err
+	}
 	out, err := events.Emit(ctx, tx, events.Event{
 		Type:      events.TypeCIMainChanged,
 		Source:    events.SourceProjects,
 		ProjectID: projectID,
 		Subject:   next.Repo,
 		TrustTier: model.TrustInternal,
-		Data:      changedData(d.Previous, next, reconciled, trigger),
+		Data:      changedData(d.Previous, next, uncovered, reconciled, trigger),
 	})
 	if err != nil {
 		return Result{}, err
@@ -291,7 +295,7 @@ func (r *Reducer) finish(ctx context.Context, tx pgx.Tx, projectID string, st St
 	return Result{Changed: true, Emitted: &out}, nil
 }
 
-func changedData(prev, next Status, reconciled bool, trigger string) events.CIMainChangedData {
+func changedData(prev, next Status, uncovered int, reconciled bool, trigger string) events.CIMainChangedData {
 	added, removed := diffStrings(prev.Fingerprints, next.Fingerprints)
 	fps := append([]string{}, next.Fingerprints...)
 	return events.CIMainChangedData{
@@ -309,6 +313,7 @@ func changedData(prev, next Status, reconciled bool, trigger string) events.CIMa
 		LastGreenSHA:    next.LastGreenSHA,
 		LastFinishedSHA: next.LastFinishedSHA,
 		FirstBadSHA:     next.FirstBadSHA,
+		Uncovered:       uncovered,
 		CulpritPR:       next.CulpritPR,
 		CulpritTicket:   next.CulpritTicket,
 		Fingerprints:    fps,
@@ -317,6 +322,63 @@ func changedData(prev, next Status, reconciled bool, trigger string) events.CIMa
 		Trigger:         trigger,
 		Reconciled:      reconciled,
 	}
+}
+
+// countUncovered counts the fingerprints without an open or recent-wontfix
+// ci-main ticket covering them, using the same model.CoversAt semantics as
+// store.FingerprintCoverage. It runs inside the reducer's transaction so the
+// derived event and the coverage it reports agree with the state change.
+func countUncovered(ctx context.Context, tx pgx.Tx, projectID string, fps []string, now time.Time) (int, error) {
+	if len(fps) == 0 {
+		return 0, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT body_md, status, closed_at, updated_at, created_at
+		FROM tickets
+		WHERE project_id = $1
+		  AND labels @> '["ci-main"]'::jsonb
+		  AND status <> 'done'
+		ORDER BY CASE WHEN status = 'wontfix' THEN 1 ELSE 0 END, created_at, key
+	`, projectID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	covered := map[string]bool{}
+	for rows.Next() {
+		var body string
+		var status model.TicketStatus
+		var closedAt *time.Time
+		var updatedAt, createdAt time.Time
+		if err := rows.Scan(&body, &status, &closedAt, &updatedAt, &createdAt); err != nil {
+			return 0, err
+		}
+		for _, fp := range model.ExtractCIFingerprints(body) {
+			if covered[fp.Raw] {
+				continue
+			}
+			cov := model.FingerprintCoverage{
+				Fingerprint: fp.Raw,
+				Status:      status,
+				ClosedAt:    closedAt,
+				UpdatedAt:   updatedAt,
+				CreatedAt:   createdAt,
+			}
+			if cov.CoversAt(now, model.DefaultCIFingerprintWontfixWindow) {
+				covered[fp.Raw] = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, fp := range fps {
+		if !covered[fp] {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func diffStrings(a, b []string) (added, removed []string) {

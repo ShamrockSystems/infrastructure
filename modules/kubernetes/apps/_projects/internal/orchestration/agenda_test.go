@@ -143,7 +143,7 @@ func TestTriggerSpecsCoverPlanEventSet(t *testing.T) {
 	for _, note := range []string{
 		TriggerTicketCreated, TriggerRunEnded, TriggerOperatorMessage,
 		TriggerReviewVerdict, TriggerPRClosed, TriggerCapacityChanged,
-		TriggerDefaultBranchPush, TriggerReviewLabel,
+		TriggerCIChanged, TriggerReviewLabel,
 		TriggerPRMergeability,
 	} {
 		if _, ok := byNote[note]; !ok {
@@ -175,10 +175,11 @@ func TestTriggerSpecsCoverPlanEventSet(t *testing.T) {
 	if byNote[TriggerReviewLabel].Filter.MinTrust != model.TrustInternal {
 		t.Fatalf("review label min trust = %q, want internal", byNote[TriggerReviewLabel].Filter.MinTrust)
 	}
-	push := byNote[TriggerDefaultBranchPush]
-	if push.Filter.Types[0] != events.TypeGithubPush || push.Filter.Source != events.SourceGitHub ||
-		!strings.Contains(push.Where, "event.data.ref == 'refs/heads/main'") {
-		t.Fatalf("default push trigger: %+v", push)
+	ciChanged := byNote[TriggerCIChanged]
+	if len(ciChanged.Filter.Types) != 1 || ciChanged.Filter.Types[0] != events.TypeCIMainChanged ||
+		ciChanged.Filter.Source != events.SourceProjects ||
+		!strings.Contains(ciChanged.Where, "event.data.to == 'green' && event.data.from != 'green'") {
+		t.Fatalf("ci changed trigger: %+v", ciChanged)
 	}
 	reviewLabel := byNote[TriggerReviewLabel]
 	if reviewLabel.Filter.Types[0] != events.TypeTicketUpdated || reviewLabel.Filter.Source != events.SourceProjects ||

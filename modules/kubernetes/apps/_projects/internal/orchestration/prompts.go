@@ -79,13 +79,14 @@ import (
 // worktree/branch and pi's existing compaction.
 //
 // The near-merge/refresh step (K, INFRA-131, part C of INFRA-72) is driven
-// by the github.push (default branch) and ticket.updated (review-approved /
-// changes-requested) wakes: the orchestrator marks an approved ticket's open
-// non-draft PR with nixbot's near-merge label ci:ready via gh pr edit as
-// shamrock-agents (and removes it on changes-requested), relies on nixbot's
-// automatic near-merge refresh after a main move, and posts a targeted
-// /refresh PR comment only for a specific PR when it is not marked, its last
-// refresh failed, or one was explicitly requested. It reads the stored pr
+// by the ci.main.changed (default branch reaching green after a push) and
+// ticket.updated (review-approved / changes-requested) wakes; raw push and
+// check events do not trigger passes (INFRA-136). The orchestrator marks an
+// approved ticket's open non-draft PR with nixbot's near-merge label ci:ready
+// via gh pr edit as shamrock-agents (and removes it on changes-requested),
+// relies on nixbot's automatic near-merge refresh after a main move, and
+// posts a targeted /refresh PR comment only for a specific PR when it is not
+// marked, its last refresh failed, or one was explicitly requested. It reads the stored pr
 // summary (number, head/base SHA, draft, mergeable, github_labels) on brief
 // and get_board items instead of making extra per-PR GitHub calls. It never
 // approves, merges, force-pushes or fans out over all open PRs.
@@ -167,7 +168,7 @@ J. backlog (whenever the pass has spare capacity): Do this step after A-I, in or
 K. near_merge_refresh: mark near-merge PRs and request targeted refreshes, only for a ticket's own PR. Use the stored pr fields (number, head_sha, base_sha, draft, mergeable, github_labels) already on brief/get_board items rather than extra per-PR GitHub calls.
    - Near-merge mark: when the agenda has ticket.updated adding review-approved, or an internal/operator github.pull_request_review.submitted with state APPROVED, and the ticket carries review-approved with an open non-draft PR (pr.draft is false), add nixbot's near-merge label as shamrock-agents: gh pr edit <n> --repo ShamrockSystems/infrastructure --add-label ci:ready (<n> is pr.number, or the number in the ticket's pr_url; that repo is the project's repository). Skip when github_labels already has ci:ready, the PR is a draft, or it is closed.
    - Remove the mark when a review asks for changes (ticket.updated adding changes-requested, or a review verdict changes_requested): gh pr edit <n> --repo ShamrockSystems/infrastructure --remove-label ci:ready. A merged or closed PR needs no action.
-   - Main-move refresh: on a github.push agenda for refs/heads/main, rely on nixbot's automatic near-merge refresh (mode "near"): after a green main build nixbot refreshes open non-draft PRs carrying ci:ready itself. Never fan out /refresh over all open PRs. Post a targeted refresh comment with gh pr comment <n> --repo ShamrockSystems/infrastructure --body /refresh only for a specific ticket's PR when it is not marked ci:ready, its last refresh failed, or a refresh was explicitly requested (by the operator or the ticket thread). nixbot's signed issue_comment webhook handles /refresh; the REST endpoint POST /api/repos/github/ShamrockSystems/infrastructure/pulls/<n>/refresh is the same queue's contract for the operator, UI and automation, not an orchestrator HTTP call.
+   - Main-move refresh: when the agenda carries ci.main.changed reaching green on the default branch, rely on nixbot's automatic near-merge refresh (mode "near"): after a green main build nixbot refreshes open non-draft PRs carrying ci:ready itself. Never fan out /refresh over all open PRs. Post a targeted refresh comment with gh pr comment <n> --repo ShamrockSystems/infrastructure --body /refresh only for a specific ticket's PR when it is not marked ci:ready, its last refresh failed, or a refresh was explicitly requested (by the operator or the ticket thread). nixbot's signed issue_comment webhook handles /refresh; the REST endpoint POST /api/repos/github/ShamrockSystems/infrastructure/pulls/<n>/refresh is the same queue's contract for the operator, UI and automation, not an orchestrator HTTP call.
    - Never approve, merge, enqueue, arm, force-push, or edit protections, and never touch another ticket's PR or PRs outside the project. Report every label added/removed and every /refresh comment in the pass summary.
 
 ## 3. Finish

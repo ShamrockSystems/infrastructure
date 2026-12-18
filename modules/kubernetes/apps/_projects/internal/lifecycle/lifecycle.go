@@ -23,7 +23,9 @@ import (
 	"strings"
 	"time"
 
+	"shamrock.systems/projects/internal/ci"
 	"shamrock.systems/projects/internal/discord"
+	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
 )
@@ -46,6 +48,9 @@ type Actor struct {
 }
 
 var systemActor = Actor{Role: "system", Display: "herdr-runner [watchdog]", Trust: model.TrustInternal}
+
+// ciActor is the author of server-generated main-CI state notes (INFRA-136).
+var ciActor = Actor{Role: "system", Display: "Projects", Trust: model.TrustInternal}
 
 // ErrAlreadyClosed means the run had already ended (or reported) when a
 // second closer arrived.
@@ -523,8 +528,46 @@ func (s *Service) MarkMerged(ctx context.Context, key, prURL string) (bool, erro
 
 // Note posts a system message to a ticket's thread.
 func (s *Service) Note(ctx context.Context, t model.Ticket, content string) {
+	s.noteAs(ctx, t, systemActor, content)
+}
+
+func (s *Service) noteAs(ctx context.Context, t model.Ticket, actor Actor, content string) {
 	pseudo := model.AgentRun{ProjectID: t.ProjectID, TicketKey: t.Key}
-	s.post(ctx, pseudo, systemActor, content, false)
+	s.post(ctx, pseudo, actor, content, false)
+}
+
+// CIChanged posts the minimal server-generated state notes for a canonical
+// ci.main.changed event (INFRA-136) to the open ci-main tickets in the
+// project whose fingerprints the transition concerns. The reducer only calls
+// it once per emitted state-change event, so duplicates of the webhook or
+// reconciler tick are already deduped; posting is best effort and logs
+// failures without rolling back the recorded event.
+func (s *Service) CIChanged(ctx context.Context, projectID string, data events.CIMainChangedData) error {
+	tickets, err := s.store.ListOpenCIMainTickets(ctx, projectID)
+	if err != nil {
+		return err
+	}
+	if len(tickets) == 0 {
+		return nil
+	}
+	byID := make(map[string]model.Ticket, len(tickets))
+	plans := make([]ci.TicketFingerprints, 0, len(tickets))
+	for _, t := range tickets {
+		byID[t.ID] = t
+		var fps []string
+		for _, fp := range model.ExtractCIFingerprints(t.BodyMD) {
+			fps = append(fps, fp.Raw)
+		}
+		plans = append(plans, ci.TicketFingerprints{ID: t.ID, Key: t.Key, Fingerprints: fps})
+	}
+	for _, note := range ci.TransitionNotes(data, plans) {
+		t, ok := byID[note.TicketID]
+		if !ok {
+			continue
+		}
+		s.noteAs(ctx, t, ciActor, note.Content)
+	}
+	return nil
 }
 
 func (s *Service) post(ctx context.Context, run model.AgentRun, actor Actor, content string, ping bool) {

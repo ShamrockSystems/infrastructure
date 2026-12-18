@@ -766,3 +766,31 @@ func TestCIReducerPrunesOldHeads(t *testing.T) {
 		t.Fatalf("after prune: heads=%d run heads=%d, want only the current head", heads, runs)
 	}
 }
+
+func TestCIReducerUncoveredCount(t *testing.T) {
+	h := newHarness(t)
+	const sha = "7777000000000000000000000000000000000001"
+	covered := fp("build", attrFoo)
+	uncovered := fp("build", attrBar)
+	// An open ci-main ticket covers attrFoo only.
+	if _, err := h.st.CreateTicket(h.ctx, store.CreateTicketParams{
+		ProjectID: h.proj.ID, Title: "main red", Status: model.StatusReady,
+		SourceTrust: model.TrustInternal, Labels: []string{model.LabelCIMain},
+		BodyMD: "## Goal\nmain red\n\nCI-Fingerprint: " + covered + "\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.push(sha)
+	h.completed(sha, "main", "nixbot/nix-eval", "success", 0)
+	h.completed(sha, "main", attrFoo, "failure", 0)
+	h.completed(sha, "main", attrBar, "failure", 0)
+	h.completed(sha, "main", "nixbot/nix-build", "failure", 0)
+	h.advance(10 * time.Minute)
+	if n := h.tick(); n != 1 {
+		t.Fatalf("tick emitted %d, want 1", n)
+	}
+	last := h.changes()[len(h.changes())-1]
+	if last.To != StateFailing || last.Uncovered != 1 {
+		t.Fatalf("failing event uncovered = %d (%+v), want 1 uncovered (%s)", last.Uncovered, last, uncovered)
+	}
+}

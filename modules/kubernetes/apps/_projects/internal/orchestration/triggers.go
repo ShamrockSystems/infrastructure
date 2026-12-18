@@ -26,12 +26,12 @@ const (
 	TriggerReviewVerdict   = TriggerNotePrefix + "review_verdict"
 	TriggerPRClosed        = TriggerNotePrefix + "pr_closed"
 	TriggerCapacityChanged = TriggerNotePrefix + "capacity_changed"
-	// TriggerDefaultBranchPush wakes a pass when a push lands on main
-	// (INFRA-131): queue/tag/other-branch pushes are filtered out by the CEL
-	// where expression. MinTrust is deliberately unset: the protected branch
-	// ruleset already restricts who can push main, and a merge-queue landing
-	// may be pushed by GitHub's actions app, which is not one of our bots.
-	TriggerDefaultBranchPush = TriggerNotePrefix + "default_branch_push"
+	// TriggerCIChanged wakes a pass on canonical main-CI state transitions
+	// (INFRA-136): into failing, effects_failing or stuck, and into green
+	// only when from was non-green. Raw github.check_run.*/check_suite.* and
+	// push events never trigger passes; only the derived ci.main.changed
+	// event does.
+	TriggerCIChanged = TriggerNotePrefix + "ci_changed"
 	// TriggerReviewLabel wakes a pass when the ticket's review-approved or
 	// changes-requested label is added (INFRA-131): the orchestrator marks the
 	// PR near-merge (ci:ready) on approval and removes the mark on changes.
@@ -68,8 +68,8 @@ type TriggerSpec struct {
 //   - github.pull_request.closed;
 //   - capacity.changed (the action only keeps it when a tier gained budget
 //     and a pass was capacity-deferred);
-//   - github.push on the default branch only (refs/heads/main): queue
-//     builds (gh-readonly-queue/*), tags and other branches do not wake;
+//   - ci.main.changed into an actionable state (failing, effects_failing,
+//     stuck, or green from a non-green state), never raw check/push events;
 //   - ticket.updated adding review-approved or changes-requested, so the
 //     orchestrator marks the PR ci:ready or removes the mark promptly;
 //   - github.pull_request.mergeability, the probe's synthetic event
@@ -129,13 +129,13 @@ func TriggerSpecs(projectSlug string) []TriggerSpec {
 			},
 		},
 		{
-			Note: TriggerDefaultBranchPush,
+			Note: TriggerCIChanged,
 			Filter: subscriptions.Filter{
-				Types:   []string{events.TypeGithubPush},
+				Types:   []string{events.TypeCIMainChanged},
 				Project: projectSlug,
-				Source:  events.SourceGitHub,
+				Source:  events.SourceProjects,
 			},
-			Where: "event.data.ref == 'refs/heads/main'",
+			Where: "(event.data.to in ['failing', 'effects_failing', 'stuck']) || (event.data.to == 'green' && event.data.from != 'green')",
 		},
 		{
 			Note: TriggerReviewLabel,

@@ -53,7 +53,7 @@ const OrchestrationWhere = `(event.type == 'ticket.created' && event.source == '
 	`(event.type == 'message.posted' && event.source == 'projects' && event.trust_tier == 'operator' && (event.data.owner == 'project' || event.data.owner == 'ticket')) || ` +
 	`(event.type == 'github.pull_request_review.submitted' && event.source == 'github' && (event.trust_tier == 'internal' || event.trust_tier == 'operator')) || ` +
 	`(event.type == 'github.pull_request.closed' && event.source == 'github') || ` +
-	`(event.type == 'github.push' && event.source == 'github' && event.data.ref == 'refs/heads/main') || ` +
+	`(event.type == 'ci.main.changed' && event.source == 'projects' && ((event.data.to in ['failing', 'effects_failing', 'stuck']) || (event.data.to == 'green' && event.data.from != 'green'))) || ` +
 	`(event.type == 'capacity.changed' && event.source == 'projects') || ` +
 	`(event.type == 'github.pull_request.mergeability' && event.source == 'github')`
 
@@ -71,7 +71,7 @@ func OrchestrationFilter(projectSlug string) subscriptions.Filter {
 			events.TypeMessagePosted,
 			events.TypeGithubPullRequestReviewSubmitted,
 			events.TypeGithubPullRequestClosed,
-			events.TypeGithubPush,
+			events.TypeCIMainChanged,
 			events.TypeCapacityChanged,
 			events.TypeGithubPullRequestMergeability,
 		},

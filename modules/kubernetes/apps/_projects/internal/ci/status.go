@@ -111,9 +111,13 @@ func Load(ctx context.Context, pool *pgxpool.Pool, projectID, branch string) (Sn
 // in its own transaction under the events advisory lock and the row lock
 // (SKIP LOCKED), so several replicas can run it at once: a change is
 // emitted by whichever gets the row first, and the other sees no change.
+// Notifier, when set, receives each canonical change after commit so the
+// server can post minimal CI state notes to open ci-main ticket threads
+// without tying Discord delivery into the reducer transaction.
 type Reconciler struct {
-	Pool    *pgxpool.Pool
-	Reducer *Reducer
+	Pool     *pgxpool.Pool
+	Reducer  *Reducer
+	Notifier ChangeNotifier
 }
 
 // Run ticks until ctx ends. A disabled reducer (no app id) does nothing.
@@ -191,7 +195,17 @@ func (rc *Reconciler) reconcileOne(ctx context.Context, projectID, branch string
 	if err != nil {
 		return Result{}, err
 	}
-	return res, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return Result{}, err
+	}
+	if res.Changed && res.Emitted != nil && rc.Notifier != nil {
+		if data, ok := DecodeChangedData(*res.Emitted); ok {
+			if err := rc.Notifier.CIChanged(ctx, projectID, data); err != nil {
+				slog.Warn("ci: posting state notes failed", "project", projectID, "err", err)
+			}
+		}
+	}
+	return res, nil
 }
 
 // Prune drops history older than HistoryRetention: heads that are not the

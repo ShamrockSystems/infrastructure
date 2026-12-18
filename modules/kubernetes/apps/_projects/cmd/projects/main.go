@@ -203,6 +203,7 @@ func runServe(ctx context.Context) {
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)
 	uiSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	uiSrv.SetEventHub(eventHub)
+	uiSrv.ConfigureCINotes(lc)
 	uiSrv.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 	// The GitHub webhook secret is read from its mounted file; nothing about
 	// it (only the path on error) is logged, and an absent/empty file leaves
@@ -235,7 +236,7 @@ func runServe(ctx context.Context) {
 	})
 	if ciReducer.Enabled() {
 		uiSrv.ConfigureCI(ciReducer)
-		startWorker((&ci.Reconciler{Pool: pool, Reducer: ciReducer}).Run)
+		startWorker((&ci.Reconciler{Pool: pool, Reducer: ciReducer, Notifier: lc}).Run)
 		slog.Info("main CI state enabled", "app_id", cfg.CIAppID)
 	} else {
 		slog.Warn("main CI state disabled: PROJECTS_CI_APP_ID not set")

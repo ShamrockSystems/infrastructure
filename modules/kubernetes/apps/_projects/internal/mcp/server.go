@@ -275,7 +275,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_ticket",
-		Description: "Get full ticket details, relations (parent, subtasks, blocked_by, blocks, dependency_blocked), lease status, audit events, and recent messages from its ticket thread.",
+		Description: "Get full ticket details, relations (parent, subtasks, blocked_by, blocks, dependency_blocked), lease status, audit events, and recent messages from its ticket thread. For tickets labelled ci-main it also returns a read-only derived ci section: the project/branch main-CI state (state, why, head_sha, red_since, last_green_sha, stuck_since, unknown_reason) and each CI-Fingerprint line's status (failing/covered/cleared, current head sha, age), computed on read from ci_status/ci_failures; the ticket body keeps the static evidence.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args keyArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -296,6 +296,11 @@ func (s *Server) registerTools() {
 			resp["pull_request"] = got
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return errResult(err.Error())
+		}
+		if summary, err := s.ticketCISection(ctx, t); err != nil {
+			return errResult(err.Error())
+		} else if summary != nil {
+			resp["ci"] = summary
 		}
 		return jsonResult(resp)
 	})
@@ -928,7 +933,11 @@ func (s *Server) registerOrchestrationTools() {
 			"too long for a review, plus in-review PRs changed since their last review for a delta re-review; conflicted tickets are left out), changes_requested (a review asked for changes; conflict:true when its PR " +
 			"conflicts), ready (free to dispatch), unreported (runs that ended without reporting or failed), in_flight (active runs). " +
 			"Items carry parent_key and subtask_total/subtask_done when the ticket is a subtask or parent. Leased tickets and tickets with active " +
-			"runs are left out.",
+			"runs are left out. Also includes ci: main-branch CI state (branch, head_sha, head_age_min, state, why, red_since, last_green_sha, " +
+			"last_finished_sha, stuck_since, updated_at, unknown_reason) and items: only confirmed actionable failures (fingerprint, kind, name, " +
+			"conclusion, details_url, head_sha, first_bad_sha, first_seen_at, confirmed, culprit_pr, culprit_ticket) with covered_by from the open " +
+			"ci-main ticket covering each fingerprint; running/provisional failures show only as why. Omitted when the project has no CI source; " +
+			"state unknown with unknown_reason means no main push has been seen since deploy (no backfill).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args projectArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())

@@ -56,9 +56,79 @@ func RenderAgenda(entries []store.AgendaEntry) string {
 		if e.Subject != "" {
 			fmt.Fprintf(&b, " on %s", e.Subject)
 		}
+		if e.Type == events.TypeCIMainChanged {
+			if line := formatCIMainChanged(e.Data); line != "" {
+				fmt.Fprintf(&b, ": %s", line)
+			}
+			continue
+		}
 		if fields := summarizeAgendaData(e.Data); fields != "" {
 			fmt.Fprintf(&b, ": %s", fields)
 		}
+	}
+	return b.String()
+}
+
+// formatCIMainChanged renders a ci.main.changed event as the compact agenda
+// line (for example "main: green -> failing at abc1234, 3 uncovered") rather
+// than a JSON dump. Only canonical state tokens, a sanitized branch, a short
+// hex head sha and the numeric uncovered count are used; why, unknown_reason,
+// fingerprints and every other free-text field stay out so event data cannot
+// inject instructions into the prompt.
+func formatCIMainChanged(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var d events.CIMainChangedData
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return ""
+	}
+	from := agendaCIState(d.From)
+	to := agendaCIState(d.To)
+	if to == "" {
+		to = agendaCIState(d.State)
+	}
+	if to == "" {
+		return ""
+	}
+	if from == "" {
+		from = "unknown"
+	}
+	branch := sanitizeAgendaValue(d.Branch)
+	if branch == "" {
+		branch = "main"
+	}
+	if len([]rune(branch)) > 40 {
+		branch = string([]rune(branch)[:40]) + "…"
+	}
+	sha := agendaShortSHA(d.HeadSHA)
+	line := fmt.Sprintf("%s: %s -> %s at %s", branch, from, to, sha)
+	if d.Uncovered > 0 {
+		line += fmt.Sprintf(", %d uncovered", d.Uncovered)
+	}
+	return line
+}
+
+func agendaCIState(s string) string {
+	switch s {
+	case "running", "green", "failing", "effects_failing", "stuck", "unknown":
+		return s
+	}
+	return ""
+}
+
+func agendaShortSHA(sha string) string {
+	var b strings.Builder
+	for _, r := range sha {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
+			b.WriteRune(r)
+			if b.Len() == 7 {
+				break
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
 	}
 	return b.String()
 }
@@ -79,7 +149,7 @@ func summarizeAgendaData(raw json.RawMessage) string {
 	keys := make([]string, 0, len(data))
 	for k := range data {
 		switch k {
-		case "title", "reason", "message_id", "owner_id", "reconciled":
+		case "title", "reason", "why", "unknown_reason", "message_id", "owner_id", "reconciled":
 			// Free text can carry prompt injection; ids already have a home.
 			continue
 		}

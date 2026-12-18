@@ -85,6 +85,22 @@ func (s *UIServer) ConfigureCI(r *ci.Reducer) {
 	s.ciReducer = r
 }
 
+// ConfigureCINotes sets the notifier for server-generated CI state notes
+// (INFRA-136); main passes the shared lifecycle.Service.
+func (s *UIServer) ConfigureCINotes(n ci.ChangeNotifier) {
+	s.ciNotes = n
+}
+
+func (s *UIServer) webhookCINotes() ci.ChangeNotifier {
+	if s.ciNotes != nil {
+		return s.ciNotes
+	}
+	if s.store == nil {
+		return nil
+	}
+	return lifecycle.New(s.store, s.discord)
+}
+
 func (s *UIServer) webhookStore() githubEventStore {
 	if s.githubStore != nil {
 		return s.githubStore
@@ -218,6 +234,7 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		ticketKey = ticket.Key
 	}
 	var inserted bool
+	var ciRes ci.Result
 	txStore, canTx := st.(githubEventTxStore)
 	if s.ciReducer.Enabled() && canTx && ci.Handles(normalized.Type) {
 		// One transaction: the github.* event, the CI rows and any
@@ -229,10 +246,14 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 			res, err := s.ciReducer.ApplyEvent(ctx, tx, ci.EventInput{
 				Project: proj, Repo: normalized.Repo, Event: recorded, Data: normalized.Data,
 			})
-			if err == nil && res.Ignored != "" {
+			if err != nil {
+				return err
+			}
+			ciRes = res
+			if res.Ignored != "" {
 				slog.Debug("github webhook: ci reducer skipped event", "type", normalized.Type, "why", res.Ignored)
 			}
-			return err
+			return nil
 		})
 	} else {
 		_, inserted, err = st.EmitEventOnce(r.Context(), ev)
@@ -245,6 +266,19 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	slog.Info("github webhook: event recorded",
 		"type", normalized.Type, "project", proj.Slug, "ticket", ticketKey,
 		"trust", string(normalized.TrustTier), "reconciled", reconciled, "inserted", inserted)
+
+	// Server-generated CI state notes are tied to the emitted canonical
+	// ci.main.changed event (once per delivery, after the transaction
+	// committed); failures are logged and do not fail the webhook.
+	if inserted && ciRes.Changed && ciRes.Emitted != nil {
+		if data, ok := ci.DecodeChangedData(*ciRes.Emitted); ok {
+			if notifier := s.webhookCINotes(); notifier != nil {
+				if err := notifier.CIChanged(r.Context(), proj.ID, data); err != nil {
+					slog.Warn("github webhook: posting CI state notes failed", "project", proj.Slug, "err", err)
+				}
+			}
+		}
+	}
 
 	// Queue side effects run once per delivery: EmitEventOnce dedupes on the
 	// delivery GUID, so a replay neither re-posts the failure nor clears a

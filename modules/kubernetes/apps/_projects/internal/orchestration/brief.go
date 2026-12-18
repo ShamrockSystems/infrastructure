@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"shamrock.systems/projects/internal/ci"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
 )
@@ -120,10 +121,50 @@ type RunItem struct {
 	WaitUntil *time.Time `json:"wait_until,omitempty"`
 }
 
+// CIFailureItem is one confirmed actionable main-CI failure (or the stuck
+// item) in the brief. Only confirmed items appear here: a running/provisional
+// failure stays in the CI section's why so a scheduled pass cannot file an
+// unconfirmed failure. CoveredBy is the open or recent-wontfix ci-main ticket
+// that already covers the fingerprint (INFRA-135's helper).
+type CIFailureItem struct {
+	Fingerprint   string     `json:"fingerprint"`
+	Kind          string     `json:"kind"`
+	Name          string     `json:"name"`
+	Conclusion    string     `json:"conclusion"`
+	DetailsURL    string     `json:"details_url"`
+	HeadSHA       string     `json:"head_sha"`
+	FirstBadSHA   string     `json:"first_bad_sha"`
+	FirstSeenAt   *time.Time `json:"first_seen_at"`
+	Confirmed     bool       `json:"confirmed"`
+	CulpritPR     int        `json:"culprit_pr"`
+	CulpritTicket string     `json:"culprit_ticket"`
+	CoveredBy     string     `json:"covered_by"`
+}
+
+// BriefCI is the main-branch CI section of the brief (INFRA-136). It is
+// read-only derived state from ci_status/ci_failures plus ticket coverage;
+// no check output ever enters it, and with no ci_status row it shows unknown
+// with unknown_reason (no backfill).
+type BriefCI struct {
+	Branch          string          `json:"branch"`
+	HeadSHA         string          `json:"head_sha"`
+	HeadAgeMin      int             `json:"head_age_min"`
+	State           string          `json:"state"`
+	Why             string          `json:"why"`
+	RedSince        *time.Time      `json:"red_since"`
+	LastGreenSHA    string          `json:"last_green_sha"`
+	LastFinishedSHA string          `json:"last_finished_sha"`
+	StuckSince      *time.Time      `json:"stuck_since"`
+	UpdatedAt       *time.Time      `json:"updated_at"`
+	UnknownReason   string          `json:"unknown_reason"`
+	Items           []CIFailureItem `json:"items"`
+}
+
 type Brief struct {
 	Project           string    `json:"project"`
 	GeneratedAt       time.Time `json:"generated_at"`
 	ReviewStaleAfter  string    `json:"review_stale_after"`
+	CI                *BriefCI  `json:"ci,omitempty"`
 	Answered          []Item    `json:"answered"`
 	AwaitingOperator  []Item    `json:"awaiting_operator"`
 	Triage            []Item    `json:"triage"`
@@ -176,6 +217,19 @@ type BriefSource interface {
 	LastConflictFixEndedAt(ctx context.Context, ticketID string) (*time.Time, error)
 	ListUnresolvedTicketBlockers(ctx context.Context, ticketID string) ([]model.TicketDependency, error)
 	ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error)
+}
+
+// briefCISource is the optional slice of the store the CI section reads. It
+// is optional so existing BriefSource test doubles keep working: a source
+// without it gets no ci section.
+type briefCISource interface {
+	LoadCISnapshot(ctx context.Context, projectID, branch string) (store.CISnapshot, bool, error)
+}
+
+// briefCoverageSource is the optional coverage lookup (store.FingerprintCoverage)
+// used to fill items[].covered_by.
+type briefCoverageSource interface {
+	FingerprintCoverage(ctx context.Context, projectSlug string, now time.Time) (map[string]model.FingerprintCoverage, error)
 }
 
 type conflictPlacement int
@@ -382,7 +436,10 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 		conflictSettleAfter = DefaultConflictSettleAfter
 	}
 	baseBranch := "main"
-	if proj, err := st.GetProjectBySlug(ctx, projectSlug); err == nil {
+	var proj model.Project
+	haveProj := false
+	if got, err := st.GetProjectBySlug(ctx, projectSlug); err == nil {
+		proj, haveProj = got, true
 		if proj.BaseBranch != "" {
 			baseBranch = proj.BaseBranch
 		}
@@ -636,5 +693,122 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 			WaitingOn: r.WaitingOn, WaitUntil: r.WaitUntil,
 		})
 	}
+	if src, ok := st.(briefCISource); ok && haveProj {
+		summary, err := buildBriefCI(ctx, st, src, proj, baseBranch, now)
+		if err != nil {
+			return b, err
+		}
+		b.CI = &summary
+	}
 	return b, nil
+}
+
+// buildBriefCI reads the main-branch CI snapshot and coverage for the brief.
+// With no ci_status row it reports unknown with the no-backfill reason rather
+// than pretending green.
+func buildBriefCI(ctx context.Context, st BriefSource, src briefCISource, proj model.Project, baseBranch string, now time.Time) (BriefCI, error) {
+	snap, ok, err := src.LoadCISnapshot(ctx, proj.ID, baseBranch)
+	if err != nil {
+		return BriefCI{}, err
+	}
+	if !ok {
+		return BriefCI{
+			Branch: baseBranch, State: ci.StateUnknown, UnknownReason: ci.UnknownNoPush(baseBranch),
+			Items: []CIFailureItem{},
+		}, nil
+	}
+	var cov map[string]model.FingerprintCoverage
+	if cs, ok := st.(briefCoverageSource); ok {
+		cov, err = cs.FingerprintCoverage(ctx, proj.Slug, now)
+		if err != nil {
+			return BriefCI{}, err
+		}
+	}
+	status := snap.Status
+	out := BriefCI{
+		Branch:          status.Branch,
+		HeadSHA:         status.HeadSHA,
+		State:           status.State,
+		Why:             status.Why,
+		RedSince:        status.RedSince,
+		LastGreenSHA:    status.LastGreenSHA,
+		LastFinishedSHA: status.LastFinishedSHA,
+		StuckSince:      status.StuckSince,
+		UpdatedAt:       status.UpdatedAt,
+		UnknownReason:   status.UnknownReason,
+		Items:           []CIFailureItem{},
+	}
+	if out.Branch == "" {
+		out.Branch = baseBranch
+	}
+	if status.HeadAt != nil && !status.HeadAt.IsZero() {
+		if mins := int(now.Sub(*status.HeadAt).Minutes()); mins > 0 {
+			out.HeadAgeMin = mins
+		}
+	}
+	coveredBy := func(fp string) string {
+		if cov == nil {
+			return ""
+		}
+		if c, ok := cov[fp]; ok {
+			return c.TicketKey
+		}
+		return ""
+	}
+	for _, f := range snap.Failures {
+		// Provisional failures show only as why; confirmed ones are actionable.
+		if f.ConfirmedAt == nil {
+			continue
+		}
+		var seen *time.Time
+		if !f.FirstSeenAt.IsZero() {
+			t := f.FirstSeenAt
+			seen = &t
+		}
+		item := CIFailureItem{
+			Fingerprint:   f.Fingerprint,
+			Kind:          f.Kind,
+			Name:          f.Name,
+			Conclusion:    f.Conclusion,
+			DetailsURL:    f.DetailsURL,
+			HeadSHA:       f.HeadSHA,
+			FirstBadSHA:   f.FirstBadSHA,
+			FirstSeenAt:   seen,
+			Confirmed:     true,
+			CulpritPR:     status.CulpritPR,
+			CulpritTicket: status.CulpritTicket,
+			CoveredBy:     coveredBy(f.Fingerprint),
+		}
+		out.Items = append(out.Items, item)
+	}
+	if status.State == ci.StateStuck {
+		name := status.StuckPhase
+		if name == "" {
+			name = "stuck"
+		}
+		fp := ci.Fingerprint(status.Repo, out.Branch, "stuck", name)
+		for _, candidate := range status.Fingerprints {
+			if p, err := model.ParseCIFingerprint(candidate); err == nil && p.Kind == "stuck" {
+				fp, name = candidate, p.Name
+				break
+			}
+		}
+		item := CIFailureItem{
+			Fingerprint:   fp,
+			Kind:          "stuck",
+			Name:          name,
+			HeadSHA:       status.HeadSHA,
+			FirstBadSHA:   status.FirstBadSHA,
+			FirstSeenAt:   status.StuckSince,
+			Confirmed:     true,
+			CulpritPR:     status.CulpritPR,
+			CulpritTicket: status.CulpritTicket,
+			CoveredBy:     coveredBy(fp),
+		}
+		out.Items = append(out.Items, item)
+	}
+	sort.SliceStable(out.Items, func(i, j int) bool {
+		return out.Items[i].Fingerprint < out.Items[j].Fingerprint
+	})
+	return out, nil
 }

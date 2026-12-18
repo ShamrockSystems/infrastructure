@@ -147,8 +147,18 @@
 # and ticket when known. Thresholds: on the 48 main heads in the event log
 # (2026-12-17/18) eval/build finished within 1 minute and effects within 6
 # minutes of the push; a grants approval wait can hold an effect for most
-# of an hour, hence 1h. Nothing reacts to the event yet: INFRA-136 surfaces
-# it in the brief and triggers.
+# of an hour, hence 1h. INFRA-136 surfaces the state: the orchestrator brief
+# carries a ci section (confirmed failures with covered_by from open/recent
+# wontfix ci-main tickets; running/provisional failures only as why), the
+# reactive trigger wakes a pass on canonical transitions into failing,
+# effects_failing, stuck or green-from-non-green (raw push/check events never
+# trigger passes), the agenda renders a compact ci.main.changed line, and
+# get_ticket shows a read-only derived ci section for ci-main tickets. The
+# server posts minimal state notes to open ci-main ticket threads on those
+# transitions (new failure joining the set, cleared/green please-close,
+# stuck, effects_failing with a possible grants failure), tied to the
+# state-change event and posting internal system messages so it cannot wake
+# another pass.
 {
   cloudflare,
   keys,
