@@ -60,6 +60,8 @@ type schedulerStore interface {
 	ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error)
 	GetProjectBySlug(ctx context.Context, slug string) (model.Project, error)
 	PruneEvents(ctx context.Context, olderThan time.Time) (int64, error)
+	FireDueTimers(ctx context.Context, now time.Time, next store.TimerNext) (int, error)
+	EmitScheduleFired(ctx context.Context, sc model.Schedule, scheduledAt, now time.Time) (bool, error)
 }
 
 type Scheduler struct {
@@ -110,14 +112,19 @@ func (s *Scheduler) Start(ctx context.Context) {
 
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
+	timers := time.NewTicker(TimerTick)
+	defer timers.Stop()
 
 	s.tick(ctx)
+	s.fireTimers(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			s.tick(ctx)
+		case <-timers.C:
+			s.fireTimers(ctx)
 		case <-prune.C:
 			s.pruneEvents(ctx, retention)
 		}
@@ -191,6 +198,13 @@ func (s *Scheduler) tick(ctx context.Context) {
 		}
 		if sc.NextRunAt.After(now) {
 			continue
+		}
+		// The firing is also a timer event (INFRA-37-F), whether or not it
+		// queues a run. Deduped per (schedule, next_run_at): a firing whose
+		// trigger fails and is retried next tick stays one event. A failure
+		// here never stops the schedule from triggering as before.
+		if _, err := s.store.EmitScheduleFired(ctx, sc, *sc.NextRunAt, now); err != nil {
+			slog.Warn("scheduler: emit timer.fired for schedule failed", "schedule", sc.Name, "err", err)
 		}
 		if _, err := s.Trigger(ctx, sc, nil); err != nil {
 			slog.Warn("scheduler: trigger failed", "schedule", sc.Name, "err", err)

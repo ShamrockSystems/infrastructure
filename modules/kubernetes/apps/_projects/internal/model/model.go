@@ -475,6 +475,37 @@ type Schedule struct {
 	CreatedAt      time.Time   `json:"created_at"`
 }
 
+// Timer kinds and statuses (023_timers.sql, INFRA-37-F).
+const (
+	TimerOnce = "once"
+	TimerCron = "cron"
+
+	TimerActive    = "active"
+	TimerDone      = "done"
+	TimerCancelled = "cancelled"
+)
+
+// Timer is a row of timers: a one-shot or cron timer that emits timer.fired.
+// A one-shot timer's `at` or `after` is resolved into NextFireAt when it is
+// created; a cron timer's NextFireAt is its next firing, NULL once it ends.
+type Timer struct {
+	ID          string      `json:"id"`
+	ProjectID   string      `json:"project_id"`
+	Kind        string      `json:"kind"`
+	CronExpr    string      `json:"cron_expr,omitempty"`
+	NthWeekday  *NthWeekday `json:"nth_weekday,omitempty"`
+	Timezone    string      `json:"timezone,omitempty"`
+	NextFireAt  *time.Time  `json:"next_fire_at,omitempty"`
+	LastFiredAt *time.Time  `json:"last_fired_at,omitempty"`
+	FireCount   int         `json:"fire_count"`
+	Status      string      `json:"status"`
+	RunID       string      `json:"run_id,omitempty"`
+	TicketID    string      `json:"ticket_id,omitempty"`
+	Note        string      `json:"note,omitempty"`
+	CreatedBy   string      `json:"created_by,omitempty"`
+	CreatedAt   time.Time   `json:"created_at"`
+}
+
 // ── Run activity (RunActivity v1) ───────────────────────────────────────────
 //
 // The runner's snapshot of what a run's agent is doing now, shared by the

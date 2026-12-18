@@ -1,6 +1,11 @@
 package events
 
-import "shamrock.systems/projects/internal/model"
+import (
+	"fmt"
+	"time"
+
+	"shamrock.systems/projects/internal/model"
+)
 
 // Event types (first set, from the INFRA-37 plan).
 const (
@@ -177,9 +182,31 @@ type PushData struct {
 	Reconciled bool   `json:"reconciled,omitempty"`
 }
 
-// TimerFiredData is the payload of timer.fired.
+// TimerFiredData is the payload of timer.fired. Exactly one of TimerID (a
+// row of timers, subject timer:<id>) and ScheduleID (a schedules firing,
+// subject schedule:<id>) is set. ScheduledAt is the firing the event is for;
+// the envelope's time is when it actually fired (up to one tick later).
 type TimerFiredData struct {
-	TimerID string `json:"timer_id"`
+	TimerID     string    `json:"timer_id,omitempty"`
+	ScheduleID  string    `json:"schedule_id,omitempty"`
+	Kind        string    `json:"kind,omitempty"` // once | cron | schedule
+	ScheduledAt time.Time `json:"scheduled_at"`
+}
+
+// TimerSubject is the event subject of a timer's firings.
+func TimerSubject(timerID string) string { return "timer:" + timerID }
+
+// ScheduleSubject is the event subject of a schedule's timer.fired events.
+func ScheduleSubject(scheduleID string) string { return "schedule:" + scheduleID }
+
+// TimerDedupeKey dedupes one firing of a timer (one per scheduled time).
+func TimerDedupeKey(timerID string, at time.Time) string {
+	return fmt.Sprintf("timer:%s:%d", timerID, at.UTC().Unix())
+}
+
+// ScheduleDedupeKey dedupes one firing of a schedule.
+func ScheduleDedupeKey(scheduleID string, at time.Time) string {
+	return fmt.Sprintf("schedule:%s:%d", scheduleID, at.UTC().Unix())
 }
 
 // WaitTimeoutData is the payload of wait.timeout.
@@ -187,7 +214,11 @@ type WaitTimeoutData struct {
 	SubscriptionID string `json:"subscription_id"`
 }
 
-// CapacityChangedData is the payload of capacity.changed.
+// CapacityChangedData is the payload of capacity.changed: the model tiers
+// with at least one model whose subscription has budget, after and before
+// the usage report that changed them (ascending). Concurrency is not part
+// of it: a full lane frees up without a usage report.
 type CapacityChangedData struct {
 	TiersAvailable []int `json:"tiers_available"`
+	Previous       []int `json:"previous"`
 }

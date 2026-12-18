@@ -281,3 +281,40 @@ func TestCacheTTL(t *testing.T) {
 		}
 	}
 }
+
+func TestTiersWithBudget(t *testing.T) {
+	c := mustParse(t)
+	st := healthy()
+	if got := c.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2, 3, 4}) {
+		t.Fatalf("healthy tiers %v", got)
+	}
+	// Concurrency is not budget: a full lane keeps its tier.
+	st.Active["pi:claude-bridge/claude-opus-5-5:high"] = 2
+	st.Usage["claude"].Windows[0].UsedPct = 85 // opus out
+	if got := c.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2, 3}) {
+		t.Fatalf("opus spent: %v", got)
+	}
+	// Tier 3 has two models: one spent keeps the tier, both spent drop it.
+	st.Usage["antigravity"].Windows[1].Limited = true
+	if got := c.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2, 3}) {
+		t.Fatalf("hydrogen spent, Command Code max left: %v", got)
+	}
+	st.Usage["commandcode"].Windows[0].UsedPct = 90
+	if got := c.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("tier 3 spent: %v", got)
+	}
+	// Unknown quota counts as budget (as selection does); a model without a
+	// quota always has it.
+	delete(st.Usage, "claude")
+	if got := c.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2, 4}) {
+		t.Fatalf("claude unknown: %v", got)
+	}
+	if got := c.TiersWithBudget(map[string]*ProviderUsage{
+		"opencode-go": {Provider: "opencode-go", FetchedAt: now, Windows: []Window{{Name: "5h", Limited: true}}},
+		"commandcode": {Provider: "commandcode", FetchedAt: now, Windows: []Window{{Name: "5h", Limited: true}}},
+		"claude":      {Provider: "claude", FetchedAt: now, Windows: []Window{{Name: "5h", Limited: true}}},
+		"antigravity": {Provider: "antigravity", FetchedAt: now, Windows: []Window{{Name: "5h", Limited: true}}},
+	}, now); !slices.Equal(got, []int{1}) {
+		t.Fatalf("all spent: %v", got)
+	}
+}

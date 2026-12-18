@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -651,7 +652,27 @@ func (s *InternalServer) handleRunnerUsage(w http.ResponseWriter, r *http.Reques
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.recordCapacity(r.Context())
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// recordCapacity emits capacity.changed when this usage report changed which
+// tiers have budget (INFRA-37-F). The report is already saved, so a failure
+// here is only logged: the next report compares against the log again.
+func (s *InternalServer) recordCapacity(ctx context.Context) {
+	if s.dispatch == nil {
+		return
+	}
+	tiers, err := s.dispatch.TiersWithBudget(ctx)
+	if err != nil {
+		slog.Warn("usage: computing tiers with budget failed", "err", err)
+		return
+	}
+	if n, err := s.store.RecordCapacity(ctx, tiers); err != nil {
+		slog.Warn("usage: recording capacity.changed failed", "err", err)
+	} else if n > 0 {
+		slog.Info("usage: capacity changed", "tiers_available", tiers, "projects", n)
+	}
 }
 
 // handleRunnerPRTargets lists, per project with a repository, the tickets

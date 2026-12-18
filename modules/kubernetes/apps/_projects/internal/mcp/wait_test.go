@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"shamrock.systems/projects/internal/subscriptions"
 )
 
 func TestParseWaitTimeout(t *testing.T) {
@@ -65,5 +67,33 @@ func TestWaitForEventDescriptionSaysEndTurn(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(descs["wait_for_event"]), "end your turn") {
 		t.Fatalf("wait_for_event description does not say to end the turn: %q", descs["wait_for_event"])
+	}
+}
+
+func TestParseSleep(t *testing.T) {
+	none := subscriptions.Filter{}
+	if d, err := parseSleep("", "worker", none, ""); err != nil || d != 0 {
+		t.Fatalf("no after: %v %v", d, err)
+	}
+	if d, err := parseSleep("10m", "worker", none, ""); err != nil || d != 10*time.Minute {
+		t.Fatalf("10m: %v %v", d, err)
+	}
+	if d, err := parseSleep("2d", "orchestrator", none, ""); err != nil || d != 48*time.Hour {
+		t.Fatalf("2d orchestrator: %v %v", d, err)
+	}
+	if _, err := parseSleep("25h", "worker", none, ""); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("worker sleep past 24h: %v", err)
+	}
+	for _, bad := range []string{"0", "-1m", "soon", "500ms"} {
+		if _, err := parseSleep(bad, "worker", none, ""); err == nil {
+			t.Fatalf("bad after %q accepted", bad)
+		}
+	}
+	withFilter := subscriptions.Filter{Types: []string{"github.push"}}
+	if _, err := parseSleep("10m", "worker", withFilter, ""); err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("after with a filter: %v", err)
+	}
+	if _, err := parseSleep("10m", "worker", none, "true"); err == nil {
+		t.Fatal("after with a where expression accepted")
 	}
 }
