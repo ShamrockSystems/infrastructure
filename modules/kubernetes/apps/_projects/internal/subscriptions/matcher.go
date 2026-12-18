@@ -371,7 +371,7 @@ func (m *Matcher) openSubscriptionsFor(ctx context.Context, tx pgx.Tx, ev events
 		       COALESCE(s.run_id, ''), COALESCE(s.ticket_id, ''),
 		       COALESCE((SELECT key FROM tickets WHERE id = s.ticket_id), ''),
 		       s.filter, s.where_expr, s.after_seq, COALESCE(s.created_by, ''),
-		       s.created_at, s.expires_at, s.status, s.fired_seq, s.match_count, s.note
+		       s.created_at, s.expires_at, s.status, s.fired_seq, s.match_count, s.recurring, s.note
 		FROM event_subscriptions s
 		WHERE s.status = 'open'
 		  AND s.project_id = $1
@@ -406,7 +406,7 @@ func scanSubscription(row rowScanner) (Subscription, error) {
 		&sub.ID, &sub.ProjectID, &sub.ProjectSlug, &sub.OwnerKind,
 		&sub.RunID, &sub.TicketID, &sub.TicketKey,
 		&raw, &sub.WhereExpr, &sub.AfterSeq, &sub.CreatedBy,
-		&sub.CreatedAt, &sub.ExpiresAt, &sub.Status, &sub.FiredSeq, &sub.MatchCount, &sub.Note,
+		&sub.CreatedAt, &sub.ExpiresAt, &sub.Status, &sub.FiredSeq, &sub.MatchCount, &sub.Recurring, &sub.Note,
 	); err != nil {
 		return Subscription{}, err
 	}
@@ -456,6 +456,20 @@ func (m *Matcher) deliverInTx(ctx context.Context, tx pgx.Tx, sub Subscription, 
 		if err := m.action.Deliver(ctx, tx, sub, ev); err != nil {
 			return false, fmt.Errorf("subscription %s action: %w", sub.ID, err)
 		}
+		if sub.Recurring {
+			// A recurring trigger stays open; advance its after_seq past the
+			// event so neither a cursor reset nor retention references it.
+			if _, err := tx.Exec(ctx, `
+				UPDATE event_subscriptions
+				SET fired_seq = $2,
+				    after_seq = GREATEST(after_seq, $2),
+				    match_count = match_count + CASE WHEN $3 THEN 0 ELSE 1 END
+				WHERE id = $1 AND status = 'open'
+			`, sub.ID, ev.Seq, timeout); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
 		status := StatusFired
 		if timeout {
 			status = StatusExpired
@@ -472,6 +486,9 @@ func (m *Matcher) deliverInTx(ctx context.Context, tx pgx.Tx, sub Subscription, 
 		return true, nil
 	}
 	// Replay: the delivery row already exists, so never call the Action again.
+	if sub.Recurring {
+		return false, nil
+	}
 	status := StatusFired
 	if timeout {
 		status = StatusExpired
@@ -542,7 +559,7 @@ func (m *Matcher) expireOne(ctx context.Context, id string, now time.Time) (bool
 		       COALESCE(s.run_id, ''), COALESCE(s.ticket_id, ''),
 		       COALESCE((SELECT key FROM tickets WHERE id = s.ticket_id), ''),
 		       s.filter, s.where_expr, s.after_seq, COALESCE(s.created_by, ''),
-		       s.created_at, s.expires_at, s.status, s.fired_seq, s.match_count, s.note
+		       s.created_at, s.expires_at, s.status, s.fired_seq, s.match_count, s.recurring, s.note
 		FROM event_subscriptions s
 		WHERE s.id = $1
 		FOR UPDATE

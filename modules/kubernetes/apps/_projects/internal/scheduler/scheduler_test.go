@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -437,5 +438,36 @@ func TestFireTimersPassesCronEvaluator(t *testing.T) {
 	next, err := st.timerNext(model.Timer{Kind: model.TimerCron, CronExpr: "*/15 * * * *", Timezone: "UTC"}, now)
 	if err != nil || next == nil || !next.Equal(time.Date(2026, 12, 17, 9, 15, 0, 0, time.UTC)) {
 		t.Fatalf("next = %v, %v", next, err)
+	}
+}
+
+// A reactive project keeps its orchestrator cron as the safety sweep: the
+// scheduler still queues the pass, with the default agenda line in the prompt
+// (INFRA-37-G).
+func TestOrchestratorScheduleStillWorksInReactiveMode(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	st := &fakeSchedulerStore{
+		project: model.Project{
+			ID: "proj-1", Slug: "infrastructure",
+			OrchestrationMode: model.OrchestrationModeReactive,
+		},
+	}
+	s := &Scheduler{
+		store:    st,
+		dispatch: dispatch.New(nil, nil),
+		now:      func() time.Time { return now },
+	}
+	sc := testTriggerSchedule()
+	sc.AssumedRole = "orchestrator"
+	sc.PromptTemplate = ""
+	run, err := s.Trigger(context.Background(), sc, nil)
+	if err != nil {
+		t.Fatalf("Trigger: %v", err)
+	}
+	if run.ID == "" || st.createCalls != 1 {
+		t.Fatalf("cron safety pass not queued: run=%+v creates=%d", run, st.createCalls)
+	}
+	if !strings.Contains(run.Prompt, "## 0. Agenda") || !strings.Contains(run.Prompt, "No events queued for this pass; work the brief.") {
+		t.Fatalf("scheduled orchestrator prompt lacks the default agenda:\n%s", run.Prompt)
 	}
 }

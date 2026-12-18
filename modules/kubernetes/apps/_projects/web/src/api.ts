@@ -75,6 +75,7 @@ export interface Project {
   description: string;
   orchestrator_backend: string;
   orchestrator_prompt: string;
+  orchestration_mode: 'scheduled' | 'reactive';
   repo_url: string;
   base_branch: string;
   discord_channel_id?: string;
@@ -235,6 +236,7 @@ export interface AgentRun {
   parent_run_id?: string;
   schedule_id?: string;
   ticket_pr_url?: string;
+  agenda?: string;
   activity?: RunActivity;
   activity_line?: string;
   children_active?: number;
@@ -394,9 +396,9 @@ export const api = {
   me: () => req<MeResponse>('/api/v1/me'),
   logout: () => req('/auth/logout', { method: 'POST' }),
   listProjects: () => req<Project[]>('/api/v1/projects'),
-  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; orchestrator_backend?: string; orchestrator_prompt?: string }) =>
+  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive' }) =>
     req<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
-  updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string; repo_url?: string; base_branch?: string }) =>
+  updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive'; repo_url?: string; base_branch?: string }) =>
     req<Project>(`/api/v1/projects/${slug}`, { method: 'PATCH', body: JSON.stringify(body) }),
   archiveProject: (slug: string) => req<Project>(`/api/v1/projects/${slug}/archive`, { method: 'POST' }),
   createProjectChannel: (slug: string) => req(`/api/v1/projects/${slug}/channel`, { method: 'POST' }),

@@ -385,7 +385,7 @@ func (s *Store) GetActiveSTSSession(ctx context.Context, id string) (model.STSSe
 func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model.Project, error) {
 	q := `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
-		       p.orchestrator_backend, p.orchestrator_prompt, p.repo_url, p.base_branch,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
@@ -404,7 +404,7 @@ func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model
 	for rows.Next() {
 		var p model.Project
 		if err := rows.Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-			&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
+			&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
 			&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID); err != nil {
 			return nil, err
 		}
@@ -417,14 +417,14 @@ func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (model.Projec
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
-		       p.orchestrator_backend, p.orchestrator_prompt, p.repo_url, p.base_branch,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
 		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active' AND cb.kind='channel'
 		WHERE p.slug = $1
 	`, slug).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Project{}, ErrNotFound
@@ -436,14 +436,14 @@ func (s *Store) GetProjectByID(ctx context.Context, id string) (model.Project, e
 	var p model.Project
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.id, p.slug, p.key_prefix, p.name, p.description,
-		       p.orchestrator_backend, p.orchestrator_prompt, p.repo_url, p.base_branch,
+		       p.orchestrator_backend, p.orchestrator_prompt, p.orchestration_mode, p.repo_url, p.base_branch,
 		       p.next_ticket_number, p.created_by, p.archived_at, p.created_at,
 		       COALESCE(cb.discord_channel_id, '')
 		FROM projects p
 		LEFT JOIN channel_bindings cb ON cb.owner_type='project' AND cb.owner_id=p.id AND cb.state='active' AND cb.kind='channel'
 		WHERE p.id = $1
 	`, id).Scan(&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt, &p.DiscordChannelID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Project{}, ErrNotFound
@@ -456,10 +456,10 @@ func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc s
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO projects (slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, created_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
+		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, orchestration_mode, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
 	`, strings.ToLower(slug), strings.ToUpper(keyPrefix), name, desc, orchBackend, orchPrompt, createdBy).Scan(
 		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
 	if err == nil {
@@ -472,25 +472,42 @@ func (s *Store) CreateProject(ctx context.Context, slug, keyPrefix, name, desc s
 type UpdateProjectParams struct {
 	Name, Description                       *string
 	OrchestratorBackend, OrchestratorPrompt *string
+	OrchestrationMode                       *string
 	RepoURL, BaseBranch                     *string
 }
 
 func (s *Store) UpdateProject(ctx context.Context, slug string, p UpdateProjectParams) (model.Project, error) {
+	if p.OrchestrationMode != nil {
+		mode := strings.TrimSpace(*p.OrchestrationMode)
+		if !model.ValidOrchestrationMode(mode) {
+			return model.Project{}, fmt.Errorf("invalid orchestration_mode %q: want %s or %s", mode, model.OrchestrationModeScheduled, model.OrchestrationModeReactive)
+		}
+		p.OrchestrationMode = &mode
+	}
 	res, err := s.pool.Exec(ctx, `
 		UPDATE projects
 		SET name = COALESCE($2, name),
 		    description = COALESCE($3, description),
 		    orchestrator_backend = COALESCE($4, orchestrator_backend),
 		    orchestrator_prompt = COALESCE($5, orchestrator_prompt),
-		    repo_url = COALESCE($6, repo_url),
-		    base_branch = COALESCE($7, base_branch)
+		    orchestration_mode = COALESCE($6, orchestration_mode),
+		    repo_url = COALESCE($7, repo_url),
+		    base_branch = COALESCE($8, base_branch)
 		WHERE slug = $1
-	`, slug, p.Name, p.Description, p.OrchestratorBackend, p.OrchestratorPrompt, p.RepoURL, p.BaseBranch)
+	`, slug, p.Name, p.Description, p.OrchestratorBackend, p.OrchestratorPrompt, p.OrchestrationMode, p.RepoURL, p.BaseBranch)
 	if err != nil {
 		return model.Project{}, err
 	}
 	if res.RowsAffected() == 0 {
 		return model.Project{}, ErrNotFound
+	}
+	if p.OrchestrationMode != nil && *p.OrchestrationMode == model.OrchestrationModeScheduled {
+		if _, err := s.pool.Exec(ctx, `
+			DELETE FROM orchestration_pending
+			WHERE project_id = (SELECT id FROM projects WHERE slug = $1)
+		`, slug); err != nil {
+			return model.Project{}, err
+		}
 	}
 	return s.GetProjectBySlug(ctx, slug)
 }
@@ -500,10 +517,10 @@ func (s *Store) ArchiveProject(ctx context.Context, slug string) (model.Project,
 	err := s.pool.QueryRow(ctx, `
 		UPDATE projects SET archived_at = COALESCE(archived_at, now())
 		WHERE slug = $1
-		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
+		RETURNING id, slug, key_prefix, name, description, orchestrator_backend, orchestrator_prompt, orchestration_mode, repo_url, base_branch, next_ticket_number, created_by, archived_at, created_at
 	`, slug).Scan(
 		&p.ID, &p.Slug, &p.KeyPrefix, &p.Name, &p.Description,
-		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.RepoURL, &p.BaseBranch,
+		&p.OrchestratorBackend, &p.OrchestratorPrompt, &p.OrchestrationMode, &p.RepoURL, &p.BaseBranch,
 		&p.NextTicketNumber, &p.CreatedBy, &p.ArchivedAt, &p.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1482,7 +1499,7 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
 		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, ''),
-		       r.review_head_sha, r.purpose, r.waited_seconds, r.wait_started_at`
+		       r.review_head_sha, r.purpose, r.agenda, r.waited_seconds, r.wait_started_at`
 
 func runScanTargets(r *model.AgentRun) []any {
 	return []any{&r.ID, &r.ProjectID, &r.ProjectSlug, &r.TicketID, &r.TicketKey, &r.ScheduleID,
@@ -1490,7 +1507,7 @@ func runScanTargets(r *model.AgentRun) []any {
 		&r.Status, &r.TurnCount, &r.LastError, &r.Outcome, &r.OutcomeSummary, &r.NudgeCount,
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
 		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL,
-		&r.ReviewHeadSHA, &r.Purpose, &r.WaitedSeconds, &r.WaitStartedAt}
+		&r.ReviewHeadSHA, &r.Purpose, &r.Agenda, &r.WaitedSeconds, &r.WaitStartedAt}
 }
 
 // activeRunStatuses are the statuses of a run that is still alive. Keep in
@@ -1557,10 +1574,10 @@ func createRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun) (model.AgentR
 		}
 	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, status, model_note, parent_run_id, review_head_sha, purpose)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, agenda, status, model_note, parent_run_id, review_head_sha, purpose)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, string(r.Status), r.ModelNote, r.ParentRunID, r.ReviewHeadSHA, string(r.Purpose)).Scan(&r.ID, &r.CreatedAt); err != nil {
+	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, r.Agenda, string(r.Status), r.ModelNote, r.ParentRunID, r.ReviewHeadSHA, string(r.Purpose)).Scan(&r.ID, &r.CreatedAt); err != nil {
 		return model.AgentRun{}, err
 	}
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -267,6 +268,7 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		Description         string `json:"description"`
 		OrchestratorBackend string `json:"orchestrator_backend"`
 		OrchestratorPrompt  string `json:"orchestrator_prompt"`
+		OrchestrationMode   string `json:"orchestration_mode"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -274,6 +276,14 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 	}
 	if req.Slug == "" || req.KeyPrefix == "" || req.Name == "" {
 		apiErr(w, http.StatusBadRequest, "slug, key_prefix, and name are required")
+		return
+	}
+	mode := strings.TrimSpace(req.OrchestrationMode)
+	if mode == "" {
+		mode = model.OrchestrationModeScheduled
+	}
+	if !model.ValidOrchestrationMode(mode) {
+		apiErr(w, http.StatusBadRequest, "invalid orchestration_mode: want scheduled or reactive")
 		return
 	}
 	orchBackend := strings.TrimSpace(req.OrchestratorBackend)
@@ -286,6 +296,17 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if mode != model.OrchestrationModeScheduled {
+		if updated, err := s.store.UpdateProject(r.Context(), proj.Slug, store.UpdateProjectParams{OrchestrationMode: &mode}); err == nil {
+			proj = updated
+		} else {
+			apiErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if err := orchestration.SyncProjectTriggers(r.Context(), s.store, proj, time.Now()); err != nil {
+		slog.Warn("projects: syncing trigger subscriptions failed", "project", proj.Slug, "err", err)
 	}
 	if s.discord != nil && s.discord.Enabled() {
 		if b, err := s.discord.EnsureBoardChannel(r.Context(), proj); err == nil {
@@ -306,12 +327,21 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 		Description         *string `json:"description"`
 		OrchestratorBackend *string `json:"orchestrator_backend"`
 		OrchestratorPrompt  *string `json:"orchestrator_prompt"`
+		OrchestrationMode   *string `json:"orchestration_mode"`
 		RepoURL             *string `json:"repo_url"`
 		BaseBranch          *string `json:"base_branch"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	if req.OrchestrationMode != nil {
+		mode := strings.TrimSpace(*req.OrchestrationMode)
+		if !model.ValidOrchestrationMode(mode) {
+			apiErr(w, http.StatusBadRequest, "invalid orchestration_mode: want scheduled or reactive")
+			return
+		}
+		req.OrchestrationMode = &mode
 	}
 	if req.OrchestratorBackend != nil {
 		// "" means the catalog's orchestrator.
@@ -346,12 +376,16 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 		Description:         req.Description,
 		OrchestratorBackend: req.OrchestratorBackend,
 		OrchestratorPrompt:  req.OrchestratorPrompt,
+		OrchestrationMode:   req.OrchestrationMode,
 		RepoURL:             req.RepoURL,
 		BaseBranch:          req.BaseBranch,
 	})
 	if err != nil {
 		apiErr(w, http.StatusNotFound, err.Error())
 		return
+	}
+	if err := orchestration.SyncProjectTriggers(r.Context(), s.store, proj, time.Now()); err != nil {
+		slog.Warn("projects: syncing trigger subscriptions failed", "project", proj.Slug, "err", err)
 	}
 	writeJSON(w, http.StatusOK, proj)
 }
