@@ -26,6 +26,7 @@ import (
 	"shamrock.systems/projects/internal/ci"
 	"shamrock.systems/projects/internal/discord"
 	"shamrock.systems/projects/internal/events"
+	"shamrock.systems/projects/internal/metrics"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
 )
@@ -33,11 +34,15 @@ import (
 type Service struct {
 	store   *store.Store
 	discord discord.ChannelManager
+	metrics *metrics.Metrics
 }
 
 func New(st *store.Store, dc discord.ChannelManager) *Service {
 	return &Service{store: st, discord: dc}
 }
+
+// SetMetrics attaches Prometheus metrics to the lifecycle service.
+func (s *Service) SetMetrics(m *metrics.Metrics) { s.metrics = m }
 
 // Actor is who closes a run, for the audit trail and the message author.
 type Actor struct {
@@ -141,6 +146,7 @@ func (s *Service) Finish(ctx context.Context, run model.AgentRun, actor Actor, o
 	if err != nil {
 		return model.AgentRun{}, "", err
 	}
+	s.metrics.RecordRunOutcome(string(outcome), closed.AssumedRole, string(model.RunFinished))
 
 	var b strings.Builder
 	head := string(outcome)
@@ -182,6 +188,7 @@ func (s *Service) Abandon(ctx context.Context, run model.AgentRun, status model.
 	if err != nil {
 		return model.AgentRun{}, err
 	}
+	s.metrics.RecordRunOutcome(string(model.OutcomeUnreported), closed.AssumedRole, string(status))
 	ping := closed.Purpose == model.PurposeConflictFix && s.pageConflictManualOnce(ctx, closed)
 	s.post(ctx, closed, systemActor, abandonMessage(closed, status, reason, ticketNote, tail, activity), ping)
 	return closed, nil

@@ -28,6 +28,7 @@ import (
 	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
+	"shamrock.systems/projects/internal/metrics"
 	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/runner"
 	"shamrock.systems/projects/internal/runner/observe"
@@ -194,13 +195,19 @@ func runServe(ctx context.Context) {
 	eventHub := events.NewHub(pool)
 	startWorker(eventHub.Run)
 
+	m := metrics.New(pool, eventHub)
+	sched.SetMetrics(m)
+	lc.SetMetrics(m)
+
 	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
 	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter
 	mcpSrv.ConflictSettleAfter = cfg.ConflictSettleAfter
 	mcpSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	mcpSrv.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp, bot)
+	internalSrv.SetMetrics(m)
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)
+	uiSrv.SetMetrics(m)
 	uiSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	uiSrv.SetEventHub(eventHub)
 	uiSrv.ConfigureCINotes(lc)

@@ -69,6 +69,15 @@
 #                    the CiliumNetworkPolicy in ./openbao.nix admits only
 #                    VMAgent. The metrics-only listener is unauthenticated
 #                    and disallows metrics on the primary 8200 listener.
+#   projects         VMPodScrape      projects, app=projects, port api 8081,
+#                    /metrics. Cluster-internal API listener only (never the
+#                    public 8080 UI listener); namespace `projects` is ambient
+#                    with no AuthorizationPolicy on the app pod (only on
+#                    projects-db). Serves Go/process, pgxpool, active run/wait
+#                    counts, HTTP, run-outcome, webhook and scheduler metrics
+#                    (./_projects/internal/metrics). `grants` is intentionally
+#                    not instrumented (low-volume, in-memory, minimal TCB);
+#                    `transit-tracker` is an external Node/NestJS flake input.
 #
 # CoreDNS, Istio and Argo CD are bootstrap (`coredns.nix`, `istio.nix` and
 # `argocd.nix` are applied by every node before the prometheus-operator / VM
@@ -298,6 +307,29 @@
             podMetricsEndpoints = [
               {
                 port = "metrics";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "10s";
+              }
+            ];
+          };
+        }
+
+        # projects: cluster-internal API port 8081 /metrics (never public 8080).
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMPodScrape";
+          metadata = {
+            name = "projects";
+            inherit namespace;
+          };
+          spec = {
+            namespaceSelector.matchNames = [ "projects" ];
+            selector.matchLabels.app = "projects";
+            jobLabel = "app";
+            podMetricsEndpoints = [
+              {
+                port = "api";
                 path = "/metrics";
                 interval = "30s";
                 scrapeTimeout = "10s";
