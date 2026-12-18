@@ -102,6 +102,20 @@
 # duplicated). The reconciler never reads the webhook secret: the server only
 # mounts its path for signature verification, and the runner decodes only
 # hook id, active flag, events and config URL, never `config.secret`.
+#
+# Merge-queue auto-merge arming (INFRA-126, part C of INFRA-122): once the
+# agent reviewer approves a PR, the herdr runner enables auto-merge (merge
+# commit) pinned to the reviewed head, so the operator's approval queues it.
+# The Projects server returns the arm targets and records the arm; the runner
+# calls only enablePullRequestAutoMerge, and only when GitHub says the merge
+# queue is enabled and there is no autoMergeRequest yet. It never merges,
+# enqueues, approves or uses admin. Dormant behind
+# shamrock.kubernetes.projects.armAutoMerge (PROJECTS_ARM_AUTO_MERGE, default
+# off): arming while allow_auto_merge is on but no merge queue/ruleset exists
+# would merge PRs directly once checks pass, so the operator turns it on only
+# after INFRA-121's merge queue and protected ruleset are applied (in the
+# cluster's k8s aspect, then re-renders manifests). With it off the server
+# returns no arm targets and the runner makes no GitHub mutation.
 {
   cloudflare,
   keys,
@@ -275,6 +289,8 @@ in
   den.aspects.projects.k8s =
     {
       cluster,
+      config,
+      lib,
       pkgs,
       nix-snapshotter,
       ...
@@ -299,407 +315,417 @@ in
       uid = 65532;
     in
     {
-      # Confidential OIDC PKCE web client; Kyverno clones its generated Secret
-      # (`keycloak/keycloak-client-web-projects-secret`) into `projects`.
-      shamrock.keycloak.webClients.${app} = {
-        name = "Shamrock Projects";
-        redirectUris = [ "https://${publicName}/auth/callback" ];
-        public = false;
+      options.shamrock.kubernetes.projects.armAutoMerge = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Let the Projects runner enable merge-queue auto-merge on reviewed agent PRs (PROJECTS_ARM_AUTO_MERGE). Keep off until INFRA-121's merge queue and protected ruleset are applied; arming without them could merge directly.";
       };
-
-      shamrock.keycloak.workloads.herdr.audiences = [ app ];
-
-      applications.${app} = {
-        inherit namespace;
-        createNamespace = true;
-        syncPolicy.retry = {
-          limit = 10;
-          backoff = {
-            duration = "15s";
-            factor = 2;
-            maxDuration = "5m";
-          };
+      config = {
+        # Confidential OIDC PKCE web client; Kyverno clones its generated Secret
+        # (`keycloak/keycloak-client-web-projects-secret`) into `projects`.
+        shamrock.keycloak.webClients.${app} = {
+          name = "Shamrock Projects";
+          redirectUris = [ "https://${publicName}/auth/callback" ];
+          public = false;
         };
 
-        resources = {
-          namespaces.${namespace}.metadata.labels."istio.io/dataplane-mode" = "ambient";
+        shamrock.keycloak.workloads.herdr.audiences = [ app ];
 
-          serviceAccounts.${app}.automountServiceAccountToken = false;
-
-          deployments.${app}.spec = {
-            # Single replica while Discord gateway runs in-process.
-            replicas = 1;
-            strategy.type = "Recreate";
-            selector.matchLabels = labels;
-            template = {
-              metadata.labels = labels;
-              spec = {
-                serviceAccountName = app;
-                automountServiceAccountToken = false;
-                securityContext = {
-                  runAsNonRoot = true;
-                  runAsUser = uid;
-                  runAsGroup = uid;
-                  seccompProfile.type = "RuntimeDefault";
-                };
-                containers = [
-                  {
-                    name = app;
-                    image = "nix:0${image}";
-                    imagePullPolicy = "IfNotPresent";
-                    args = [ "serve" ];
-                    env = [
-                      {
-                        name = "DATABASE_URL";
-                        valueFrom.secretKeyRef = {
-                          name = "projects-db-app";
-                          key = "uri";
-                        };
-                      }
-                    ]
-                    ++ pkgs.lib.mapAttrsToList (name: value: { inherit name value; }) {
-                      PROJECTS_UI_LISTEN = ":${toString uiPort}";
-                      PROJECTS_API_LISTEN = ":${toString apiPort}";
-                      PROJECTS_PUBLIC_URL = "https://${publicName}";
-                      PROJECTS_ISSUER = wi.issuer;
-                      PROJECTS_KEYCLOAK_INTERNAL = wi.serviceUrl;
-                      PROJECTS_CLIENT_ID = app;
-                      PROJECTS_CLIENT_SECRET_FILE = "${oidcDir}/clientSecret";
-                      PROJECTS_OPERATOR_SUB = keys.operatorKeycloakSub;
-                      PROJECTS_DISCORD_BOT_TOKEN_FILE = "${discordDir}/bot-token";
-                      PROJECTS_DISCORD_APP_ID = discordConfig.appId;
-                      PROJECTS_DISCORD_GUILD_ID = discordConfig.guildId;
-                      PROJECTS_DISCORD_ACTIVE_CATEGORY_ID = discordConfig.activeCategoryId;
-                      PROJECTS_DISCORD_OPERATOR_ROLE_ID = discordConfig.operatorRoleId;
-                      PROJECTS_DISCORD_OPERATOR_IDS = keys.operatorDiscordId or "";
-                      PROJECTS_GITHUB_WEBHOOK_SECRET_FILE = "${githubDir}/webhook-secret";
-                      PROJECTS_GITHUB_OPERATOR_LOGIN = keys.operatorGithubLogin or "";
-                      # Failed GitHub webhook delivery recovery (INFRA-93):
-                      # cap scheduled redeliveries before abandoning a delivery
-                      # (code default 5).
-                      PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS = "5";
-                      PROJECTS_MODEL_CATALOG = builtins.toJSON modelCatalog;
-                    };
-                    ports = [
-                      {
-                        name = "ui";
-                        containerPort = uiPort;
-                        protocol = "TCP";
-                      }
-                      {
-                        name = "api";
-                        containerPort = apiPort;
-                        protocol = "TCP";
-                      }
-                    ];
-                    readinessProbe.httpGet = {
-                      path = "/healthz";
-                      port = uiPort;
-                    };
-                    livenessProbe.httpGet = {
-                      path = "/healthz";
-                      port = uiPort;
-                    };
-                    resources = {
-                      requests = {
-                        cpu = "20m";
-                        memory = "64Mi";
-                      };
-                      limits.memory = "512Mi";
-                    };
-                    securityContext = {
-                      allowPrivilegeEscalation = false;
-                      capabilities.drop = [ "ALL" ];
-                      readOnlyRootFilesystem = true;
-                    };
-                    volumeMounts = [
-                      {
-                        name = "oidc";
-                        mountPath = oidcDir;
-                        readOnly = true;
-                      }
-                      {
-                        name = "discord";
-                        mountPath = discordDir;
-                        readOnly = true;
-                      }
-                      {
-                        name = "github-webhook";
-                        mountPath = githubDir;
-                        readOnly = true;
-                      }
-                    ];
-                  }
-                ];
-                volumes = [
-                  {
-                    name = "oidc";
-                    secret = {
-                      secretName = oidcSecretName;
-                      optional = true;
-                    };
-                  }
-                  {
-                    name = "discord";
-                    secret = {
-                      secretName = discordSecret;
-                      optional = true;
-                    };
-                  }
-                  {
-                    name = "github-webhook";
-                    secret = {
-                      secretName = githubSecret;
-                      optional = true;
-                    };
-                  }
-                ];
-              };
+        applications.${app} = {
+          inherit namespace;
+          createNamespace = true;
+          syncPolicy.retry = {
+            limit = 10;
+            backoff = {
+              duration = "15s";
+              factor = 2;
+              maxDuration = "5m";
             };
           };
 
-          services.${app}.spec = {
-            selector = labels;
-            ports = [
-              {
-                name = "ui";
-                port = 80;
-                targetPort = "ui";
-              }
-              {
-                name = "api";
-                port = apiPort;
-                targetPort = "api";
-              }
-            ];
-          };
-        };
+          resources = {
+            namespaces.${namespace}.metadata.labels."istio.io/dataplane-mode" = "ambient";
 
-        yamls = map builtins.toJSON [
-          {
-            apiVersion = "postgresql.cnpg.io/v1";
-            kind = "Cluster";
-            metadata = {
-              name = "projects-db";
-              inherit namespace;
-            };
-            spec = {
-              instances = 3;
-              imageName = postgresImage;
-              smartShutdownTimeout = 15;
-              bootstrap.initdb = {
-                database = app;
-                owner = app;
-              };
-              storage = {
-                size = "10Gi";
-                storageClass = "ceph-block";
-              };
-              resources = {
-                requests = {
-                  cpu = "50m";
-                  memory = "256Mi";
-                };
-                limits.memory = "1Gi";
-              };
-            };
-          }
-          # 5432 only from projects and the instances; the instance manager
-          # only from the CNPG operator and the instances; instance metrics
-          # (9187) only from VMAgent (./_monitoring.nix).
-          {
-            apiVersion = "security.istio.io/v1";
-            kind = "AuthorizationPolicy";
-            metadata = {
-              name = "projects-db";
-              inherit namespace;
-            };
-            spec = {
-              selector.matchLabels."cnpg.io/cluster" = "projects-db";
-              action = "ALLOW";
-              rules = [
-                {
-                  from = [
-                    {
-                      source.principals = [
-                        (principal namespace app)
-                        (principal namespace "projects-db")
-                      ];
-                    }
-                  ];
-                  to = [ { operation.ports = [ "5432" ]; } ];
-                }
-                {
-                  from = [
-                    {
-                      source.principals = [
-                        (principal "cnpg-system" "cnpg")
-                        (principal namespace "projects-db")
-                      ];
-                    }
-                  ];
-                  to = [ { operation.ports = [ "8000" ]; } ];
-                }
-                (monitoring.allowVmagent cluster [ 9187 ])
-              ];
-            };
-          }
-          (monitoring.cnpgPodMonitor {
-            name = "projects-db";
-            inherit namespace;
-          })
-          # Scoped RBAC for Kyverno background-controller to clone only this
-          # Keycloak web client's generated secret into `projects`.
-          {
-            apiVersion = "rbac.authorization.k8s.io/v1";
-            kind = "Role";
-            metadata = {
-              name = "kyverno-sync-projects-oidc-src";
-              namespace = wi.namespace;
-            };
-            rules = [
-              {
-                apiGroups = [ "" ];
-                resources = [ "secrets" ];
-                resourceNames = [ oidcSecretName ];
-                verbs = [ "get" ];
-              }
-            ];
-          }
-          {
-            apiVersion = "rbac.authorization.k8s.io/v1";
-            kind = "RoleBinding";
-            metadata = {
-              name = "kyverno-sync-projects-oidc-src";
-              namespace = wi.namespace;
-            };
-            roleRef = {
-              apiGroup = "rbac.authorization.k8s.io";
-              kind = "Role";
-              name = "kyverno-sync-projects-oidc-src";
-            };
-            subjects = [
-              {
-                kind = "ServiceAccount";
-                name = "kyverno-background-controller";
-                namespace = "kyverno";
-              }
-            ];
-          }
-          {
-            apiVersion = "rbac.authorization.k8s.io/v1";
-            kind = "Role";
-            metadata = {
-              name = "kyverno-sync-projects-oidc-dst";
-              inherit namespace;
-            };
-            rules = [
-              {
-                apiGroups = [ "" ];
-                resources = [ "secrets" ];
-                resourceNames = [ oidcSecretName ];
-                verbs = [
-                  "get"
-                  "update"
-                  "patch"
-                  "delete"
-                ];
-              }
-              {
-                apiGroups = [ "" ];
-                resources = [ "secrets" ];
-                verbs = [ "create" ];
-              }
-            ];
-          }
-          {
-            apiVersion = "rbac.authorization.k8s.io/v1";
-            kind = "RoleBinding";
-            metadata = {
-              name = "kyverno-sync-projects-oidc-dst";
-              inherit namespace;
-            };
-            roleRef = {
-              apiGroup = "rbac.authorization.k8s.io";
-              kind = "Role";
-              name = "kyverno-sync-projects-oidc-dst";
-            };
-            subjects = [
-              {
-                kind = "ServiceAccount";
-                name = "kyverno-background-controller";
-                namespace = "kyverno";
-              }
-            ];
-          }
-          {
-            apiVersion = "policies.kyverno.io/v1";
-            kind = "GeneratingPolicy";
-            metadata = {
-              name = "sync-projects-oidc-secret";
-              annotations = {
-                "argocd.argoproj.io/sync-wave" = "1";
-                "argocd.argoproj.io/sync-options" = "SkipDryRunOnMissingResource=true";
-              };
-            };
-            spec = {
-              evaluation = {
-                generateExisting.enabled = true;
-                synchronize.enabled = true;
-              };
-              matchConstraints.resourceRules = [
-                {
-                  apiGroups = [ "" ];
-                  apiVersions = [ "v1" ];
-                  operations = [
-                    "CREATE"
-                    "UPDATE"
-                  ];
-                  resources = [ "secrets" ];
-                  resourceNames = [ oidcSecretName ];
-                }
-              ];
-              matchConditions = [
-                {
-                  name = "only-keycloak-namespace";
-                  expression = "object.metadata.namespace == '${wi.namespace}'";
-                }
-              ];
-              generate = [
-                {
-                  expression = ''generator.Apply("${namespace}", [object])'';
-                }
-              ];
-            };
-          }
-          {
-            apiVersion = "gateway.networking.k8s.io/v1";
-            kind = "HTTPRoute";
-            metadata = {
-              name = app;
-              inherit namespace;
-            };
-            spec = {
-              parentRefs = [
-                {
-                  name = "ingress";
-                  namespace = "istio-ingress";
-                }
-              ];
-              hostnames = [ publicName ];
-              rules = [
-                {
-                  backendRefs = [
+            serviceAccounts.${app}.automountServiceAccountToken = false;
+
+            deployments.${app}.spec = {
+              # Single replica while Discord gateway runs in-process.
+              replicas = 1;
+              strategy.type = "Recreate";
+              selector.matchLabels = labels;
+              template = {
+                metadata.labels = labels;
+                spec = {
+                  serviceAccountName = app;
+                  automountServiceAccountToken = false;
+                  securityContext = {
+                    runAsNonRoot = true;
+                    runAsUser = uid;
+                    runAsGroup = uid;
+                    seccompProfile.type = "RuntimeDefault";
+                  };
+                  containers = [
                     {
                       name = app;
-                      port = 80;
+                      image = "nix:0${image}";
+                      imagePullPolicy = "IfNotPresent";
+                      args = [ "serve" ];
+                      env = [
+                        {
+                          name = "DATABASE_URL";
+                          valueFrom.secretKeyRef = {
+                            name = "projects-db-app";
+                            key = "uri";
+                          };
+                        }
+                      ]
+                      ++ pkgs.lib.mapAttrsToList (name: value: { inherit name value; }) {
+                        PROJECTS_UI_LISTEN = ":${toString uiPort}";
+                        PROJECTS_API_LISTEN = ":${toString apiPort}";
+                        PROJECTS_PUBLIC_URL = "https://${publicName}";
+                        PROJECTS_ISSUER = wi.issuer;
+                        PROJECTS_KEYCLOAK_INTERNAL = wi.serviceUrl;
+                        PROJECTS_CLIENT_ID = app;
+                        PROJECTS_CLIENT_SECRET_FILE = "${oidcDir}/clientSecret";
+                        PROJECTS_OPERATOR_SUB = keys.operatorKeycloakSub;
+                        PROJECTS_DISCORD_BOT_TOKEN_FILE = "${discordDir}/bot-token";
+                        PROJECTS_DISCORD_APP_ID = discordConfig.appId;
+                        PROJECTS_DISCORD_GUILD_ID = discordConfig.guildId;
+                        PROJECTS_DISCORD_ACTIVE_CATEGORY_ID = discordConfig.activeCategoryId;
+                        PROJECTS_DISCORD_OPERATOR_ROLE_ID = discordConfig.operatorRoleId;
+                        PROJECTS_DISCORD_OPERATOR_IDS = keys.operatorDiscordId or "";
+                        PROJECTS_GITHUB_WEBHOOK_SECRET_FILE = "${githubDir}/webhook-secret";
+                        PROJECTS_GITHUB_OPERATOR_LOGIN = keys.operatorGithubLogin or "";
+                        # Failed GitHub webhook delivery recovery (INFRA-93):
+                        # cap scheduled redeliveries before abandoning a delivery
+                        # (code default 5).
+                        PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS = "5";
+                        # Merge-queue auto-merge arming (INFRA-126): dormant
+                        # by default; see the file header for why.
+                        PROJECTS_ARM_AUTO_MERGE = if config.shamrock.kubernetes.projects.armAutoMerge then "on" else "off";
+                        PROJECTS_MODEL_CATALOG = builtins.toJSON modelCatalog;
+                      };
+                      ports = [
+                        {
+                          name = "ui";
+                          containerPort = uiPort;
+                          protocol = "TCP";
+                        }
+                        {
+                          name = "api";
+                          containerPort = apiPort;
+                          protocol = "TCP";
+                        }
+                      ];
+                      readinessProbe.httpGet = {
+                        path = "/healthz";
+                        port = uiPort;
+                      };
+                      livenessProbe.httpGet = {
+                        path = "/healthz";
+                        port = uiPort;
+                      };
+                      resources = {
+                        requests = {
+                          cpu = "20m";
+                          memory = "64Mi";
+                        };
+                        limits.memory = "512Mi";
+                      };
+                      securityContext = {
+                        allowPrivilegeEscalation = false;
+                        capabilities.drop = [ "ALL" ];
+                        readOnlyRootFilesystem = true;
+                      };
+                      volumeMounts = [
+                        {
+                          name = "oidc";
+                          mountPath = oidcDir;
+                          readOnly = true;
+                        }
+                        {
+                          name = "discord";
+                          mountPath = discordDir;
+                          readOnly = true;
+                        }
+                        {
+                          name = "github-webhook";
+                          mountPath = githubDir;
+                          readOnly = true;
+                        }
+                      ];
                     }
                   ];
+                  volumes = [
+                    {
+                      name = "oidc";
+                      secret = {
+                        secretName = oidcSecretName;
+                        optional = true;
+                      };
+                    }
+                    {
+                      name = "discord";
+                      secret = {
+                        secretName = discordSecret;
+                        optional = true;
+                      };
+                    }
+                    {
+                      name = "github-webhook";
+                      secret = {
+                        secretName = githubSecret;
+                        optional = true;
+                      };
+                    }
+                  ];
+                };
+              };
+            };
+
+            services.${app}.spec = {
+              selector = labels;
+              ports = [
+                {
+                  name = "ui";
+                  port = 80;
+                  targetPort = "ui";
+                }
+                {
+                  name = "api";
+                  port = apiPort;
+                  targetPort = "api";
                 }
               ];
             };
-          }
-        ];
+          };
+
+          yamls = map builtins.toJSON [
+            {
+              apiVersion = "postgresql.cnpg.io/v1";
+              kind = "Cluster";
+              metadata = {
+                name = "projects-db";
+                inherit namespace;
+              };
+              spec = {
+                instances = 3;
+                imageName = postgresImage;
+                smartShutdownTimeout = 15;
+                bootstrap.initdb = {
+                  database = app;
+                  owner = app;
+                };
+                storage = {
+                  size = "10Gi";
+                  storageClass = "ceph-block";
+                };
+                resources = {
+                  requests = {
+                    cpu = "50m";
+                    memory = "256Mi";
+                  };
+                  limits.memory = "1Gi";
+                };
+              };
+            }
+            # 5432 only from projects and the instances; the instance manager
+            # only from the CNPG operator and the instances; instance metrics
+            # (9187) only from VMAgent (./_monitoring.nix).
+            {
+              apiVersion = "security.istio.io/v1";
+              kind = "AuthorizationPolicy";
+              metadata = {
+                name = "projects-db";
+                inherit namespace;
+              };
+              spec = {
+                selector.matchLabels."cnpg.io/cluster" = "projects-db";
+                action = "ALLOW";
+                rules = [
+                  {
+                    from = [
+                      {
+                        source.principals = [
+                          (principal namespace app)
+                          (principal namespace "projects-db")
+                        ];
+                      }
+                    ];
+                    to = [ { operation.ports = [ "5432" ]; } ];
+                  }
+                  {
+                    from = [
+                      {
+                        source.principals = [
+                          (principal "cnpg-system" "cnpg")
+                          (principal namespace "projects-db")
+                        ];
+                      }
+                    ];
+                    to = [ { operation.ports = [ "8000" ]; } ];
+                  }
+                  (monitoring.allowVmagent cluster [ 9187 ])
+                ];
+              };
+            }
+            (monitoring.cnpgPodMonitor {
+              name = "projects-db";
+              inherit namespace;
+            })
+            # Scoped RBAC for Kyverno background-controller to clone only this
+            # Keycloak web client's generated secret into `projects`.
+            {
+              apiVersion = "rbac.authorization.k8s.io/v1";
+              kind = "Role";
+              metadata = {
+                name = "kyverno-sync-projects-oidc-src";
+                namespace = wi.namespace;
+              };
+              rules = [
+                {
+                  apiGroups = [ "" ];
+                  resources = [ "secrets" ];
+                  resourceNames = [ oidcSecretName ];
+                  verbs = [ "get" ];
+                }
+              ];
+            }
+            {
+              apiVersion = "rbac.authorization.k8s.io/v1";
+              kind = "RoleBinding";
+              metadata = {
+                name = "kyverno-sync-projects-oidc-src";
+                namespace = wi.namespace;
+              };
+              roleRef = {
+                apiGroup = "rbac.authorization.k8s.io";
+                kind = "Role";
+                name = "kyverno-sync-projects-oidc-src";
+              };
+              subjects = [
+                {
+                  kind = "ServiceAccount";
+                  name = "kyverno-background-controller";
+                  namespace = "kyverno";
+                }
+              ];
+            }
+            {
+              apiVersion = "rbac.authorization.k8s.io/v1";
+              kind = "Role";
+              metadata = {
+                name = "kyverno-sync-projects-oidc-dst";
+                inherit namespace;
+              };
+              rules = [
+                {
+                  apiGroups = [ "" ];
+                  resources = [ "secrets" ];
+                  resourceNames = [ oidcSecretName ];
+                  verbs = [
+                    "get"
+                    "update"
+                    "patch"
+                    "delete"
+                  ];
+                }
+                {
+                  apiGroups = [ "" ];
+                  resources = [ "secrets" ];
+                  verbs = [ "create" ];
+                }
+              ];
+            }
+            {
+              apiVersion = "rbac.authorization.k8s.io/v1";
+              kind = "RoleBinding";
+              metadata = {
+                name = "kyverno-sync-projects-oidc-dst";
+                inherit namespace;
+              };
+              roleRef = {
+                apiGroup = "rbac.authorization.k8s.io";
+                kind = "Role";
+                name = "kyverno-sync-projects-oidc-dst";
+              };
+              subjects = [
+                {
+                  kind = "ServiceAccount";
+                  name = "kyverno-background-controller";
+                  namespace = "kyverno";
+                }
+              ];
+            }
+            {
+              apiVersion = "policies.kyverno.io/v1";
+              kind = "GeneratingPolicy";
+              metadata = {
+                name = "sync-projects-oidc-secret";
+                annotations = {
+                  "argocd.argoproj.io/sync-wave" = "1";
+                  "argocd.argoproj.io/sync-options" = "SkipDryRunOnMissingResource=true";
+                };
+              };
+              spec = {
+                evaluation = {
+                  generateExisting.enabled = true;
+                  synchronize.enabled = true;
+                };
+                matchConstraints.resourceRules = [
+                  {
+                    apiGroups = [ "" ];
+                    apiVersions = [ "v1" ];
+                    operations = [
+                      "CREATE"
+                      "UPDATE"
+                    ];
+                    resources = [ "secrets" ];
+                    resourceNames = [ oidcSecretName ];
+                  }
+                ];
+                matchConditions = [
+                  {
+                    name = "only-keycloak-namespace";
+                    expression = "object.metadata.namespace == '${wi.namespace}'";
+                  }
+                ];
+                generate = [
+                  {
+                    expression = ''generator.Apply("${namespace}", [object])'';
+                  }
+                ];
+              };
+            }
+            {
+              apiVersion = "gateway.networking.k8s.io/v1";
+              kind = "HTTPRoute";
+              metadata = {
+                name = app;
+                inherit namespace;
+              };
+              spec = {
+                parentRefs = [
+                  {
+                    name = "ingress";
+                    namespace = "istio-ingress";
+                  }
+                ];
+                hostnames = [ publicName ];
+                rules = [
+                  {
+                    backendRefs = [
+                      {
+                        name = app;
+                        port = 80;
+                      }
+                    ];
+                  }
+                ];
+              };
+            }
+          ];
+        };
       };
     };
 

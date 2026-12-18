@@ -35,6 +35,11 @@ type Config struct {
 	// WebhookRecoveryMaxAttempts caps scheduled redeliveries of a failed
 	// GitHub webhook delivery before it is abandoned (INFRA-93-A); default 5.
 	WebhookRecoveryMaxAttempts int
+	// ArmAutoMerge lets the runner enable merge-queue auto-merge on
+	// reviewed agent PRs (INFRA-126), from PROJECTS_ARM_AUTO_MERGE, default
+	// false. Dormant until the operator turns it on after INFRA-121's merge
+	// queue and ruleset are live.
+	ArmAutoMerge bool
 
 	// ModelCatalog is the JSON model catalog (internal/catalog), from Nix.
 	ModelCatalog string
@@ -111,6 +116,20 @@ func envOr(k, def string) string {
 	return def
 }
 
+func envBoolOr(k string, def bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
+	switch v {
+	case "":
+		return def
+	case "1", "true", "on", "yes":
+		return true
+	case "0", "false", "off", "no":
+		return false
+	default:
+		return def
+	}
+}
+
 func envIntOr(k string, def int) int {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
@@ -166,6 +185,7 @@ func LoadServer() Config {
 		GitHubWebhookSecretFile:    os.Getenv("PROJECTS_GITHUB_WEBHOOK_SECRET_FILE"),
 		GitHubOperatorLogin:        envOr("PROJECTS_GITHUB_OPERATOR_LOGIN", ""),
 		WebhookRecoveryMaxAttempts: envIntOr("PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS", 5),
+		ArmAutoMerge:               envBoolOr("PROJECTS_ARM_AUTO_MERGE", false),
 		ModelCatalog:               os.Getenv("PROJECTS_MODEL_CATALOG"),
 
 		ReviewStaleAfter:             envDurationOr("PROJECTS_REVIEW_STALE_AFTER", 24*time.Hour),

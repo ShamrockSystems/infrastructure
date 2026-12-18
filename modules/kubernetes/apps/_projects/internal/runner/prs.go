@@ -33,6 +33,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,7 +46,13 @@ import (
 const prListLimit = 100
 
 // prListFields are the gh pr list --json fields the probe reads.
-const prListFields = "url,number,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,author,isDraft,mergeable,mergeStateStatus"
+const prListFields = "url,number,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,author,isDraft,mergeable,mergeStateStatus,autoMergeRequest"
+
+// ghAutoMergeRequest is GitHub's PullRequest.autoMergeRequest, non-nil only
+// while auto-merge is armed (INFRA-126).
+type ghAutoMergeRequest struct {
+	EnabledAt string `json:"enabledAt"`
+}
 
 // ghPR is one entry of `gh pr list --json <prListFields>`.
 type ghPR struct {
@@ -63,6 +70,8 @@ type ghPR struct {
 	IsDraft          bool   `json:"isDraft"`
 	Mergeable        string `json:"mergeable"`
 	MergeStateStatus string `json:"mergeStateStatus"`
+	// AutoMergeRequest is null unless auto-merge is armed.
+	AutoMergeRequest *ghAutoMergeRequest `json:"autoMergeRequest"`
 }
 
 // parsePRList decodes gh pr list's JSON output.
@@ -119,21 +128,28 @@ func buildPRReport(ctx context.Context, project string, targets []model.PRProbeT
 			continue
 		}
 		obs := model.PRObservation{
-			TicketKey:        tg.Key,
-			URL:              pr.URL,
-			Number:           pr.Number,
-			HeadRef:          pr.HeadRefName,
-			HeadSHA:          pr.HeadRefOid,
-			BaseRef:          pr.BaseRefName,
-			BaseSHA:          pr.BaseRefOid,
-			CrossRepo:        pr.IsCrossRepository,
-			Author:           pr.Author.Login,
-			Draft:            pr.IsDraft,
-			Mergeable:        model.Mergeable(strings.ToUpper(pr.Mergeable)),
-			MergeStateStatus: pr.MergeStateStatus,
+			TicketKey:          tg.Key,
+			URL:                pr.URL,
+			Number:             pr.Number,
+			HeadRef:            pr.HeadRefName,
+			HeadSHA:            pr.HeadRefOid,
+			BaseRef:            pr.BaseRefName,
+			BaseSHA:            pr.BaseRefOid,
+			CrossRepo:          pr.IsCrossRepository,
+			Author:             pr.Author.Login,
+			Draft:              pr.IsDraft,
+			Mergeable:          model.Mergeable(strings.ToUpper(pr.Mergeable)),
+			MergeStateStatus:   pr.MergeStateStatus,
+			AutoMergeRequested: pr.AutoMergeRequest != nil,
 		}
 		if !obs.Mergeable.Valid() {
 			obs.Mergeable = model.MergeableUnknown
+		}
+		// Probe ejection backstop (INFRA-126): we armed this head and
+		// GitHub now has no autoMergeRequest for it, so it left the queue
+		// (normally a dequeue webhook labels it; this catches a missed one).
+		if tg.ArmedHeadSHA != "" && pr.HeadRefOid == tg.ArmedHeadSHA && pr.AutoMergeRequest == nil {
+			obs.QueueState = queueStateEjected
 		}
 		if obs.Mergeable == model.MergeableConflicting {
 			files, clean, err := conflicts(ctx, pr)
@@ -204,6 +220,7 @@ func (r *Runner) probePRs(ctx context.Context) {
 			slog.Info("runner: pr probe: skipped", "project", p.Slug, "why", s)
 		}
 	}
+	r.armReviewedPRs(ctx)
 }
 
 // probeProjectPRs builds one project's report. A project without targets
@@ -247,6 +264,246 @@ func (r *Runner) probeProjectPRs(ctx context.Context, p model.PRProbeProject) (m
 		return r.ws.ConflictFiles(ctx, p.Slug, base, pr.HeadRefName, number)
 	}
 	return buildPRReport(ctx, p.Slug, p.Targets, prs, len(prs) < prListLimit, conflicts), nil
+}
+
+// ── Merge-queue auto-merge arming (INFRA-126, part C of INFRA-122) ─────────
+//
+// After the agent reviewer approves (review-approved label), the server
+// returns the PRs the runner may arm: the ticket is in_review with a PR,
+// none of merge-conflict / merge-conflict-manual / queue-failed, the PR is
+// open, same-repo, not a draft, authored by shamrock-agents, based on the
+// project's base branch, and its head is the head the approving review saw.
+// For each target the runner re-reads GitHub's live PR state with one
+// `gh api graphql` query and calls only enablePullRequestAutoMerge with
+// mergeMethod MERGE and expectedHeadOid pinned to that reviewed head, and
+// only when isMergeQueueEnabled is true and autoMergeRequest is null.
+//
+// It never merges, enqueues, approves or uses admin: there is no other
+// mutation in this file. The feature is dormant behind PROJECTS_ARM_AUTO_MERGE
+// on the server; with it off arm-targets returns no projects.
+
+const (
+	queueStateEjected = "ejected"
+
+	armReadQuery = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      number
+      url
+      state
+      isDraft
+      isCrossRepository
+      author { login }
+      baseRefName
+      headRefOid
+      isMergeQueueEnabled
+      autoMergeRequest { enabledAt }
+    }
+  }
+}`
+
+	armMutationQuery = `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+  enablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId, mergeMethod: MERGE, expectedHeadOid: $expectedHeadOid}) {
+    pullRequest { id number }
+  }
+}`
+)
+
+type ghGraphQLError struct {
+	Message string `json:"message"`
+}
+
+type ghArmPR struct {
+	ID                string `json:"id"`
+	Number            int    `json:"number"`
+	URL               string `json:"url"`
+	State             string `json:"state"`
+	IsDraft           bool   `json:"isDraft"`
+	IsCrossRepository bool   `json:"isCrossRepository"`
+	Author            *struct {
+		Login string `json:"login"`
+	} `json:"author"`
+	BaseRefName         string              `json:"baseRefName"`
+	HeadRefOid          string              `json:"headRefOid"`
+	IsMergeQueueEnabled bool                `json:"isMergeQueueEnabled"`
+	AutoMergeRequest    *ghAutoMergeRequest `json:"autoMergeRequest"`
+}
+
+type ghArmResponse struct {
+	Data struct {
+		Repository struct {
+			PullRequest *ghArmPR `json:"pullRequest"`
+		} `json:"repository"`
+	} `json:"data"`
+	Errors []ghGraphQLError `json:"errors"`
+}
+
+// ghOwnerRepo turns a project's repo_url into GitHub's owner and name for
+// GraphQL. Only github.com repositories can be armed.
+func ghOwnerRepo(repoURL string) (owner, name string, err error) {
+	arg, err := ghRepoArg(repoURL)
+	if err != nil {
+		return "", "", err
+	}
+	parts := strings.Split(arg, "/")
+	if len(parts) != 3 || !strings.EqualFold(parts[0], "github.com") {
+		return "", "", fmt.Errorf("repo_url %q is not a github.com owner/repo URL", repoURL)
+	}
+	return parts[1], parts[2], nil
+}
+
+// isAgentPRAuthor matches gh's app-prefixed login and GraphQL's bare login
+// for PRs opened by the Shamrock Agents GitHub App.
+func isAgentPRAuthor(login string) bool {
+	return strings.EqualFold(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(login)), "app/"), "shamrock-agents")
+}
+
+// armReviewedPRs lists the server's arm targets and arms each after checking
+// GitHub's live state.
+func (r *Runner) armReviewedPRs(ctx context.Context) {
+	var out struct {
+		Projects []model.ArmTargetProject `json:"projects"`
+	}
+	code, err := r.apiPost(ctx, "/v1/runner/prs/arm-targets", map[string]any{}, &out)
+	if err != nil {
+		slog.Warn("runner: arm targets failed", "code", code, "err", err)
+		return
+	}
+	for _, p := range out.Projects {
+		if len(p.Targets) == 0 {
+			continue
+		}
+		if err := r.armProjectPRs(ctx, p); err != nil {
+			slog.Warn("runner: arming PRs failed", "project", p.Slug, "err", err)
+		}
+	}
+}
+
+func (r *Runner) armProjectPRs(ctx context.Context, p model.ArmTargetProject) error {
+	owner, name, err := ghOwnerRepo(p.RepoURL)
+	if err != nil {
+		return err
+	}
+	base := strings.TrimSpace(p.BaseBranch)
+	if base == "" {
+		base = "main"
+	}
+	for _, tg := range p.Targets {
+		armed, err := r.armTarget(ctx, p.Slug, owner, name, base, tg)
+		if err != nil {
+			slog.Warn("runner: arm target failed", "project", p.Slug, "ticket", tg.Key, "pr", tg.PRURL, "err", err)
+			continue
+		}
+		if armed {
+			slog.Info("runner: armed PR", "project", p.Slug, "ticket", tg.Key, "pr", tg.PRURL, "head", tg.HeadSHA)
+		}
+	}
+	return nil
+}
+
+// armTarget re-checks one target against GitHub's live state and, if every
+// guard passes, calls enablePullRequestAutoMerge pinned to the reviewed head
+// and reports the arm to the server. It returns true only when it called the
+// mutation and the server recorded it.
+func (r *Runner) armTarget(ctx context.Context, project, owner, name, base string, tg model.ArmTarget) (bool, error) {
+	if model.CanonicalPRURL(tg.PRURL) == "" || tg.Number <= 0 || strings.TrimSpace(tg.HeadSHA) == "" {
+		return false, fmt.Errorf("invalid arm target")
+	}
+	pr, err := r.readArmState(ctx, owner, name, tg.Number)
+	if err != nil {
+		return false, err
+	}
+	if !strings.EqualFold(pr.State, "OPEN") {
+		return false, nil
+	}
+	if pr.ID == "" || pr.IsDraft || pr.IsCrossRepository || pr.Author == nil || !isAgentPRAuthor(pr.Author.Login) {
+		return false, nil
+	}
+	if pr.Number != 0 && pr.Number != tg.Number {
+		return false, nil
+	}
+	if pr.BaseRefName != base || pr.HeadRefOid != tg.HeadSHA {
+		return false, nil
+	}
+	if pr.URL == "" || model.CanonicalPRURL(pr.URL) != model.CanonicalPRURL(tg.PRURL) {
+		return false, nil
+	}
+	if !pr.IsMergeQueueEnabled || pr.AutoMergeRequest != nil {
+		return false, nil
+	}
+	if err := r.enableAutoMerge(ctx, pr.ID, tg.HeadSHA); err != nil {
+		return false, err
+	}
+	var res struct {
+		Armed   bool `json:"armed"`
+		Changed bool `json:"changed"`
+		Number  int  `json:"number"`
+	}
+	if _, err := r.apiPost(ctx, "/v1/runner/prs/armed", map[string]any{
+		"project":    project,
+		"ticket_key": tg.Key,
+		"pr_url":     tg.PRURL,
+		"head_sha":   tg.HeadSHA,
+	}, &res); err != nil {
+		return false, fmt.Errorf("record arm: %w", err)
+	}
+	return true, nil
+}
+
+func (r *Runner) readArmState(ctx context.Context, owner, name string, number int) (*ghArmPR, error) {
+	raw, err := r.gh(ctx, "api", "graphql",
+		"-f", "query="+armReadQuery,
+		"-f", "owner="+owner,
+		"-f", "name="+name,
+		"-F", "number="+strconv.Itoa(number))
+	if err != nil {
+		return nil, err
+	}
+	var resp ghArmResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("gh api graphql: %w", err)
+	}
+	if len(resp.Errors) > 0 {
+		return nil, fmt.Errorf("gh api graphql: %s", resp.Errors[0].Message)
+	}
+	if resp.Data.Repository.PullRequest == nil {
+		return nil, fmt.Errorf("gh api graphql: PR #%d not found", number)
+	}
+	return resp.Data.Repository.PullRequest, nil
+}
+
+// enableAutoMerge is the only GitHub mutation in the runner: merge-queue
+// auto-merge with a merge commit, pinned to the reviewed head.
+func (r *Runner) enableAutoMerge(ctx context.Context, pullRequestID, headSHA string) error {
+	raw, err := r.gh(ctx, "api", "graphql",
+		"-f", "query="+armMutationQuery,
+		"-f", "pullRequestId="+pullRequestID,
+		"-f", "expectedHeadOid="+headSHA)
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Data struct {
+			EnablePullRequestAutoMerge struct {
+				PullRequest *struct {
+					ID string `json:"id"`
+				} `json:"pullRequest"`
+			} `json:"enablePullRequestAutoMerge"`
+		} `json:"data"`
+		Errors []ghGraphQLError `json:"errors"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return fmt.Errorf("gh api graphql: %w", err)
+	}
+	if len(resp.Errors) > 0 {
+		return fmt.Errorf("gh api graphql: %s", resp.Errors[0].Message)
+	}
+	if resp.Data.EnablePullRequestAutoMerge.PullRequest == nil ||
+		resp.Data.EnablePullRequestAutoMerge.PullRequest.ID == "" {
+		return errors.New("gh api graphql: enablePullRequestAutoMerge returned no pull request")
+	}
+	return nil
 }
 
 // gh runs the gh CLI (as shamrock-agents on herdr) and returns its stdout.
