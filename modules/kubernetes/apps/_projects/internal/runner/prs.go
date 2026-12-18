@@ -183,24 +183,154 @@ func buildPRReport(ctx context.Context, project string, targets []model.PRProbeT
 	return rep
 }
 
-// prProbeLoop runs probePRs every PRProbeInterval until ctx ends.
+// ── Probe now (INFRA-77, part E of INFRA-70) ──────────────────────────────
+//
+// Waiting for the 10-minute round meant a conflict was found up to 10
+// minutes after the merge that caused it, and a conflict fix's push was only
+// confirmed on the next round. Two things now ask for a probe at once:
+//
+//   - the heartbeat's pr_probe flag: the server saw a github.push to a
+//     project's base branch since the runner's cursor
+//     (store.BasePushesSince);
+//   - a worker run on a ticket ending (a conflict fix, or any worker that may
+//     have pushed to the ticket's PR): the runner probes that project.
+//
+// A requested probe covers only the named projects, and is repeated once
+// after prProbeFollowUp: GitHub computes `mergeable` lazily, so the first ask
+// right after a push often gets UNKNOWN (which the server ignores) and is
+// what starts the computation; the follow-up gets the answer, well inside a
+// minute. Requests that arrive while a probe runs are merged and served right
+// after it; the regular round still runs every PRProbeInterval and covers
+// every project.
+
+// prProbeFollowUp is how long after a requested probe it is repeated.
+const prProbeFollowUp = 30 * time.Second
+
+// requestProbe asks the probe loop to probe these projects now.
+func (r *Runner) requestProbe(reason string, projects ...string) {
+	if len(projects) == 0 {
+		return
+	}
+	r.probeMu.Lock()
+	if r.probeWant == nil {
+		r.probeWant = map[string]bool{}
+	}
+	for _, p := range projects {
+		if p != "" {
+			r.probeWant[p] = true
+		}
+	}
+	kick := r.probeKick
+	r.probeMu.Unlock()
+	slog.Info("runner: pr probe requested", "reason", reason, "projects", projects)
+	select {
+	case kick <- struct{}{}:
+	default: // a kick is already pending; it serves this request too
+	}
+}
+
+// takeProbeRequests returns and clears the requested projects.
+func (r *Runner) takeProbeRequests() map[string]bool {
+	r.probeMu.Lock()
+	defer r.probeMu.Unlock()
+	want := r.probeWant
+	r.probeWant = nil
+	return want
+}
+
+// probeAfterRun requests a probe of the run's project when a worker run on a
+// ticket ends: a conflict fix (or a fix-up) has just pushed to the PR.
+func (r *Runner) probeAfterRun(run model.AgentRun) {
+	if run.ProjectSlug == "" || run.TicketKey == "" {
+		return
+	}
+	if run.Purpose != model.PurposeConflictFix && run.AssumedRole != "worker" {
+		return
+	}
+	r.requestProbe("run ended: "+run.TicketKey, run.ProjectSlug)
+}
+
+// probeSchedule decides when the probe loop probes, and what: every project
+// on the regular round, or only the requested ones now and once more after
+// the follow-up delay.
+type probeSchedule struct {
+	interval time.Duration
+	followUp time.Duration
+	nextFull time.Time
+	follow   map[string]bool
+	followAt time.Time
+}
+
+// next returns whether to probe at now and, if so, the projects (nil: all).
+// requested is what was asked for since the last call.
+func (s *probeSchedule) next(now time.Time, requested map[string]bool) (bool, map[string]bool) {
+	if len(requested) > 0 {
+		// Whatever runs now, ask these again after the follow-up delay.
+		if s.follow == nil {
+			s.follow = map[string]bool{}
+		}
+		for p := range requested {
+			s.follow[p] = true
+		}
+		s.followAt = now.Add(s.followUp)
+	}
+	if !now.Before(s.nextFull) {
+		s.nextFull = now.Add(s.interval)
+		if len(requested) == 0 && s.follow != nil && !now.Before(s.followAt) {
+			s.follow = nil // the full round is the follow-up
+		}
+		return true, nil
+	}
+	if len(requested) > 0 {
+		return true, requested
+	}
+	if s.follow != nil && !now.Before(s.followAt) {
+		only := s.follow
+		s.follow = nil
+		return true, only
+	}
+	return false, nil
+}
+
+// wait returns how long until the next scheduled probe.
+func (s *probeSchedule) wait(now time.Time) time.Duration {
+	at := s.nextFull
+	if s.follow != nil && s.followAt.Before(at) {
+		at = s.followAt
+	}
+	if d := at.Sub(now); d > 0 {
+		return d
+	}
+	return 0
+}
+
+// prProbeLoop runs probePRs every PRProbeInterval, and at once for the
+// projects requestProbe names, until ctx ends.
 func (r *Runner) prProbeLoop(ctx context.Context) {
 	interval := r.cfg.PRProbeInterval
 	if interval <= 0 {
 		interval = 10 * time.Minute
 	}
+	r.probeMu.Lock()
+	kick := r.probeKick
+	r.probeMu.Unlock()
+	sched := &probeSchedule{interval: interval, followUp: prProbeFollowUp, nextFull: r.now()}
 	for {
-		r.probePRs(ctx)
+		if ok, only := sched.next(r.now(), r.takeProbeRequests()); ok {
+			r.probePRs(ctx, only)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(interval):
+		case <-time.After(sched.wait(r.now())):
+		case <-kick:
 		}
 	}
 }
 
-// probePRs probes every project's ticket PRs once and reports them.
-func (r *Runner) probePRs(ctx context.Context) {
+// probePRs probes the ticket PRs of the projects in only (every project when
+// nil) once and reports them.
+func (r *Runner) probePRs(ctx context.Context, only map[string]bool) {
 	var out struct {
 		Projects []model.PRProbeProject `json:"projects"`
 	}
@@ -209,6 +339,9 @@ func (r *Runner) probePRs(ctx context.Context) {
 		return
 	}
 	for _, p := range out.Projects {
+		if only != nil && !only[p.Slug] {
+			continue
+		}
 		rep, err := r.probeProjectPRs(ctx, p)
 		if err != nil {
 			slog.Warn("runner: pr probe failed", "project", p.Slug, "err", err)

@@ -174,6 +174,14 @@ type PRProbeProject struct {
 	Targets    []PRProbeTarget `json:"targets"`
 }
 
+// PRProbeRequest is the heartbeat's "probe now" flag (INFRA-77): Projects
+// got a push to their base branch after the runner's github.push cursor,
+// and Seq is the new cursor.
+type PRProbeRequest struct {
+	Seq      int64    `json:"seq"`
+	Projects []string `json:"projects"`
+}
+
 // PRObservation is one open PR as the runner's probe saw it: the fields of
 // `gh pr list --json` plus the conflicting files from `git merge-tree`.
 type PRObservation struct {

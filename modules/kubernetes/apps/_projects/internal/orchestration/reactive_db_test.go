@@ -846,6 +846,42 @@ func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
 		}
 	})
 
+	// ── INFRA-77: a probe's mergeability events queue one coalesced pass ──
+	t.Run("pr mergeability triggers a coalesced pass", func(t *testing.T) {
+		h.t = t
+		h.now = time.Now().UTC().Truncate(time.Microsecond)
+		proj := h.newReactiveProject("orch-merge", "OMG")
+		// A merge to main breaks three PRs; the probe reports each.
+		for i := 1; i <= 3; i++ {
+			h.emit(events.Event{
+				Type: events.TypeGithubPullRequestMergeability, Source: events.SourceGitHub,
+				ProjectID: proj.ID, Subject: fmt.Sprintf("OMG-%d", i), TrustTier: model.TrustInternal,
+				Data: events.PullRequestMergeabilityData{
+					Number: i, Mergeable: string(model.MergeableConflicting), Previous: string(model.MergeableMergeable),
+					FilesCount: 1, Reconciled: true,
+				},
+			})
+		}
+		h.process()
+		if count, due, _, ok := h.pending(proj.ID); !ok || count != 3 || !due.Equal(h.now.Add(CoalesceQuiet)) {
+			t.Fatalf("mergeability burst: pending count=%d due=%v ok=%v, want 3 due %v", count, due, ok, h.now.Add(CoalesceQuiet))
+		}
+		h.advance(CoalesceQuiet)
+		if n := h.reactorOnce(); n != 1 {
+			t.Fatalf("queued %d passes for the burst, want 1", n)
+		}
+		runs := h.orchestratorRuns(proj)
+		if len(runs) != 1 || !strings.Contains(runs[0].Agenda, events.TypeGithubPullRequestMergeability) ||
+			!strings.Contains(runs[0].Agenda, "mergeable=CONFLICTING") {
+			t.Fatalf("mergeability pass = %d runs, agenda:\n%s", len(runs), func() string {
+				if len(runs) == 0 {
+					return ""
+				}
+				return runs[0].Agenda
+			}())
+		}
+	})
+
 	// ── scheduled mode installs no triggers and queues no event passes ──
 	t.Run("scheduled mode", func(t *testing.T) {
 		h.t = t

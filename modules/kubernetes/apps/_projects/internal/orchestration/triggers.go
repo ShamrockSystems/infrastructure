@@ -36,6 +36,12 @@ const (
 	// changes-requested label is added (INFRA-131): the orchestrator marks the
 	// PR near-merge (ci:ready) on approval and removes the mark on changes.
 	TriggerReviewLabel = TriggerNotePrefix + "review_label"
+	// TriggerPRMergeability (INFRA-77, part E of INFRA-70): the runner's PR
+	// probe found a ticket's PR became (or stopped being) CONFLICTING, or its
+	// conflicting files changed. The store only emits the event on such a
+	// change, so it needs no where; coalescing still caps it at one pass per
+	// window however many PRs a merge to main breaks.
+	TriggerPRMergeability = TriggerNotePrefix + "pr_mergeability"
 )
 
 // triggerDuration is deliberately long: these are server-side subscriptions
@@ -65,7 +71,9 @@ type TriggerSpec struct {
 //   - github.push on the default branch only (refs/heads/main): queue
 //     builds (gh-readonly-queue/*), tags and other branches do not wake;
 //   - ticket.updated adding review-approved or changes-requested, so the
-//     orchestrator marks the PR ci:ready or removes the mark promptly.
+//     orchestrator marks the PR ci:ready or removes the mark promptly;
+//   - github.pull_request.mergeability, the probe's synthetic event
+//     (INFRA-77), so a conflict found after a merge starts a pass.
 func TriggerSpecs(projectSlug string) []TriggerSpec {
 	return []TriggerSpec{
 		{
@@ -138,6 +146,14 @@ func TriggerSpecs(projectSlug string) []TriggerSpec {
 				MinTrust: model.TrustInternal,
 			},
 			Where: "has(event.data.labels_added) && ('review-approved' in event.data.labels_added || 'changes-requested' in event.data.labels_added)",
+		},
+		{
+			Note: TriggerPRMergeability,
+			Filter: subscriptions.Filter{
+				Types:   []string{events.TypeGithubPullRequestMergeability},
+				Project: projectSlug,
+				Source:  events.SourceGitHub,
+			},
 		},
 	}
 }
