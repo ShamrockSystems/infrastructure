@@ -1012,3 +1012,82 @@ func TestBuildBriefDependencyBlockedRouting(t *testing.T) {
 		t.Fatalf("child JSON parent_key = %s", rawChild)
 	}
 }
+
+// TestBuildBriefInFlightActivityProjection covers INFRA-30: in_flight entries
+// carry activity_line, children_active and activity_at from the INFRA-23 list
+// projection, and a run with no stored snapshot reports an empty line and 0
+// children instead of omitting the fields or erroring.
+func TestBuildBriefInFlightActivityProjection(t *testing.T) {
+	fs := newFakeBriefStore()
+	started := briefNow.Add(-12 * time.Minute)
+	actAt := briefNow.Add(-30 * time.Second)
+	fs.runs = []model.AgentRun{
+		{
+			ID: "run-live", TicketKey: "INFRA-7", AssumedRole: "worker", Backend: "qwen4:high",
+			Status: model.RunWorking, CreatedAt: started, StartedAt: &started,
+			ActivityLine: "go test ./...", ChildrenActive: 2, ActivityAt: &actAt,
+		},
+		{
+			ID: "run-old", TicketKey: "INFRA-8", AssumedRole: "reviewer", Backend: "qwen4:high",
+			Status: model.RunWorking, CreatedAt: started, StartedAt: &started,
+		},
+	}
+	b, err := BuildBrief(context.Background(), fs, fs.project.Slug, time.Hour, DefaultConflictSettleAfter, briefNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.InFlight) != 2 {
+		t.Fatalf("in_flight = %+v", b.InFlight)
+	}
+	byID := map[string]RunItem{}
+	for _, r := range b.InFlight {
+		byID[r.RunID] = r
+	}
+	live := byID["run-live"]
+	if live.ActivityLine != "go test ./..." || live.ChildrenActive != 2 || live.ActivityAt == nil || !live.ActivityAt.Equal(actAt) {
+		t.Fatalf("live in_flight activity = %+v", live)
+	}
+	if live.Minutes != 12 {
+		t.Fatalf("live minutes = %d, want 12", live.Minutes)
+	}
+	old := byID["run-old"]
+	if old.ActivityLine != "" || old.ChildrenActive != 0 || old.ActivityAt != nil {
+		t.Fatalf("old in_flight activity = %+v", old)
+	}
+
+	// JSON keeps activity_line and children_active present on every entry,
+	// empty and 0 without activity, and omits activity_at when never stored.
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		InFlight []map[string]any `json:"in_flight"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range parsed.InFlight {
+		for _, k := range []string{"activity_line", "children_active"} {
+			if _, ok := entry[k]; !ok {
+				t.Fatalf("in_flight entry lacks %q: %s", k, raw)
+			}
+		}
+		switch entry["run_id"] {
+		case "run-live":
+			if entry["activity_line"] != "go test ./..." || entry["children_active"] != float64(2) {
+				t.Fatalf("live JSON activity = %v", entry)
+			}
+			if _, ok := entry["activity_at"]; !ok {
+				t.Fatalf("live in_flight entry lacks activity_at: %s", raw)
+			}
+		case "run-old":
+			if entry["activity_line"] != "" || entry["children_active"] != float64(0) {
+				t.Fatalf("old JSON activity = %v", entry)
+			}
+			if _, ok := entry["activity_at"]; ok {
+				t.Fatalf("old in_flight entry has activity_at: %v", entry)
+			}
+		}
+	}
+}

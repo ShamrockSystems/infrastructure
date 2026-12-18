@@ -119,6 +119,41 @@ type RunItem struct {
 	Minutes   int        `json:"minutes"`
 	WaitingOn string     `json:"waiting_on,omitempty"`
 	WaitUntil *time.Time `json:"wait_until,omitempty"`
+	// ActivityLine and ChildrenActive are the INFRA-23 list projection
+	// (roughly current.summary and the count of running children) so an
+	// orchestrator can spot a stuck run from the brief or get_ticket
+	// (INFRA-30). They are always present, empty and 0 for a run that has
+	// not posted a snapshot yet; ActivityAt stays omitted until it has.
+	ActivityLine   string     `json:"activity_line"`
+	ChildrenActive int        `json:"children_active"`
+	ActivityAt     *time.Time `json:"activity_at,omitempty"`
+}
+
+// RunItemFromRun projects a run to the brief's in_flight entry and
+// get_ticket's active-run entry. The activity fields come from the stored
+// snapshot's list projection only, never the full activity JSON (no prompts,
+// thinking, tool results or file contents).
+func RunItemFromRun(r model.AgentRun, now time.Time) RunItem {
+	started := r.CreatedAt
+	if r.StartedAt != nil {
+		started = *r.StartedAt
+	}
+	return RunItem{
+		RunID: r.ID, Ticket: r.TicketKey, Role: r.AssumedRole, Backend: r.Backend,
+		Status: string(r.Status), Minutes: int(now.Sub(started).Minutes()),
+		WaitingOn: r.WaitingOn, WaitUntil: r.WaitUntil,
+		ActivityLine: r.ActivityLine, ChildrenActive: r.ChildrenActive, ActivityAt: r.ActivityAt,
+	}
+}
+
+// RunItemsFromRuns projects runs in order, returning an empty (never nil)
+// slice when there are none so JSON renders [] rather than null.
+func RunItemsFromRuns(runs []model.AgentRun, now time.Time) []RunItem {
+	out := make([]RunItem, 0, len(runs))
+	for _, r := range runs {
+		out = append(out, RunItemFromRun(r, now))
+	}
+	return out
 }
 
 // CIFailureItem is one confirmed actionable main-CI failure (or the stuck
@@ -683,15 +718,7 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 		return b, err
 	}
 	for _, r := range runs {
-		started := r.CreatedAt
-		if r.StartedAt != nil {
-			started = *r.StartedAt
-		}
-		b.InFlight = append(b.InFlight, RunItem{
-			RunID: r.ID, Ticket: r.TicketKey, Role: r.AssumedRole, Backend: r.Backend,
-			Status: string(r.Status), Minutes: int(now.Sub(started).Minutes()),
-			WaitingOn: r.WaitingOn, WaitUntil: r.WaitUntil,
-		})
+		b.InFlight = append(b.InFlight, RunItemFromRun(r, now))
 	}
 	if src, ok := st.(briefCISource); ok && haveProj {
 		summary, err := buildBriefCI(ctx, st, src, proj, baseBranch, now)

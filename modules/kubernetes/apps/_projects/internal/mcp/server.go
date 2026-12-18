@@ -112,6 +112,27 @@ func (s *Server) ensureTicketThread(ctx context.Context, t *model.Ticket) {
 	t.DiscordURL = model.DiscordChannelURL(b.DiscordGuildID, b.DiscordChannelID)
 }
 
+// ticketRunsLister is the slice of the store get_ticket reads for the
+// ticket's active runs; an interface so the projection is tested without a
+// database.
+type ticketRunsLister interface {
+	ListRunsFiltered(ctx context.Context, f store.RunFilter) ([]model.AgentRun, error)
+}
+
+// ticketActiveRuns lists the ticket's active runs in the same RunItem shape
+// as get_orchestration_brief's in_flight entries (INFRA-30), including the
+// INFRA-23 activity projection. A ticket with no active run gets an empty
+// list; a run that never posted activity has an empty line and 0 children.
+func ticketActiveRuns(ctx context.Context, st ticketRunsLister, t model.Ticket, now time.Time) ([]orchestration.RunItem, error) {
+	runs, err := st.ListRunsFiltered(ctx, store.RunFilter{
+		Project: t.ProjectSlug, TicketKey: t.Key, ActiveOnly: true, Limit: 50,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return orchestration.RunItemsFromRuns(runs, now), nil
+}
+
 func requireCaller(ctx context.Context) (auth.Caller, error) {
 	c, ok := auth.CallerFromContext(ctx)
 	if !ok {
@@ -275,7 +296,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_ticket",
-		Description: "Get full ticket details, relations (parent, subtasks, blocked_by, blocks, dependency_blocked), lease status, audit events, and recent messages from its ticket thread. For tickets labelled ci-main it also returns a read-only derived ci section: the project/branch main-CI state (state, why, head_sha, red_since, last_green_sha, stuck_since, unknown_reason) and each CI-Fingerprint line's status (failing/covered/cleared, current head sha, age), computed on read from ci_status/ci_failures; the ticket body keeps the static evidence.",
+		Description: "Get full ticket details, relations (parent, subtasks, blocked_by, blocks, dependency_blocked), lease status, active runs (each with activity_line, children_active and activity_at), audit events, and recent messages from its ticket thread. For tickets labelled ci-main it also returns a read-only derived ci section: the project/branch main-CI state (state, why, head_sha, red_since, last_green_sha, stuck_since, unknown_reason) and each CI-Fingerprint line's status (failing/covered/cleared, current head sha, age), computed on read from ci_status/ci_failures; the ticket body keeps the static evidence.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args keyArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -287,10 +308,15 @@ func (s *Server) registerTools() {
 		s.ensureTicketThread(ctx, &t)
 		events, _ := s.store.ListTicketEvents(ctx, t.ID)
 		msgs, _ := s.store.ListMessages(ctx, model.OwnerTicket, t.ID, 30)
+		runs, err := ticketActiveRuns(ctx, s.store, t, time.Now())
+		if err != nil {
+			return errResult(err.Error())
+		}
 		resp := map[string]any{
 			"ticket":   t,
 			"events":   events,
 			"messages": msgs,
+			"runs":     runs,
 		}
 		if got, err := s.store.GetPullRequestForTicket(ctx, t.ID); err == nil {
 			resp["pull_request"] = got
@@ -931,7 +957,8 @@ func (s *Server) registerOrchestrationTools() {
 			"hours conflicted, attempts, why), conflicts_manual (conflicting PRs that need a human, with the reason), queue_failed (in-review PRs " +
 			"removed from the merge queue), stale_reviews (PRs waiting " +
 			"too long for a review, plus in-review PRs changed since their last review for a delta re-review; conflicted tickets are left out), changes_requested (a review asked for changes; conflict:true when its PR " +
-			"conflicts), ready (free to dispatch), unreported (runs that ended without reporting or failed), in_flight (active runs). " +
+			"conflicts), ready (free to dispatch), unreported (runs that ended without reporting or failed), in_flight (active runs, each with activity_line, " +
+			"children_active and activity_at from the run's latest activity snapshot). " +
 			"Items carry parent_key and subtask_total/subtask_done when the ticket is a subtask or parent. Leased tickets and tickets with active " +
 			"runs are left out. Also includes ci: main-branch CI state (branch, head_sha, head_age_min, state, why, red_since, last_green_sha, " +
 			"last_finished_sha, stuck_since, updated_at, unknown_reason) and items: only confirmed actionable failures (fingerprint, kind, name, " +
