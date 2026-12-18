@@ -105,15 +105,27 @@ export interface TicketRef {
   status: TicketStatus;
 }
 
+// StackLinkStatus tracks the runner's opt-in gh stack link state for a
+// stacked dependency edge (empty until the runner tries, then linked/failed).
+export type StackLinkStatus = '' | 'pending' | 'linked' | 'failed';
+
 // TicketDependency is a ticket on one side of a blocking dependency edge:
 // blocked_by for something this ticket waits on, blocks for something that
 // waits on it. in_flight marks an active run; resolved is done/wontfix only.
+// Stacked/stack_* carry opt-in stacked dispatch metadata: stack_satisfied is
+// true only while the blocker is in_review with its matching open non-draft
+// non-conflicting agent PR on stack_base_ref.
 export interface TicketDependency {
   key: string;
   title: string;
   status: TicketStatus;
   in_flight: boolean;
   resolved: boolean;
+  stacked: boolean;
+  stack_satisfied: boolean;
+  stack_base_ref: string;
+  stack_base_pr_url: string;
+  stack_link_status: StackLinkStatus;
 }
 
 export interface Ticket {
@@ -142,9 +154,10 @@ export interface Ticket {
   waiting_on?: string;
   wait_until?: string;
   // Relationships (INFRA-96): detail reads fill parent, subtasks,
-  // blocked_by and blocks; list reads fill only the summary fields
-  // (parent_key, subtask progress, dependency_blocked, blocker keys).
-  // normTicket supplies empty lists and zero counts when the API omits them.
+  // blocked_by and blocks; list reads fill the summary fields
+  // (parent_key, subtask progress, dependency_blocked, blocker keys) plus
+  // blocked_by summaries with stacked dependency metadata. normTicket
+  // supplies empty lists and zero counts when the API omits them.
   parent?: TicketRef;
   parent_key: string;
   subtasks: TicketRef[];

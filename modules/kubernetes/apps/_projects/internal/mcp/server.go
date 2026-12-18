@@ -182,7 +182,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_board",
-		Description: "Get a compact Kanban summary for a project (epics + ticket keys, statuses, labels, leases, active run counts, parent keys, subtask progress and dependency-blocked state with blocker keys, plus each open PR's stored number, head/base SHA, draft, mergeable state, GitHub labels and native stack layer; stacks lists the stacked-PR groups with positions, needs_stack_rebase and stack_conflict).",
+		Description: "Get a compact Kanban summary for a project (epics + ticket keys, statuses, labels, leases, active run counts, parent keys, subtask progress and dependency-blocked state with blocker keys, plus each ticket's blocked_by entries with stacked dependency state, and each open PR's stored number, head/base SHA, draft, mergeable state, GitHub labels and native stack layer; stacks lists the stacked-PR groups with positions, needs_stack_rebase and stack_conflict).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args boardArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -231,6 +231,7 @@ func (s *Server) registerTools() {
 				SubtaskTotal:      t.SubtaskTotal,
 				SubtaskDone:       t.SubtaskDone,
 				DependencyBlocked: t.DependencyBlocked,
+				BlockedBy:         t.BlockedBy,
 				BlockedByKeys:     t.BlockedByKeys,
 				BlockedByCount:    t.BlockedByCount,
 			}
@@ -304,7 +305,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "get_ticket",
-		Description: "Get full ticket details, relations (parent, subtasks, blocked_by, blocks, dependency_blocked), lease status, active runs (each with activity_line, children_active and activity_at), audit events, and recent messages from its ticket thread. For tickets labelled ci-main it also returns a read-only derived ci section: the project/branch main-CI state (state, why, head_sha, red_since, last_green_sha, stuck_since, unknown_reason) and each CI-Fingerprint line's status (failing/covered/cleared, current head sha, age), computed on read from ci_status/ci_failures; the ticket body keeps the static evidence. A PR in a native GitHub stack has pull_request.stack (its layer) and a stack section (the whole group, bottom first).",
+		Description: "Get full ticket details, relations (parent, subtasks, blocked_by, blocks, dependency_blocked), lease status, active runs (each with activity_line, children_active and activity_at), audit events, and recent messages from its ticket thread. blocked_by and blocks entries carry stacked dependency metadata (stacked, stack_satisfied, stack_base_ref, stack_base_pr_url, stack_link_status; resolved remains done/wontfix only). For tickets labelled ci-main it also returns a read-only derived ci section: the project/branch main-CI state (state, why, head_sha, red_since, last_green_sha, stuck_since, unknown_reason) and each CI-Fingerprint line's status (failing/covered/cleared, current head sha, age), computed on read from ci_status/ci_failures; the ticket body keeps the static evidence. A PR in a native GitHub stack has pull_request.stack (its layer) and a stack section (the whole group, bottom first).",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args keyArgs) (*sdkmcp.CallToolResult, any, error) {
 		if _, err := requireCaller(ctx); err != nil {
 			return errResult(err.Error())
@@ -483,7 +484,7 @@ func (s *Server) registerTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "add_dependency",
-		Description: "Add a hard-blocking dependency: ticket_key cannot be dispatched or moved forward until blocker_key is done or wontfix. Refuses cycles, self-links, cross-project blockers and edits to closed tickets; adding an existing edge is idempotent.",
+		Description: "Add a hard-blocking dependency: ticket_key cannot be dispatched or moved forward until blocker_key is done or wontfix (hard depends_on stays blocking by default; use stack_dependency to opt an eligible edge into stacked dispatch). Refuses cycles, self-links, cross-project blockers and edits to closed tickets; adding an existing edge is idempotent.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args dependencyArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -527,6 +528,34 @@ func (s *Server) registerTools() {
 		return jsonResult(updated)
 	})
 
+	type stackDependencyArgs struct {
+		TicketKey  string `json:"ticket_key" jsonschema:"Dependent ticket key"`
+		BlockerKey string `json:"blocker_key" jsonschema:"Blocker ticket key on the existing dependency edge"`
+		Stacked    bool   `json:"stacked" jsonschema:"True to opt the edge into stacked dispatch; false to detach and restore hard blocking"`
+	}
+	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
+		Name:        "stack_dependency",
+		Description: "Opt an existing dependency edge (ticket_key depends on blocker_key) into or out of stacked dispatch. stacked=true requires PROJECTS_STACKED_DISPATCH=on, the edge to exist, an open non-draft non-conflicting agent PR on agent/<blocker>, same repo, trust eligibility, and linear open chains of at most 3; stacked=false always restores hard depends_on blocking and never touches GitHub stacks. Refuses edits to closed tickets and invalid edges.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args stackDependencyArgs) (*sdkmcp.CallToolResult, any, error) {
+		c, err := requireCaller(ctx)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		t, err := s.store.GetTicketByKey(ctx, args.TicketKey)
+		if err != nil {
+			return errResult("ticket not found: " + args.TicketKey)
+		}
+		if err := c.ValidateEditTicket(t.ProjectSlug, t); err != nil {
+			return errResult(err.Error())
+		}
+		pid := c.Principal.ID
+		updated, err := s.store.SetDependencyStacked(ctx, t.ID, args.BlockerKey, args.Stacked, &pid, c.Role.Name)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		return jsonResult(updated)
+	})
+
 	type transitionArgs struct {
 		Key      string `json:"key" jsonschema:"Ticket key"`
 		ToStatus string `json:"to_status" jsonschema:"Target column status"`
@@ -549,7 +578,11 @@ func (s *Server) registerTools() {
 			return errResult(err.Error())
 		}
 		if to != t.Status && to.RequiresDependenciesResolved() {
-			if msg := dependencyBlockedMessage(t); msg != "" {
+			msg := dependencyBlockedMessage(t)
+			if to == model.StatusDone {
+				msg = dependencyBlockedMessageStrict(t)
+			}
+			if msg != "" {
 				return errResult(msg)
 			}
 		}
@@ -1181,7 +1214,12 @@ func (s *Server) registerOrchestrationTools() {
 		if err != nil {
 			return conflictFixRefused(t.Key, err)
 		}
-		if msg := dependencyBlockedMessage(t); msg != "" {
+		// Conflict fixes never relax satisfied stacked dependencies: stacked
+		// PRs stay manual (Rebase stack / gh stack rebase).
+		if msg := stackedConflictFixMessage(t); msg != "" {
+			return errResult(msg)
+		}
+		if msg := dependencyBlockedMessageStrict(t); msg != "" {
 			return errResult(msg)
 		}
 		parent, err := s.checkPassBudget(ctx, c)
@@ -1228,16 +1266,46 @@ func (s *Server) registerOrchestrationTools() {
 }
 
 // dependencyBlockedMessage formats the same refusal the store returns for a
-// ticket with unfinished dependency blockers, built from a detail read so MCP
-// dispatch and transition paths can refuse early. The store re-checks under
-// its row lock, so a dependency that lands between the read and the mutation
-// still refuses with the same message.
+// ticket with unresolved dependency blockers, built from a detail read so MCP
+// dispatch and transition paths can refuse early. Satisfied stacked edges do
+// not block dispatch_run, dispatch_review or forward transitions; invalidated
+// ones stay listed with a clear re-stack/unstack error. The store re-checks
+// under its row lock, so a dependency that lands between the read and the
+// mutation still refuses with the same message.
 func dependencyBlockedMessage(t model.Ticket) string {
+	return dependencyBlockedMessageFor(t, true)
+}
+
+// dependencyBlockedMessageStrict lists every unfinished blocker, including
+// stack-satisfied edges. Used for transition to done and dispatch_conflict_fix
+// so those stay refused/blocked even when a stacked edge is currently valid.
+func dependencyBlockedMessageStrict(t model.Ticket) string {
+	return dependencyBlockedMessageFor(t, false)
+}
+
+// stackedConflictFixMessage keeps dispatch_conflict_fix refused for any
+// unfinished stacked dependency edge, including a currently satisfied one:
+// stacked conflicts stay manual (Rebase stack / gh stack rebase).
+func stackedConflictFixMessage(t model.Ticket) string {
+	for _, b := range t.BlockedBy {
+		if b.Status.SatisfiesDependency() || !b.Stacked {
+			continue
+		}
+		return fmt.Sprintf("%s is blocked by stacked dependency %s (%s): stacked PR conflicts stay manual (use Rebase stack or gh stack rebase)", t.Key, b.Key, b.Status)
+	}
+	return ""
+}
+
+func dependencyBlockedMessageFor(t model.Ticket, allowSatisfiedStacked bool) string {
 	var blockers []model.TicketDependency
 	for _, b := range t.BlockedBy {
-		if !b.Status.SatisfiesDependency() {
-			blockers = append(blockers, b)
+		if b.Status.SatisfiesDependency() {
+			continue
 		}
+		if allowSatisfiedStacked && b.Stacked && b.StackSatisfied {
+			continue
+		}
+		blockers = append(blockers, b)
 	}
 	if len(blockers) == 0 {
 		return ""

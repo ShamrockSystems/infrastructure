@@ -292,8 +292,9 @@ func TestTicketLinksAPIHandlersAgainstPostgres(t *testing.T) {
 	if rec := transitionTicket(admin, doneSub.Key, map[string]any{"to_status": "done"}); rec.Code != http.StatusOK {
 		t.Fatalf("transition subtask to done = %d %s", rec.Code, rec.Body.String())
 	}
-	// List/search returns light summaries (no detail relation arrays) without
-	// N+1 per ticket; the list query filters by q like search.
+	// List/search returns light summaries (blocked_by summaries with stack
+	// metadata, no parent/subtasks/blocks arrays) without N+1 per ticket; the
+	// list query filters by q like search.
 	foundParent, foundChild := false, false
 	for _, tk := range listTickets("q=parent") {
 		if tk.Key == parent.Key {
@@ -317,8 +318,9 @@ func TestTicketLinksAPIHandlersAgainstPostgres(t *testing.T) {
 				t.Fatalf("list child summary: parent=%q blocked=%v count=%d keys=%v",
 					tk.ParentKey, tk.DependencyBlocked, tk.BlockedByCount, tk.BlockedByKeys)
 			}
-			if tk.Parent != nil || len(tk.Subtasks) != 0 || len(tk.BlockedBy) != 0 || len(tk.Blocks) != 0 {
-				t.Fatalf("list child returned detail relations: %+v", tk)
+			if len(tk.BlockedBy) != 1 || tk.BlockedBy[0].Key != blocker.Key || tk.BlockedBy[0].Resolved ||
+				tk.Parent != nil || len(tk.Subtasks) != 0 || len(tk.Blocks) != 0 {
+				t.Fatalf("list child blocked_by summary/detail relations: %+v", tk)
 			}
 		}
 	}
