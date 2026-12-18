@@ -1495,3 +1495,11 @@ test("e2e: /continuity command controls off/on/max-wait/status", async () => {
 		ctx.cleanup();
 	}
 });
+
+// INFRA-159 deliberate merge-queue red-path verification. This test always
+// fails on purpose so nixbot's `nixbot/nix-build` check is red and the merge
+// queue ejects the PR. Do not merge this PR; deleting this block restores
+// the suite.
+test("INFRA-159 deliberate verification failure: merge-queue red path", () => {
+	assert.fail("Deliberate INFRA-159 merge-queue red-path failure: never merge this PR");
+});
