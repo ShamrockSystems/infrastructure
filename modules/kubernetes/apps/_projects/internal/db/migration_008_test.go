@@ -173,9 +173,10 @@ func TestMigration008BoardThreads(t *testing.T) {
 	for _, c := range []struct{ table, column string }{
 		{"channel_bindings", "kind"},
 		{"channel_bindings", "parent_channel_id"},
+		{"channel_bindings", "meta_message_id"},
 	} {
 		if !hasColumn(c.table, c.column) {
-			t.Fatalf("%s.%s missing after migration 008", c.table, c.column)
+			t.Fatalf("%s.%s missing after migrations", c.table, c.column)
 		}
 	}
 	for _, c := range []struct{ table, column string }{

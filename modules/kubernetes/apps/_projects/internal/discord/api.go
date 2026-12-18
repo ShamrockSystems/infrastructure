@@ -11,10 +11,11 @@
 //
 // discordgo v0.29.0 has every method here. Threads are bare (the operator's
 // choice: no starter card), so a thread is opened with ThreadStart directly
-// in the board channel. Posts into a thread use WebhookThreadExecute so the
-// per-session webhook avatars stay. Thread edits (archived, locked, name and
-// auto-archive) go through ChannelEdit's Archived, Locked, Name and
-// AutoArchiveDuration fields.
+// in the board channel; a newly created thread then posts its system meta
+// message as the first message (INFRA-96-G). Posts into a thread use
+// WebhookThreadExecute so the per-session webhook avatars stay. Thread edits
+// (archived, locked, name and auto-archive) go through ChannelEdit's
+// Archived, Locked, Name and AutoArchiveDuration fields.
 package discord
 
 import "github.com/bwmarrin/discordgo"

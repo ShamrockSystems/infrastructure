@@ -43,6 +43,11 @@
 // restart mid-call) and is removed with the graveyard category and its FIFO
 // eviction. Fighting the auto-archive of open tickets was rejected: it would
 // keep every backlog ticket's thread active forever.
+//
+// Thread meta messages (INFRA-96-G): only ensureTicketThread posts the system
+// meta message, when it has just created a new thread binding (bot.go).
+// Existing threads are deliberately never backfilled, so SyncTicket, Sweep
+// and the reconcile loop never touch a pre-existing thread's meta.
 
 package discord
 

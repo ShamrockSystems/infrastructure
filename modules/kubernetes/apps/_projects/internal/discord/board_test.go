@@ -113,7 +113,10 @@ func TestEnsureTicketThreadIsBareAndJoins(t *testing.T) {
 		t.Fatalf("ThreadJoin calls = %d, want 1", f.callCount("ThreadJoin"))
 	}
 	if f.callCount("ChannelMessageSendComplex") != 0 || f.callCount("WebhookExecute") != 0 {
-		t.Fatal("bare thread must not post a starter card")
+		t.Fatal("bare thread must not post a starter card in the board")
+	}
+	if binding.MetaMessageID == "" {
+		t.Fatal("new thread binding has no meta message id")
 	}
 	if binding.Kind != model.ChannelKindThread || binding.OwnerType != model.OwnerTicket || binding.OwnerID != ticket.ID {
 		t.Fatalf("thread binding: %+v", binding)
@@ -132,8 +135,8 @@ func TestEnsureTicketThreadIsBareAndJoins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again.ID != binding.ID || f.callCount("ThreadStart") != 1 || f.callCount("ThreadJoin") != 1 {
-		t.Fatalf("EnsureTicketThread not idempotent: %+v starts=%d joins=%d", again, f.callCount("ThreadStart"), f.callCount("ThreadJoin"))
+	if again.ID != binding.ID || again.MetaMessageID != binding.MetaMessageID || f.callCount("ThreadStart") != 1 || f.callCount("ThreadJoin") != 1 || f.callCount("WebhookThreadExecute") != 1 {
+		t.Fatalf("EnsureTicketThread not idempotent: %+v starts=%d joins=%d posts=%d", again, f.callCount("ThreadStart"), f.callCount("ThreadJoin"), f.callCount("WebhookThreadExecute"))
 	}
 }
 
@@ -161,11 +164,20 @@ func TestPostTicketUsesThreadWebhook(t *testing.T) {
 		t.Fatal("ticket post fell back to (or also posted in) the board channel")
 	}
 	execCalls := f.callsTo("WebhookThreadExecute")
-	if len(execCalls) != 1 {
-		t.Fatalf("WebhookThreadExecute calls = %d, want 1", len(execCalls))
+	if len(execCalls) != 2 {
+		t.Fatalf("WebhookThreadExecute calls = %d, want meta then user post", len(execCalls))
 	}
-	if execCalls[0].Args["threadID"] != thread.DiscordChannelID {
-		t.Fatalf("WebhookThreadExecute threadID = %v, want %q", execCalls[0].Args["threadID"], thread.DiscordChannelID)
+	for i, call := range execCalls {
+		if call.Args["threadID"] != thread.DiscordChannelID {
+			t.Fatalf("WebhookThreadExecute[%d] threadID = %v, want %q", i, call.Args["threadID"], thread.DiscordChannelID)
+		}
+	}
+	metaParams := execCalls[0].Args["data"].(discordgo.WebhookParams)
+	if metaParams.Username != metaAuthor || !strings.Contains(metaParams.Content, "https://project.shamrock.systems/t/"+ticket.Key) {
+		t.Fatalf("first thread message is not the meta system message: %+v", metaParams)
+	}
+	if metaParams.AllowedMentions == nil || len(metaParams.AllowedMentions.Parse) != 0 || len(metaParams.AllowedMentions.Roles) != 0 || len(metaParams.AllowedMentions.Users) != 0 {
+		t.Fatalf("meta message may ping: %+v", metaParams.AllowedMentions)
 	}
 	whCalls := f.callsTo("WebhookCreate")
 	if len(whCalls) != 1 || whCalls[0].Args["channelID"] != board.DiscordChannelID {
@@ -174,7 +186,7 @@ func TestPostTicketUsesThreadWebhook(t *testing.T) {
 	if id, _ := execCalls[0].Args["webhookID"].(string); !strings.HasPrefix(id, "fake-webhook-") {
 		t.Fatalf("WebhookThreadExecute webhookID = %v", execCalls[0].Args["webhookID"])
 	}
-	params := execCalls[0].Args["data"].(discordgo.WebhookParams)
+	params := execCalls[1].Args["data"].(discordgo.WebhookParams)
 	if params.Content != "hello thread" {
 		t.Fatalf("posted content = %q", params.Content)
 	}

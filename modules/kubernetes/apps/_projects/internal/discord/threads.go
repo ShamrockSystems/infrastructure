@@ -1,10 +1,12 @@
 // Pure thread helpers for the board/thread model (INFRA-22): thread names,
-// archived/locked state from ticket status, and message splitting. They keep
-// no state and make no Discord calls, so they are table-tested directly.
+// archived/locked state from ticket status, message splitting, and the meta
+// message's formatting (INFRA-96-G). They keep no state and make no Discord
+// calls, so they are table-tested directly.
 
 package discord
 
 import (
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -19,6 +21,13 @@ const (
 	// maxMessageParts is how many messages one long post may span before the
 	// final part is truncated with an ellipsis.
 	maxMessageParts = 4
+	// metaAuthor is the display author of the system meta message posted as
+	// the first message of every newly created ticket thread.
+	metaAuthor = "Shamrock Projects"
+	// defaultPublicURL mirrors config.LoadServer's PROJECTS_PUBLIC_URL
+	// default so a meta message always carries a Projects URL even when the
+	// bot was built with an empty config.
+	defaultPublicURL = "https://project.shamrock.systems"
 )
 
 // ThreadName builds a Discord thread name from a ticket key and title:
@@ -283,4 +292,156 @@ func clipRunes(s string, max int) string {
 		return "…"
 	}
 	return string(r[:max-1]) + "…"
+}
+
+// metaRef is a related ticket's key and title for a meta message link.
+type metaRef struct {
+	key   string
+	title string
+}
+
+// threadMetaKeys lists the keys of every ticket related to ticket (parent,
+// subtasks, blocked-by and blocks), uppercased and deduplicated.
+func threadMetaKeys(ticket model.Ticket) []string {
+	seen := make(map[string]bool)
+	var keys []string
+	add := func(key string) {
+		key = strings.ToUpper(strings.TrimSpace(key))
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		keys = append(keys, key)
+	}
+	if ticket.Parent != nil {
+		add(ticket.Parent.Key)
+	} else {
+		add(ticket.ParentKey)
+	}
+	for _, s := range ticket.Subtasks {
+		add(s.Key)
+	}
+	for _, d := range ticket.BlockedBy {
+		add(d.Key)
+	}
+	for _, d := range ticket.Blocks {
+		add(d.Key)
+	}
+	return keys
+}
+
+// metaTicketLink renders a markdown link to a ticket's Projects page.
+func metaTicketLink(key, title, publicURL string) string {
+	key = strings.TrimSpace(key)
+	title = strings.Join(strings.Fields(title), " ")
+	label := key
+	if title != "" {
+		label += threadNameSeparator + strings.NewReplacer("[", "\\[", "]", "\\]").Replace(title)
+	}
+	return "[" + label + "](" + strings.TrimRight(publicURL, "/") + "/t/" + key + ")"
+}
+
+// ThreadMeta builds the system meta message posted as the first message of a
+// newly created ticket thread (INFRA-96-G): the ticket's Projects link, its
+// status/priority line, and compact Projects links for its parent, subtasks,
+// blocked-by and blocks. A related ticket also links its Discord thread when
+// threadURLs has one (keyed by uppercased ticket key). The message is kept to
+// one Discord message (maxPostRunes): long relation lists are trimmed with
+// an ellipsis rather than split across messages.
+func ThreadMeta(ticket model.Ticket, publicURL string, threadURLs map[string]string) string {
+	base := strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	if base == "" {
+		base = defaultPublicURL
+	}
+	priority := strings.TrimSpace(ticket.Priority)
+	if priority == "" {
+		priority = "medium"
+	}
+	header := metaTicketLink(ticket.Key, ticket.Title, base)
+	statusLine := fmt.Sprintf("status: %s · priority: %s", ticket.Status, priority)
+	lines := []string{header, statusLine}
+	used := utf8.RuneCountInString(header) + 1 + utf8.RuneCountInString(statusLine)
+
+	addSection := func(label string, refs []metaRef) {
+		entries := make([]string, 0, len(refs))
+		for _, r := range refs {
+			key := strings.TrimSpace(r.key)
+			if key == "" {
+				continue
+			}
+			entry := metaTicketLink(key, r.title, base)
+			if u := threadURLs[strings.ToUpper(key)]; u != "" {
+				entry += " ([thread](" + u + "))"
+			}
+			entries = append(entries, entry)
+		}
+		if len(entries) == 0 {
+			return
+		}
+		prefix := label + ": "
+		budget := maxPostRunes - used - 1
+		if budget <= utf8.RuneCountInString(prefix) {
+			return
+		}
+		line := prefix + strings.Join(entries, ", ")
+		if utf8.RuneCountInString(line) > budget {
+			remaining := budget - utf8.RuneCountInString(prefix)
+			var kept []string
+			for i, entry := range entries {
+				sep := ""
+				if len(kept) > 0 {
+					sep = ", "
+				}
+				need := utf8.RuneCountInString(sep + entry)
+				if i < len(entries)-1 {
+					need += utf8.RuneCountInString(", …")
+				}
+				if need > remaining {
+					break
+				}
+				kept = append(kept, entry)
+				remaining -= utf8.RuneCountInString(sep + entry)
+			}
+			switch {
+			case len(kept) == 0:
+				line = clipRunes(prefix+entries[0], budget)
+			case len(kept) < len(entries):
+				line = prefix + strings.Join(kept, ", ") + ", …"
+			default:
+				line = prefix + strings.Join(kept, ", ")
+			}
+		}
+		if utf8.RuneCountInString(line) > budget {
+			line = clipRunes(line, budget)
+		}
+		lines = append(lines, line)
+		used += 1 + utf8.RuneCountInString(line)
+	}
+
+	if ticket.Parent != nil {
+		addSection("parent", []metaRef{{ticket.Parent.Key, ticket.Parent.Title}})
+	} else if ticket.ParentKey != "" {
+		addSection("parent", []metaRef{{ticket.ParentKey, ""}})
+	}
+	subtasks := make([]metaRef, 0, len(ticket.Subtasks))
+	for _, s := range ticket.Subtasks {
+		subtasks = append(subtasks, metaRef{s.Key, s.Title})
+	}
+	addSection("subtasks", subtasks)
+	blockedBy := make([]metaRef, 0, len(ticket.BlockedBy))
+	for _, d := range ticket.BlockedBy {
+		blockedBy = append(blockedBy, metaRef{d.Key, d.Title})
+	}
+	addSection("blocked-by", blockedBy)
+	blocks := make([]metaRef, 0, len(ticket.Blocks))
+	for _, d := range ticket.Blocks {
+		blocks = append(blocks, metaRef{d.Key, d.Title})
+	}
+	addSection("blocks", blocks)
+
+	content := strings.Join(lines, "\n")
+	if utf8.RuneCountInString(content) > maxPostRunes {
+		content = clipRunes(content, maxPostRunes)
+	}
+	return content
 }

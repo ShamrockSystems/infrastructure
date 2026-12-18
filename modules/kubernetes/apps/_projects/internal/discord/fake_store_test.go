@@ -164,6 +164,7 @@ func (s *fakeStore) GetTicketByKey(_ context.Context, key string) (model.Ticket,
 			if p, ok := s.projects[t.ProjectID]; ok {
 				t.ProjectSlug = p.Slug
 			}
+			s.decorateTicketThread(&t)
 			s.tickets[id] = t
 			return t, nil
 		}
@@ -181,7 +182,18 @@ func (s *fakeStore) GetTicketByID(_ context.Context, id string) (model.Ticket, e
 	if p, ok := s.projects[t.ProjectID]; ok {
 		t.ProjectSlug = p.Slug
 	}
+	s.decorateTicketThread(&t)
 	return t, nil
+}
+
+func (s *fakeStore) decorateTicketThread(t *model.Ticket) {
+	for _, b := range s.bindings {
+		if b.OwnerType == model.OwnerTicket && b.OwnerID == t.ID && b.State == "active" && b.Kind == model.ChannelKindThread {
+			t.DiscordThreadID = b.DiscordChannelID
+			t.DiscordURL = model.DiscordChannelURL(b.DiscordGuildID, b.DiscordChannelID)
+			return
+		}
+	}
 }
 
 func (s *fakeStore) GetEpic(_ context.Context, id string) (model.Epic, error) {
@@ -217,6 +229,48 @@ func (s *fakeStore) GetTicketThread(_ context.Context, ticketID string) (model.C
 	return s.findBinding(func(b model.ChannelBinding) bool {
 		return b.OwnerType == model.OwnerTicket && b.OwnerID == ticketID && b.State == "active" && b.Kind == model.ChannelKindThread
 	})
+}
+
+func (s *fakeStore) ListActiveTicketThreadsByKeys(_ context.Context, keys []string) (map[string]model.ChannelBinding, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wanted := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k = strings.ToUpper(strings.TrimSpace(k)); k != "" {
+			wanted[k] = true
+		}
+	}
+	out := make(map[string]model.ChannelBinding)
+	if len(wanted) == 0 {
+		return out, nil
+	}
+	for _, b := range s.bindings {
+		if b.OwnerType != model.OwnerTicket || b.State != "active" || b.Kind != model.ChannelKindThread {
+			continue
+		}
+		key := b.Slug
+		if t, ok := s.tickets[b.OwnerID]; ok && t.Key != "" {
+			key = t.Key
+		}
+		key = strings.ToUpper(strings.TrimSpace(key))
+		if wanted[key] {
+			out[key] = b
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) SetChannelBindingMetaMessageID(_ context.Context, bindingID, metaMessageID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if metaMessageID == "" {
+		return nil
+	}
+	if b, ok := s.bindings[bindingID]; ok && b.MetaMessageID == "" {
+		b.MetaMessageID = metaMessageID
+		s.bindings[bindingID] = b
+	}
+	return nil
 }
 
 func (s *fakeStore) GetBindingByChannelID(_ context.Context, channelID string) (model.ChannelBinding, error) {
@@ -264,6 +318,14 @@ func (s *fakeStore) AppendMessage(_ context.Context, m model.ChannelMessage) (mo
 	defer s.mu.Unlock()
 	if len(m.Attachments) == 0 {
 		m.Attachments = []byte(`[]`)
+	}
+	if m.DiscordMessageID != nil && *m.DiscordMessageID != "" {
+		for i := range s.messages {
+			if s.messages[i].DiscordMessageID != nil && *s.messages[i].DiscordMessageID == *m.DiscordMessageID {
+				s.messages[i].Content = m.Content
+				return s.messages[i], nil
+			}
+		}
 	}
 	if m.ID == "" {
 		m.ID = s.nextID("message")

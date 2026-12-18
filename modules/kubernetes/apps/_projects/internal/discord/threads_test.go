@@ -277,6 +277,68 @@ func TestSplitMessage(t *testing.T) {
 	}
 }
 
+func TestThreadMeta(t *testing.T) {
+	ticket := model.Ticket{
+		Key: "INFRA-123", Title: "  Meta\n threads  ", Status: model.StatusReady, Priority: "high",
+		Parent:    &model.TicketRef{Key: "INFRA-96", Title: "Parent", Status: model.StatusInProgress},
+		Subtasks:  []model.TicketRef{{Key: "INFRA-124", Title: "Child", Status: model.StatusBacklog}},
+		BlockedBy: []model.TicketDependency{{Key: "INFRA-103", Title: "Blocker", Status: model.StatusDone}},
+		Blocks:    []model.TicketDependency{{Key: "INFRA-130", Title: "Dependent", Status: model.StatusTriage}},
+	}
+	got := ThreadMeta(ticket, "https://project.example/", map[string]string{
+		"INFRA-96":  "https://discord.com/channels/g/1",
+		"INFRA-130": "https://discord.com/channels/g/2",
+	})
+	want := strings.Join([]string{
+		"[INFRA-123 · Meta threads](https://project.example/t/INFRA-123)",
+		"status: ready · priority: high",
+		"parent: [INFRA-96 · Parent](https://project.example/t/INFRA-96) ([thread](https://discord.com/channels/g/1))",
+		"subtasks: [INFRA-124 · Child](https://project.example/t/INFRA-124)",
+		"blocked-by: [INFRA-103 · Blocker](https://project.example/t/INFRA-103)",
+		"blocks: [INFRA-130 · Dependent](https://project.example/t/INFRA-130) ([thread](https://discord.com/channels/g/2))",
+	}, "\n")
+	if got != want {
+		t.Fatalf("ThreadMeta =\n%s\nwant\n%s", got, want)
+	}
+
+	// No relations and no configured public URL still carry the default
+	// Projects URL and the status/priority line.
+	got = ThreadMeta(model.Ticket{Key: "K-1", Title: "T", Status: model.StatusTriage}, "", nil)
+	want = "[K-1 · T](https://project.shamrock.systems/t/K-1)\nstatus: triage · priority: medium"
+	if got != want {
+		t.Fatalf("default ThreadMeta = %q, want %q", got, want)
+	}
+
+	// A large relation list stays one Discord message and marks its trim.
+	big := model.Ticket{Key: "BIG-1", Title: strings.Repeat("x", 100), Status: model.StatusReady, Priority: "low"}
+	for i := 0; i < 200; i++ {
+		big.Subtasks = append(big.Subtasks, model.TicketRef{
+			Key: "BIG-" + strings.Repeat("9", 4) + string(rune('A'+i%26)) + "-" + strings.Repeat("0", 3), Title: strings.Repeat("y", 30),
+		})
+	}
+	got = ThreadMeta(big, "https://project.example", nil)
+	if n := utf8.RuneCountInString(got); n > maxPostRunes {
+		t.Fatalf("ThreadMeta is %d runes, want at most %d", n, maxPostRunes)
+	}
+	if !strings.Contains(got, "…") {
+		t.Fatalf("trimmed meta lacks an ellipsis:\n%s", got)
+	}
+}
+
+func TestThreadMetaKeys(t *testing.T) {
+	ticket := model.Ticket{
+		Parent:    &model.TicketRef{Key: "p-1"},
+		Subtasks:  []model.TicketRef{{Key: "s-1"}, {Key: "S-1"}},
+		BlockedBy: []model.TicketDependency{{Key: "b-1"}},
+		Blocks:    []model.TicketDependency{{Key: "b-2"}, {Key: " "}},
+	}
+	got := threadMetaKeys(ticket)
+	want := []string{"P-1", "S-1", "B-1", "B-2"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("threadMetaKeys = %v, want %v", got, want)
+	}
+}
+
 func TestSplitMessageFencesBalanced(t *testing.T) {
 	content := "intro\n```go\n" + strings.Repeat("fmt.Println(\"hello\")\n", 40) + "```\noutro\n"
 	for _, limit := range []int{40, 80, 120, 300} {

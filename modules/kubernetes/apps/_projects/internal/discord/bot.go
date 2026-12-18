@@ -79,8 +79,10 @@ type botStore interface {
 	GetEpic(ctx context.Context, id string) (model.Epic, error)
 	GetBoardChannel(ctx context.Context, projectID string) (model.ChannelBinding, error)
 	GetTicketThread(ctx context.Context, ticketID string) (model.ChannelBinding, error)
+	ListActiveTicketThreadsByKeys(ctx context.Context, keys []string) (map[string]model.ChannelBinding, error)
 	GetBindingByChannelID(ctx context.Context, discordChannelID string) (model.ChannelBinding, error)
 	CreateChannelBinding(ctx context.Context, b model.ChannelBinding) (model.ChannelBinding, error)
+	SetChannelBindingMetaMessageID(ctx context.Context, bindingID, metaMessageID string) error
 	MarkBindingDetachedByChannelID(ctx context.Context, discordChannelID, state string) error
 	AppendMessage(ctx context.Context, m model.ChannelMessage) (model.ChannelMessage, error)
 	UpdateMessageByDiscordID(ctx context.Context, discordMsgID, content string) error
@@ -494,7 +496,9 @@ func (b *Bot) ensureBoardChannel(ctx context.Context, project model.Project) (mo
 // EnsureTicketThread returns the ticket's active thread binding, creating a
 // bare public thread directly in the project's board channel when missing
 // (no starter card: the operator chose bare threads). The bot joins it, and
-// it auto-archives after 7 days.
+// it auto-archives after 7 days. A newly created thread then gets its system
+// meta message as the first message (INFRA-96-G); existing threads are never
+// backfilled, and a recreated binding posts a fresh meta message.
 func (b *Bot) EnsureTicketThread(ctx context.Context, ticket model.Ticket) (model.ChannelBinding, error) {
 	unlock := b.ticketLocks.lock(ticket.ID)
 	defer unlock()
@@ -548,7 +552,7 @@ func (b *Bot) ensureTicketThread(ctx context.Context, ticket model.Ticket) (mode
 	}
 	b.rememberThread(thread.ID, threadObs{Name: name})
 	b.joinThread(api, ticket.Key, thread.ID)
-	return b.store.CreateChannelBinding(ctx, model.ChannelBinding{
+	binding, err := b.store.CreateChannelBinding(ctx, model.ChannelBinding{
 		OwnerType:         model.OwnerTicket,
 		OwnerID:           ticket.ID,
 		DiscordGuildID:    b.cfg.DiscordGuildID,
@@ -558,6 +562,82 @@ func (b *Bot) ensureTicketThread(ctx context.Context, ticket model.Ticket) (mode
 		ParentChannelID:   board.DiscordChannelID,
 		Slug:              SanitizeChannelName(ticket.Key),
 	})
+	if err != nil {
+		return model.ChannelBinding{}, err
+	}
+	return b.postThreadMeta(ctx, api, ticket, binding, board.DiscordChannelID), nil
+}
+
+// publicURL returns the Projects base URL without a trailing slash, falling
+// back to the default when the bot config omits it so meta links always work.
+func (b *Bot) publicURL() string {
+	if u := strings.TrimRight(strings.TrimSpace(b.cfg.PublicURL), "/"); u != "" {
+		return u
+	}
+	return defaultPublicURL
+}
+
+// metaThreadURLs resolves the active Discord thread URLs of the ticket's
+// related tickets, keyed by uppercased ticket key, for the meta message.
+func (b *Bot) metaThreadURLs(ctx context.Context, ticket model.Ticket) map[string]string {
+	keys := threadMetaKeys(ticket)
+	if len(keys) == 0 {
+		return nil
+	}
+	bindings, err := b.store.ListActiveTicketThreadsByKeys(ctx, keys)
+	if err != nil {
+		slog.Warn("discord: could not load related ticket threads for meta message", "ticket", ticket.Key, "err", err)
+		return nil
+	}
+	urls := make(map[string]string, len(bindings))
+	for key, binding := range bindings {
+		guild := binding.DiscordGuildID
+		if guild == "" {
+			guild = b.cfg.DiscordGuildID
+		}
+		if u := model.DiscordChannelURL(guild, binding.DiscordChannelID); u != "" {
+			urls[strings.ToUpper(key)] = u
+		}
+	}
+	return urls
+}
+
+// postThreadMeta posts the system meta message as the first message of a
+// newly created ticket thread, after its binding row has been saved
+// (INFRA-96-G). It records the channel_messages row and meta_message_id on
+// the binding. Delivery or store failures are logged and do not fail thread
+// creation; existing bindings never come through here, so there is no
+// backfill on pre-existing threads.
+func (b *Bot) postThreadMeta(ctx context.Context, api discordAPI, ticket model.Ticket, binding model.ChannelBinding, boardID string) model.ChannelBinding {
+	if binding.MetaMessageID != "" {
+		return binding
+	}
+	content := ThreadMeta(ticket, b.publicURL(), b.metaThreadURLs(ctx, ticket))
+	msgID := b.deliver(api, boardID, binding.DiscordChannelID, metaAuthor, "", content, false, nil)
+	if msgID == nil || *msgID == "" {
+		slog.Warn("discord: thread meta message was not delivered", "ticket", ticket.Key, "thread", binding.DiscordChannelID)
+		return binding
+	}
+	bindingID := binding.ID
+	if _, err := b.store.AppendMessage(ctx, model.ChannelMessage{
+		BindingID:        &bindingID,
+		OwnerType:        model.OwnerTicket,
+		OwnerID:          ticket.ID,
+		Source:           "system",
+		DiscordMessageID: msgID,
+		AssumedRole:      "system",
+		AuthorDisplay:    metaAuthor,
+		TrustTier:        model.TrustInternal,
+		Content:          content,
+	}); err != nil {
+		slog.Warn("discord: failed to record thread meta message", "ticket", ticket.Key, "err", err)
+	}
+	if err := b.store.SetChannelBindingMetaMessageID(ctx, binding.ID, *msgID); err != nil {
+		slog.Warn("discord: failed to store thread meta message id", "ticket", ticket.Key, "err", err)
+	} else {
+		binding.MetaMessageID = *msgID
+	}
+	return binding
 }
 
 func (b *Bot) ensureWebhook(s discordAPI, channelID string) (*discordgo.Webhook, error) {
