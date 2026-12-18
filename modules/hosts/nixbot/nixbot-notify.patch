@@ -390,10 +390,10 @@ index fc21e3c..40b0897 100644
 +        )
 diff --git a/nixbot/nixbot/notify.py b/nixbot/nixbot/notify.py
 new file mode 100644
-index 0000000..2cfb00f
+index 0000000..9023159
 --- /dev/null
 +++ b/nixbot/nixbot/notify.py
-@@ -0,0 +1,747 @@
+@@ -0,0 +1,778 @@
 +"""Out-of-band notifications (webhooks, Discord embeds, command hooks).
 +
 +Configured from environment variables (or passed explicitly in tests) so
@@ -409,6 +409,7 @@ index 0000000..2cfb00f
 +import json
 +import logging
 +import os
++import re
 +import shlex
 +from collections import OrderedDict
 +from dataclasses import asdict, dataclass, field
@@ -422,6 +423,7 @@ index 0000000..2cfb00f
 +
 +from .ansi import strip_ansi
 +from .config import resolve_credential_path
++from .webhooks import is_merge_queue_branch
 +
 +if TYPE_CHECKING:
 +    from .db import BuildRecord
@@ -440,6 +442,8 @@ index 0000000..2cfb00f
 +MAX_TITLE = 250
 +MAX_DESC = 3800
 +MAX_DETAILS = 1400
++
++_MERGE_QUEUE_PR_RE = re.compile(r"(?:^|/)pr-(\d+)(?:-|$)")
 +
 +_DISCORD_PREFIXES = (
 +    "https://discord.com/api/webhooks/",
@@ -501,6 +505,11 @@ index 0000000..2cfb00f
 +        return None
 +    segment = "merge_requests" if repo.forge == "gitlab" else "pull"
 +    return f"{base}/{segment}/{pr_number}"
++
++
++def _merge_queue_pr(branch: str) -> int | None:
++    match = _MERGE_QUEUE_PR_RE.search(branch)
++    return int(match.group(1)) if match else None
 +
 +
 +def _is_discord_url(url: str) -> bool:
@@ -607,7 +616,10 @@ index 0000000..2cfb00f
 +def _discord_title(n: Notification) -> str:
 +    ref = _ref_label(n)
 +    b = f"build #{n.build_number}" if n.build_number is not None else "build"
++    merge_queue = n.branch is not None and is_merge_queue_branch(n.branch)
 +    match n.event:
++        case "eval_failed" | "build_failed" if merge_queue:
++            head = f"{ref} merge-queue build failed"
 +        case "eval_failed":
 +            head = f"{ref} eval failed ({b})"
 +        case "build_failed":
@@ -787,6 +799,12 @@ index 0000000..2cfb00f
 +            return False
 +        if self.config.events is not None and n.event not in self.config.events:
 +            return False
++        if (
++            n.branch is not None
++            and is_merge_queue_branch(n.branch)
++            and n.event not in ("eval_failed", "build_failed")
++        ):
++            return False
 +        if dedup_key is not None:
 +            if dedup_key in self._dedup:
 +                return False
@@ -809,6 +827,11 @@ index 0000000..2cfb00f
 +    ) -> bool:
 +        if not self.wants_branch(event.repo, event.branch, event.pr_number):
 +            return False
++        pr_number = event.pr_number
++        if is_merge_queue_branch(event.branch):
++            queue_pr = _merge_queue_pr(event.branch)
++            if queue_pr is not None:
++                pr_number = queue_pr
 +        return self.emit(
 +            Notification(
 +                event="eval_failed",
@@ -818,9 +841,9 @@ index 0000000..2cfb00f
 +                branch=event.branch,
 +                commit_sha=event.commit_sha,
 +                commit_url=_commit_url(event.repo, event.commit_sha),
-+                pr_number=event.pr_number,
-+                pr_url=_pr_url(event.repo, event.pr_number)
-+                if event.pr_number is not None
++                pr_number=pr_number,
++                pr_url=_pr_url(event.repo, pr_number)
++                if pr_number is not None
 +                else None,
 +                build_number=build.number,
 +                url=self.build_url(event.repo, build.number),
@@ -842,6 +865,14 @@ index 0000000..2cfb00f
 +    ) -> bool:
 +        if not self.wants_branch(event.repo, event.branch, event.pr_number):
 +            return False
++        merge_queue = is_merge_queue_branch(event.branch)
++        if merge_queue and status != "failed":
++            return False
++        pr_number = event.pr_number
++        if merge_queue:
++            queue_pr = _merge_queue_pr(event.branch)
++            if queue_pr is not None:
++                pr_number = queue_pr
 +        if status == "failed":
 +            notif_event = "build_failed"
 +            summary = (
@@ -870,9 +901,9 @@ index 0000000..2cfb00f
 +                branch=event.branch,
 +                commit_sha=event.commit_sha,
 +                commit_url=_commit_url(event.repo, event.commit_sha),
-+                pr_number=event.pr_number,
-+                pr_url=_pr_url(event.repo, event.pr_number)
-+                if event.pr_number is not None
++                pr_number=pr_number,
++                pr_url=_pr_url(event.repo, pr_number)
++                if pr_number is not None
 +                else None,
 +                build_number=build.number,
 +                url=self.build_url(event.repo, build.number),
@@ -1290,10 +1321,10 @@ index 050703b..12277a6 100644
          event = self.orchestrator.attr_cancel_events.get((build_id, attr))
 diff --git a/nixbot/nixbot/tests/test_notify.py b/nixbot/nixbot/tests/test_notify.py
 new file mode 100644
-index 0000000..00a1982
+index 0000000..dd24acf
 --- /dev/null
 +++ b/nixbot/nixbot/tests/test_notify.py
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,545 @@
 +"""Unit tests for the out-of-band notification hook and /api/v1/notify."""
 +
 +from __future__ import annotations
@@ -1385,6 +1416,87 @@ index 0000000..00a1982
 +    assert notifier.wants_branch(REPO, "release-1", None)
 +    assert not notifier.wants_branch(REPO, "topic", None)
 +    assert not notifier.wants_branch(REPO, "main", 91)
++
++
++async def test_merge_queue_alerts_only_failures_with_pr_link() -> None:
++    seen: list[dict[str, Any]] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        seen.append(json.loads(request.content))
++        return httpx.Response(200)
++
++    notifier = Notifier(
++        NotifyConfig(
++            webhook_url="https://discord.com/api/webhooks/1/secret",
++            branches="main,gh-readonly-queue/*",
++        ),
++        base_url="https://nixbot.example.com",
++        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
++    )
++    queue_branch = "gh-readonly-queue/main/pr-42-0123456789abcdef"
++    queue_ev = _event(branch=queue_branch)
++    assert notifier.wants_branch(REPO, "main", None)
++    assert notifier.wants_branch(REPO, queue_branch, None)
++    # wants_branch() rejects PR events; the queue branch must be parsed after it.
++    assert not notifier.wants_branch(REPO, queue_branch, 42)
++    assert not notifier.wants_branch(REPO, "topic", None)
++
++    # Green queue builds, including recoveries, stay silent.
++    assert not notifier.notify_build_finished(
++        queue_ev,
++        _build(number=10, build_id=10),
++        status="succeeded",
++        previous_status="succeeded",
++        failed_attrs=[],
++        has_effects=False,
++    )
++    assert not notifier.notify_build_finished(
++        queue_ev,
++        _build(number=11, build_id=11),
++        status="succeeded",
++        previous_status="failed",
++        failed_attrs=[],
++        has_effects=False,
++    )
++    assert not notifier.notify_effects_finished(
++        queue_ev,
++        _build(number=12, build_id=12),
++        failed_effects=[],
++        ran_effects=["k8s-render-hellebore"],
++        unchanged_count=0,
++    )
++    # Failed queue builds and evals emit with the PR parsed from the branch.
++    assert notifier.notify_build_finished(
++        queue_ev,
++        _build(number=13, build_id=13),
++        status="failed",
++        previous_status="succeeded",
++        failed_attrs=["checks.x86_64-linux.host-nixbot"],
++        has_effects=False,
++    )
++    assert notifier.notify_eval_failed(
++        queue_ev, _build(number=14, build_id=14), "eval boom"
++    )
++    # Main's success notification is unchanged.
++    assert notifier.notify_build_finished(
++        _event(),
++        _build(number=15, build_id=15),
++        status="succeeded",
++        previous_status="succeeded",
++        failed_attrs=[],
++        has_effects=False,
++    )
++    await notifier.aclose()
++
++    assert [m["embeds"][0]["title"] for m in seen] == [
++        "[ShamrockSystems/infrastructure] PR #42 merge-queue build failed",
++        "[ShamrockSystems/infrastructure] PR #42 merge-queue build failed",
++        "[ShamrockSystems/infrastructure] main build #15 succeeded",
++    ]
++    pr_link = "[PR #42](https://github.com/ShamrockSystems/infrastructure/pull/42)"
++    assert pr_link in seen[0]["embeds"][0]["description"]
++    assert pr_link in seen[1]["embeds"][0]["description"]
++    assert "PR #" not in seen[2]["embeds"][0]["title"]
 +
 +
 +def test_discord_payload_formatting_and_mentions() -> None:
