@@ -6,16 +6,17 @@ note there.
 
 What it does / why: GitHub emits no event when a PR's base branch moves,
 so open PRs keep green check runs against an old main and `main` pushes
-only build `main` (reusing the merged PR's tree by tree hash). A green
-non-PR default-branch build schedules one debounced scan per
-project+base (quiet 90 s after the latest build, capped at 600 s from the
-first; both configurable in `[base_refresh]`). Scans list open
-same-repository PRs targeting the default branch, skip closed/merged/
-draft/fork PRs, merge-conflict PRs, PRs whose current merge tree already
-has a reusable build, and PRs whose failed head+base+tree fingerprint
-matches, then persist one pending intent per PR keyed project+PR with no
-base SHA (migrations 0039/0040). The loop starts at most one refresh per
-project at a time, pauses while a non-refresh default-branch build or a
+only build `main` (reusing the merged PR's tree by tree hash). When
+enabled in mode near or all, a green non-PR default-branch build schedules
+one debounced scan per project+base (quiet 90 s after the latest build,
+capped at 600 s from the first; both configurable in `[base_refresh]`).
+Scans list open same-repository PRs targeting the default branch, skip
+closed/merged/draft/fork PRs, merge-conflict PRs, PRs whose current merge
+tree already has a reusable build, and PRs whose failed head+base+tree
+fingerprint matches, then persist one pending intent per PR keyed
+project+PR with no base SHA (migrations 0039/0040). The loop starts at most
+one refresh per project at a time, pauses while a non-refresh
+default-branch build or a
 deploy/render (kind=push) effect is pending/running, fetches the latest
 base when the refresh starts, and submits a normal PR `ChangeRequest`
 through the existing merge/eval/build/cancel pipeline (same head SHA
@@ -59,10 +60,11 @@ every open PR by default would still surge; mode near plus on-demand is
 the default, mode all opt-in only.
 
 Upstream: github:Mic92/nixbot has no opt-in base-refresh scheduler yet;
-the follow-up to propose this upstream is tracked in INFRA-132. Drop
-this patch when upstream implements opt-in PR base refresh with
-equivalent coalescing/caps/priority (re-check at each bump of the
-nixbot input: the patch failing to apply is the reminder).
+the follow-up issue is https://github.com/Mic92/nixbot/issues/328
+(INFRA-132). Drop this patch when upstream implements opt-in PR base
+refresh with equivalent coalescing/caps/priority (re-check at each bump of
+the nixbot input: the patch failing to apply is the reminder; update this
+note and the nixbot.nix header when the input is next bumped).
 
 diff --git a/nixbot/nixbot/after_build.py b/nixbot/nixbot/after_build.py
 index 0ac9ad2..9b5a22f 100644
@@ -106,9 +108,9 @@ index 0000000..44b2bd3
 +"""Coalesced pull-request base-branch refresh scheduler.
 +
 +Opt-in through `[base_refresh] enabled = true` in the default branch's
-+`nixbot.toml`. A green non-PR default-branch build schedules one dirty
-+scan per project+base, debounced `quiet_seconds` after the latest build
-+and capped `max_delay_seconds` after the first pending request. A scan
++`nixbot.toml`. In mode near or all, a green non-PR default-branch build
++schedules one dirty scan per project+base, debounced `quiet_seconds`
++after the latest build, capped `max_delay_seconds` from the first pending request. A scan
 +lists open same-repository PRs targeting the default branch, skips
 +closed/merged/draft/fork PRs, PRs whose current merge tree already has a
 +reusable build, and PRs whose failed fingerprint matches, then records
@@ -122,7 +124,7 @@ index 0000000..44b2bd3
 +an active refresh cancels/supersedes it and leaves one pending follow-up
 +for the newest base. A failed refresh records its head+base+tree
 +fingerprint and is not auto-retried until the tree changes (or an
-+on-demand request arrives in a later patch).
++on-demand request).
 +
 +Near-merge policy and on-demand requests (INFRA-130): the default
 +branch's `nixbot.toml` `[base_refresh]` chooses automatic scope `mode =
