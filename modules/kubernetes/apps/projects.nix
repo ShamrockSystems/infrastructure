@@ -54,6 +54,24 @@
 # The secret is never in env, logs or events: the pod mounts it read-only at
 # /run/projects-github/webhook-secret and only its path is in
 # PROJECTS_GITHUB_WEBHOOK_SECRET_FILE. While it is absent the endpoint is 404.
+#
+# Failed GitHub webhook delivery recovery (INFRA-93): the Projects server
+# keeps recovery state in Postgres (`github_webhook_scans` and
+# `github_webhook_deliveries`: scan watermark, cached hook id, attempt counts,
+# backoff, redelivery marker and 30-day pruning of terminal rows) and serves
+# authenticated runner endpoints that return scan targets and
+# server-scheduled redeliveries. The herdr runner
+# (../../aspects/services/herdr/_guest.nix) is the only side with a GitHub
+# credential: it discovers this repository's webhook by exact payload URL,
+# lists deliveries and redelivers failed ones through `gh` as the Shamrock
+# Agents app. That app needs repository Webhooks read/write, granted by the
+# operator on 2026-12-17 (and deliberately still no checks, statuses,
+# workflows or administration). Redeliveries are re-signed by GitHub and
+# recorded with `data.reconciled=true` when the server scheduled them (an
+# event already recorded before a timeout stays `reconciled=false` and is not
+# duplicated). The reconciler never reads the webhook secret: the server only
+# mounts its path for signature verification, and the runner decodes only
+# hook id, active flag, events and config URL, never `config.secret`.
 {
   cloudflare,
   keys,
@@ -326,6 +344,10 @@ in
                       PROJECTS_DISCORD_OPERATOR_IDS = keys.operatorDiscordId or "";
                       PROJECTS_GITHUB_WEBHOOK_SECRET_FILE = "${githubDir}/webhook-secret";
                       PROJECTS_GITHUB_OPERATOR_LOGIN = keys.operatorGithubLogin or "";
+                      # Failed GitHub webhook delivery recovery (INFRA-93):
+                      # cap scheduled redeliveries before abandoning a delivery
+                      # (code default 5).
+                      PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS = "5";
                       PROJECTS_MODEL_CATALOG = builtins.toJSON modelCatalog;
                     };
                     ports = [

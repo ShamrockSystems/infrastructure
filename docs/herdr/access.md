@@ -65,10 +65,23 @@ automatically `ProxyJump` through `agent-jump@@wgGreennet@`):
 `@githubAppSlug@[bot]` GitHub App from OpenBao (logging in with herdr's Keycloak
 workload identity; the app's key lives in OpenBao) and caches it. The
 repository (`ShamrockSystems/infrastructure`) is public. The app is installed
-on it only, with contents, pull requests and issues (write) and metadata
-(read); it cannot touch workflows, checks, statuses, settings or branch
-protections, and `gh` commands that need a user (`gh api user`, `gh auth
-status` details) do not apply. It is not a ruleset bypass actor on `main` or
-`manifests` and cannot approve a PR: `main` takes merges only through the
-merge queue, with the operator's approving review required before a PR can
-enter it (normal merge commits, no bypass actors on `main`).
+on it only, with contents, pull requests and issues (write), repository
+Webhooks read/write (granted by the operator on 2026-12-17 for failed webhook
+delivery recovery) and metadata (read); it cannot touch workflows, checks,
+statuses, settings or branch protections, and `gh` commands that need a user
+(`gh api user`, `gh auth status` details) do not apply. It is not a ruleset
+bypass actor on `main` or `manifests` and cannot approve a PR: `main` takes
+merges only through the merge queue, with the operator's approving review
+required before a PR can enter it (normal merge commits, no bypass actors on
+`main`).
+
+The Projects runner on herdr uses that Webhooks permission for failed delivery
+recovery: every 5m by default (`PROJECTS_WEBHOOK_RECOVERY_INTERVAL`; on by
+default, `PROJECTS_WEBHOOK_RECOVERY=off` disables) it discovers the repository
+webhook by its exact payload URL, lists deliveries through `gh`, reports them
+to the Projects server, and redelivers those the server schedules. Projects
+Postgres owns retry state, backoff and attempt caps, and a redelivery is
+recorded with `data.reconciled=true` unless the same GUID was already stored
+(that event stays `reconciled=false` and is not duplicated). The reconciler
+never reads the webhook secret: the runner decodes only hook id, active flag,
+events and config URL, never `config.secret`.
