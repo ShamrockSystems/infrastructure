@@ -114,7 +114,12 @@
 # which this repo does not use because it writes the CephCluster CR directly.
 # The pinned Rook v1.21.3 `localrules.yaml` is rendered here as the VMRule
 # `rook-ceph` in `monitoring` (see `rookRules` below), beside the other
-# monitoring rules.
+# monitoring rules. Rook's three example dashboards from the same release
+# (`Ceph Cluster`, `Ceph OSD Single`, `Ceph Pools` in
+# `deploy/examples/monitoring/grafana/`) are pinned as GrafanaDashboards
+# `rook-ceph-cluster`, `rook-ceph-osd` and `rook-ceph-pools` in the Apps folder
+# through ./_grafana-dashboard.nix; their `DS_PROMETHEUS` input maps to
+# VictoriaMetrics.
 #
 # The `rook-ceph` chart's `monitoring.enabled = true` only adds the
 # `rook-ceph-monitoring` and `rook-ceph-monitoring-mgr` Role/RoleBindings
@@ -691,6 +696,30 @@ in
           yq --output-format=json '.groups' ${rookRulesSource} > $out
         ''
       );
+      mkDashboard = import ./_grafana-dashboard.nix { inherit pkgs; };
+      rookDashboards = [
+        (mkDashboard {
+          name = "rook-ceph-cluster";
+          folder = "Apps";
+          url = "https://raw.githubusercontent.com/rook/rook/${rookVersion}/deploy/examples/monitoring/grafana/Ceph%20Cluster%20Dashboard.json";
+          hash = "sha256-biq1KfZWE0h6xQ9GGpdegp/iAdd4WYeBcjQoH/IzgP0=";
+          inputNames = [ "DS_PROMETHEUS" ];
+        })
+        (mkDashboard {
+          name = "rook-ceph-osd";
+          folder = "Apps";
+          url = "https://raw.githubusercontent.com/rook/rook/${rookVersion}/deploy/examples/monitoring/grafana/Ceph%20OSD%20Single%20Dashboard.json";
+          hash = "sha256-2/reIQs7vjp/uJzjwFFuajvGW6XCjQnLdUHwdceRohg=";
+          inputNames = [ "DS_PROMETHEUS" ];
+        })
+        (mkDashboard {
+          name = "rook-ceph-pools";
+          folder = "Apps";
+          url = "https://raw.githubusercontent.com/rook/rook/${rookVersion}/deploy/examples/monitoring/grafana/Ceph%20Pools%20Dashboard.json";
+          hash = "sha256-q7DBsBaYYy5EIP5Xpadl9nQG910um6TnyviyQUH2SLg=";
+          inputNames = [ "DS_PROMETHEUS" ];
+        })
+      ];
       rookRules = {
         apiVersion = "operator.victoriametrics.com/v1beta1";
         kind = "VMRule";
@@ -943,23 +972,26 @@ in
         };
 
         # nixidy has no types for Rook's or cert-manager's kinds.
-        yamls = map builtins.toJSON [
-          cephCluster
-          (blockPool "rbd-replicated" replicated)
-          (blockPool "rbd-ec-metadata" replicated)
-          (blockPool "rbd-ec-data" erasureCoded)
-          (filesystem "hellebore")
-          (filesystem "dandelion")
-          dandelionGroup
-          dandelionClient
-          certificate
-          objectStore
-          publicRoute
-          publicAdminDeny
-          (snapshotClass "rbd")
-          (snapshotClass "cephfs")
-          rookRules
-        ];
+        yamls = map builtins.toJSON (
+          [
+            cephCluster
+            (blockPool "rbd-replicated" replicated)
+            (blockPool "rbd-ec-metadata" replicated)
+            (blockPool "rbd-ec-data" erasureCoded)
+            (filesystem "hellebore")
+            (filesystem "dandelion")
+            dandelionGroup
+            dandelionClient
+            certificate
+            objectStore
+            publicRoute
+            publicAdminDeny
+            (snapshotClass "rbd")
+            (snapshotClass "cephfs")
+            rookRules
+          ]
+          ++ rookDashboards
+        );
 
         resources = {
           storageClasses = {

@@ -50,7 +50,9 @@
   the VM operator converts to VMServiceScrapes for VMAgent. Rook v1.21.3
   creates no PrometheusRules (they moved to the `rook-ceph-cluster` chart
   in v1.9); the upstream v1.21.3 `localrules.yaml` is pinned as the VMRule
-  `monitoring/rook-ceph`.
+  `monitoring/rook-ceph`. Rook's three example dashboards (`Ceph Cluster`,
+  `Ceph OSD Single`, `Ceph Pools`) are pinned as GrafanaDashboards
+  `rook-ceph-cluster`, `rook-ceph-osd` and `rook-ceph-pools` in the Apps folder.
 
 ## Hazards
 

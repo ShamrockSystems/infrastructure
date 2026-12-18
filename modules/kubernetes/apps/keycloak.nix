@@ -135,6 +135,13 @@
 # for ambient traffic. keycloak-db metrics are the CNPG PodMonitor and
 # AuthorizationPolicy rule below (INFRA-13-B).
 #
+# Dashboards: Keycloak's two official dashboards from
+# keycloak/keycloak-grafana-dashboard (main at commit f819507c, 2026-03-18:
+# troubleshooting and capacity planning) are pinned as GrafanaDashboards
+# `keycloak-troubleshooting` and `keycloak-capacity-planning` in the Apps
+# folder through ./_grafana-dashboard.nix. Their DS_PROMETHEUS input maps to
+# VictoriaMetrics. No upstream PrometheusRule objects are shipped by Keycloak.
+#
 # Keycloak operator 26.8.2 checks for the ServiceMonitor CRD when it first
 # reconciles a CR with metrics enabled and caches the answer
 # (KeycloakServiceMonitorDependentResource.ActivationCondition): if a fresh
@@ -288,6 +295,23 @@ in
       # which broke the hash. The timestamp lines are dropped before hashing, so
       # a rebuild-only re-tag still matches and any other change still fails.
       # Nothing reads the annotation; the CRDs carry none.
+      mkDashboard = import ./_grafana-dashboard.nix { inherit pkgs; };
+      keycloakDashboards = [
+        (mkDashboard {
+          name = "keycloak-troubleshooting";
+          folder = "Apps";
+          url = "https://raw.githubusercontent.com/keycloak/keycloak-grafana-dashboard/f819507c13206e9b0d2ca0b95470bac605361a43/dashboards/keycloak-troubleshooting-dashboard.json";
+          hash = "sha256-HASaVgwkAsi4qCn1qo0mWZ6MnmdIpeMdCKTqCvrSwac=";
+          inputNames = [ "DS_PROMETHEUS" ];
+        })
+        (mkDashboard {
+          name = "keycloak-capacity-planning";
+          folder = "Apps";
+          url = "https://raw.githubusercontent.com/keycloak/keycloak-grafana-dashboard/f819507c13206e9b0d2ca0b95470bac605361a43/dashboards/keycloak-capacity-planning-dashboard.json";
+          hash = "sha256-cVwyeZMTLlJeKGzDmgHQrOcXVFHWYMq7nhziu4IxO5Y=";
+          inputNames = [ "DS_PROMETHEUS" ];
+        })
+      ];
       fetchManifest =
         file: hash:
         pkgs.fetchurl {
@@ -912,7 +936,8 @@ in
                 ];
               };
             })
-          ];
+          ]
+          ++ map builtins.toJSON keycloakDashboards;
       };
     };
 

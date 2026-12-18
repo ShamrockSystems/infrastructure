@@ -93,6 +93,12 @@
 # added here, so nothing duplicates the operator's scrape; cdi is unmeshed
 # with no policies.
 #
+# Dashboard: KubeVirt's control-plane dashboard from the kubevirt/monitoring
+# repository (`dashboards/grafana/kubevirt-control-plane.json`, pinned at
+# commit ec9f2bca, 2026-12-07) is a GrafanaDashboard `kubevirt-control-plane`
+# in the Apps folder through ./_grafana-dashboard.nix. CDI ships no Grafana
+# dashboard; its metrics and operator-created rules are still scraped/evaluated.
+#
 # ── Workload identity ────────────────────────────────────────────────────
 #
 # A VM gets the same Keycloak token a pod does (./_workload-identity.nix),
@@ -144,6 +150,13 @@
       kubevirtVersion = "v1.10.0";
       cdiVersion = "v1.67.0";
       monitoring = import ./_monitoring.nix;
+      mkDashboard = import ./_grafana-dashboard.nix { inherit pkgs; };
+      kubevirtDashboard = mkDashboard {
+        name = "kubevirt-control-plane";
+        folder = "Apps";
+        url = "https://raw.githubusercontent.com/kubevirt/monitoring/ec9f2bca193d1a764d3b26bc6500e22b3cd29703/dashboards/grafana/kubevirt-control-plane.json";
+        hash = "sha256-ETC1wpK2IYHU+93+ybfcoetO6oW/0ym6YhGoTC0FEzc=";
+      };
       wi = import ./_workload-identity.nix;
       kt = import ./_kubernetes-token.nix;
 
@@ -433,6 +446,7 @@
           kubevirtOperator
           ++ [
             kubevirt
+            kubevirtDashboard
           ]
           ++ identityPolicies
           ++ kubernetesTokenPolicies

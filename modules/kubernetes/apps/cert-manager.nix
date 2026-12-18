@@ -54,7 +54,10 @@
 # Let's Encrypt certificates renew at 30 days left, so 14 means renewal has
 # been failing for two weeks; CertificateNotReady after 30 minutes. The
 # ServiceMonitor keeps the target's labels, so a Certificate's own namespace
-# arrives as `exported_namespace`.
+# arrives as `exported_namespace`. No upstream-maintained PrometheusRule
+# ships with cert-manager (its docs point at a community mixin), and no
+# upstream Grafana dashboard is pinned for the same reason; these certificate
+# alerts are the app's own.
 #
 # Version: v1.21.3 (newest stable on 2026-12-02). Its CRDs come with the
 # chart (crds.enabled); crds.keep leaves them in place if the app is ever

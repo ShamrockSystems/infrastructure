@@ -26,6 +26,12 @@
 # and no AuthorizationPolicy, so VMAgent needs no extra policy. The existing
 # sync retry also covers the ServiceMonitors needing the day-2
 # prometheus-operator CRDs (./victoria-metrics.nix) on a fresh cluster.
+# The chart's Grafana dashboard (`charts/kyverno/charts/grafana/dashboard/
+# kyverno-dashboard.json` at v1.20.0) is pinned as the GrafanaDashboard
+# `kyverno` in the Apps folder through ./_grafana-dashboard.nix; its
+# DS_PROMETHEUS_KYVERNO placeholder maps to VictoriaMetrics. No upstream rules
+# object: the chart's `prometheusRule.spec` defaults empty (the docs/CI examples
+# are user-tuned starting points), so none are duplicated here.
 #
 # Version: chart 3.10.0, Kyverno v1.20.0 (2026-12-16).
 {
@@ -34,6 +40,14 @@
     let
       chartVersion = "3.10.0";
       namespace = "kyverno";
+      mkDashboard = import ./_grafana-dashboard.nix { inherit pkgs; };
+      dashboard = mkDashboard {
+        name = "kyverno";
+        folder = "Apps";
+        url = "https://raw.githubusercontent.com/kyverno/kyverno/v1.20.0/charts/kyverno/charts/grafana/dashboard/kyverno-dashboard.json";
+        hash = "sha256-PORtq80y2/1m8QkdxNMImNDmW/87WYQ1WBYfQdhlQtY=";
+        inputNames = [ "DS_PROMETHEUS_KYVERNO" ];
+      };
       multiNode = builtins.length cluster.nodes > 1;
       excludedNamespaces = [
         "kube-system"
@@ -140,6 +154,8 @@
             };
           };
         };
+
+        yamls = [ (builtins.toJSON dashboard) ];
       };
     };
 }
