@@ -313,7 +313,7 @@ let
     ## Rules
 
     - `git` and `gh` act as the `${cfg.githubApp.slug}[bot]` GitHub App, not as the operator: PRs only (`gh pr create` on a topic branch); never push to `main`, merge, enqueue, arm or approve—the Projects runner arms reviewed PRs, the operator approves, the merge queue merges.
-    - Stacked PRs: one PR/layer, operator approves each, `gh stack` linking is runner/operator-owned, conflicts manual; fail closed (see `access.md`).
+    - Stacked PRs: opt in via `stack_dependency` (chain ≤3); one PR/layer, operator approves each, `gh stack` linking is runner/operator-owned, conflicts manual; fail closed (see `access.md`).
     - Never paste secrets or decrypted `sops` output into a prompt for any hosted model.
     - The operator `sops` age key, `keys.shamrock` private SSH key, Tier 2 SSH CA key (`~/.shamrock/ssh-ca/agent-ca`), and operator-only secrets (`cloudflare.yaml`, `easysmart.yaml`) live exclusively on `hawthorn`, never in `herdr`.
     - `hc` is one-way (`hawthorn -> herdr`); agents inside `herdr` cannot initiate `hc` commands back to `hawthorn`.
