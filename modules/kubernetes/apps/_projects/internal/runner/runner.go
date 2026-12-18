@@ -1681,6 +1681,7 @@ func (r *Runner) probeUsage(ctx context.Context) {
 		interval = 5 * time.Minute
 	}
 	p := usage.NewProber(os.Getenv("HOME"))
+	p.CommandCodeModel = strings.TrimPrefix(commandCodeDeepSeekModel, "commandcode/")
 	for {
 		reports := p.All(ctx)
 		for _, u := range reports {

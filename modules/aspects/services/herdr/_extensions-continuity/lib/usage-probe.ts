@@ -500,32 +500,129 @@ function parseCommandCodeResetAtMs(raw: unknown): number | undefined {
 	return undefined;
 }
 
-/** Parse `GET /alpha/billing/credits` windowLimits into 5h/weekly quota windows. */
+function nonNegativeNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+type CommandCodeCreditPool = "monthly" | "purchased" | "free";
+
+const COMMAND_CODE_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash";
+
+// Explicit model -> credit-pool mapping for Command Code's monthly window.
+// `/alpha/billing/credits` reports remaining balances per pool and
+// `/alpha/usage/summary` reports billing-period spend per pool:
+//   monthly   -> credits.monthlyCredits   + summary.totalMonthlyCredits
+//   purchased -> credits.purchasedCredits + summary.totalPurchasedCredits (MOAT/top-ups)
+//   free      -> credits.freeCredits      + summary.totalFreeCredits
+// Current models:
+//   - deepseek/deepseek-v4.1-flash on GOAT draws the plan monthly grant first
+//     and MOAT/purchased or free credits for overflow, so all three pools
+//     count toward its monthly window;
+//   - free/unlimited `*:free` models cost $0 and leave every balance untouched,
+//     so the account's monthly plan window still shows unchanged.
+// Switching to a model funded only by a subset (for example a premium or
+// MOAT-only model paid from purchased credits) only needs this mapping updated.
+const COMMAND_CODE_CREDIT_POOLS_BY_MODEL: Readonly<Record<string, readonly CommandCodeCreditPool[]>> = {
+	"deepseek/deepseek-v4.1-flash": ["monthly", "purchased", "free"],
+	"*:free": ["monthly"],
+};
+const COMMAND_CODE_DEFAULT_POOLS = COMMAND_CODE_CREDIT_POOLS_BY_MODEL[COMMAND_CODE_DEFAULT_MODEL]!;
+
+export function commandCodeCreditPools(model?: QuotaProbeModel): readonly CommandCodeCreditPool[] {
+	const raw = `${model?.id ?? ""} ${model?.name ?? ""}`.trim().toLowerCase();
+	if (!raw) return COMMAND_CODE_DEFAULT_POOLS;
+	if (raw.includes(":free") || /(?:^|[\s/:-])free(?:\b|$)/.test(raw)) {
+		return COMMAND_CODE_CREDIT_POOLS_BY_MODEL["*:free"]!;
+	}
+	for (const [id, pools] of Object.entries(COMMAND_CODE_CREDIT_POOLS_BY_MODEL)) {
+		if (id === "*:free") continue;
+		if (raw.includes(id)) return pools;
+	}
+	return COMMAND_CODE_DEFAULT_POOLS;
+}
+
+function buildCommandCodeUrl(path: string, params: Record<string, string | undefined>): string {
+	const search = new URLSearchParams();
+	for (const [key, value] of Object.entries(params)) {
+		if (value) search.set(key, value);
+	}
+	const query = search.toString();
+	return `${path}${query ? `?${query}` : ""}`;
+}
+
+export interface CommandCodeQuotaExtras {
+	summary?: unknown;
+	subscription?: unknown;
+	model?: QuotaProbeModel;
+}
+
+/** Parse `GET /alpha/billing/credits` windowLimits and derive the monthly window when summary/subscription are given. */
 export function parseCommandCodeCreditsPayload(
 	payload: unknown,
 	provider = "commandcode",
+	extras?: CommandCodeQuotaExtras,
 ): ProviderQuotaSnapshot | undefined {
 	const root = asObj(payload);
 	const limits = asObj(root?.windowLimits);
-	if (!limits) return undefined;
+	if (!limits && !extras) return undefined;
 
 	const windows: QuotaWindow[] = [];
-	for (const [key, id, label] of [
-		["fiveHour", "fiveHour", "5h"],
-		["weekly", "weekly", "Weekly"],
-	] as const) {
-		const w = asObj(limits[key]);
-		if (!w) continue;
-		const used = typeof w.used === "number" && Number.isFinite(w.used) && w.used >= 0 ? w.used : undefined;
-		const cap = typeof w.cap === "number" && Number.isFinite(w.cap) && w.cap > 0 ? w.cap : undefined;
-		if (used === undefined || cap === undefined) continue;
-		windows.push({
-			id,
-			label,
-			usedPercent: (used / cap) * 100,
-			exhausted: used >= cap,
-			resetAtMs: parseCommandCodeResetAtMs(w.resetAt),
-		});
+	if (limits) {
+		for (const [key, id, label] of [
+			["fiveHour", "fiveHour", "5h"],
+			["weekly", "weekly", "Weekly"],
+		] as const) {
+			const w = asObj(limits[key]);
+			if (!w) continue;
+			const used = typeof w.used === "number" && Number.isFinite(w.used) && w.used >= 0 ? w.used : undefined;
+			const cap = typeof w.cap === "number" && Number.isFinite(w.cap) && w.cap > 0 ? w.cap : undefined;
+			if (used === undefined || cap === undefined) continue;
+			windows.push({
+				id,
+				label,
+				usedPercent: (used / cap) * 100,
+				exhausted: used >= cap,
+				resetAtMs: parseCommandCodeResetAtMs(w.resetAt),
+			});
+		}
+	}
+
+	if (extras?.summary !== undefined) {
+		const credits = asObj(root?.credits);
+		const summary = asObj(extras.summary);
+		if (credits && summary) {
+			const pools = commandCodeCreditPools(extras.model);
+			let remaining = 0;
+			let spent = 0;
+			let have = false;
+			const add = (remRaw: unknown, spentRaw: unknown) => {
+				if (remRaw === undefined && spentRaw === undefined) return;
+				const rem = nonNegativeNumber(remRaw);
+				const use = nonNegativeNumber(spentRaw);
+				if (rem === undefined && use === undefined) return;
+				have = true;
+				if (rem !== undefined) remaining += rem;
+				if (use !== undefined) spent += use;
+			};
+			for (const pool of pools) {
+				if (pool === "monthly") add(credits.monthlyCredits, summary.totalMonthlyCredits);
+				else if (pool === "purchased") add(credits.purchasedCredits, summary.totalPurchasedCredits);
+				else add(credits.freeCredits, summary.totalFreeCredits);
+			}
+			const capacity = remaining + spent;
+			if (have && capacity > 0) {
+				const usedPercent = (spent / capacity) * 100;
+				const subData = asObj(asObj(extras.subscription)?.data);
+				windows.push({
+					id: "monthly",
+					label: "Monthly",
+					usedPercent,
+					exhausted: usedPercent >= 100,
+					resetAtMs: parseCommandCodeResetAtMs(subData?.currentPeriodEnd),
+					isMonthly: true,
+				});
+			}
+		}
 	}
 
 	if (windows.length === 0) return undefined;
@@ -555,8 +652,17 @@ function parseCommandCodeOrgId(payload: unknown): string | undefined {
 	return typeof org?.id === "string" && org.id.trim() ? org.id.trim() : undefined;
 }
 
+function parseCommandCodeSubscriptionPeriodStart(payload: unknown): string | undefined {
+	const data = asObj(asObj(payload)?.data);
+	const raw = data?.currentPeriodStart;
+	if (typeof raw === "string" && raw.trim()) return raw.trim();
+	if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return String(raw);
+	return undefined;
+}
+
 async function probeCommandCodeQuota(
 	ctx: QuotaProbeContext | undefined,
+	model: QuotaProbeModel | undefined,
 	signal: AbortSignal | undefined,
 	deps: ProbeDeps,
 ): Promise<ProviderQuotaSnapshot | undefined> {
@@ -575,18 +681,49 @@ async function probeCommandCodeQuota(
 			signal: combineSignal(signal, HTTP_TIMEOUT_MS),
 		});
 		if (!whoamiRes.ok) return unknownCommandCodeSnapshot();
+		// A personal account has no org (org: null); query without orgId like the provider.
 		const orgId = parseCommandCodeOrgId(await whoamiRes.json());
-		if (!orgId) return unknownCommandCodeSnapshot();
 
-		const creditsUrl = `${COMMAND_CODE_API_BASE}/alpha/billing/credits?${new URLSearchParams({ orgId }).toString()}`;
+		const creditsUrl = buildCommandCodeUrl(`${COMMAND_CODE_API_BASE}/alpha/billing/credits`, { orgId });
 		const creditsRes = await fetchFn(creditsUrl, {
 			method: "GET",
 			headers,
 			signal: combineSignal(signal, HTTP_TIMEOUT_MS),
 		});
 		if (!creditsRes.ok) return unknownCommandCodeSnapshot();
-		const json = await creditsRes.json();
-		return parseCommandCodeCreditsPayload(json) ?? unknownCommandCodeSnapshot();
+		const creditsJson = await creditsRes.json();
+
+		// Monthly enrichment is best-effort; failing subscription/summary calls
+		// leave the 5h/weekly windows from credits intact.
+		const optionalJson = async (url: string): Promise<unknown> => {
+			try {
+				const res = await fetchFn(url, {
+					method: "GET",
+					headers,
+					signal: combineSignal(signal, HTTP_TIMEOUT_MS),
+				});
+				return res.ok ? await res.json() : undefined;
+			} catch {
+				if (signal?.aborted) throw new Error("aborted");
+				return undefined;
+			}
+		};
+		const subscriptionJson = await optionalJson(
+			buildCommandCodeUrl(`${COMMAND_CODE_API_BASE}/alpha/billing/subscriptions`, { orgId }),
+		);
+		const summaryJson = await optionalJson(
+			buildCommandCodeUrl(`${COMMAND_CODE_API_BASE}/alpha/usage/summary`, {
+				orgId,
+				since: parseCommandCodeSubscriptionPeriodStart(subscriptionJson),
+			}),
+		);
+		return (
+			parseCommandCodeCreditsPayload(creditsJson, "commandcode", {
+				summary: summaryJson,
+				subscription: subscriptionJson,
+				model,
+			}) ?? unknownCommandCodeSnapshot()
+		);
 	} catch {
 		return signal?.aborted ? undefined : unknownCommandCodeSnapshot();
 	}
@@ -831,7 +968,7 @@ export async function probeProviderQuota(
 		case "openai-codex":
 			return probeCodexQuota(ctx, signal, deps);
 		case "commandcode":
-			return probeCommandCodeQuota(ctx, signal, deps);
+			return probeCommandCodeQuota(ctx, model, signal, deps);
 		default:
 			return undefined;
 	}
@@ -862,7 +999,7 @@ export async function probeAllConfiguredQuotas(
 		checks.push(probeCodexQuota(ctx, signal, deps));
 	}
 	if (await resolveCommandCodeToken(ctx, deps)) {
-		checks.push(probeCommandCodeQuota(ctx, signal, deps));
+		checks.push(probeCommandCodeQuota(ctx, undefined, signal, deps));
 	}
 
 	const settled = await Promise.all(checks);
