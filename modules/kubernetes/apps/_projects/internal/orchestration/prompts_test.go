@@ -101,8 +101,9 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 			t.Fatalf("finish summary lacks %q", want)
 		}
 	}
-	// Hard rules unchanged: still never closes, merges, approves or deploys.
-	if !strings.Contains(p, "Never move a ticket to done or wontfix, merge, approve, or deploy.") {
+	// Hard rules unchanged: still never closes, merges, enqueues, arms,
+	// approves or deploys.
+	if !strings.Contains(p, "Never move a ticket to done or wontfix, merge, enqueue, arm or approve a PR, or deploy:") {
 		t.Fatal("hard rules missing")
 	}
 }
@@ -147,6 +148,42 @@ func TestReviewPrompt(t *testing.T) {
 	for _, want := range []string{"gh pr diff 12", "gh pr review 12 --comment", "Never --approve", "verdict"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("review prompt lacks %q", want)
+		}
+	}
+}
+
+// TestPromptsMergeQueuePolicy covers INFRA-127: the orchestrator, worker and
+// review prompts share the merge-queue sentence (agents never merge, enqueue,
+// arm or approve; the Projects runner arms reviewed PRs, the operator
+// approves, the merge queue merges).
+func TestPromptsMergeQueuePolicy(t *testing.T) {
+	orch := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
+	worker := WorkerPrompt(model.Ticket{Key: "INFRA-9", Title: "x"})
+	review := ReviewPrompt(model.Ticket{Key: "INFRA-9", Title: "x", PRURL: "https://github.com/o/r/pull/12"}, "12")
+	delta := ReviewPrompt(model.Ticket{Key: "INFRA-9", Title: "x", PRURL: "https://github.com/o/r/pull/12"}, "12", &DeltaReview{
+		PreviousReview: "verdict approve",
+		ReviewedHead:   "1111111111111111111111111111111111111111",
+		NewHead:        "2222222222222222222222222222222222222222",
+	})
+	for name, p := range map[string]string{"orchestrator": orch, "worker": worker, "review": review, "delta review": delta} {
+		for _, want := range []string{
+			"the Projects runner arms reviewed PRs",
+			"operator approves",
+			"merge queue merges",
+		} {
+			if !strings.Contains(p, want) {
+				t.Fatalf("%s prompt lacks %q", name, want)
+			}
+		}
+	}
+	for name, p := range map[string]string{"orchestrator": orch, "worker": worker} {
+		if !strings.Contains(p, "merge, enqueue, arm or approve") {
+			t.Fatalf("%s prompt lacks the merge/enqueue/arm/approve prohibition", name)
+		}
+	}
+	for name, p := range map[string]string{"orchestrator": orch, "worker": worker} {
+		if strings.Contains(p, "approving and merging are the operator's") {
+			t.Fatalf("%s prompt still has the old approve/merge wording", name)
 		}
 	}
 }

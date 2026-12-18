@@ -291,7 +291,7 @@ let
 
   # The global guide seeded into every coding agent's global rules location
   # (~/.gemini/config/GEMINI.md, ~/.claude/CLAUDE.md, ~/.pi/agent/AGENTS.md,
-  # ~/.config/opencode/AGENTS.md). Kept to a core of <= 2.5 KB (the flake
+  # ~/.config/opencode/AGENTS.md). Kept to a core of about 2.5 KB (the flake
   # check agent-context-budget holds it to 3 KB); the fleet details live in
   # docs/herdr/*.md, seeded to ~/.config/herdr/docs/ and indexed here.
   herdrGlobalAgentDoc = pkgs.writeText "herdr-agent-guide.md" ''
@@ -311,7 +311,7 @@ let
 
     ## Rules
 
-    - `git` and `gh` act as the `${cfg.githubApp.slug}[bot]` GitHub App, not as the operator: PRs only (`gh pr create` on a topic branch); never push to `main`, merge, or approve.
+    - `git` and `gh` act as the `${cfg.githubApp.slug}[bot]` GitHub App, not as the operator: PRs only (`gh pr create` on a topic branch); never push to `main`, merge, enqueue, arm or approve—the Projects runner arms reviewed PRs, the operator approves, the merge queue merges.
     - Never paste secrets or decrypted `sops` output into a prompt for any hosted model.
     - The operator `sops` age key, `keys.shamrock` private SSH key, Tier 2 SSH CA key (`~/.shamrock/ssh-ca/agent-ca`), and operator-only secrets (`cloudflare.yaml`, `easysmart.yaml`) live exclusively on `hawthorn`, never in `herdr`.
     - `hc` is one-way (`hawthorn -> herdr`); agents inside `herdr` cannot initiate `hc` commands back to `hawthorn`.
@@ -430,7 +430,7 @@ let
       "**Repository visibility**: public (ShamrockSystems/infrastructure) — keep secrets and decrypted output out of commits, docs, issues and PR bodies"
       "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary"
       "**Secrets management**: sops — operator age key and operator-only secrets (cloudflare.yaml, easysmart.yaml) live only on hawthorn and are never present in this environment"
-      "**Default / protected branches**: main (default) and manifests are protected by GitHub rulesets. Merges to main go only through the merge queue, with an approving review from the operator required before the queue and normal merge commits; no bypass actors on main. Agents never push to main, merge, approve, or bypass protections: they push topic branches and open PRs. The agents app is not a ruleset bypass actor, cannot edit protections, and cannot approve"
+      "**Default / protected branches**: main (default) and manifests are protected by GitHub rulesets. Merges to main go only through the merge queue, with an approving review from the operator required before the queue and normal merge commits; no bypass actors on main. Agents never push to main, merge, enqueue, arm, approve, or bypass protections: they push topic branches and open PRs; the Projects runner arms reviewed PRs, the operator approves, the merge queue merges. The agents app is not a ruleset bypass actor, cannot edit protections, and cannot approve"
       "**Source control identity**: git and gh act as the `${cfg.githubApp.slug}[bot]` GitHub App (contents, pull requests, issues), not as the operator"
       "**CI/CD deploy targets**: nixbot (CI) builds `checks` automatically on same-repo PRs and pushes to main (PRs from forks are ignored), reports `nixbot/nix-eval`/`nixbot/nix-build`, and on main runs the flake's effects: the `manifests` render Argo CD deploys, host deploys and Cloudflare/switch effects that ask grants for approval where a change needs one. `just k8s render` pushes the protected `manifests` branch by hand and needs the operator's OK"
       "**Network posture**: ${cfg.isolation} Internal fleet access must ride the ${wg.interface} WireGuard tunnel to greennet (${wg.greennet}) via preconfigured SSH aliases or the NanoKVM MCP reverse proxy at http://${wg.greennet}:${toString wg.mcpProxyPort} — never connect to 10.* addresses directly"
@@ -454,7 +454,7 @@ let
       "$defaults"
       "Bash(kubectl delete:*) in namespace rook-ceph, argocd or keycloak — high-blast-radius, and deleting Ceph objects by hand wipes their data"
       "Bash(nixos-rebuild switch:*) or test against any fleet host — deploys need the operator's OK (AGENTS.md safety rules)"
-      "Bash(git push:*) to main, Bash(gh pr merge:*), Bash(gh pr review:*) --approve — agents open PRs and never merge or approve"
+      "Bash(git push:*) to main, Bash(gh pr merge:*), Bash(gh pr review:*) --approve, Bash(gh api graphql:*) calling mergePullRequest, enqueuePullRequest, enablePullRequestAutoMerge or addPullRequestReview — Projects' runner arms reviewed PRs; agents never merge, enqueue, arm or approve"
     ];
   };
 

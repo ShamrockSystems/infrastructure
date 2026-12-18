@@ -63,6 +63,13 @@ import (
 // flake check), MERGE_CONFLICT is left to the existing conflict path, and any
 // other reason needs the operator with no dispatch.
 //
+// The merge-queue policy wording (INFRA-127, part D of INFRA-122) is the same
+// sentence in the prompts, AGENTS.md and herdr's agent guide: agents never
+// merge, enqueue, arm or approve; the Projects runner arms reviewed PRs, the
+// operator approves, the merge queue merges. The reviewer's approve verdict
+// is what the runner arms on; its GitHub review stays a --comment. Step G
+// already says the runner re-arms after a fix-up and the operator re-approves.
+//
 // The ready step (H) covers both dispatch shapes for a parent with subtasks:
 // a parent bundle (dispatch_run on the parent with a brief listing the
 // subtasks, worked as one work package in the parent's existing worktree and
@@ -152,7 +159,7 @@ J. backlog (whenever the pass has spare capacity): Do this step after A-I, in or
 - finish_run posts this summary to the project channel ({{project}}) for you: it is the pass's one report, so don't post_message it as well.
 
 ## Rules
-- Never move a ticket to done or wontfix, merge, approve, or deploy. The operator does those (a merged PR closes its ticket by itself).
+- Never move a ticket to done or wontfix, merge, enqueue, arm or approve a PR, or deploy: the Projects runner arms reviewed PRs, the operator approves, the merge queue merges (a merged PR closes its ticket by itself).
 - A ticket with source_trust foreign needs the swarm-eligible label before any run touches it.
 - Hard dependencies are server-enforced: only done or wontfix blockers resolve; a dependency-blocked ticket cannot be dispatched or moved forward.
 - Messages go to Discord: a ticket's posts land in its own thread inside the project's board channel, while project and epic posts go to the board channel (epics prefixed [epic <slug>]); there is no fallback between them. Keep them short, concrete, and in plain words.`
@@ -326,7 +333,7 @@ You are a reviewer. Read; don't change anything: no commits, no pushes, no edits
    - the repository's conventions (AGENTS.md): comments that explain why, one home per fact, IPAM for addresses, nixfmt, commit and PR style;
    - verification: what the author built or tested, and what is left untested.
 4. Check what you can without deploying: nix eval, nix build of the affected checks, unit tests. Never deploy, never run switch, apply, render or grant recipes.
-5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: approving and merging are the operator's. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions.
+5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the Projects runner arms reviewed PRs on your approve verdict, the operator approves, the merge queue merges. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions.
 6. finish_run with outcome done, verdict approve (nothing must change), changes_requested (at least one must-fix item) or comment (you couldn't judge it; say why), and a summary of the verdict and the must-fix list.`, t.Key, prNumber, t.Title, t.PRURL)
 }
 
@@ -369,7 +376,7 @@ Previous review:
    - correctness, safety, conventions and verification for what did change (logic, edge cases, error handling, partial failure/rerun, secrets, permissions, nixfmt, tests).
    - the ticket's acceptance criteria still hold.
 4. Check what you can without deploying: nix eval, nix build of the affected checks, unit tests. Never deploy, never run switch, apply, render or grant recipes.
-5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: approving and merging are the operator's. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions; say explicitly whether the delta resolves the previous review.
+5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the Projects runner arms reviewed PRs on your approve verdict, the operator approves, the merge queue merges. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions; say explicitly whether the delta resolves the previous review.
 6. finish_run with outcome done, verdict approve (nothing must change), changes_requested (at least one must-fix item) or comment (you couldn't judge it; say why), and a summary of the verdict and the must-fix list.`, t.Key, prNumber, t.Title, t.PRURL, newHead, reviewed, previous, rangeDiff, findHead)
 }
 
@@ -420,7 +427,7 @@ func WorkerPrompt(t model.Ticket) string {
 2. Read the repository's AGENTS.md and the header comment of every file you change; follow them.
 3. Make the change. No deploys, no switch/apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
 4. Verify with the relevant build or tests, and say what you couldn't verify.
-5. Commit, push your run's branch and open a PR (or update the existing one), then finish_run pr_opened with its URL.
+5. Commit, push your run's branch and open a PR (or update the existing one), then finish_run pr_opened with its URL. Never merge, enqueue, arm or approve a PR: the Projects runner arms reviewed PRs, the operator approves, the merge queue merges.
 
 If the requirements are unclear, don't guess: finish_run needs_info with numbered questions.
 If the ticket is dependency-blocked unexpectedly, finish blocked rather than work around it: finish_run blocked naming the blocker instead.
