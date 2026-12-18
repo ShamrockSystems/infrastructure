@@ -21,7 +21,10 @@ control plane and workloads.
   `k8s-api.localhost` (an /etc/hosts entry on every node). Configured to sit
   under Istio ambient: `cni.exclusive=false`, `socketLB.hostNamespaceOnly`,
   iptables masquerade (ambient breaks under BPF masquerade), and no Cilium
-  Envoy or L7 policy.
+  Envoy or L7 policy. Cilium's own Prometheus metrics are on: agent 9962
+  and operator 9963, both hostNetwork on the node addresses and scraped by
+  VMAgent via day-2 `VMPodScrape`s (`monitoring-apps`), with TCP 9962/9963
+  allowed on `cluster40` by the node firewall. Hubble metrics stay off.
 - **Istio 1.32 ambient** (`modules/kubernetes/apps/istio.nix`): the service
   mesh. istiod, istio-cni and ztunnel, rendered by `istioctl manifest
   generate` from an IstioOperator (no Helm). The istioctl pinned in

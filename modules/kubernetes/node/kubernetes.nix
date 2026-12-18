@@ -164,6 +164,14 @@ in
               10250 # kubelet
               4240 # cilium-health
               4244 # hubble peer
+              # Cilium's own Prometheus endpoints on the hostNetwork agent
+              # (9962) and operator (9963). VMAgent scrapes them by node IP
+              # (day-2 VMPodScrapes in ../apps/monitoring-apps.nix); traffic
+              # from another node arrives on cluster40, not lxc*, so without
+              # these the host firewall drops it. Same-node scrapes already
+              # pass via the lxc* accept rule below.
+              9962
+              9963
             ];
             # The API from off the cluster: home, and herdr through greennet.
             interfaces.${ifs.service}.allowedTCPPorts = [ cluster.api.port ];

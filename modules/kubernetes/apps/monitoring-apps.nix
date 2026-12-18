@@ -1,5 +1,5 @@
 # Day-2 scrape objects for targets whose own apps cannot carry them:
-# CoreDNS, Istio and Argo CD (bootstrap), metrics-server and cloudflared
+# Cilium, CoreDNS, Istio and Argo CD (bootstrap), metrics-server and cloudflared
 # (day-2, without a scrape object of their own), and OpenBao's dedicated
 # metrics-only listener (day-2; the scrape lives here with the others), plus
 # the pinned GrafanaDashboard CRs for the two bootstrap apps (CoreDNS from
@@ -21,6 +21,26 @@
 # Targets (checked against the live hellebore cluster and the pinned charts,
 # 2026-12-17):
 #
+#   cilium-agent     VMPodScrape      kube-system, k8s-app=cilium, port
+#                    prometheus 9962, /metrics. One DaemonSet pod per node
+#                    (hostNetwork, so target = node IP:9962). Enabled in
+#                    ./cilium.nix; the chart's own prometheus.io annotations
+#                    are dropped from `prometheus-annotations` to avoid
+#                    double-scraping.
+#   cilium-operator  VMPodScrape      kube-system, app.kubernetes.io/name=
+#                    cilium-operator, port prometheus 9963, /metrics. Two
+#                    hostNetwork replicas on separate nodes. Chart default
+#                    operator.prometheus.enabled is already true; set
+#                    explicitly in ./cilium.nix.
+#                    Both scrapes cross node interfaces: Cilium agent/operator
+#                    listen on hostNetwork/node IP, and VMAgent (one replica
+#                    on hellebore2) reaches the other nodes over cluster40.
+#                    The node firewall in ../node/kubernetes.nix therefore
+#                    allows TCP 9962/9963 on the node interface; same-node
+#                    traffic already passes via the `iifname "lxc*" accept`
+#                    rule. kube-system is unmeshed and has no policies.
+#                    Do not add Hubble metrics here; the Hubble flow-metrics
+#                    metric set is a separate decision.
 #   CoreDNS          VMServiceScrape  kube-system  Service kube-dns
 #                    (k8s-app=kube-dns), port metrics 9153, /metrics.
 #                    The Service carries prometheus.io/scrape=true, not its
@@ -119,6 +139,54 @@
       };
 
       objects = [
+        # Cilium agent: DaemonSet pods (hostNetwork) in kube-system, port
+        # prometheus 9962. Firewall/reachability notes in the header.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMPodScrape";
+          metadata = {
+            name = "cilium-agent";
+            inherit namespace;
+          };
+          spec = {
+            namespaceSelector.matchNames = [ "kube-system" ];
+            selector.matchLabels."k8s-app" = "cilium";
+            jobLabel = "app.kubernetes.io/name";
+            podMetricsEndpoints = [
+              {
+                port = "prometheus";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "10s";
+              }
+            ];
+          };
+        }
+
+        # Cilium operator: two hostNetwork replicas in kube-system, port
+        # prometheus 9963. Firewall/reachability notes in the header.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMPodScrape";
+          metadata = {
+            name = "cilium-operator";
+            inherit namespace;
+          };
+          spec = {
+            namespaceSelector.matchNames = [ "kube-system" ];
+            selector.matchLabels."app.kubernetes.io/name" = "cilium-operator";
+            jobLabel = "app.kubernetes.io/name";
+            podMetricsEndpoints = [
+              {
+                port = "prometheus";
+                path = "/metrics";
+                interval = "30s";
+                scrapeTimeout = "10s";
+              }
+            ];
+          };
+        }
+
         # CoreDNS: Service kube-dns in kube-system, metrics 9153.
         {
           apiVersion = "operator.victoriametrics.com/v1beta1";
