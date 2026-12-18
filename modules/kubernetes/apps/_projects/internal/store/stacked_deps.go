@@ -40,7 +40,7 @@ const (
 	// MaxStackChainLength caps the open stacked-PR chain depth (INFRA-140 /
 	// INFRA-143). Counted from stacked edges and open pull_requests rows,
 	// never from pull_requests.stack_size (which includes merged layers).
-	MaxStackChainLength = 3
+	MaxStackChainLength = model.MaxStackChainLength
 
 	StackLinkStatusNone    = ""
 	StackLinkStatusPending = "pending"
@@ -310,6 +310,8 @@ func (s *Store) SetDependencyStacked(ctx context.Context, ticketID, blockerKey s
 			    stack_link_status = '',
 			    stack_link_error = '',
 			    stack_link_attempts = 0,
+			    stack_link_number = 0,
+			    stack_link_method = '',
 			    stack_created_by = NULL,
 			    stack_created_at = NULL
 			WHERE ticket_id = $1 AND blocker_id = $2
@@ -566,6 +568,8 @@ func (s *Store) SetDependencyStacked(ctx context.Context, ticketID, blockerKey s
 		    stack_link_status = '',
 		    stack_link_error = '',
 		    stack_link_attempts = 0,
+		    stack_link_number = 0,
+		    stack_link_method = '',
 		    stack_created_by = $5,
 		    stack_created_at = now()
 		WHERE ticket_id = $1 AND blocker_id = $2
@@ -698,6 +702,8 @@ func clearStackedEdgeTx(ctx context.Context, tx pgx.Tx, dependentID, blockerID s
 		    stack_link_status = '',
 		    stack_link_error = '',
 		    stack_link_attempts = 0,
+		    stack_link_number = 0,
+		    stack_link_method = '',
 		    stack_created_by = NULL,
 		    stack_created_at = NULL
 		WHERE ticket_id = $1 AND blocker_id = $2

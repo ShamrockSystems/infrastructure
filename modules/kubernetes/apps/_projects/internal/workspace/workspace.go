@@ -97,22 +97,33 @@ type Spec struct {
 	Project    string // slug
 	RepoURL    string // "" for none
 	BaseBranch string
-	TicketKey  string // "" for none
-	RunID      string
-	Role       string
-	PRURL      string // the ticket's PR, for reviewers
+	// TrunkBranch is the branch a stack ultimately targets (default "main").
+	// BaseBranch is the direct base: for a stacked run it is
+	// agent/<lower>, so Base != Trunk tells Prepare and the worker prompt
+	// that this worktree is a stacked layer.
+	TrunkBranch string
+	// StackedOnKey is the lower ticket key when the run is stacked on
+	// origin/agent/<lower>. It pins the expected BaseBranch to
+	// agent/<lowercase key>.
+	StackedOnKey string
+	TicketKey    string // "" for none
+	RunID        string
+	Role         string
+	PRURL        string // the ticket's PR, for reviewers
 }
 
 // Workspace is where a run works.
 type Workspace struct {
-	Dir     string
-	Repo    string // RepoURL, "" for scratch
-	Branch  string // "" for scratch
-	Base    string
-	Reused  bool // an earlier run's worktree on the same ticket
-	Scratch bool
-	Review  bool   // a detached checkout of a PR head
-	PR      string // its number
+	Dir          string
+	Repo         string // RepoURL, "" for scratch
+	Branch       string // "" for scratch
+	Base         string // direct base: agent/<lower> for a stacked run, else trunk
+	TrunkBranch  string // branch a stack ultimately targets (default main)
+	StackedOnKey string // lower ticket key for a stacked run, else ""
+	Reused       bool   // an earlier run's worktree on the same ticket
+	Scratch      bool
+	Review       bool   // a detached checkout of a PR head
+	PR           string // its number
 }
 
 var (
@@ -167,19 +178,38 @@ func (m *Manager) Prepare(ctx context.Context, s Spec) (Workspace, error) {
 	if s.TicketKey != "" && !keyRe.MatchString(s.TicketKey) {
 		return Workspace{}, fmt.Errorf("invalid ticket key %q", s.TicketKey)
 	}
+	trunk := strings.TrimSpace(s.TrunkBranch)
+	if trunk == "" {
+		trunk = "main"
+	}
+	if !ValidBranch(trunk) {
+		return Workspace{}, fmt.Errorf("invalid trunk branch %q", s.TrunkBranch)
+	}
+	stackedOn := strings.TrimSpace(s.StackedOnKey)
 	if s.RepoURL == "" || s.Role == "orchestrator" {
 		dir := filepath.Join(m.projectDir(s.Project), "scratch", short(s.RunID))
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return Workspace{}, err
 		}
-		return Workspace{Dir: dir, Scratch: true, Repo: s.RepoURL, Base: s.BaseBranch}, nil
+		return Workspace{Dir: dir, Scratch: true, Repo: s.RepoURL, Base: s.BaseBranch, TrunkBranch: trunk, StackedOnKey: stackedOn}, nil
 	}
 	if err := ValidRepoURL(s.RepoURL); err != nil && !m.allowFileURLs {
 		return Workspace{}, fmt.Errorf("project repo_url: %w", err)
 	}
-	base := s.BaseBranch
+	base := strings.TrimSpace(s.BaseBranch)
+	if stackedOn != "" {
+		if !keyRe.MatchString(stackedOn) {
+			return Workspace{}, fmt.Errorf("invalid stacked-on ticket key %q", s.StackedOnKey)
+		}
+		expected := BranchFor(stackedOn, "")
+		if base == "" {
+			base = expected
+		} else if base != expected {
+			return Workspace{}, fmt.Errorf("base branch %q does not match stacked-on %s (%q)", base, stackedOn, expected)
+		}
+	}
 	if base == "" {
-		base = "main"
+		base = trunk
 	}
 	if !ValidBranch(base) {
 		return Workspace{}, fmt.Errorf("invalid base branch %q", base)
@@ -208,7 +238,7 @@ func (m *Manager) Prepare(ctx context.Context, s Spec) (Workspace, error) {
 		if _, err := m.Git(ctx, repo, "worktree", "add", "--detach", dir, ref); err != nil {
 			return Workspace{}, err
 		}
-		return Workspace{Dir: dir, Repo: s.RepoURL, Base: base, Review: true, PR: n}, nil
+		return Workspace{Dir: dir, Repo: s.RepoURL, Base: base, TrunkBranch: trunk, StackedOnKey: stackedOn, Review: true, PR: n}, nil
 	}
 
 	name := s.TicketKey
@@ -217,7 +247,7 @@ func (m *Manager) Prepare(ctx context.Context, s Spec) (Workspace, error) {
 	}
 	dir := filepath.Join(m.projectDir(s.Project), "wt", name)
 	branch := BranchFor(s.TicketKey, s.RunID)
-	ws := Workspace{Dir: dir, Repo: s.RepoURL, Branch: branch, Base: base}
+	ws := Workspace{Dir: dir, Repo: s.RepoURL, Branch: branch, Base: base, TrunkBranch: trunk, StackedOnKey: stackedOn}
 
 	if _, err := os.Stat(dir); err == nil {
 		if _, err := m.Git(ctx, dir, "rev-parse", "--git-dir"); err == nil {
@@ -251,6 +281,9 @@ func (m *Manager) Prepare(ctx context.Context, s Spec) (Workspace, error) {
 		ws.Reused = true
 	default:
 		if !m.refExists(ctx, repo, "refs/remotes/origin/"+base) {
+			if base != trunk || stackedOn != "" {
+				return Workspace{}, fmt.Errorf("stacked base branch origin/%s not found in %s (no fallback to origin/%s)", base, s.RepoURL, trunk)
+			}
 			return Workspace{}, fmt.Errorf("base branch origin/%s not found in %s", base, s.RepoURL)
 		}
 		if _, err := m.Git(ctx, repo, "worktree", "add", "--no-track", "-b", branch, dir, "origin/"+base); err != nil {

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"shamrock.systems/projects/internal/workspace"
 )
 
 func TestClassifyLane(t *testing.T) {
@@ -76,5 +78,68 @@ func TestResolveBackendCommand(t *testing.T) {
 	joined = strings.Join(argv, " ")
 	if err != nil || !strings.Contains(joined, "--model claude-bridge/claude-opus-5-5 --thinking medium") {
 		t.Fatalf("unexpected pi default argv: %v err=%v", argv, err)
+	}
+}
+
+// TestWorkspaceSectionNonStackedByteIdentical pins the worker prompt for
+// ordinary (non-stacked) worktrees: the stacked-base guidance must not change
+// one byte of the existing output (INFRA-151).
+func TestWorkspaceSectionNonStackedByteIdentical(t *testing.T) {
+	const dir = "/w/infrastructure/wt/INFRA-2"
+	const repo = "https://github.com/ShamrockSystems/infrastructure.git"
+	fresh := "## Workspace\n" +
+		"- Your working directory, " + dir + ", is a git worktree of " + repo + " of your own, on branch `agent/infra-2`. It starts from origin/main, fetched just now.\n" +
+		"- Commit on `agent/infra-2` and push it (`git push -u origin agent/infra-2`); open the pull request against `main` with `gh pr create`. Never push to `main`, and don't touch other checkouts under ~/work: other agents and the operator work there.\n" +
+		"- The worktree stays until the ticket closes or its PR merges, so a later run on this ticket (a fix-up after review) continues from it."
+	for _, ws := range []workspace.Workspace{
+		{Dir: dir, Repo: repo, Branch: "agent/infra-2", Base: "main", TrunkBranch: "main"},
+		{Dir: dir, Repo: repo, Branch: "agent/infra-2", Base: "main"}, // legacy empty TrunkBranch
+	} {
+		if got := workspaceSection(ws); got != fresh {
+			t.Fatalf("non-stacked workspaceSection changed:\n got: %q\nwant: %q", got, fresh)
+		}
+	}
+	// A custom non-stacked trunk stays non-stacked when Base == TrunkBranch.
+	ws := workspace.Workspace{Dir: dir, Repo: repo, Branch: "agent/infra-2", Base: "develop", TrunkBranch: "develop"}
+	if got := workspaceSection(ws); strings.Contains(got, "stacked layer") || !strings.Contains(got, "open the pull request against `develop` with `gh pr create`.") {
+		t.Fatalf("custom trunk prompt:\n%s", got)
+	}
+	reused := fresh
+	reused = strings.Replace(reused, "It starts from origin/main, fetched just now.", "An earlier run on this ticket worked here: read `git status` and `git log` first and continue from where it stopped.", 1)
+	if got := workspaceSection(workspace.Workspace{Dir: dir, Repo: repo, Branch: "agent/infra-2", Base: "main", Reused: true, TrunkBranch: "main"}); got != reused {
+		t.Fatalf("reused non-stacked workspaceSection changed:\n got: %q\nwant: %q", got, reused)
+	}
+}
+
+// TestWorkspaceSectionStackedPrompt covers the stacked worker prompt: an
+// explicit --base agent/<lower> --head agent/<upper>, no pushing to the base
+// or trunk branch, and no worker-run gh stack mutations or gh pr merge.
+func TestWorkspaceSectionStackedPrompt(t *testing.T) {
+	ws := workspace.Workspace{
+		Dir: "/w/infrastructure/wt/INFRA-101", Repo: "https://github.com/ShamrockSystems/infrastructure.git",
+		Branch: "agent/infra-101", Base: "agent/infra-100", TrunkBranch: "main", StackedOnKey: "INFRA-100",
+	}
+	got := workspaceSection(ws)
+	for _, want := range []string{
+		"It starts from origin/agent/infra-100, fetched just now.",
+		"gh pr create --base agent/infra-100 --head agent/infra-101",
+		"Never push to `agent/infra-100` or `main`",
+		"gh stack link", "gh stack merge", "gh stack submit", "gh stack push", "gh stack sync", "gh stack unstack",
+		"gh pr merge", "gh pr review --approve", "arm auto-merge",
+		"the runner links the stack and the operator merges",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("stacked prompt lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "open the pull request against `agent/infra-100` with `gh pr create`.") {
+		t.Fatalf("stacked prompt still has the non-stacked PR instruction:\n%s", got)
+	}
+	// A reused stacked worktree still gets the stacked PR base instructions.
+	ws.Reused = true
+	reused := workspaceSection(ws)
+	if !strings.Contains(reused, "An earlier run on this ticket worked here") ||
+		!strings.Contains(reused, "gh pr create --base agent/infra-100 --head agent/infra-101") {
+		t.Fatalf("reused stacked prompt:\n%s", reused)
 	}
 }

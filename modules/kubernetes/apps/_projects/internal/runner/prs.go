@@ -492,6 +492,7 @@ func (r *Runner) probePRs(ctx context.Context, only map[string]bool) {
 		}
 	}
 	r.armReviewedPRs(ctx)
+	r.linkPendingStacks(ctx)
 }
 
 // probeProjectPRs builds one project's report. A project without targets
@@ -803,21 +804,42 @@ func (r *Runner) enableAutoMerge(ctx context.Context, pullRequestID, headSHA str
 
 // gh runs the gh CLI (as shamrock-agents on herdr) and returns its stdout.
 func (r *Runner) gh(ctx context.Context, args ...string) ([]byte, error) {
+	return r.ghAt(ctx, "", args...)
+}
+
+// ghAt runs gh in dir (the runner's cwd when empty). `gh stack link` resolves
+// the repository from the cwd's git remote, so the stack linker runs it in
+// the project's worktree or bare clone.
+func (r *Runner) ghAt(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	if r.ghDirFn != nil {
+		return r.ghDirFn(ctx, dir, args...)
+	}
 	if r.ghFn != nil {
 		return r.ghFn(ctx, args...)
 	}
 	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, "gh", args...).Output()
+	cmd := exec.CommandContext(cctx, "gh", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			// Keep stdout: `gh api --include` prints the HTTP status line
 			// even when the request fails, which the webhook recovery loop
 			// needs to classify 404/422/429 responses.
-			return out, fmt.Errorf("gh %s: %w: %s", strings.Join(args[:2], " "), err, strings.TrimSpace(string(ee.Stderr)))
+			return out, fmt.Errorf("gh %s: %w: %s", strings.Join(firstArgs(args), " "), err, strings.TrimSpace(string(ee.Stderr)))
 		}
-		return out, fmt.Errorf("gh %s: %w", strings.Join(args[:2], " "), err)
+		return out, fmt.Errorf("gh %s: %w", strings.Join(firstArgs(args), " "), err)
 	}
 	return out, nil
+}
+
+func firstArgs(args []string) []string {
+	if len(args) <= 2 {
+		return args
+	}
+	return args[:2]
 }
