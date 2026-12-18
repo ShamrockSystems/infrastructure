@@ -77,6 +77,13 @@ type Config struct {
 	OrchestratorMaxRuntime time.Duration
 	StaleAdoptIdle         time.Duration
 
+	// Compaction on wake (INFRA-37-D). A parked pi run woken after a wait
+	// longer than its model's cache_ttl, with at least WakeCompactMinTokens
+	// of context, is sent `/pi-vcc keep:1` before the wake, and the runner
+	// waits up to WakeCompactTimeout for pi to finish compacting.
+	WakeCompactMinTokens int
+	WakeCompactTimeout   time.Duration
+
 	// Quota probes (internal/usage), posted to the server for model
 	// selection. Off where the runner has no subscription logins.
 	UsageProbeInterval time.Duration
@@ -214,6 +221,9 @@ func LoadRunner() Config {
 		WorkerMaxRuntime:       envDurationOr("PROJECTS_RUN_WORKER_MAX", 2*time.Hour),
 		OrchestratorMaxRuntime: envDurationOr("PROJECTS_RUN_ORCHESTRATOR_MAX", 30*time.Minute),
 		StaleAdoptIdle:         envDurationOr("PROJECTS_RUN_STALE_ADOPT_IDLE", 30*time.Minute),
+
+		WakeCompactMinTokens: envIntOr("PROJECTS_WAKE_COMPACT_MIN_TOKENS", 20000),
+		WakeCompactTimeout:   envDurationOr("PROJECTS_WAKE_COMPACT_TIMEOUT", 60*time.Second),
 
 		UsageProbeInterval: envDurationOr("PROJECTS_USAGE_PROBE_INTERVAL", 5*time.Minute),
 		UsageProbes:        envOr("PROJECTS_USAGE_PROBES", "on") != "off",

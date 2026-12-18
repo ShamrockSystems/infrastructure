@@ -9,7 +9,9 @@ package catalog
 // the catalog and Nix only describes the defaults; what can be overridden
 // is the policy (the five knobs below) and each model's tier and
 // max_concurrent. A model's quota, label and backend are its identity and
-// probe wiring, so they stay Nix-only. A max_concurrent override may go
+// probe wiring, so they stay Nix-only. So does its cache_ttl (INFRA-37-D):
+// how long the provider keeps a prompt cache is a fact about the provider,
+// not a dispatch policy, so there is nothing for the operator to tune live. A max_concurrent override may go
 // above the Nix default (Apply warns about it); it can't be 0, which in Nix
 // means unlimited, so an edit can't silently lift a cap such as
 // Hydrogen's.

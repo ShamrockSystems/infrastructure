@@ -283,3 +283,27 @@ func TestCatalogAPIDelete(t *testing.T) {
 		t.Fatalf("DELETE response = %+v", view)
 	}
 }
+
+// The runner learns a run's cache_ttl (INFRA-37-D) from claims and
+// heartbeats: the Nix catalog's value by backend, nil when the backend
+// isn't in the catalog or its model has none.
+func TestWithCacheTTL(t *testing.T) {
+	cat, err := catalog.Parse([]byte(strings.Replace(catalogAPITestCatalog,
+		`"backend": "alpha:high",`, `"backend": "alpha:high", "cache_ttl": "5m",`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &InternalServer{dispatch: dispatch.New(nil, cat)}
+	run := model.AgentRun{Backend: "alpha:high"}
+	s.withCacheTTL(&run)
+	if run.CacheTTLSeconds == nil || *run.CacheTTLSeconds != 300 {
+		t.Fatalf("alpha cache_ttl_seconds = %v", run.CacheTTLSeconds)
+	}
+	for _, b := range []string{"beta:high", "pi:unknown"} {
+		run := model.AgentRun{Backend: b}
+		s.withCacheTTL(&run)
+		if run.CacheTTLSeconds != nil {
+			t.Fatalf("%s: cache_ttl_seconds = %d, want unset", b, *run.CacheTTLSeconds)
+		}
+	}
+}

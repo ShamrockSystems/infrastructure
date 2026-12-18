@@ -268,6 +268,13 @@ type activeRun struct {
 	// from nudges/overtime/StaleAdoptIdle and hold no lane slot.
 	waiting bool
 	waking  bool
+	// parkedAt is when the current wait began, kept until the wake claim
+	// turns it into wakeWaited, which the wake's delivery reads to decide
+	// on compaction (wake_compact.go). wakeClaimed marks a wake served by
+	// the claim loop, i.e. one that ended a real wait.
+	parkedAt    time.Time
+	wakeWaited  time.Duration
+	wakeClaimed bool
 
 	tokenFile string
 	tokenExp  time.Time
@@ -440,6 +447,11 @@ func (r *Runner) postRunStatus(ctx context.Context, a *activeRun, status model.R
 		a.run.Status = out.RunStatus
 		a.waiting = out.RunStatus == model.RunWaiting
 		a.waking = out.RunStatus == model.RunWaking
+		if a.waiting && a.parkedAt.IsZero() {
+			// The status reply carries no wait_started_at; the next
+			// heartbeat replaces this with the server's.
+			a.parkedAt = r.now()
+		}
 		r.mu.Unlock()
 	}
 	return true
@@ -570,9 +582,11 @@ func (r *Runner) step(ctx context.Context) {
 		// it got its lane slot back, so deliver its pending wake steering
 		// row instead of launching a second terminal.
 		r.mu.Lock()
+		takeWaited(existing, run, r.now())
 		existing.waiting = false
 		existing.waking = false
 		existing.run.Status = run.Status
+		existing.run.CacheTTLSeconds = run.CacheTTLSeconds
 		existing.run.WaitedSeconds = run.WaitedSeconds
 		existing.run.WaitStartedAt = run.WaitStartedAt
 		existing.run.WaitingOn = run.WaitingOn
@@ -1175,6 +1189,12 @@ func (r *Runner) heartbeat(ctx context.Context) error {
 			a.run.Status = run.Status
 			a.waiting = run.Status == model.RunWaiting
 			a.waking = run.Status == model.RunWaking
+			if !a.waiting && !a.waking {
+				// Back to work without a wake claim: no wait to measure.
+				a.parkedAt = time.Time{}
+			}
+			noteWaitStart(a, run.WaitStartedAt)
+			a.run.CacheTTLSeconds = run.CacheTTLSeconds
 			a.run.WaitedSeconds = run.WaitedSeconds
 			a.run.WaitStartedAt = run.WaitStartedAt
 			a.run.WaitingOn = run.WaitingOn
@@ -1232,6 +1252,7 @@ func (r *Runner) reconcile(ctx context.Context) error {
 			waiting:  run.Status == model.RunWaiting,
 			waking:   run.Status == model.RunWaking,
 		}
+		noteWaitStart(a, run.WaitStartedAt)
 		t, ok := byAddr[run.HCAddr]
 		if run.HCAddr == "" || !ok || (run.HCName != "" && t.Name != run.HCName) {
 			reason := "its hc terminal was gone when the runner restarted"
@@ -1329,7 +1350,7 @@ func (r *Runner) processSteering(ctx context.Context) {
 				_ = r.hc.Interrupt(ctx, ar.hcAddr)
 				_ = r.hc.Wait(ctx, ar.hcAddr, 15)
 			}
-			r.ackSteering(ctx, m.ID, r.hc.Send(ctx, ar.hcAddr, m.Message))
+			r.ackSteering(ctx, m.ID, r.deliverWake(ctx, ar, m.Message))
 			continue
 		}
 

@@ -301,7 +301,25 @@ func (s *InternalServer) handleRunnerClaim(w http.ResponseWriter, r *http.Reques
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.withCacheTTL(&run)
 	writeJSON(w, http.StatusOK, run)
+}
+
+// withCacheTTL sets the run's model's cache_ttl from the Nix catalog
+// (INFRA-37-D): the runner compares it with how long a woken run waited.
+// cache_ttl has no database override, so the base catalog is the truth.
+func (s *InternalServer) withCacheTTL(run *model.AgentRun) {
+	if s.dispatch == nil {
+		return
+	}
+	m, ok := s.dispatch.Catalog().ByBackend(run.Backend)
+	if !ok {
+		return
+	}
+	if d, ok := m.CacheTTLDuration(); ok {
+		secs := int64(d / time.Second)
+		run.CacheTTLSeconds = &secs
+	}
 }
 
 func (s *InternalServer) handleRunnerStatus(w http.ResponseWriter, r *http.Request) {
@@ -437,6 +455,9 @@ func (s *InternalServer) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Re
 	}
 	if runs == nil {
 		runs = []model.AgentRun{}
+	}
+	for i := range runs {
+		s.withCacheTTL(&runs[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
 }

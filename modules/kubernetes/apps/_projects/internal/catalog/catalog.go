@@ -43,6 +43,28 @@ type Model struct {
 	Quota         string `json:"quota,omitempty"` // provider name in usage reports; "" = none
 	MaxConcurrent int    `json:"max_concurrent,omitempty"`
 	Notes         string `json:"notes,omitempty"`
+	// CacheTTL is how long the provider keeps a run's prompt cache warm
+	// between requests, as a Go duration ("5m", "30m"; "0s" for none,
+	// as on Strata, whose llama.cpp slot the next request reuses). The
+	// runner compacts a woken run's context with pi-vcc when it waited
+	// longer than this (INFRA-37-D), so the wake doesn't re-read the whole
+	// context uncached. "" means unknown: the runner never compacts then.
+	// Nix-only, like quota: it describes the provider, not a policy
+	// choice, so it has no database override (overrides.go).
+	CacheTTL string `json:"cache_ttl,omitempty"`
+}
+
+// CacheTTLDuration parses CacheTTL; ok is false when it is unset (Parse
+// rejects a malformed or negative value).
+func (m Model) CacheTTLDuration() (d time.Duration, ok bool) {
+	if strings.TrimSpace(m.CacheTTL) == "" {
+		return 0, false
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(m.CacheTTL))
+	if err != nil || d < 0 {
+		return 0, false
+	}
+	return d, true
 }
 
 type Policy struct {
@@ -83,6 +105,11 @@ func Parse(raw []byte) (*Catalog, error) {
 		}
 		if strings.Contains(m.ID, ":") {
 			return nil, fmt.Errorf("model id %q must not contain ':' (it would read as a backend spec)", m.ID)
+		}
+		if s := strings.TrimSpace(m.CacheTTL); s != "" {
+			if d, err := time.ParseDuration(s); err != nil || d < 0 {
+				return nil, fmt.Errorf("model %q: cache_ttl %q is not a duration >= 0 (e.g. \"5m\", \"0s\")", m.ID, m.CacheTTL)
+			}
 		}
 		if _, dup := c.byID[m.ID]; dup {
 			return nil, fmt.Errorf("model id %q listed twice", m.ID)

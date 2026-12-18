@@ -575,7 +575,11 @@ type ActivityCounters struct {
 	OutputTokens      int64   `json:"output_tokens"`
 	CacheReadTokens   int64   `json:"cache_read_tokens"`
 	ContextPct        float64 `json:"context_pct"`
-	CostUSD           float64 `json:"cost_usd"`
+	// ContextTokens is the context's size in tokens as of the last
+	// response (0 when unknown, as right after a compaction). The runner
+	// reads it to decide whether to compact a woken run (INFRA-37-D).
+	ContextTokens int64   `json:"context_tokens,omitempty"`
+	CostUSD       float64 `json:"cost_usd"`
 }
 
 type ActivityChild struct {
@@ -674,6 +678,11 @@ type AgentRun struct {
 	WaitStartedAt *time.Time `json:"wait_started_at,omitempty"`
 	WaitingOn     string     `json:"waiting_on,omitempty"`
 	WaitUntil     *time.Time `json:"wait_until,omitempty"`
+	// CacheTTLSeconds is the run's model's catalog cache_ttl (INFRA-37-D),
+	// sent to the runner with claims and heartbeats so it can tell whether
+	// a woken run's prompt cache has expired. Nil when the backend isn't in
+	// the catalog or its model has no cache_ttl. Not stored.
+	CacheTTLSeconds *int64 `json:"cache_ttl_seconds,omitempty"`
 }
 
 // RunSessionRef is the STS session_ref of a run's agent; the MCP server

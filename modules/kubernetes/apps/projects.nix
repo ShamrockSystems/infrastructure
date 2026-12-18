@@ -118,6 +118,14 @@ let
   #          Command Code is held to 2 per entry (4 across both): it is an
   #          unofficial provider bridge on a subscription plan, so start
   #          conservative.
+  #   cache_ttl: how long the provider keeps a run's prompt cache warm
+  #          (INFRA-37-D, operator's values 2026-12-17): Anthropic's and
+  #          Antigravity's last about 5 minutes; DeepSeek's (OpenCode Go and
+  #          Command Code alike) about 30; Strata has none, as llama.cpp
+  #          reuses the slot for the next request. A run woken after a
+  #          wait longer than this, with more than 20K tokens of context,
+  #          is compacted with pi-vcc before the wake. Nix-only like quota:
+  #          the database can't override it (internal/catalog/overrides.go).
   #   Tier 3 has two fallbacks after Hydrogen (2026-12-17): deepseek-max
   #   (Go's DeepSeek at max thinking) and deepseek-cc-max (Command Code).
   # Go is listed before Command Code at each tier so today's OpenCode Go
@@ -131,6 +139,7 @@ let
         tier = 4;
         backend = "pi:claude-bridge/claude-opus-5-5:medium";
         quota = "claude";
+        cache_ttl = "5m";
         max_concurrent = 2;
         notes = "Claude Pro, through Claude Code's login";
       }
@@ -140,6 +149,7 @@ let
         tier = 3;
         backend = "pi:antigravity/gemini-4-hydrogen:high";
         quota = "antigravity";
+        cache_ttl = "5m";
         max_concurrent = 1;
         notes = "Google AI Pro, through agy's login";
       }
@@ -149,6 +159,7 @@ let
         tier = 3;
         backend = "go:deepseek-v4.1-flash:max";
         quota = "opencode-go";
+        cache_ttl = "30m";
         max_concurrent = 6;
         notes = "OpenCode Go, max thinking";
       }
@@ -158,6 +169,7 @@ let
         tier = 3;
         backend = "pi:commandcode/deepseek/deepseek-v4.1-flash:max";
         quota = "commandcode";
+        cache_ttl = "30m";
         max_concurrent = 2;
         notes = "Command Code, max thinking";
       }
@@ -167,6 +179,7 @@ let
         tier = 2;
         backend = "go:deepseek-v4.1-flash:high";
         quota = "opencode-go";
+        cache_ttl = "30m";
         max_concurrent = 6;
         notes = "OpenCode Go";
       }
@@ -176,6 +189,7 @@ let
         tier = 2;
         backend = "pi:commandcode/deepseek/deepseek-v4.1-flash:high";
         quota = "commandcode";
+        cache_ttl = "30m";
         max_concurrent = 2;
         notes = "Command Code";
       }
@@ -184,6 +198,7 @@ let
         label = "Qwen3.8 Flash Next · high";
         tier = 1;
         backend = "qwen:high";
+        cache_ttl = "0s";
         max_concurrent = 1;
         notes = "local: Strata on dandelion0's P40s, one request at a time, free";
       }

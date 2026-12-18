@@ -11,10 +11,10 @@ import (
 
 const testCatalog = `{
   "models": [
-    {"id": "flash-next", "label": "Qwen Flash Next", "tier": 1, "backend": "qwen:high", "max_concurrent": 1},
+    {"id": "flash-next", "label": "Qwen Flash Next", "tier": 1, "backend": "qwen:high", "max_concurrent": 1, "cache_ttl": "0s"},
     {"id": "deepseek", "label": "DeepSeek", "tier": 2, "backend": "go:deepseek-v4.1-flash:high", "quota": "opencode-go", "max_concurrent": 3},
     {"id": "deepseek-cc", "label": "DeepSeek (Command Code)", "tier": 2, "backend": "pi:commandcode/deepseek/deepseek-v4.1-flash:high", "quota": "commandcode", "max_concurrent": 2},
-    {"id": "opus", "label": "Opus", "tier": 4, "backend": "pi:claude-bridge/claude-opus-5-5:high", "quota": "claude", "max_concurrent": 2},
+    {"id": "opus", "label": "Opus", "tier": 4, "backend": "pi:claude-bridge/claude-opus-5-5:high", "quota": "claude", "max_concurrent": 2, "cache_ttl": "5m"},
     {"id": "hydrogen", "label": "Hydrogen", "tier": 3, "backend": "pi:antigravity/gemini-4-hydrogen:high", "quota": "antigravity", "max_concurrent": 1},
     {"id": "deepseek-cc-max", "label": "DeepSeek max (Command Code)", "tier": 3, "backend": "pi:commandcode/deepseek/deepseek-v4.1-flash:max", "quota": "commandcode", "max_concurrent": 2}
   ],
@@ -242,10 +242,42 @@ func TestRenderedCatalog(t *testing.T) {
 	if ccMax, ok := c.ByID("deepseek-cc-max"); !ok || ccMax.Tier != 3 || ccMax.Backend != "pi:commandcode/deepseek/deepseek-v4.1-flash:max" || ccMax.Quota != "commandcode" {
 		t.Fatalf("rendered catalog, deepseek-cc-max: %+v ok=%v", ccMax, ok)
 	}
+	// cache_ttl (INFRA-37-D): the operator's values, Nix-only.
+	for id, want := range map[string]time.Duration{
+		"opus": 5 * time.Minute, "hydrogen": 5 * time.Minute,
+		"deepseek-max": 30 * time.Minute, "deepseek-cc-max": 30 * time.Minute,
+		"deepseek": 30 * time.Minute, "deepseek-cc": 30 * time.Minute,
+		"flash-next": 0,
+	} {
+		if d, ok := mustModel(t, c, id).CacheTTLDuration(); !ok || d != want {
+			t.Fatalf("rendered catalog, %s cache_ttl = %v ok=%v, want %v", id, d, ok, want)
+		}
+	}
 	st := healthy()
 	st.Usage["opencode-go"].Windows[0].Limited = true
 	ch, err = c.Resolve(Request{Role: "worker", Trivial: true}, st)
 	if err != nil || ch.ModelID != "deepseek-cc" {
 		t.Fatalf("rendered catalog, Go out falls to Command Code: %+v %v", ch, err)
+	}
+}
+
+// cache_ttl is parsed as a duration: set, zero ("0s", no cache), unset
+// (unknown) and malformed or negative values, which Parse rejects.
+func TestCacheTTL(t *testing.T) {
+	c := mustParse(t)
+	if d, ok := mustModel(t, c, "opus").CacheTTLDuration(); !ok || d != 5*time.Minute {
+		t.Fatalf("opus cache_ttl = %v ok=%v", d, ok)
+	}
+	if d, ok := mustModel(t, c, "flash-next").CacheTTLDuration(); !ok || d != 0 {
+		t.Fatalf("flash-next cache_ttl = %v ok=%v, want 0 and set", d, ok)
+	}
+	if _, ok := mustModel(t, c, "deepseek").CacheTTLDuration(); ok {
+		t.Fatal("deepseek has no cache_ttl in the test catalog: want unset")
+	}
+	for _, bad := range []string{"5 minutes", "-1m", "5"} {
+		raw := strings.Replace(testCatalog, `"cache_ttl": "5m"`, `"cache_ttl": "`+bad+`"`, 1)
+		if _, err := Parse([]byte(raw)); err == nil || !strings.Contains(err.Error(), "cache_ttl") {
+			t.Fatalf("cache_ttl %q: err=%v, want a cache_ttl error", bad, err)
+		}
 	}
 }

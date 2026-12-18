@@ -139,6 +139,10 @@ func TestPiGoldenFixture(t *testing.T) {
 	if math.Abs(snap.Counters.CostUSD-want.CostUSD) > 1e-9 || math.Abs(snap.Counters.ContextPct-want.ContextPct) > 0.001 {
 		t.Fatalf("cost/context: %+v, want %+v", snap.Counters, want)
 	}
+	// The runner's compaction on wake (INFRA-37-D) reads the size itself.
+	if snap.Counters.ContextTokens <= 0 {
+		t.Fatalf("context_tokens unset: %+v", snap.Counters)
+	}
 	if snap.LastText != piGoldenLastText {
 		t.Fatalf("last_text: %q", snap.LastText)
 	}
