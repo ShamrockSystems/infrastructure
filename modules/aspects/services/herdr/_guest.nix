@@ -238,6 +238,105 @@ let
       jq -r .token "$cache"
     '';
   };
+
+  # Read-only metrics and logs for the agents (INFRA-17): mint the guest's
+  # Keycloak workload token (client_credentials, with the `monitoring`
+  # audience mapper from modules/kubernetes/apps/victoria-metrics.nix) and
+  # query VMAuth `query` there. The route map there is read-only and its
+  # claim checks require `aud` monitoring, `azp` herdr and the realm issuer;
+  # the helper also refuses paths outside those routes before sending. The
+  # token goes to curl on stdin, never argv; no Grafana or cluster-admin.
+  herdrMonitoring = pkgs.writeShellApplication {
+    name = "herdr-monitoring";
+    runtimeInputs = [
+      pkgs.curl
+      pkgs.jq
+      pkgs.coreutils
+    ];
+    text = ''
+      api=${lib.escapeShellArg cfg.monitoringQueryUrl}
+      token_url=${lib.escapeShellArg tokens.keycloakTokenUrl}
+      token_path=${lib.escapeShellArg tokens.keycloakTokenPath}
+
+      usage() {
+        cat >&2 <<'USAGE'
+      usage: herdr-monitoring metrics <promql> [<time>]
+             herdr-monitoring range <promql> <start> <end> <step>
+             herdr-monitoring series <match[]>
+             herdr-monitoring labels
+             herdr-monitoring logs <logsql> [<start> <end>]
+             herdr-monitoring get <path> [key=value ...]
+      Read-only metrics (PromQL/MetricsQL) through /api/v1/query*,
+      /api/v1/series and /api/v1/labels (VMSingle), and logs (LogsQL) through
+      /select/logsql/* (VictoriaLogs), with herdr's Keycloak access token
+      (audience monitoring) at the read-only VMAuth.
+      USAGE
+      }
+      die() { echo "herdr-monitoring: $*" >&2; exit 1; }
+
+      [ $# -ge 1 ] || { usage; exit 2; }
+      case "$1" in
+        -h|--help|help) usage; exit 0 ;;
+      esac
+      path=""
+      args=()
+      case "$1" in
+        metrics)
+          [ $# -ge 2 ] || { usage; exit 2; }
+          path=/api/v1/query
+          args=(-G --data-urlencode "query=$2")
+          [ $# -lt 3 ] || args+=(--data-urlencode "time=$3")
+          ;;
+        range)
+          [ $# -eq 5 ] || { usage; exit 2; }
+          path=/api/v1/query_range
+          args=(-G --data-urlencode "query=$2" --data-urlencode "start=$3" --data-urlencode "end=$4" --data-urlencode "step=$5")
+          ;;
+        series)
+          [ $# -eq 2 ] || { usage; exit 2; }
+          path=/api/v1/series
+          args=(-G --data-urlencode "match[]=$2")
+          ;;
+        labels)
+          [ $# -eq 1 ] || { usage; exit 2; }
+          path=/api/v1/labels
+          ;;
+        logs)
+          [ $# -ge 2 ] || { usage; exit 2; }
+          path=/select/logsql/query
+          args=(-G --data-urlencode "query=$2")
+          [ $# -lt 3 ] || args+=(--data-urlencode "start=$3")
+          [ $# -lt 4 ] || args+=(--data-urlencode "end=$4")
+          ;;
+        get)
+          [ $# -ge 2 ] || { usage; exit 2; }
+          path=$2
+          shift 2
+          args=(-G)
+          for kv in "$@"; do args+=(--data-urlencode "$kv"); done
+          ;;
+        *) usage; exit 2 ;;
+      esac
+      case "$path" in
+        /api/v1/query*|/api/v1/series|/api/v1/labels|/select/logsql/*) ;;
+        *) die "not a read-only metrics/logs path: $path" ;;
+      esac
+
+      [ -r "$token_path" ] || die "can't read $token_path; this session predates joining its group (id -nG), so log in again"
+      JWT="$(curl -fsS --max-time 20 "$token_url" \
+        --data-urlencode grant_type=client_credentials \
+        --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+        --data-urlencode "client_assertion@$token_path" \
+        | jq -er .access_token)" || die "no access token from Keycloak"
+      out="$(printf 'Authorization: Bearer %s\n' "$JWT" \
+        | curl -sS --max-time 60 -H @- -w '\n%{http_code}' "''${args[@]}" "$api$path")" \
+        || die "can't reach $api"
+      code="$(tail -n1 <<<"$out")"
+      body="$(sed '$d' <<<"$out")"
+      [ "$code" = 200 ] || die "VMAuth returned $code: $body"
+      printf '%s\n' "$body"
+    '';
+  };
   # ── Elevated access, approved by the operator ─────────────
   #
   # herdr-grant asks the grants service (modules/kubernetes/apps/grants.nix)
@@ -561,6 +660,10 @@ in
       default = null;
       description = "In-cluster API URL for the Shamrock Projects control plane (modules/kubernetes/apps/projects.nix).";
     };
+    monitoringQueryUrl = lib.mkOption {
+      type = lib.types.str;
+      description = "In-cluster URL for the read-only agent VMAuth `query` (modules/kubernetes/apps/victoria-metrics.nix), for herdr-monitoring.";
+    };
     githubApp = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       description = "The GitHub App git and gh act as: id, installationId, botUserId, slug.";
@@ -861,6 +964,8 @@ in
       herdrGh
       herdrGhToken
       herdrGrant
+      # Read-only metrics/logs queries (INFRA-17)
+      herdrMonitoring
       (lib.mkIf (cfg.projectsUrl != null) projectMcp)
       ripgrep
       fd

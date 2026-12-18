@@ -221,6 +221,15 @@
               namespace = "projects";
               tcp = [ 8081 ];
             }
+            # The read-only metrics and logs VMAuth `query`, authenticated
+            # with herdr's Keycloak workload token (modules/kubernetes/apps/
+            # victoria-metrics.nix, INFRA-17). Its own port 9427, not 8427,
+            # so this namespace-scoped rule cannot reach the write-only ingest
+            # VMAuth or vmalert on 8427.
+            {
+              namespace = "monitoring";
+              tcp = [ 9427 ];
+            }
           ];
           ingress.tcp = [ 22 ];
         };

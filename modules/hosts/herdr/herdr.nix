@@ -138,6 +138,9 @@ in
         # Projects control plane (modules/kubernetes/apps/projects.nix):
         # in-cluster API, MCP, STS assume-role, and herdr-runner queue.
         shamrock.herdr.projectsUrl = "http://projects.projects.svc.cluster.local:8081";
+        # Read-only metrics and logs VMAuth for the agents, Keycloak JWT
+        # (modules/kubernetes/apps/victoria-metrics.nix, INFRA-17).
+        shamrock.herdr.monitoringQueryUrl = "http://vmauth-query.monitoring.svc.cluster.local:9427";
 
         shamrock.herdr = {
           llmBaseUrl = "http://${dandelion0.ipAddress}:8080/v1";

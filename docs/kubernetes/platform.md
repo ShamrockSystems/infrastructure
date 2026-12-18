@@ -180,6 +180,27 @@
   ambient namespace); greennet serves the name with an A/AAAA record. Hosts
   use the IP from IPAM, not the name.
 
+- **Agent metrics and logs queries** (`modules/kubernetes/apps/victoria-metrics.nix`,
+  INFRA-17): a separate read-only VMAuth `query` (2 replicas, ClusterIP only
+  at `vmauth-query.monitoring.svc:9427`, no unauthorized route) with one
+  `VMUser` that verifies herdr's Keycloak access tokens by OIDC discovery
+  against the realm issuer `https://id.shamrock.systems/realms/shamrock`
+  (the community vmauth build; OIDC discovery and `match_claims` from
+  v1.138.0) and requires `match_claims` `iss` (the realm), `aud` `monitoring`
+  (the new audience mapper on the `herdr` workload client, alongside
+  `openbao`, `grants` and `projects`) and `azp` `herdr`, plus an empty
+  `default_vm_access_claim`. Its only routes are `^/api/v1/query.*$`,
+  `^/api/v1/series$` and `^/api/v1/labels$` to VMSingle and
+  `^/select/logsql/.*$` to VLSingle; no write, insert, admin or default
+  routes. A CiliumNetworkPolicy admits only herdr's VM pod in namespace
+  `agents`, kubelet probes and the VMAgent metrics scrape; herdr's egress
+  policy (`modules/hosts.nix`) allows namespace `monitoring` tcp/9427 (its
+  own port, not the ingest/vmalert 8427). The `herdr-monitoring` helper on
+  herdr mints the workload token and queries
+  metrics (PromQL/MetricsQL) or logs (LogsQL); all shipped pod logs are in
+  scope (herdr's own journal is not shipped per INFRA-2), and Grafana stays
+  operator-only.
+
 - **Host service exporters and host dashboards** (`modules/aspects/monitoring-router.nix`,
   `monitoring-dandelion0.nix`, `monitoring-hellebore.nix`, INFRA-11): every
   host registers its local exporters in `shamrock.monitoring.scrapes`, all
