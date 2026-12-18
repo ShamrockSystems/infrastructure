@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -94,15 +95,26 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Ticket for the runner's gh pr view reconciler.
-	tRec, err := st.CreateTicket(ctx, store.CreateTicketParams{
-		ProjectID: proj.ID, Title: "Reconciled merged PR", Status: model.StatusReady, SourceTrust: model.TrustInternal,
+	// Ticket whose merged PR is delivered again through the INFRA-98 marker.
+	tMarker, err := st.CreateTicket(ctx, store.CreateTicketParams{
+		ProjectID: proj.ID, Title: "Recovered merged PR", Status: model.StatusReady, SourceTrust: model.TrustInternal,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	const pr200 = "https://github.com/ShamrockSystems/infrastructure/pull/200"
-	if _, err := st.TransitionTicket(ctx, tRec.ID, model.StatusReady, model.StatusInReview, pr200, nil, "system"); err != nil {
+	if _, err := st.TransitionTicket(ctx, tMarker.ID, model.StatusReady, model.StatusInReview, pr200, nil, "system"); err != nil {
+		t.Fatal(err)
+	}
+	// Ticket for the deprecated runner /merged compatibility shim.
+	tShim, err := st.CreateTicket(ctx, store.CreateTicketParams{
+		ProjectID: proj.ID, Title: "Deprecated merged shim PR", Status: model.StatusReady, SourceTrust: model.TrustInternal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pr201 = "https://github.com/ShamrockSystems/infrastructure/pull/201"
+	if _, err := st.TransitionTicket(ctx, tShim.ID, model.StatusReady, model.StatusInReview, pr201, nil, "system"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -255,6 +267,88 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 		t.Fatalf("existing first-written event changed: %s", closedRaw)
 	}
 
+	// ── Marker-set merged closed delivery records one reconciled event and closes ──
+	const mergedReconciledGUID = "db-delivery-merged-reconciled"
+	reserve(mergedReconciledGUID, "pull_request", "closed", 502)
+	var merged200 map[string]any
+	if err := json.Unmarshal(closedMerged, &merged200); err != nil {
+		t.Fatal(err)
+	}
+	mergedPR := merged200["pull_request"].(map[string]any)
+	mergedPR["number"] = float64(200)
+	mergedPR["html_url"] = pr200
+	mergedPR["head"].(map[string]any)["ref"] = "agent/" + strings.ToLower(tMarker.Key)
+	mergedPR["merge_commit_sha"] = "merge200recovered"
+	merged200["number"] = float64(200)
+	merged200Body, err := json.Marshal(merged200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = post("pull_request", mergedReconciledGUID, merged200Body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("marker-set merged delivery status = %d %s", rec.Code, rec.Body.String())
+	}
+	tkMarker, err := st.GetTicketByKey(ctx, tMarker.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tkMarker.Status != model.StatusDone || tkMarker.ClosedAt == nil {
+		t.Fatalf("marker-set merged ticket = %s (closed %v), want done", tkMarker.Status, tkMarker.ClosedAt != nil)
+	}
+	mergedEv, mergedRaw, ok := eventByDedupe(mergedReconciledGUID)
+	if !ok {
+		t.Fatal("marker-set merged event not stored")
+	}
+	if mergedEv.Type != events.TypeGithubPullRequestClosed || mergedEv.Source != events.SourceGitHub ||
+		mergedEv.ProjectID != proj.ID || mergedEv.TicketID != tMarker.ID ||
+		mergedEv.Subject != "ShamrockSystems/infrastructure#200" ||
+		mergedEv.TrustTier != model.TrustOperator {
+		t.Fatalf("marker-set merged event: %+v", mergedEv)
+	}
+	var mergedData events.PullRequestData
+	if err := json.Unmarshal(mergedRaw, &mergedData); err != nil {
+		t.Fatal(err)
+	}
+	if !mergedData.Merged || mergedData.MergeSHA != "merge200recovered" ||
+		mergedData.Actor != "GreenCappuccino" || !mergedData.Reconciled || mergedData.Number != 200 {
+		t.Fatalf("marker-set merged data = %+v (%s)", mergedData, mergedRaw)
+	}
+	var mergedFields map[string]any
+	if err := json.Unmarshal(mergedRaw, &mergedFields); err != nil {
+		t.Fatal(err)
+	}
+	if mergedFields["merged"] != true || mergedFields["merge_sha"] != "merge200recovered" ||
+		mergedFields["actor"] != "GreenCappuccino" || mergedFields["reconciled"] != true {
+		t.Fatalf("marker-set merged JSON = %s, want merged, merge_sha, actor and reconciled", mergedRaw)
+	}
+	countMergedDelivery := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE dedupe_key = $1`, mergedReconciledGUID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if got := countMergedDelivery(); got != 1 {
+		t.Fatalf("marker-set merged event count = %d, want 1", got)
+	}
+	// Replaying the marker-set GUID inserts no second event but still calls
+	// MarkMerged, which is idempotent on the already-done ticket.
+	rec = post("pull_request", mergedReconciledGUID, merged200Body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("marker-set merged replay status = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := countMergedDelivery(); got != 1 {
+		t.Fatalf("marker-set merged replay event count = %d, want 1", got)
+	}
+	tkMarker, err = st.GetTicketByKey(ctx, tMarker.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tkMarker.Status != model.StatusDone {
+		t.Fatalf("marker-set merged replay ticket = %s, want done", tkMarker.Status)
+	}
+
 	// ── Reconciler-requested redelivery records the event reconciled ──
 	const reconciledGUID = "db-delivery-reconciled"
 	reserve(reconciledGUID, "check_run", "completed", 0)
@@ -358,53 +452,124 @@ func TestGitHubWebhookAgainstPostgres(t *testing.T) {
 		t.Fatal("event stored for repository no project names")
 	}
 
-	// ── Runner gh pr view reconciler records a synthetic merged event ──
+	// ── Deprecated runner /merged shim closes without writing an event ──
 	internal := NewInternalServer(st, nil, nil, nil, lc, nil)
-	mergedReq := httptest.NewRequest(http.MethodPost, "/v1/runner/tickets/"+tRec.Key+"/merged",
-		bytes.NewBufferString(`{"pr_url":"`+pr200+`"}`))
-	mergedReq.SetPathValue("key", tRec.Key)
-	mergedRec := httptest.NewRecorder()
-	internal.handleRunnerTicketMerged(mergedRec, mergedReq)
-	if mergedRec.Code != http.StatusOK || !strings.Contains(mergedRec.Body.String(), `"closed":true`) {
-		t.Fatalf("reconciler status = %d %s", mergedRec.Code, mergedRec.Body.String())
+	postMergedShim := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/runner/tickets/"+tShim.Key+"/merged",
+			bytes.NewBufferString(`{"pr_url":"`+pr201+`"}`))
+		req.SetPathValue("key", tShim.Key)
+		rec := httptest.NewRecorder()
+		internal.handleRunnerTicketMerged(rec, req)
+		return rec
 	}
-	tkRec, _ := st.GetTicketByKey(ctx, tRec.Key)
-	if tkRec.Status != model.StatusDone {
-		t.Fatalf("reconciled ticket status = %s, want done", tkRec.Status)
+	countShimEvents := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE ticket_id = $1`, tShim.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	reconciledKey := "runner-reconciled:" + pr200
-	syn, synRaw, ok := eventByDedupe(reconciledKey)
-	if !ok {
-		t.Fatal("synthetic reconciled event not stored")
+	countShimGitHubEvents := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE ticket_id = $1 AND source = $2`,
+			tShim.ID, events.SourceGitHub).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	if syn.Type != events.TypeGithubPullRequestClosed || syn.Source != events.SourceGitHub ||
-		syn.TicketID != tRec.ID || syn.Subject != "ShamrockSystems/infrastructure#200" ||
-		syn.TrustTier != model.TrustInternal {
-		t.Fatalf("synthetic event: %+v", syn)
+	countShimDedupedEvents := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE ticket_id = $1 AND COALESCE(dedupe_key, '') <> ''`,
+			tShim.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	var synData events.PullRequestData
-	if err := json.Unmarshal(synRaw, &synData); err != nil {
+	if got := countShimGitHubEvents(); got != 0 {
+		t.Fatalf("merged shim ticket already has %d github event(s)", got)
+	}
+	if got := countShimDedupedEvents(); got != 0 {
+		t.Fatalf("merged shim ticket already has %d deduped event(s)", got)
+	}
+	oldLogger := slog.Default()
+	defer slog.SetDefault(oldLogger)
+	var shimLogs bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&shimLogs, nil)))
+
+	firstShim := postMergedShim()
+	if firstShim.Code != http.StatusOK || !strings.Contains(firstShim.Body.String(), `"closed":true`) {
+		t.Fatalf("merged shim status = %d %s", firstShim.Code, firstShim.Body.String())
+	}
+	tkShim, err := st.GetTicketByKey(ctx, tShim.Key)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !synData.Merged || !synData.Reconciled || synData.Number != 200 {
-		t.Fatalf("synthetic data: %+v (%s)", synData, synRaw)
+	if tkShim.Status != model.StatusDone || tkShim.ClosedAt == nil {
+		t.Fatalf("merged shim ticket = %s (closed %v), want done", tkShim.Status, tkShim.ClosedAt != nil)
+	}
+	if got := countShimGitHubEvents(); got != 0 {
+		t.Fatalf("merged shim stored %d github event(s) on first call, want 0", got)
+	}
+	if got := countShimDedupedEvents(); got != 0 {
+		t.Fatalf("merged shim stored %d deduped event(s) on first call, want 0", got)
+	}
+	shimEventsAfterFirst := countShimEvents()
+	msgs, err := st.ListMessages(ctx, model.OwnerTicket, tShim.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Content, "**PR merged:** "+pr201) {
+		t.Fatalf("merged shim system note = %+v, want one merge note", msgs)
 	}
 
-	// Calling the reconciler again is a no-op on both event and ticket.
-	mergedRec2 := httptest.NewRecorder()
-	mergedReq2 := httptest.NewRequest(http.MethodPost, "/v1/runner/tickets/"+tRec.Key+"/merged",
-		bytes.NewBufferString(`{"pr_url":"`+pr200+`"}`))
-	mergedReq2.SetPathValue("key", tRec.Key)
-	internal.handleRunnerTicketMerged(mergedRec2, mergedReq2)
-	if mergedRec2.Code != http.StatusOK || !strings.Contains(mergedRec2.Body.String(), `"closed":false`) {
-		t.Fatalf("second reconciler status = %d %s", mergedRec2.Code, mergedRec2.Body.String())
+	secondShim := postMergedShim()
+	if secondShim.Code != http.StatusOK || !strings.Contains(secondShim.Body.String(), `"closed":false`) {
+		t.Fatalf("repeated merged shim status = %d %s", secondShim.Code, secondShim.Body.String())
 	}
-	var synthCount int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE dedupe_key = $1`, reconciledKey).Scan(&synthCount); err != nil {
+	if got := countShimGitHubEvents(); got != 0 {
+		t.Fatalf("merged shim stored %d github event(s) on repeated call, want 0", got)
+	}
+	if got := countShimDedupedEvents(); got != 0 {
+		t.Fatalf("merged shim stored %d deduped event(s) on repeated call, want 0", got)
+	}
+	if got := countShimEvents(); got != shimEventsAfterFirst {
+		t.Fatalf("merged shim repeated call added ticket events: %d -> %d", shimEventsAfterFirst, got)
+	}
+	tkShim, err = st.GetTicketByKey(ctx, tShim.Key)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if synthCount != 1 {
-		t.Fatalf("synthetic event count = %d, want 1", synthCount)
+	if tkShim.Status != model.StatusDone {
+		t.Fatalf("merged shim repeated call changed ticket to %s, want done", tkShim.Status)
+	}
+	if msgs, err := st.ListMessages(ctx, model.OwnerTicket, tShim.ID, 10); err != nil || len(msgs) != 1 {
+		t.Fatalf("merged shim repeated call notes = %d err=%v, want 1", len(msgs), err)
+	}
+
+	warnings := 0
+	for _, line := range strings.Split(strings.TrimSpace(shimLogs.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("merged shim log line = %q: %v", line, err)
+		}
+		msg, _ := entry["msg"].(string)
+		if entry["level"] != "WARN" || !strings.Contains(msg, "deprecated") {
+			continue
+		}
+		if entry["endpoint"] != "POST /v1/runner/tickets/{key}/merged" ||
+			entry["ticket"] != tShim.Key || entry["pr_url"] != pr201 {
+			t.Fatalf("merged shim deprecation log fields = %v", entry)
+		}
+		warnings++
+	}
+	if warnings != 2 {
+		t.Fatalf("merged shim deprecation warnings = %d, want 2: %s", warnings, shimLogs.String())
 	}
 
 	// The webhook secret never appears in any stored event.

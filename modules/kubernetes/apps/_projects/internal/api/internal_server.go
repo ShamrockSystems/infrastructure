@@ -592,11 +592,11 @@ func (s *InternalServer) handleRunnerTicketState(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleRunnerTicketMerged is the runner sweep's reconciler path: the sweep
-// saw a merged PR with gh pr view and reports it here. We record the same
-// normalized github.pull_request.closed event the webhook would have (marked
-// data.reconciled=true and deduped per PR URL), then drive MarkMerged from
-// it just as the webhook handler does.
+// handleRunnerTicketMerged is a deprecated compatibility shim for old herdr
+// runners whose worktree sweep called it after seeing a merged PR with
+// gh pr view. Merged PRs are now reported by the signed (or recovered and
+// redelivered) github.pull_request.closed webhook, which records the event and
+// drives MarkMerged; this endpoint only calls MarkMerged and writes no event.
 func (s *InternalServer) handleRunnerTicketMerged(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PRURL string `json:"pr_url"`
@@ -606,14 +606,11 @@ func (s *InternalServer) handleRunnerTicketMerged(w http.ResponseWriter, r *http
 		return
 	}
 	key := r.PathValue("key")
-	if t, err := s.store.GetTicketByKey(r.Context(), key); err == nil {
-		if proj, err := s.store.GetProjectByID(r.Context(), t.ProjectID); err == nil {
-			if _, _, err := s.store.EmitEventOnce(r.Context(), reconcileMergedGitHubEvent(proj, t, req.PRURL)); err != nil {
-				apiErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-		}
-	}
+	slog.Warn("deprecated runner ticket merged endpoint called; use the signed github.pull_request.closed webhook",
+		"endpoint", "POST /v1/runner/tickets/{key}/merged",
+		"ticket", key,
+		"pr_url", req.PRURL,
+	)
 	closed, err := s.lifecycle.MarkMerged(r.Context(), key, req.PRURL)
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, err.Error())
