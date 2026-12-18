@@ -39,13 +39,49 @@ func TestPresenceStatus(t *testing.T) {
 			active("worker", model.RunFinished),
 			active("worker", model.RunAbandoned),
 		}, "Running 1 agent"},
-		{"orchestrator wins over agents", []model.AgentRun{
+		{"orchestrator with agents", []model.AgentRun{
 			active("worker", model.RunWorking),
 			active("worker", model.RunWorking),
+			active("reviewer", model.RunIdle),
+			active("orchestrator", model.RunWaiting),
+			active("orchestrator", model.RunWaiting),
+		}, "Waiting - 3 agents running"},
+		{"orchestrator with no agents", []model.AgentRun{active("orchestrator", model.RunWorking)}, "Working - 0 agents running"},
+		{"orchestrator with one agent", []model.AgentRun{
+			active("worker", model.RunWorking),
+			active("orchestrator", model.RunWaiting),
+		}, "Waiting - 1 agent running"},
+		{"queued orchestrator with no agents", []model.AgentRun{active("orchestrator", model.RunQueued)}, "Queued - 0 agents running"},
+		{"most active orchestrator verb wins", []model.AgentRun{
+			active("orchestrator", model.RunWaiting),
+			active("orchestrator", model.RunIdle),
 			active("orchestrator", model.RunWorking),
-		}, "Orchestrating"},
-		{"queued orchestrator", []model.AgentRun{active("orchestrator", model.RunQueued)}, "Orchestrating"},
-		{"orchestrator alone", []model.AgentRun{active("worker", model.RunIdle), active("orchestrator", model.RunBlocked)}, "Orchestrating"},
+			active("orchestrator", model.RunBooting),
+		}, "Working - 0 agents running"},
+		{"waiting and blocked orchestrators", []model.AgentRun{
+			active("orchestrator", model.RunWaiting),
+			active("orchestrator", model.RunBlocked),
+		}, "Blocked - 0 agents running"},
+		{"waking beats booting", []model.AgentRun{
+			active("orchestrator", model.RunBooting),
+			active("orchestrator", model.RunWaking),
+		}, "Waking - 0 agents running"},
+		{"no orchestrator with agents", []model.AgentRun{
+			active("worker", model.RunWorking),
+			active("reviewer", model.RunIdle),
+		}, "Running 2 agents"},
+		{"terminal orchestrator ignored", []model.AgentRun{
+			active("worker", model.RunWorking),
+			active("orchestrator", model.RunFinished),
+			active("orchestrator", model.RunAbandoned),
+		}, "Running 1 agent"},
+		{"terminal runs ignored while orchestrating", []model.AgentRun{
+			active("worker", model.RunWorking),
+			active("worker", model.RunFinished),
+			active("worker", model.RunFailed),
+			active("reviewer", model.RunLost),
+			active("orchestrator", model.RunWorking),
+		}, "Working - 1 agent running"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
