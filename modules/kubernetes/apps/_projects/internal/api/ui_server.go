@@ -9,14 +9,15 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/discord"
 	"shamrock.systems/projects/internal/dispatch"
+	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/scheduler"
@@ -51,7 +52,16 @@ type UIServer struct {
 	// Test overrides for the store/lifecycle dependencies.
 	githubStore  githubEventStore
 	githubMerger githubTicketMerger
+
+	// eventHub signals the Events page's live tails (SSE) when an event
+	// commits; nil disables GET /api/v1/events/stream. streams counts open
+	// tails against maxEventStreams.
+	eventHub *events.Hub
+	streams  atomic.Int32
 }
+
+// SetEventHub enables the Events page's live tail.
+func (s *UIServer) SetEventHub(h *events.Hub) { s.eventHub = h }
 
 func NewUIServer(st *store.Store, oidcWeb *auth.OIDCWeb, dc discord.ChannelManager, sched *scheduler.Scheduler, dp *dispatch.Dispatcher, issuer, publicURL string) *UIServer {
 	return &UIServer{
@@ -98,7 +108,9 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/messages", s.requireSession(true, s.handlePostMessage))
 
 	mux.HandleFunc("GET /api/v1/events", s.requireSession(false, s.handleListEvents))
+	mux.HandleFunc("GET /api/v1/events/stream", s.requireSession(false, s.handleEventStream))
 	mux.HandleFunc("GET /api/v1/subscriptions", s.requireSession(false, s.handleListSubscriptions))
+	mux.HandleFunc("POST /api/v1/subscriptions/{id}/cancel", s.requireSession(true, s.handleCancelSubscription))
 
 	mux.HandleFunc("GET /api/v1/runs", s.requireSession(false, s.handleListRuns))
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.requireSession(false, s.handleGetRun))
@@ -737,41 +749,6 @@ func (s *UIServer) handlePostMessage(w http.ResponseWriter, r *http.Request, c a
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
-}
-
-func (s *UIServer) handleListEvents(w http.ResponseWriter, r *http.Request, c auth.Caller) {
-	q := r.URL.Query()
-	limit := store.DefaultEventLimit
-	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			limit = n
-		}
-	}
-	afterSeq, _ := strconv.ParseInt(q.Get("after_seq"), 10, 64)
-	var types []string
-	for _, raw := range append(q["types"], q["type"]...) {
-		for _, t := range strings.Split(raw, ",") {
-			if t = strings.TrimSpace(t); t != "" {
-				types = append(types, t)
-			}
-		}
-	}
-	evs, cursor, err := s.store.ListEvents(r.Context(), store.EventFilter{
-		Scope:     c.ProjectScope,
-		Project:   q.Get("project"),
-		TicketKey: q.Get("ticket"),
-		Types:     types,
-		AfterSeq:  afterSeq,
-		Limit:     limit,
-	})
-	if err != nil {
-		apiErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"events": evs,
-		"cursor": cursor,
-	})
 }
 
 func (s *UIServer) handleListRuns(w http.ResponseWriter, r *http.Request, _ auth.Caller) {

@@ -1,7 +1,8 @@
 // Small domain components shared by the pages.
 import { For, Show, createMemo, createSignal } from 'solid-js';
 import { AgentRun, Priority, RunActivityConfidence, RunActivitySource, Ticket } from '../api';
-import { Badge } from '../lib/ui';
+import { until } from '../lib/format';
+import { Badge, now } from '../lib/ui';
 import { modelLabel } from '../models';
 
 type Tone = 'ok' | 'warn' | 'bad' | 'info' | 'muted' | 'accent';
@@ -12,6 +13,8 @@ const RUN_TONE: Record<string, Tone> = {
   working: 'accent',
   idle: 'info',
   blocked: 'warn',
+  waiting: 'info',
+  waking: 'accent',
   finished: 'ok',
   lost: 'bad',
   failed: 'bad',
@@ -24,6 +27,8 @@ const RUN_HINT: Record<string, string> = {
   working: 'The agent is working',
   idle: 'The agent stopped without reporting yet; the watchdog nudges it',
   blocked: 'Waiting on a dialog in its terminal',
+  waiting: 'Parked on an event (wait_for_event); its model lane is free',
+  waking: 'A matching event arrived; it resumes when a lane is free',
   finished: 'Reported back with finish_run',
   lost: 'The runner lost track of it',
   failed: 'It failed',
@@ -35,6 +40,27 @@ export function RunStatusBadge(props: { status: string }) {
     <Badge tone={RUN_TONE[props.status] || 'muted'} title={RUN_HINT[props.status]} class={props.status === 'working' ? 'pulse' : ''}>
       {props.status}
     </Badge>
+  );
+}
+
+// WaitingBadge says what a run (or the runs on a ticket) waits on and until
+// when, from the server's waiting_on / wait_until projection.
+export function WaitingBadge(props: { on?: string; until?: string; class?: string }) {
+  const text = () => props.on || 'an event';
+  const deadline = () => (props.until ? (now(), until(props.until)) : '');
+  return (
+    <Show when={props.on || props.until}>
+      <Badge
+        tone="info"
+        class={`waiting-badge ${props.class || ''}`}
+        title={`Waiting on ${text()}${props.until ? ` until ${new Date(props.until).toLocaleString()}` : ''}`}
+      >
+        ⏸ {text()}
+        <Show when={deadline()}>
+          <span class="waiting-until"> · {deadline()}</span>
+        </Show>
+      </Badge>
+    </Show>
   );
 }
 

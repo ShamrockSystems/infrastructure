@@ -24,6 +24,7 @@ import (
 	"shamrock.systems/projects/internal/db"
 	"shamrock.systems/projects/internal/discord"
 	"shamrock.systems/projects/internal/dispatch"
+	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/mcp"
 	"shamrock.systems/projects/internal/orchestration"
@@ -186,6 +187,9 @@ func runServe(ctx context.Context) {
 	startWorker(lc.Sweep)
 	startWorker(reactor.Run)
 	startWorker(subscriptions.NewMatcher(pool, matcherAction).Run)
+	// The web UI's live event tail (INFRA-37-I); not durable, see events.Hub.
+	eventHub := events.NewHub(pool)
+	startWorker(eventHub.Run)
 
 	mcpSrv := mcp.NewServer(st, bot, lc, dp, cfg.PublicURL)
 	mcpSrv.ReviewStaleAfter = cfg.ReviewStaleAfter
@@ -194,6 +198,7 @@ func runServe(ctx context.Context) {
 	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp, bot)
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)
 	uiSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
+	uiSrv.SetEventHub(eventHub)
 	uiSrv.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 	// The GitHub webhook secret is read from its mounted file; nothing about
 	// it (only the path on error) is logged, and an absent/empty file leaves

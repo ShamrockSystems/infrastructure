@@ -869,6 +869,9 @@ func (s *Store) ListTickets(ctx context.Context, projectSlug, status, label, que
 	if err := populateTicketSummaries(ctx, s.pool, out); err != nil {
 		return nil, err
 	}
+	if err := populateTicketWaits(ctx, s.pool, out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

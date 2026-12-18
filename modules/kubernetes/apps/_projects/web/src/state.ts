@@ -110,7 +110,10 @@ export const refreshBoard = () => loadBoard(boardSlug(), true);
 // The API omits empty lists and zero counts.
 export const normTicket = (t: Ticket): Ticket => ({ ...t, labels: t.labels || [], active_run_count: t.active_run_count || 0 });
 
-export function upsertTicket(raw: Ticket) {
+// fullWait: raw came from GET /tickets/{key}, whose waiting_on/wait_until
+// are authoritative (omitted means nothing waits); other responses (a
+// transition) may not project waits, so theirs are kept.
+export function upsertTicket(raw: Ticket, fullWait = false) {
   const t = { ...raw, labels: raw.labels || [] };
   setTickets((ts) => {
     const i = ts.findIndex((x) => x.id === t.id);
@@ -120,6 +123,10 @@ export function upsertTicket(raw: Ticket) {
     }
     // Keep what only the list endpoint fills in.
     const merged = { ...ts[i], ...t, lease: t.lease ?? ts[i].lease, active_run_count: t.active_run_count ?? ts[i].active_run_count };
+    if (fullWait) {
+      merged.waiting_on = t.waiting_on;
+      merged.wait_until = t.wait_until;
+    }
     if (sameValue(ts[i], merged)) return ts;
     boardMutationVersion++;
     const next = ts.slice();

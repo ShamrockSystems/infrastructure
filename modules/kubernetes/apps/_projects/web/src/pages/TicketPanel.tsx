@@ -6,7 +6,8 @@
 // with a way to start one.
 import { For, Show, batch, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { AgentRun, ChannelMessage, Epic, PRIORITIES, Priority, STATUSES, Ticket, TicketEvent, TicketStatus, api, isActiveRun, statusLabel } from '../api';
-import { LabelsInput, OutcomeBadge, PriorityIcon, RoleBadge, RunStatusBadge, TicketFlags, runModel } from '../components/bits';
+import { LabelsInput, OutcomeBadge, PriorityIcon, RoleBadge, RunStatusBadge, TicketFlags, WaitingBadge, runModel } from '../components/bits';
+import { EventLog } from '../components/Events';
 import { MarkdownEditor } from '../components/CreateDialogs';
 import { DispatchDialog } from '../components/DispatchDialog';
 import { moveTicket } from '../components/move';
@@ -14,7 +15,7 @@ import { duration, firstLine, fullDate, prNumber } from '../lib/format';
 import { A } from '../lib/router';
 import { toast, toastError } from '../lib/toast';
 import { replaceStable, sameValue } from '../lib/stable';
-import { Ago, Badge, Button, CopyButton, Dialog, Empty, Markdown, Select, Skeleton, SkeletonList, action } from '../lib/ui';
+import { Ago, Badge, Button, CopyButton, Dialog, Empty, Markdown, Segmented, Select, Skeleton, SkeletonList, action } from '../lib/ui';
 import { boardLoaded, boardSlug, can, epics, me, normTicket, tickets, upsertTicket } from '../state';
 
 type Entry = { at: string; kind: 'message'; m: ChannelMessage } | { at: string; kind: 'event'; e: TicketEvent };
@@ -29,6 +30,9 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
   const [descDraft, setDescDraft] = createSignal<string | null>(null);
   const [reply, setReply] = createSignal('');
   const [dispatching, setDispatching] = createSignal(false);
+  // The Activity section's tab: the thread and audit trail, or the ticket's
+  // entries in the event log (live).
+  const [tab, setTab] = createSignal<'thread' | 'events'>('thread');
   let timelineEnd: HTMLDivElement | undefined;
   let mutating = 0;
   let loadSeq = 0;
@@ -47,7 +51,7 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
         setEvents((prev) => replaceStable(prev, data.events || [], (e) => e.id));
         setMessages((prev) => replaceStable(prev, data.messages || [], (m) => m.id));
         setRuns((prev) => replaceStable(prev, rs || [], (r) => r.id));
-        upsertTicket(t);
+        upsertTicket(t, true);
         setMissing('');
       });
       if (!silent || grew) queueMicrotask(() => timelineEnd?.scrollIntoView({ block: 'end' }));
@@ -284,9 +288,26 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
 
               <section class="section">
                 <div class="section-head">
-                  <h3>Activity</h3>
-                  <span class="muted small">{t().discord_url ? 'Mirrored to its Discord thread' : me()?.discord_enabled ? 'Mirrored to the project board channel' : ''}</span>
+                  <div class="row">
+                    <h3>Activity</h3>
+                    <Segmented
+                      value={tab()}
+                      label="Activity"
+                      onChange={setTab}
+                      options={[
+                        { value: 'thread', label: 'Thread', title: 'Messages and changes' },
+                        { value: 'events', label: 'Events', title: 'This ticket in the event log, live' },
+                      ]}
+                    />
+                  </div>
+                  <Show when={tab() === 'thread'}>
+                    <span class="muted small">{t().discord_url ? 'Mirrored to its Discord thread' : me()?.discord_enabled ? 'Mirrored to the project board channel' : ''}</span>
+                  </Show>
                 </div>
+                <Show when={tab() === 'events'}>
+                  <EventLog filter={{ ticket: t().key }} live slug={props.slug} compact />
+                </Show>
+                <Show when={tab() === 'thread'}>
                 <ol class="timeline">
                   <For each={timeline()} fallback={<li class="muted">Nothing yet.</li>}>
                     {(en) => (en.kind === 'message' ? <MessageItem m={en.m} /> : <EventItem e={en.e} epicName={epicName} />)}
@@ -317,6 +338,7 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
                       Send
                     </Button>
                   </form>
+                </Show>
                 </Show>
               </section>
             </div>
@@ -381,6 +403,11 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
                   </div>
                 </Show>
               </Prop>
+              <Show when={t().waiting_on || t().wait_until}>
+                <Prop label="Waiting on">
+                  <WaitingBadge on={t().waiting_on} until={t().wait_until} />
+                </Prop>
+              </Show>
               <Show when={t().lease}>
                 {(l) => (
                   <Prop label="Lease">

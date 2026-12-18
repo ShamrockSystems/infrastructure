@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"shamrock.systems/projects/internal/events"
+	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/subscriptions"
 )
 
@@ -230,6 +232,82 @@ func (s *Store) CancelSubscription(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return ErrConflict
+}
+
+// CancelSubscriptionAsOperator closes an open subscription on a human's
+// behalf (the web UI's cancel button, INFRA-37-I) and, unlike a run's own
+// cancel_wait, tells the owner: it emits wait.cancelled, and when that was
+// the owning run's last open wait it delivers the event through the
+// WakeAction, so a parked run wakes ("your wait was cancelled, continue")
+// instead of sitting parked until its max runtime. All of it is one
+// transaction. ErrNotFound if the subscription does not exist; ErrConflict
+// if it is no longer open.
+func (s *Store) CancelSubscriptionAsOperator(ctx context.Context, id, principalID, displayName string, trust model.TrustTier) (subscriptions.Subscription, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return subscriptions.Subscription{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	sub, err := scanStoreSubscription(tx.QueryRow(ctx, subscriptionSelect+` WHERE s.id = $1 FOR UPDATE OF s`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return subscriptions.Subscription{}, ErrNotFound
+	}
+	if err != nil {
+		return subscriptions.Subscription{}, err
+	}
+	if sub.Status != subscriptions.StatusOpen {
+		return sub, ErrConflict
+	}
+	if _, err := tx.Exec(ctx, `UPDATE event_subscriptions SET status = $2 WHERE id = $1`, sub.ID, subscriptions.StatusCancelled); err != nil {
+		return subscriptions.Subscription{}, err
+	}
+	sub.Status = subscriptions.StatusCancelled
+
+	ticketID, subject := sub.TicketID, sub.TicketKey
+	if ticketID == "" && sub.RunID != "" {
+		_ = tx.QueryRow(ctx, `
+			SELECT COALESCE(r.ticket_id, ''), COALESCE(t.key, '')
+			FROM agent_runs r LEFT JOIN tickets t ON t.id = r.ticket_id
+			WHERE r.id = $1
+		`, sub.RunID).Scan(&ticketID, &subject)
+	}
+	if trust == "" {
+		trust = model.TrustOperator
+	}
+	ev, err := events.Emit(ctx, tx, events.Event{
+		Type:             events.TypeWaitCancelled,
+		Source:           events.SourceProjects,
+		ProjectID:        sub.ProjectID,
+		TicketID:         ticketID,
+		RunID:            sub.RunID,
+		Subject:          subject,
+		ActorPrincipalID: principalID,
+		TrustTier:        trust,
+		Data:             events.WaitCancelledData{SubscriptionID: sub.ID, CancelledBy: displayName},
+	})
+	if err != nil {
+		return subscriptions.Subscription{}, err
+	}
+
+	if sub.OwnerKind == subscriptions.OwnerRun && sub.RunID != "" {
+		var others int
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*) FROM event_subscriptions
+			WHERE owner_kind = 'run' AND run_id = $1 AND status = 'open'
+		`, sub.RunID).Scan(&others); err != nil {
+			return subscriptions.Subscription{}, err
+		}
+		if others == 0 {
+			if err := (subscriptions.WakeAction{}).Deliver(ctx, tx, sub, ev); err != nil {
+				return subscriptions.Subscription{}, err
+			}
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return subscriptions.Subscription{}, err
+	}
+	return sub, nil
 }
 
 const subscriptionSelect = `
