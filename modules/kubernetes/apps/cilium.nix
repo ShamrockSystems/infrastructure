@@ -129,6 +129,10 @@ in
         # ServiceEntry cover that ground).
         l7Proxy = false;
         envoy.enabled = false;
+        # The chart defaults envoy.prometheus.enabled true; with agent metrics
+        # on it would declare an unused envoy-metrics port (9964) on every
+        # agent and a headless cilium-agent Service for the disabled Envoy.
+        envoy.prometheus.enabled = false;
 
         # One until there are nodes to spread across; the operator does not sit
         # in the datapath.
@@ -138,6 +142,17 @@ in
         # template time: random on every render, so the store path would change
         # on every build. A CronJob in the cluster issues them instead.
         hubble.tls.auto.method = "cronJob";
+
+        # Cilium's own metrics: agent on 9962 and operator on 9963 (both
+        # hostNetwork, so on each node's address). The chart's ServiceMonitor
+        # toggles stay off because bootstrap applies before the prometheus
+        # CRDs exist; day-2 VMPodScrapes in ./monitoring-apps.nix select these
+        # ports, and the node firewall allows them on cluster40. Do not turn
+        # on hubble.metrics.enabled here: Hubble flow metrics are a separate
+        # decision (high cardinality). operator.prometheus.enabled is already
+        # the 1.20 chart default, set explicitly so the contract is clear.
+        prometheus.enabled = true;
+        operator.prometheus.enabled = true;
 
         # Restart agents when their ConfigMap changes, as a re-render implies.
         rollOutCiliumPods = true;

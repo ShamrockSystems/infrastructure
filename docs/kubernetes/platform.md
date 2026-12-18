@@ -102,7 +102,11 @@
   (`job="apiserver"`) via the default `kubernetes` Service, the VM
   components' own metrics (serviceMonitor and auto-created self-scrapes),
   one cluster-wide VMPodScrape for
-  `prometheus.io/scrape`, `/port` and `/path` annotations, and the app
+  `prometheus.io/scrape`, `/port` and `/path` annotations (which drops
+  Cilium's agent/operator pods in favour of explicit day-2 `VMPodScrape`s in
+  `monitoring-apps` selecting port `prometheus` on `kube-system`: 3 agent
+  targets on 9962, one per node, and 2 operator targets on 9963; both
+  hostNetwork, so the node firewall allows 9962/9963 on `cluster40`), and the app
   charts' own ServiceMonitors: cert-manager's (controller, webhook and
   cainjector on `targetPort: http-metrics`, 9402), Kyverno's four
   (admission, background, cleanup and reports controllers on `metrics-port`,

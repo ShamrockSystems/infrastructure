@@ -135,7 +135,10 @@
 #     (`prometheus-annotations`) keeps pods annotated
 #     `prometheus.io/scrape: "true"`, matches `prometheus.io/port` against
 #     the container port, takes `prometheus.io/path` when set (default
-#     /metrics otherwise), drops init containers and labels the node.
+#     /metrics otherwise), drops init containers and labels the node. It
+#     drops Cilium agent/operator pods (kube-system), whose chart-provided
+#     annotations would otherwise duplicate the explicit VMPodScrapes in
+#     ./monitoring-apps.nix.
 #   - VMAuth itself: our own VMServiceScrape (`vmauth-ingest`, port http,
 #     /metrics), because the CR turns the operator's self-scrape off.
 #
@@ -359,6 +362,19 @@ in
       asYamls = objects: map builtins.toJSON objects;
 
       annotationsRelabel = [
+        {
+          # Cilium agent and operator pods carry prometheus.io scrape
+          # annotations when their metrics are enabled (the chart adds them
+          # whenever its ServiceMonitor is off); ./monitoring-apps.nix has
+          # explicit VMPodScrapes for them, so drop them here to avoid
+          # double-scraping.
+          action = "drop";
+          sourceLabels = [
+            "__meta_kubernetes_namespace"
+            "__meta_kubernetes_pod_label_app_kubernetes_io_name"
+          ];
+          regex = "kube-system;cilium-(agent|operator)";
+        }
         {
           # Never scrape a pod's init containers.
           action = "drop";
