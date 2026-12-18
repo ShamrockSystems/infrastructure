@@ -9,6 +9,7 @@ import (
 
 	"shamrock.systems/projects/internal/dispatch"
 	"shamrock.systems/projects/internal/model"
+	"shamrock.systems/projects/internal/store"
 )
 
 type fakeSchedulerStore struct {
@@ -32,6 +33,11 @@ type fakeSchedulerStore struct {
 	updateID    string
 	lastRun     *time.Time
 	nextRun     *time.Time
+
+	emitErr        error
+	firedSchedules []string
+	timerNow       time.Time
+	timerNext      store.TimerNext
 }
 
 func (f *fakeSchedulerStore) record(event string) {
@@ -81,6 +87,18 @@ func (f *fakeSchedulerStore) GetProjectBySlug(context.Context, string) (model.Pr
 
 func (f *fakeSchedulerStore) PruneEvents(context.Context, time.Time) (int64, error) {
 	return 0, nil
+}
+
+func (f *fakeSchedulerStore) FireDueTimers(_ context.Context, now time.Time, next store.TimerNext) (int, error) {
+	f.record("fire_timers")
+	f.timerNow, f.timerNext = now, next
+	return 0, nil
+}
+
+func (f *fakeSchedulerStore) EmitScheduleFired(_ context.Context, sc model.Schedule, scheduledAt, _ time.Time) (bool, error) {
+	f.record("emit_schedule_fired")
+	f.firedSchedules = append(f.firedSchedules, sc.ID+"@"+scheduledAt.UTC().Format(time.RFC3339))
+	return true, f.emitErr
 }
 
 type fakeLockConn struct {
@@ -336,6 +354,7 @@ func TestTickHoldsLockAcrossDueTrigger(t *testing.T) {
 		"acquire",
 		"try_lock",
 		"list_schedules",
+		"emit_schedule_fired",
 		"has_active_run",
 		"create_run",
 		"update_schedule_times",
@@ -344,5 +363,79 @@ func TestTickHoldsLockAcrossDueTrigger(t *testing.T) {
 	}
 	if !slices.Equal(events, want) {
 		t.Fatalf("events = %v, want %v", events, want)
+	}
+	if want := []string{"sch-1@2026-12-17T08:59:00Z"}; !slices.Equal(st.firedSchedules, want) {
+		t.Fatalf("timer.fired schedule firings = %v, want %v", st.firedSchedules, want)
+	}
+}
+
+// A failing timer.fired emit must not change how the schedule triggers.
+func TestTickScheduleEmitFailureStillTriggers(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	due := now.Add(-time.Minute)
+	sc := testTriggerSchedule()
+	sc.Enabled = true
+	sc.NextRunAt = &due
+
+	conn := &fakeLockConn{acquired: true}
+	st := &fakeSchedulerStore{schedules: []model.Schedule{sc}, emitErr: errors.New("events down")}
+	s := &Scheduler{
+		store:    st,
+		dispatch: dispatch.New(nil, nil),
+		now:      func() time.Time { return now },
+		acquire:  func(context.Context) (lockConn, error) { return conn, nil },
+	}
+	s.tick(context.Background())
+	if st.createCalls != 1 || st.updateCalls != 1 {
+		t.Fatalf("create=%d update=%d, want the schedule to trigger as before", st.createCalls, st.updateCalls)
+	}
+}
+
+// A schedule that is not due, or is disabled, emits no timer.fired; a manual
+// Trigger (the UI's Run now) emits none either: only due firings are timer
+// events.
+func TestScheduleTimerFiredOnlyForDueFirings(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	later := now.Add(time.Hour)
+	earlier := now.Add(-time.Minute)
+	notDue := testTriggerSchedule()
+	notDue.Enabled = true
+	notDue.NextRunAt = &later
+	disabled := testTriggerSchedule()
+	disabled.ID = "sch-2"
+	disabled.NextRunAt = &earlier
+
+	conn := &fakeLockConn{acquired: true}
+	st := &fakeSchedulerStore{schedules: []model.Schedule{notDue, disabled}}
+	s := &Scheduler{
+		store:    st,
+		dispatch: dispatch.New(nil, nil),
+		now:      func() time.Time { return now },
+		acquire:  func(context.Context) (lockConn, error) { return conn, nil },
+	}
+	s.tick(context.Background())
+	if len(st.firedSchedules) != 0 {
+		t.Fatalf("fired = %v, want none", st.firedSchedules)
+	}
+	who := "op"
+	if _, err := s.Trigger(context.Background(), notDue, &who); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.firedSchedules) != 0 {
+		t.Fatalf("manual trigger fired = %v, want none", st.firedSchedules)
+	}
+}
+
+func TestFireTimersPassesCronEvaluator(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 30, 0, time.UTC)
+	st := &fakeSchedulerStore{}
+	s := &Scheduler{store: st, now: func() time.Time { return now }}
+	s.fireTimers(context.Background())
+	if !st.timerNow.Equal(now) || st.timerNext == nil {
+		t.Fatalf("FireDueTimers(now=%v, next set=%v)", st.timerNow, st.timerNext != nil)
+	}
+	next, err := st.timerNext(model.Timer{Kind: model.TimerCron, CronExpr: "*/15 * * * *", Timezone: "UTC"}, now)
+	if err != nil || next == nil || !next.Equal(time.Date(2026, 12, 17, 9, 15, 0, 0, time.UTC)) {
+		t.Fatalf("next = %v, %v", next, err)
 	}
 }

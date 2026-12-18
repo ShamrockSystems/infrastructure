@@ -426,3 +426,28 @@ func (c *Catalog) ids() []string {
 	}
 	return ids
 }
+
+// TiersWithBudget lists, ascending, the tiers that have at least one model
+// whose subscription has budget now (Budget; a model without a quota, or
+// whose quota is unknown, counts). Concurrency is left out on purpose: it is
+// what capacity.changed reports, and a full lane frees up without a usage
+// report.
+func (c *Catalog) TiersWithBudget(usage map[string]*ProviderUsage, now time.Time) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	for _, m := range c.Models {
+		if seen[m.Tier] {
+			continue
+		}
+		ok := true
+		if m.Quota != "" {
+			ok, _, _ = c.Budget(usage[m.Quota], now)
+		}
+		if ok {
+			seen[m.Tier] = true
+			out = append(out, m.Tier)
+		}
+	}
+	sort.Ints(out)
+	return out
+}

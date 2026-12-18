@@ -175,6 +175,24 @@ func (d *Dispatcher) AtCapacity(ctx context.Context, backend string, launched in
 	return ok && m.MaxConcurrent > 0 && launched >= m.MaxConcurrent
 }
 
+// TiersWithBudget is the tiers that have a model with budget now, from the
+// stored usage probes and the effective catalog (capacity.changed). With no
+// catalog it is empty.
+func (d *Dispatcher) TiersWithBudget(ctx context.Context) ([]int, error) {
+	e, err := d.effective(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if e.Catalog == nil {
+		return []int{}, nil
+	}
+	usage, err := d.store.LoadUsage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return e.Catalog.TiersWithBudget(usage, d.now()), nil
+}
+
 // Report is what get_capacity and the UI show.
 type Report struct {
 	GeneratedAt time.Time              `json:"generated_at"`
