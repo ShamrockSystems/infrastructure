@@ -48,7 +48,7 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 	if strings.Contains(p, "only when idle") {
 		t.Fatal("backlog step must not be restricted to fully idle passes")
 	}
-	iBacklog := strings.Index(p, "H. backlog (when the brief leaves spare capacity)")
+	iBacklog := strings.Index(p, "H. backlog (whenever the pass has spare capacity)")
 	iFinish := strings.Index(p, "## 3. Finish")
 	if iBacklog < 0 || iFinish < 0 || iBacklog > iFinish {
 		t.Fatal("backlog step must sit after the brief steps and before Finish")
@@ -61,7 +61,14 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 	section := p[iBacklog:iFinish]
 	for _, want := range []string{
 		"spare capacity",
+		// INFRA-118: spare capacity is dispatch slots left plus a tier with
+		// budget, so a pass that already dispatched some runs still looks.
+		"dispatch slots left: you have queued fewer than 3 runs in this pass",
+		"is not a reason to skip this step while slots remain",
+		"a tier with budget: get_capacity shows at least one tier with budget that a backlog ticket could fit",
+		"Skip this step only when the dispatch limit is used or no tier has budget",
 		"Never skip A-G to get here",
+		"never leave a dispatchable ready ticket behind for a backlog one",
 		"reported no budget at the tier they need",
 		"fits a tier that has budget",
 		"dispatch it now as step F would",
@@ -80,7 +87,13 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 			t.Fatalf("backlog step lacks %q", want)
 		}
 	}
-	for _, want := range []string{"Backlog promoted", "whether it was dispatched now or left ready", "Prune candidates", "If you skipped the backlog step"} {
+	// The old definition only allowed idle or budget-deferred passes.
+	for _, gone := range []string{"you dispatched no runs", "is not spare capacity"} {
+		if strings.Contains(section, gone) {
+			t.Fatalf("backlog step still restricts spare capacity: %q", gone)
+		}
+	}
+	for _, want := range []string{"Backlog promoted", "whether it was dispatched now or left ready", "Prune candidates", "If you skipped the backlog step", "the dispatch limit was used, or no tier had budget"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("finish summary lacks %q", want)
 		}
@@ -194,7 +207,9 @@ func TestOrchestratorPromptGolden(t *testing.T) {
 		"step F would",
 		"after A-G",
 		"Never skip A-G to get here",
-		"no answered, triage, conflicted, stale_reviews, changes_requested or unreported tickets",
+		// INFRA-118 dropped H's "nothing to act on in A-G" list (which named
+		// conflicted); H now just follows all of A-G, C included.
+		"Do this step after A-G, in order",
 	} {
 		if !strings.Contains(p, must) {
 			t.Errorf("orchestrator prompt lacks %q", must)
