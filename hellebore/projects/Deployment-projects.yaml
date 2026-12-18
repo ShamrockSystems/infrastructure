@@ -35,6 +35,8 @@ spec:
               value: 30m
             - name: PROJECTS_CI_EFFECTS_STUCK_AFTER
               value: 1h
+            - name: PROJECTS_CI_EVENT_STALE_AFTER
+              value: 24h
             - name: PROJECTS_CI_FAILURE_CONFIRM
               value: 10m
             - name: PROJECTS_CI_HISTORY_RETENTION
@@ -79,7 +81,7 @@ spec:
               value: :8080
             - name: PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS
               value: "5"
-          image: nix:0/nix/store/h82nyplx5bsglhi8arqba2gkzm8jxscr-nix-image-projects.tar
+          image: nix:0/nix/store/6kwzjgz4d95jngdrkdn4lz5wwyj53cba-nix-image-projects.tar
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
