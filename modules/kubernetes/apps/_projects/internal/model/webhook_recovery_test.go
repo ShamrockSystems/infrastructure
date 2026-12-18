@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -175,5 +176,43 @@ func TestWebhookRecoveryOutcomeHelpers(t *testing.T) {
 	if !WebhookRecoveryAccepted(202, "") || WebhookRecoveryAccepted(202, "timeout") ||
 		WebhookRecoveryAccepted(500, "") {
 		t.Fatal("accepted helper wrong")
+	}
+}
+
+func TestWebhookHookHealthHelpers(t *testing.T) {
+	if got := MissingWebhookEvents([]string{"push", "check_run", "check_suite", "pull_request"}); len(got) != 0 {
+		t.Fatalf("complete hook missing = %v", got)
+	}
+	if got := MissingWebhookEvents([]string{" Push ", "CHECK_RUN"}); len(got) != 1 || got[0] != "check_suite" {
+		t.Fatalf("trimmed/case-insensitive missing = %v, want [check_suite]", got)
+	}
+	if got := MissingWebhookEvents([]string{"push", "check_run"}); len(got) != 1 || got[0] != "check_suite" {
+		t.Fatalf("missing = %v, want [check_suite]", got)
+	}
+	if got := MissingWebhookEvents([]string{"*"}); len(got) != 0 {
+		t.Fatalf("wildcard missing = %v", got)
+	}
+	if got := MissingWebhookEvents(nil); len(got) != len(WebhookRequiredEvents) {
+		t.Fatalf("nil events missing = %v, want all required", got)
+	}
+
+	reason := WebhookMissingEventsReason([]string{"check_run", "check_suite"})
+	if !strings.HasPrefix(reason, WebhookHealthReasonPrefix) ||
+		!strings.Contains(reason, "check_run, check_suite") {
+		t.Fatalf("reason = %q", reason)
+	}
+	if got := WebhookMissingEventsReason(nil); got != "" {
+		t.Fatalf("healthy reason = %q, want empty", got)
+	}
+	note := WebhookMissingEventsNote([]string{"push", "check_suite"})
+	if !strings.Contains(note, "missing required events: push, check_suite") ||
+		strings.Contains(note, "secret") || strings.Contains(note, "payload") {
+		t.Fatalf("note = %q", note)
+	}
+	if got := WebhookMissingEventsNote(nil); got != "" {
+		t.Fatalf("healthy note = %q, want empty", got)
+	}
+	if got := UnknownNoPushReason("main"); !strings.Contains(got, "no push to main") || !strings.Contains(got, "no backfill") {
+		t.Fatalf("UnknownNoPushReason = %q", got)
 	}
 }

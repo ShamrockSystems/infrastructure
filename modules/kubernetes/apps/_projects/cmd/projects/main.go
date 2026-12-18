@@ -210,6 +210,7 @@ func runServe(ctx context.Context) {
 	mcpSrv.ConflictSettleAfter = cfg.ConflictSettleAfter
 	mcpSrv.MaxDispatchesPerPass = cfg.OrchestratorMaxDispatches
 	mcpSrv.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
+	mcpSrv.CIEventStaleAfter = cfg.CIEventStaleAfter
 	internalSrv := api.NewInternalServer(st, workloadVerify, signer, mcpSrv, lc, dp, bot)
 	internalSrv.SetMetrics(m)
 	uiSrv := api.NewUIServer(st, oidcWeb, bot, sched, dp, cfg.Issuer, cfg.PublicURL)

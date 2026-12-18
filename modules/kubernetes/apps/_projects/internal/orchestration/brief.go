@@ -203,7 +203,10 @@ type CIFailureItem struct {
 // BriefCI is the main-branch CI section of the brief (INFRA-136). It is
 // read-only derived state from ci_status/ci_failures plus ticket coverage;
 // no check output ever enters it, and with no ci_status row it shows unknown
-// with unknown_reason (no backfill).
+// with unknown_reason (no backfill). INFRA-137 adds event freshness: the
+// age since the project last received a push/check_run/check_suite webhook
+// (last_event_at/last_event_age_min), with stale/stale_warning once it is
+// older than the configured threshold.
 type BriefCI struct {
 	Branch          string          `json:"branch"`
 	HeadSHA         string          `json:"head_sha"`
@@ -216,6 +219,10 @@ type BriefCI struct {
 	StuckSince      *time.Time      `json:"stuck_since"`
 	UpdatedAt       *time.Time      `json:"updated_at"`
 	UnknownReason   string          `json:"unknown_reason"`
+	LastEventAt     *time.Time      `json:"last_event_at,omitempty"`
+	LastEventAgeMin int             `json:"last_event_age_min"`
+	Stale           bool            `json:"stale,omitempty"`
+	StaleWarning    string          `json:"stale_warning,omitempty"`
 	Items           []CIFailureItem `json:"items"`
 }
 
@@ -269,6 +276,11 @@ func clip(s string, n int) string {
 // for a burst of merges to settle before the brief offers it for an automatic
 // fix (INFRA-70 plan: 30 minutes).
 const DefaultConflictSettleAfter = 30 * time.Minute
+
+// DefaultCIEventStaleAfter is how long brief.ci tolerates no recorded GitHub
+// CI webhook event (push, check_run or check_suite) before marking the CI
+// feed stale (INFRA-137). Overridable with PROJECTS_CI_EVENT_STALE_AFTER.
+const DefaultCIEventStaleAfter = 24 * time.Hour
 
 // BriefSource is the slice of the store the brief reads. It is an interface
 // so the filters and ordering can be tested without a database.
@@ -724,9 +736,20 @@ func runEndedAt(r model.AgentRun) time.Time {
 
 // BuildBrief sorts a project's open tickets for an orchestrator pass.
 func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewStaleAfter, conflictSettleAfter time.Duration, now time.Time) (Brief, error) {
+	return BuildBriefWithCIStaleAfter(ctx, st, projectSlug, reviewStaleAfter, conflictSettleAfter, now, DefaultCIEventStaleAfter)
+}
+
+// BuildBriefWithCIStaleAfter is BuildBrief with an explicit CI event
+// freshness threshold (0 uses DefaultCIEventStaleAfter), so the MCP server
+// can honor PROJECTS_CI_EVENT_STALE_AFTER (INFRA-137) without changing the
+// existing BuildBrief call sites.
+func BuildBriefWithCIStaleAfter(ctx context.Context, st BriefSource, projectSlug string, reviewStaleAfter, conflictSettleAfter time.Duration, now time.Time, ciEventStaleAfter time.Duration) (Brief, error) {
 	b := Brief{Project: projectSlug, GeneratedAt: now, ReviewStaleAfter: reviewStaleAfter.String()}
 	if conflictSettleAfter <= 0 {
 		conflictSettleAfter = DefaultConflictSettleAfter
+	}
+	if ciEventStaleAfter <= 0 {
+		ciEventStaleAfter = DefaultCIEventStaleAfter
 	}
 	baseBranch := "main"
 	var proj model.Project
@@ -1022,7 +1045,7 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 		b.InFlight = append(b.InFlight, RunItemFromRun(r, now))
 	}
 	if src, ok := st.(briefCISource); ok && haveProj {
-		summary, err := buildBriefCI(ctx, st, src, proj, baseBranch, now)
+		summary, err := buildBriefCI(ctx, st, src, proj, baseBranch, now, ciEventStaleAfter)
 		if err != nil {
 			return b, err
 		}
@@ -1034,16 +1057,18 @@ func BuildBrief(ctx context.Context, st BriefSource, projectSlug string, reviewS
 // buildBriefCI reads the main-branch CI snapshot and coverage for the brief.
 // With no ci_status row it reports unknown with the no-backfill reason rather
 // than pretending green.
-func buildBriefCI(ctx context.Context, st BriefSource, src briefCISource, proj model.Project, baseBranch string, now time.Time) (BriefCI, error) {
+func buildBriefCI(ctx context.Context, st BriefSource, src briefCISource, proj model.Project, baseBranch string, now time.Time, staleAfter time.Duration) (BriefCI, error) {
 	snap, ok, err := src.LoadCISnapshot(ctx, proj.ID, baseBranch)
 	if err != nil {
 		return BriefCI{}, err
 	}
 	if !ok {
-		return BriefCI{
+		out := BriefCI{
 			Branch: baseBranch, State: ci.StateUnknown, UnknownReason: ci.UnknownNoPush(baseBranch),
 			Items: []CIFailureItem{},
-		}, nil
+		}
+		applyBriefCIFreshness(&out, snap.LastEventAt, now, staleAfter)
+		return out, nil
 	}
 	var cov map[string]model.FingerprintCoverage
 	if cs, ok := st.(briefCoverageSource); ok {
@@ -1138,5 +1163,30 @@ func buildBriefCI(ctx context.Context, st BriefSource, src briefCISource, proj m
 	sort.SliceStable(out.Items, func(i, j int) bool {
 		return out.Items[i].Fingerprint < out.Items[j].Fingerprint
 	})
+	applyBriefCIFreshness(&out, snap.LastEventAt, now, staleAfter)
 	return out, nil
+}
+
+// applyBriefCIFreshness fills the last-CI-event age and stale warning on the
+// brief's ci section. No last event (none in the event log) leaves the age
+// at 0 with no warning: there is no baseline to call stale.
+func applyBriefCIFreshness(out *BriefCI, lastEventAt *time.Time, now time.Time, staleAfter time.Duration) {
+	if out == nil || lastEventAt == nil || lastEventAt.IsZero() {
+		return
+	}
+	if staleAfter <= 0 {
+		staleAfter = DefaultCIEventStaleAfter
+	}
+	age := now.Sub(*lastEventAt)
+	if age < 0 {
+		age = 0
+	}
+	at := *lastEventAt
+	out.LastEventAt = &at
+	out.LastEventAgeMin = int(age.Minutes())
+	if age > staleAfter {
+		out.Stale = true
+		out.StaleWarning = "stale: no CI event seen for " + age.Round(time.Minute).String() +
+			" (threshold " + staleAfter.String() + "); the GitHub webhook feed may be silent"
+	}
 }

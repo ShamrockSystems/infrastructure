@@ -15,6 +15,10 @@ package store
 //   - terminal rows (recovered_at/abandoned_at) never return actions and are
 //     pruned after GitHub's 30-day delivery retention; unresolved rows older
 //     than that expire as abandoned.
+//   - a report's hook observation (INFRA-137) records required-event gaps
+//     (push/check_run/check_suite) in github_webhook_scans and mirrors them
+//     into ci_status.unknown_reason/webhook_missing_events, with a
+//     one-note-per-episode marker and a post-commit transition log.
 //
 // State transitions log once with structured fields (never payloads or
 // secrets; the server never reads the webhook secret).
@@ -23,10 +27,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/model"
 )
 
@@ -113,7 +119,10 @@ func (s *Store) ListWebhookDeliveryTargets(ctx context.Context, webhookURL strin
 // prunes terminal rows past retention, and reserves up to the per-scan
 // action cap of due redeliveries. Every returned action has already had
 // attempts incremented, last_attempt_at/next_attempt_at set and
-// redelivery_requested_at written in the committed transaction.
+// redelivery_requested_at written in the committed transaction. When the
+// report carries a hook observation (INFRA-137) it also records missing
+// required events (push/check_run/check_suite), updates the base branch's
+// ci_status.unknown_reason, and reports whether one project note is due.
 func (s *Store) RecordWebhookDeliveryReport(ctx context.Context, rep model.WebhookDeliveryReport, webhookURL string, now time.Time, maxAttempts int) (model.WebhookDeliveryReportResult, error) {
 	res := model.WebhookDeliveryReportResult{
 		Recovered: []model.WebhookDeliverySummary{},
@@ -134,8 +143,8 @@ func (s *Store) RecordWebhookDeliveryReport(ctx context.Context, rep model.Webho
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var projectID string
-	err = tx.QueryRow(ctx, `SELECT id FROM projects WHERE slug = $1 FOR UPDATE`, rep.Project).Scan(&projectID)
+	var projectID, baseBranch string
+	err = tx.QueryRow(ctx, `SELECT id, COALESCE(NULLIF(base_branch, ''), 'main') FROM projects WHERE slug = $1 FOR UPDATE`, rep.Project).Scan(&projectID, &baseBranch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return res, ErrNotFound
 	}
@@ -148,7 +157,102 @@ func (s *Store) RecordWebhookDeliveryReport(ctx context.Context, rep model.Webho
 		scanUntil = now
 	}
 	scanUntil = scanUntil.UTC()
-	if _, err := tx.Exec(ctx, `
+
+	var hookChange *model.WebhookHookHealthChange
+	if rep.Hook != nil {
+		// Serialize with the CI reducer (same advisory lock it takes before
+		// touching ci_status) so a concurrent push/check event and a hook
+		// health update cannot overwrite each other's unknown_reason.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, events.AdvisoryLockID); err != nil {
+			return res, err
+		}
+		var prevMissing []string
+		var prevNotified bool
+		err := tx.QueryRow(ctx, `
+			SELECT hook_missing_events, hook_health_notified
+			FROM github_webhook_scans
+			WHERE project_id = $1
+			FOR UPDATE
+		`, projectID).Scan(&prevMissing, &prevNotified)
+		if errors.Is(err, pgx.ErrNoRows) {
+			prevMissing, prevNotified = []string{}, false
+			err = nil
+		}
+		if err != nil {
+			return res, err
+		}
+		if prevMissing == nil {
+			prevMissing = []string{}
+		}
+		newMissing := model.MissingWebhookEvents(rep.Hook.Events)
+		if newMissing == nil {
+			newMissing = []string{}
+		}
+		newNotified := prevNotified
+		if len(newMissing) == 0 {
+			newNotified = false
+		}
+		hookChange = &model.WebhookHookHealthChange{
+			ProjectID:       projectID,
+			ProjectSlug:     rep.Project,
+			HookID:          rep.HookID,
+			Missing:         newMissing,
+			PreviousMissing: prevMissing,
+			Changed:         !slices.Equal(prevMissing, newMissing),
+			Recovered:       len(prevMissing) > 0 && len(newMissing) == 0,
+		}
+		if len(newMissing) > 0 && !prevNotified {
+			newNotified = true
+			hookChange.Notify = true
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO github_webhook_scans
+			  (project_id, hook_id, hook_url, watermark, last_scan_at, last_scan_error,
+			   hook_missing_events, hook_health_notified, updated_at)
+			VALUES ($1, $2, $3, $4, $5, '', $6, $7, $5)
+			ON CONFLICT (project_id) DO UPDATE SET
+			  hook_id = CASE WHEN EXCLUDED.hook_id > 0 THEN EXCLUDED.hook_id ELSE github_webhook_scans.hook_id END,
+			  hook_url = CASE WHEN EXCLUDED.hook_url <> '' THEN EXCLUDED.hook_url ELSE github_webhook_scans.hook_url END,
+			  watermark = CASE
+			    WHEN github_webhook_scans.watermark IS NULL THEN EXCLUDED.watermark
+			    WHEN EXCLUDED.watermark IS NULL THEN github_webhook_scans.watermark
+			    ELSE GREATEST(github_webhook_scans.watermark, EXCLUDED.watermark)
+			  END,
+			  hook_missing_events = EXCLUDED.hook_missing_events,
+			  hook_health_notified = EXCLUDED.hook_health_notified,
+			  last_scan_at = EXCLUDED.last_scan_at,
+			  last_scan_error = '',
+			  updated_at = EXCLUDED.updated_at
+		`, projectID, rep.HookID, webhookURL, scanUntil, now, newMissing, newNotified); err != nil {
+			return res, err
+		}
+		if len(newMissing) > 0 {
+			reason := model.WebhookMissingEventsReason(newMissing)
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO ci_status (project_id, branch, state, unknown_reason, webhook_missing_events, updated_at)
+				VALUES ($1, $2, 'unknown', $3, $4, $5)
+				ON CONFLICT (project_id, branch) DO UPDATE SET
+				  unknown_reason = $3,
+				  webhook_missing_events = $4
+			`, projectID, baseBranch, reason, newMissing, now); err != nil {
+				return res, err
+			}
+		} else {
+			// Healthy observation: only clear the hook-health reason. An
+			// existing row falls back to the no-push reason while unknown;
+			// no row is created here (state stays absent/unknown until the
+			// first main push, no backfill).
+			if _, err := tx.Exec(ctx, `
+				UPDATE ci_status SET
+				  webhook_missing_events = '{}',
+				  unknown_reason = CASE WHEN state = 'unknown' THEN $3 ELSE '' END
+				WHERE project_id = $1 AND branch = $2
+			`, projectID, baseBranch, model.UnknownNoPushReason(baseBranch)); err != nil {
+				return res, err
+			}
+		}
+		res.HookHealth = hookChange
+	} else if _, err := tx.Exec(ctx, `
 		INSERT INTO github_webhook_scans
 		  (project_id, hook_id, hook_url, watermark, last_scan_at, last_scan_error, updated_at)
 		VALUES ($1, $2, $3, $4, $5, '', $5)
@@ -407,6 +511,19 @@ func (s *Store) RecordWebhookDeliveryReport(ctx context.Context, rep model.Webho
 
 	// One-time transition logs (and one per-attempt schedule log), after the
 	// transaction commits so rolled-back work is never logged.
+	if hookChange != nil && (hookChange.Changed || hookChange.Notify) {
+		switch {
+		case hookChange.Recovered:
+			slog.Info("github webhook health: repository hook recovered required events",
+				"project", hookChange.ProjectSlug, "hook_id", hookChange.HookID,
+				"previous_missing_events", hookChange.PreviousMissing)
+		case len(hookChange.Missing) > 0:
+			slog.Warn("github webhook health: repository hook is missing required events",
+				"project", hookChange.ProjectSlug, "hook_id", hookChange.HookID,
+				"missing_events", hookChange.Missing,
+				"previous_missing_events", hookChange.PreviousMissing)
+		}
+	}
 	for _, e := range recoveredLogs {
 		slog.Info("github webhook recovery: delivery recovered",
 			"project", e.Project, "delivery_guid", e.GUID, "delivery_id", e.DeliveryID,

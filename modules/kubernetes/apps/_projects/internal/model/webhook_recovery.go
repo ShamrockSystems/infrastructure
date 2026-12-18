@@ -1,9 +1,10 @@
 // Failed GitHub webhook delivery recovery policy and wire types
-// (INFRA-93-A). The Projects server owns the retry policy and state; the
-// herdr runner only discovers deliveries via GitHub, asks the server for due
-// actions ticks and reports observations/attempt outcomes. Everything in this
+// (INFRA-93-A), plus webhook-health helpers (INFRA-137). The Projects server
+// owns the retry policy and state; the herdr runner only discovers deliveries
+// via GitHub, asks the server for due actions ticks and reports observations,
+// attempt outcomes and its hook-subscription observation. Everything in this
 // file is pure (no database or GitHub calls) so the selection, backoff,
-// attempt-cap and retention rules are unit-testable.
+// attempt-cap, retention and hook-health rules are unit-testable.
 package model
 
 import (
@@ -79,14 +80,102 @@ type WebhookDeliveryObservation struct {
 	Redelivery  bool      `json:"redelivery"`
 }
 
+// WebhookRequiredEvents are the GitHub webhook events Projects' main-CI
+// pipeline cannot work without (INFRA-137): push moves main's head and
+// check_run/check_suite feed the CI reducer.
+var WebhookRequiredEvents = []string{"push", "check_run", "check_suite"}
+
+// WebhookHealthReasonPrefix begins every webhook-health unknown_reason so the
+// reducer can tell a hook problem from the no-push (no backfill) reason.
+const WebhookHealthReasonPrefix = "repository webhook is missing required GitHub events:"
+
+// MissingWebhookEvents returns the required events absent from events, in
+// WebhookRequiredEvents order. Matching is case-insensitive and trimmed; a
+// GitHub wildcard "*" covers every required event.
+func MissingWebhookEvents(events []string) []string {
+	present := map[string]bool{}
+	for _, raw := range events {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		if e == "*" {
+			return []string{}
+		}
+		if e != "" {
+			present[e] = true
+		}
+	}
+	missing := []string{}
+	for _, req := range WebhookRequiredEvents {
+		if !present[req] {
+			missing = append(missing, req)
+		}
+	}
+	return missing
+}
+
+// WebhookMissingEventsReason is the ci_status.unknown_reason text for a hook
+// missing required events. Only required event names are ever included.
+func WebhookMissingEventsReason(missing []string) string {
+	if len(missing) == 0 {
+		return ""
+	}
+	return WebhookHealthReasonPrefix + " " + strings.Join(missing, ", ")
+}
+
+// WebhookMissingEventsNote is the one-time project note posted when the
+// repository hook is first found missing required events. It carries only
+// the required event names, never payloads, headers or the secret.
+func WebhookMissingEventsNote(missing []string) string {
+	if len(missing) == 0 {
+		return ""
+	}
+	return "**GitHub webhook health:** the repository webhook is missing required events: " +
+		strings.Join(missing, ", ") +
+		". Projects' main-CI pipeline will not receive them; add them to the webhook in GitHub. The hook is re-checked on every webhook recovery scan."
+}
+
+// UnknownNoPushReason is the ci_status.unknown_reason of a row that has seen
+// no push to branch yet (no event-log backfill, operator decision 2026-12-18).
+func UnknownNoPushReason(branch string) string {
+	if branch == "" {
+		branch = "main"
+	}
+	return "no push to " + branch + " seen since Projects started tracking CI (no backfill)"
+}
+
+// WebhookHookHealth is the runner's observation of the repository hook's
+// subscription on a scan (POST /v1/runner/webhook-deliveries/report). It is
+// deliberately only the active flag and event names: the GitHub hooks
+// response also carries config.secret, which is never decoded or sent.
+type WebhookHookHealth struct {
+	Active bool     `json:"active"`
+	Events []string `json:"events"`
+}
+
+// WebhookHookHealthChange is the server-internal outcome of one report's hook
+// observation (never serialized to the runner). It drives the one project
+// note per unhealthy episode and the transition log.
+type WebhookHookHealthChange struct {
+	ProjectID       string
+	ProjectSlug     string
+	HookID          int64
+	Missing         []string
+	PreviousMissing []string
+	Changed         bool
+	Recovered       bool
+	Notify          bool
+}
+
 // WebhookDeliveryReport is one project scan result
 // (POST /v1/runner/webhook-deliveries/report). ScannedUntil is the scan's
-// cutoff; the server advances the project watermark to it.
+// cutoff; the server advances the project watermark to it. Hook, when set,
+// reports the repository hook's observed subscription (nil leaves the last
+// known health alone, e.g. a runner that could not read the hook).
 type WebhookDeliveryReport struct {
 	Project      string                       `json:"project"`
 	HookID       int64                        `json:"hook_id"`
 	ScannedUntil time.Time                    `json:"scanned_until"`
 	Deliveries   []WebhookDeliveryObservation `json:"deliveries"`
+	Hook         *WebhookHookHealth           `json:"hook,omitempty"`
 }
 
 // WebhookDeliveryGroup is the GUID-grouped view of a report's observations.
@@ -128,6 +217,9 @@ type WebhookDeliveryReportResult struct {
 	Recovered []WebhookDeliverySummary `json:"recovered"`
 	Abandoned []WebhookDeliverySummary `json:"abandoned"`
 	Actions   []WebhookDeliveryAction  `json:"actions"`
+	// HookHealth is server-internal (never sent to the runner): the API
+	// handler uses Notify to post one project note for a new unhealthy hook.
+	HookHealth *WebhookHookHealthChange `json:"-"`
 }
 
 // WebhookDeliveryAttemptRequest reports the outcome of executing one action

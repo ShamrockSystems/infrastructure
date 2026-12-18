@@ -602,6 +602,17 @@ func (s *Service) Note(ctx context.Context, t model.Ticket, content string) {
 	s.noteAs(ctx, t, systemActor, content)
 }
 
+// ProjectNote posts one internal system note to the project's board channel
+// (used for the one-time webhook-health notice, INFRA-137). It carries no
+// ticket key, so it cannot wake an operator-reply trigger or steer a run.
+func (s *Service) ProjectNote(ctx context.Context, projectID, content string) {
+	if strings.TrimSpace(content) == "" {
+		return
+	}
+	pseudo := model.AgentRun{ProjectID: projectID}
+	s.post(ctx, pseudo, ciActor, content, false)
+}
+
 func (s *Service) noteAs(ctx context.Context, t model.Ticket, actor Actor, content string) {
 	pseudo := model.AgentRun{ProjectID: t.ProjectID, TicketKey: t.Key}
 	s.post(ctx, pseudo, actor, content, false)

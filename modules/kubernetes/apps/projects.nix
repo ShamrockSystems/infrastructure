@@ -168,6 +168,19 @@
 # ticket per pass for uncovered items, pages only for stuck/effects_failing,
 # eval/build fixes dispatched PR-only at tier_min 3); docs/workflows.md has
 # the details.
+#
+# Webhook health and CI freshness (INFRA-137): on every webhook recovery scan
+# the herdr runner re-reads the repository hook's active flag and event names
+# (never config.secret, payloads or headers) and reports them with the
+# delivery report. The server flags a hook missing any required event (push,
+# check_run, check_suite) in github_webhook_scans and ci_status.unknown_reason
+# (preserved by the reducer across events/ticks), logs the transition once,
+# and posts one project note per unhealthy episode (the notified marker
+# resets on recovery). brief.ci also carries last_event_at,
+# last_event_age_min, stale and stale_warning when no GitHub CI webhook event
+# (push/check_run/check_suite) has been recorded for the project within
+# PROJECTS_CI_EVENT_STALE_AFTER (default 24h); no ci_status state is backfilled
+# from the event log, so state still starts unknown until the first main push.
 {
   cloudflare,
   keys,
@@ -473,6 +486,7 @@ in
                         PROJECTS_CI_RECONCILE_INTERVAL = "60s";
                         PROJECTS_CI_HISTORY_RETENTION = "168h";
                         PROJECTS_CI_MAX_RUNS_PER_HEAD = "300";
+                        PROJECTS_CI_EVENT_STALE_AFTER = "24h";
                       };
                       ports = [
                         {
