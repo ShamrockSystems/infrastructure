@@ -144,6 +144,7 @@ func TestTriggerSpecsCoverPlanEventSet(t *testing.T) {
 		TriggerTicketCreated, TriggerRunEnded, TriggerOperatorMessage,
 		TriggerReviewVerdict, TriggerPRClosed, TriggerCapacityChanged,
 		TriggerDefaultBranchPush, TriggerReviewLabel,
+		TriggerPRMergeability,
 	} {
 		if _, ok := byNote[note]; !ok {
 			t.Fatalf("trigger specs lack %s", note)
@@ -186,6 +187,10 @@ func TestTriggerSpecsCoverPlanEventSet(t *testing.T) {
 	}
 	if byNote[TriggerCapacityChanged].Filter.Types[0] != events.TypeCapacityChanged {
 		t.Fatalf("capacity trigger: %+v", byNote[TriggerCapacityChanged])
+	}
+	if m := byNote[TriggerPRMergeability]; len(m.Filter.Types) != 1 ||
+		m.Filter.Types[0] != events.TypeGithubPullRequestMergeability || m.Filter.Source != events.SourceGitHub {
+		t.Fatalf("mergeability trigger: %+v", m)
 	}
 	for _, s := range specs {
 		if s.Filter.Source == "" {

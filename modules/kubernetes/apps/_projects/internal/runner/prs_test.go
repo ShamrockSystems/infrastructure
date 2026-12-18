@@ -252,7 +252,7 @@ func TestProbePRsPostsPerProjectReports(t *testing.T) {
 		}
 	}
 
-	r.probePRs(context.Background())
+	r.probePRs(context.Background(), nil)
 
 	wantArgs := []string{
 		"pr", "list",

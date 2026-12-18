@@ -454,10 +454,15 @@ func truncateRunes(s string, max int) string {
 }
 
 // handleRunnerHeartbeat: the runner lists the runs it tracks; the reply is
-// every launched run plus those, so it can adopt and drop runs.
+// every launched run plus those, so it can adopt and drop runs. A runner
+// that sends pr_probe_after_seq also gets pr_probe, its "probe now" flag
+// (INFRA-77): the projects whose base branch got a push since that github.push
+// seq, and the new cursor (store.BasePushesSince). A negative seq asks only
+// for the cursor.
 func (s *InternalServer) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		RunIDs []string `json:"run_ids"`
+		RunIDs          []string `json:"run_ids"`
+		PRProbeAfterSeq *int64   `json:"pr_probe_after_seq"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		apiErr(w, http.StatusBadRequest, "invalid json")
@@ -474,7 +479,16 @@ func (s *InternalServer) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Re
 	for i := range runs {
 		s.withCacheTTL(&runs[i])
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+	resp := map[string]any{"runs": runs}
+	if req.PRProbeAfterSeq != nil {
+		seq, projects, err := s.store.BasePushesSince(r.Context(), *req.PRProbeAfterSeq)
+		if err != nil {
+			apiErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		resp["pr_probe"] = model.PRProbeRequest{Seq: seq, Projects: projects}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleRunnerAbandon: the watchdog closes a run whose agent never called

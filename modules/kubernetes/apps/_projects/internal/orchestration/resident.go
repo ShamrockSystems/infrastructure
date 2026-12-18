@@ -54,7 +54,8 @@ const OrchestrationWhere = `(event.type == 'ticket.created' && event.source == '
 	`(event.type == 'github.pull_request_review.submitted' && event.source == 'github' && (event.trust_tier == 'internal' || event.trust_tier == 'operator')) || ` +
 	`(event.type == 'github.pull_request.closed' && event.source == 'github') || ` +
 	`(event.type == 'github.push' && event.source == 'github' && event.data.ref == 'refs/heads/main') || ` +
-	`(event.type == 'capacity.changed' && event.source == 'projects')`
+	`(event.type == 'capacity.changed' && event.source == 'projects') || ` +
+	`(event.type == 'github.pull_request.mergeability' && event.source == 'github')`
 
 // OrchestrationFilter is the structured prefilter of the resident
 // orchestrator's wait on the orchestration event set for projectSlug. The
@@ -72,6 +73,7 @@ func OrchestrationFilter(projectSlug string) subscriptions.Filter {
 			events.TypeGithubPullRequestClosed,
 			events.TypeGithubPush,
 			events.TypeCapacityChanged,
+			events.TypeGithubPullRequestMergeability,
 		},
 		Project: projectSlug,
 	}

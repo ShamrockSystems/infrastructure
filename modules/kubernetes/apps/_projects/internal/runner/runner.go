@@ -311,6 +311,15 @@ type Runner struct {
 	reconciled    bool
 	lastHeartbeat time.Time
 	lastSweep     time.Time
+
+	// Probe now (INFRA-77, prs.go): probeWant is the projects to probe at
+	// once and probeKick wakes the probe loop; pushSeq is the heartbeat's
+	// github.push cursor, valid once pushPrimed.
+	probeMu    sync.Mutex
+	probeWant  map[string]bool
+	probeKick  chan struct{}
+	pushSeq    int64
+	pushPrimed bool
 }
 
 // sweepEvery is how often the runner sweeps worktrees.
@@ -324,6 +333,7 @@ func New(cfg config.Config) *Runner {
 		ws:         workspace.NewManager(cfg.WorkspaceRoot),
 		now:        time.Now,
 		active:     make(map[string]*activeRun),
+		probeKick:  make(chan struct{}, 1),
 	}
 }
 
@@ -1147,6 +1157,7 @@ func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStat
 		slog.Warn("runner: abandon failed", "run_id", a.run.ID, "err", err)
 		return err
 	}
+	r.probeAfterRun(a.run)
 	r.cleanup(ctx, a, status != model.RunLost)
 	return nil
 }
@@ -1178,12 +1189,32 @@ func (r *Runner) heartbeat(ctx context.Context) error {
 	r.mu.Unlock()
 
 	var out struct {
-		Runs []model.AgentRun `json:"runs"`
+		Runs    []model.AgentRun      `json:"runs"`
+		PRProbe *model.PRProbeRequest `json:"pr_probe"`
 	}
-	if _, err := r.apiPost(ctx, "/v1/runner/heartbeat", map[string]any{"run_ids": ids}, &out); err != nil {
+	req := map[string]any{"run_ids": ids}
+	if r.cfg.PRProbes {
+		// The "probe now" flag (INFRA-77): -1 asks only for the cursor, as
+		// the probe loop probes everything when it starts anyway.
+		after := int64(-1)
+		if r.pushPrimed {
+			after = r.pushSeq
+		}
+		req["pr_probe_after_seq"] = after
+	}
+	if _, err := r.apiPost(ctx, "/v1/runner/heartbeat", req, &out); err != nil {
 		return err
 	}
 	r.lastHeartbeat = r.now()
+	if p := out.PRProbe; p != nil {
+		if r.pushPrimed && len(p.Projects) > 0 {
+			r.requestProbe("push to base branch", p.Projects...)
+		}
+		if !r.pushPrimed || p.Seq > r.pushSeq {
+			r.pushSeq = p.Seq
+		}
+		r.pushPrimed = true
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, run := range out.Runs {
@@ -1210,6 +1241,7 @@ func (r *Runner) heartbeat(ctx context.Context) error {
 		a.ended = true
 		a.endedAt = r.now()
 		slog.Info("runner: run ended server-side", "run_id", run.ID, "status", run.Status, "outcome", run.Outcome)
+		r.probeAfterRun(a.run)
 	}
 	return nil
 }

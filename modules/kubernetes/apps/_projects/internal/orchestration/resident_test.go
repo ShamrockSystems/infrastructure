@@ -105,6 +105,7 @@ func TestOrchestrationFilterCoversTriggersAndWhereMatches(t *testing.T) {
 		{"ticket updated other label", events.Event{ProjectID: "p1", Type: events.TypeTicketUpdated, Source: events.SourceProjects, TrustTier: model.TrustInternal, Data: events.TicketUpdatedData{Fields: []string{"labels"}, LabelsAdded: []string{"needs-info"}}}, false},
 		{"ticket updated no labels", events.Event{ProjectID: "p1", Type: events.TypeTicketUpdated, Source: events.SourceProjects, TrustTier: model.TrustInternal, Data: events.TicketUpdatedData{Fields: []string{"priority"}}}, false},
 		{"capacity changed", events.Event{ProjectID: "p1", Type: events.TypeCapacityChanged, Source: events.SourceProjects, TrustTier: model.TrustInternal, Data: events.CapacityChangedData{TiersAvailable: []int{1}}}, true},
+		{"pr mergeability", events.Event{ProjectID: "p1", Type: events.TypeGithubPullRequestMergeability, Source: events.SourceGitHub, TrustTier: model.TrustInternal, Data: events.PullRequestMergeabilityData{Number: 7, Mergeable: "CONFLICTING", FilesCount: 2, Reconciled: true}}, true},
 		{"unrelated event", events.Event{ProjectID: "p1", Type: events.TypeRunWoken, Source: events.SourceProjects, TrustTier: model.TrustInternal, Data: events.RunWokenData{}}, false},
 	}
 	for _, tc := range cases {
