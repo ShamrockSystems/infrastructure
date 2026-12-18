@@ -308,6 +308,7 @@ let
     - **Tier 0** `ssh <host>`: `agent-ro` (POSIX `bash`), systemd journal, only `sudo agent-diag <subcommand>`.
     - **Tier 2** `herdr-grant ssh <host> --ttl 30m --reason "..."` → operator link → `ssh <host>-ops`: `shamrock` (`wheel`, passwordless `sudo`), **nushell**.
     - **Kubernetes** `kubectl` is read-only (`KUBECONFIG` is set); admin via `herdr-grant k8s` then `kubectl --context shamrock-agents-admin@<cluster>`.
+    - **Metrics and logs** read-only: `herdr-monitoring metrics '<PromQL>'`, `logs '<LogsQL>'`; `herdr-monitoring --help` lists `range`, `series`, `labels`, `get`.
 
     ## Rules
 

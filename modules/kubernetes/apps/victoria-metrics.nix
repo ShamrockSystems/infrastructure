@@ -172,10 +172,42 @@
 # the VMAgent's endpoint selector is allowed on both. Everyone else can
 # reach the load-balancer range but not write.
 #
+# Read-only queries for herdr's coding agents (INFRA-17): a second VMAuth,
+# `query` (2 replicas, ClusterIP only, `vmauth-query.monitoring.svc:9427`,
+# its own port so herdr's namespace-scoped egress rule cannot reach the
+# ingest VMAuth, vmalert or the stores), with no unauthorized_user route at
+# all. Its one VMUser authenticates a Keycloak access token through vmauth's
+# OIDC discovery against the realm issuer
+# `https://id.shamrock.systems/realms/shamrock` (Keycloak's discovery
+# document is public and the issuer must match the token's `iss` exactly;
+# the pods reach it over the public name/tunnel like any WAN client, since
+# the internal Gateway is HTTP only). The issuer is in neither the
+# `-enterprise` build tags nor the enterprise-flag docs: vmauth gained JWT
+# checks in v1.137.0 and OIDC discovery plus `match_claims` in v1.138.0, and
+# all of app/vmauth's JWT/OIDC code is in the community build (checked in
+# the v1.158.0 source). `match_claims` requires the issuer regex (the
+# shamrock realm), the audience `monitoring` (the mapper on herdr's Keycloak
+# client below, alongside openbao/grants/projects) and `azp: herdr`, so only
+# a token Keycloak issued to herdr for this realm can match; an empty
+# `default_vm_access_claim` opts in tokens without a `vm_access` claim.
+# The route map is only the read endpoints: `^/api/v1/query.*$`,
+# `^/api/v1/series$` and `^/api/v1/labels$` to VMSingle, and
+# `^/select/logsql/.*$` to VLSingle, all anchored; anything else has no
+# route and gets vmauth's 401/4xx. No write/insert/admin paths, no
+# default_url, and no cluster-admin or Grafana login. The CiliumNetworkPolicy
+# admits only herdr's KubeVirt pod in namespace `agents` (plus kubelet probes
+# and VMAgent's HBONE metrics scrape); modules/hosts.nix gives herdr egress to
+# `monitoring`, tcp/9427. Log scope is every shipped pod log: herdr's own
+# journal is deliberately not shipped (INFRA-2), so there is nothing of its
+# own to filter. Grafana stays operator-only.
+#
 # Versions (2026-12-16): VictoriaMetrics operator chart 0.69.0 / operator
 # v0.76.0 (VictoriaMetrics v1.158.0, VictoriaLogs v1.56.0), prometheus-
 # operator CRDs v0.96.0, kube-state-metrics chart 9.2.0 / v2.21.0.
 { den, ipam, ... }:
+let
+  wi = import ./_workload-identity.nix;
+in
 {
   den.aspects.victoria-metrics.k8s =
     {
@@ -225,13 +257,75 @@
       # The host ingest VMAuth (see the header) and its fixed address.
       ingestName = monitoring.ingestName;
       ingestAddress = cluster.loadBalancers.addresses.ingest;
+      # The read-only agent VMAuth and the Keycloak audience it requires.
+      queryName = "query";
+      # Not 8427: herdr's egress rule is `namespace monitoring` + port, and a
+      # port of its own keeps it off the ingest/vmalert VMAuths and the stores.
+      queryPort = 9427;
+      monitoringAudience = "monitoring";
+      herdrNamespace = "agents";
+      herdrVm = "herdr";
       vmauthPort = monitoring.ingestPort;
       # ztunnel's HBONE port in an ambient namespace (./istio.nix).
       hbonePort = 15008;
-      # What the operator puts on the VMAuth pods and Service.
-      vmauthLabels = monitoring.ingestLabels // {
-        "app.kubernetes.io/component" = "monitoring";
-        "managed-by" = "vm-operator";
+      # What the operator puts on a VMAuth's pods and Service. For `ingest`
+      # keep the labels from ./_monitoring.nix, which the KubeVirt VM egress
+      # rule (./kubevirt-vms.nix) selects; `query` gets the same shape with
+      # its own instance label.
+      vmauthLabels =
+        instance:
+        (
+          if instance == ingestName then
+            monitoring.ingestLabels
+          else
+            {
+              "app.kubernetes.io/name" = "vmauth";
+              "app.kubernetes.io/instance" = instance;
+            }
+        )
+        // {
+          "app.kubernetes.io/component" = "monitoring";
+          "managed-by" = "vm-operator";
+        };
+      vmauthResources = {
+        requests = {
+          cpu = "50m";
+          memory = "64Mi";
+        };
+        limits.memory = "256Mi";
+      };
+      vmauthSpread =
+        instance:
+        lib.optionals multiNode [
+          {
+            maxSkew = 1;
+            topologyKey = "kubernetes.io/hostname";
+            whenUnsatisfiable = "DoNotSchedule";
+            labelSelector.matchLabels = vmauthLabels instance;
+          }
+        ];
+      # A VMAuth's own metrics scrape: the CRs disable the operator's
+      # self-scrape, so this is the only VMServiceScrape for each (selects the
+      # Service/pod labels and scrapes `http`, 80 on the load balancer (ingest)
+      # or the VMAuth's own port on the ClusterIP services).
+      vmauthScrape = instance: {
+        apiVersion = "operator.victoriametrics.com/v1beta1";
+        kind = "VMServiceScrape";
+        metadata = {
+          name = "vmauth-${instance}";
+          inherit namespace;
+        };
+        spec = {
+          selector.matchLabels = vmauthLabels instance;
+          endpoints = [
+            {
+              port = "http";
+              path = "/metrics";
+              interval = "30s";
+              scrapeTimeout = "10s";
+            }
+          ];
+        };
       };
       # Where a host write may come from. The addresses are IPAM facts: add
       # a source here (or a CIDR rule below) after adding it to IPAM.
@@ -609,22 +703,9 @@
             replicaCount = if multiNode then 2 else 1;
             port = toString vmauthPort;
             useDefaultResources = false;
-            resources = {
-              requests = {
-                cpu = "50m";
-                memory = "64Mi";
-              };
-              limits.memory = "256Mi";
-            };
+            resources = vmauthResources;
             # One per node when there are nodes to spread over.
-            topologySpreadConstraints = lib.optionals multiNode [
-              {
-                maxSkew = 1;
-                topologyKey = "kubernetes.io/hostname";
-                whenUnsatisfiable = "DoNotSchedule";
-                labelSelector.matchLabels = vmauthLabels;
-              }
-            ];
+            topologySpreadConstraints = vmauthSpread ingestName;
             # Our VMServiceScrape is below; the operator's self-scrape would
             # duplicate it (and also scrape the config-reloader sidecar).
             disableSelfServiceScrape = true;
@@ -671,25 +752,124 @@
           };
         }
 
-        # VMAuth's own metrics. The CR disables the operator's self-scrape,
-        # so this is the only VMServiceScrape for `vmauth-ingest`; select its
-        # Service labels (the same as its pods') and scrape the `http` port
-        # (the load-balancer port 80 -> container 8427).
+        # VMAuth's own metrics (see vmauthScrape above).
+        (vmauthScrape ingestName)
+        (vmauthScrape queryName)
+
+        # Read-only VMAuth `query` for herdr's agents (header, INFRA-17).
+        # ClusterIP only: the Service is the operator's default
+        # `vmauth-query`, port 9427, and nothing is published on a load
+        # balancer. There is no unauthorized_user route.
         {
           apiVersion = "operator.victoriametrics.com/v1beta1";
-          kind = "VMServiceScrape";
+          kind = "VMAuth";
           metadata = {
-            name = "vmauth-${ingestName}";
+            name = queryName;
             inherit namespace;
           };
           spec = {
-            selector.matchLabels = vmauthLabels;
-            endpoints = [
+            replicaCount = if multiNode then 2 else 1;
+            port = toString queryPort;
+            useDefaultResources = false;
+            resources = vmauthResources;
+            topologySpreadConstraints = vmauthSpread queryName;
+            disableSelfServiceScrape = true;
+            # Only the VMUser labelled below; no select-all.
+            userSelector.matchLabels."shamrock.systems/vmauth" = queryName;
+          }
+          // lib.optionalAttrs multiNode {
+            podDisruptionBudget.minAvailable = 1;
+          };
+        }
+
+        # The single JWT user of `query`: Keycloak OIDC discovery and claim
+        # checks (header), and an anchored read-only route map. Empty
+        # defaultVMAccessClaim is required by vmauth to accept a token with
+        # no `vm_access` claim (v1.147+: optional, but only when the config
+        # sets this object). `disable_secret_creation` leaves no unused
+        # username/password Secret.
+        {
+          apiVersion = "operator.victoriametrics.com/v1beta1";
+          kind = "VMUser";
+          metadata = {
+            name = "herdr-monitoring";
+            inherit namespace;
+            labels."shamrock.systems/vmauth" = queryName;
+          };
+          spec = {
+            disable_secret_creation = true;
+            jwt = {
+              oidc.issuer = wi.issuer;
+              matchClaims = {
+                iss = "^${lib.escapeRegex wi.issuer}$";
+                aud = "^${lib.escapeRegex monitoringAudience}$";
+                azp = "^${lib.escapeRegex herdrVm}$";
+              };
+              defaultVMAccessClaim = { };
+            };
+            targetRefs = [
               {
-                port = "http";
-                path = "/metrics";
-                interval = "30s";
-                scrapeTimeout = "10s";
+                static.url = "http://vmsingle-${name}.${namespace}.svc:8428";
+                paths = [
+                  "^/api/v1/query.*$"
+                  "^/api/v1/series$"
+                  "^/api/v1/labels$"
+                ];
+              }
+              {
+                static.url = "http://vlsingle-${name}.${namespace}.svc:9428";
+                paths = [ "^/select/logsql/.*$" ];
+              }
+            ];
+          };
+        }
+
+        # Ingress to `query`, only from herdr's VM pod and the cluster's
+        # probe/scrape sources. Unmeshed herdr arrives on the app port;
+        # VMAgent (same namespace, ambient) arrives on HBONE.
+        {
+          apiVersion = "cilium.io/v2";
+          kind = "CiliumNetworkPolicy";
+          metadata = {
+            name = "vmauth-${queryName}";
+            inherit namespace;
+          };
+          spec = {
+            description = "Who may query the read-only agent VMAuth (modules/kubernetes/apps/victoria-metrics.nix)";
+            endpointSelector.matchLabels = vmauthLabels queryName;
+            ingress = [
+              {
+                fromEndpoints = [
+                  {
+                    matchLabels = {
+                      "k8s:io.kubernetes.pod.namespace" = herdrNamespace;
+                      "kubevirt.io/vm" = herdrVm;
+                    };
+                  }
+                ];
+                toPorts = tcpPorts [ queryPort ];
+              }
+              # Kubelet probes: Istio ambient SNATs host probes to
+              # 169.254.7.127 (also allowed cluster-wide in ./istio.nix).
+              {
+                fromCIDR = [ "169.254.7.127/32" ];
+                toPorts = tcpPorts [ queryPort ];
+              }
+              # VMAgent scraping vmauth's /metrics.
+              {
+                fromEndpoints = [
+                  {
+                    matchLabels = {
+                      "k8s:io.kubernetes.pod.namespace" = namespace;
+                      "app.kubernetes.io/name" = "vmagent";
+                      "app.kubernetes.io/instance" = name;
+                    };
+                  }
+                ];
+                toPorts = tcpPorts [
+                  hbonePort
+                  queryPort
+                ];
               }
             ];
           };
@@ -708,7 +888,7 @@
           };
           spec = {
             description = "Who may write to the telemetry ingest VMAuth (modules/kubernetes/apps/victoria-metrics.nix)";
-            endpointSelector.matchLabels = vmauthLabels;
+            endpointSelector.matchLabels = vmauthLabels ingestName;
             ingress = [
               # Greennet itself (and WARP traffic it forwards): transit
               # addresses.
@@ -778,6 +958,10 @@
       ];
     in
     {
+      # herdr's Keycloak workload tokens also carry the `monitoring`
+      # audience for the read-only VMAuth `query` (header, INFRA-17).
+      shamrock.keycloak.workloads.herdr.audiences = [ monitoringAudience ];
+
       applications.victoria-metrics-operator = {
         inherit namespace;
         createNamespace = true;
