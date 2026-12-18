@@ -7,19 +7,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 
 	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/github"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/model"
-	"shamrock.systems/projects/internal/workspace"
 )
 
 // MaxGitHubWebhookBody caps one GitHub webhook delivery at 10 MiB.
@@ -226,33 +223,4 @@ func verifyGitHubSignature(header string, body, secret []byte) bool {
 	mac := hmac.New(sha256.New, secret)
 	_, _ = mac.Write(body)
 	return hmac.Equal(got, mac.Sum(nil))
-}
-
-// reconcileMergedGitHubEvent builds the synthetic github.pull_request.closed
-// event the runner's gh pr view sweep records when it observes a merged PR a
-// missed webhook delivery never reported. data.reconciled=true tells
-// consumers it came from the safety-net sweep, not a signed delivery.
-func reconcileMergedGitHubEvent(proj model.Project, t model.Ticket, prURL string) events.Event {
-	number, _ := strconv.Atoi(workspace.PRNumber(prURL))
-	repo := github.RepoName(proj.RepoURL)
-	subject := repo
-	if repo != "" && number > 0 {
-		subject = fmt.Sprintf("%s#%d", repo, number)
-	}
-	return events.Event{
-		Type:      events.TypeGithubPullRequestClosed,
-		Source:    events.SourceGitHub,
-		ProjectID: t.ProjectID,
-		TicketID:  t.ID,
-		Subject:   subject,
-		TrustTier: model.TrustInternal,
-		DedupeKey: "runner-reconciled:" + strings.TrimSpace(prURL),
-		Data: events.PullRequestData{
-			Number:     number,
-			Merged:     true,
-			HeadSHA:    t.CommitSHA,
-			Branch:     "agent/" + strings.ToLower(t.Key),
-			Reconciled: true,
-		},
-	}
 }

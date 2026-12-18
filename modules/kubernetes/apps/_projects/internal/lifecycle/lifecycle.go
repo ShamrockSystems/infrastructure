@@ -392,10 +392,11 @@ func relabel(labels, add, remove []string) ([]string, bool) {
 }
 
 // MarkMerged closes a ticket in review whose PR merged. It is driven by a
-// github.pull_request.closed {merged:true} event: the webhook handler records
-// the signed delivery or the runner sweep records a synthetic event with
-// data.reconciled=true, then calls this. It does nothing if the ticket moved
-// on or carries another PR.
+// signed (or recovered-and-redelivered) github.pull_request.closed {merged:true}
+// event recorded by the webhook handler; the deprecated
+// POST /v1/runner/tickets/{key}/merged shim still calls it for old runners
+// without writing an event. It does nothing if the ticket moved on or carries
+// another PR.
 func (s *Service) MarkMerged(ctx context.Context, key, prURL string) (bool, error) {
 	t, err := s.store.GetTicketByKey(ctx, key)
 	if err != nil {

@@ -476,6 +476,74 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	}
 }
 
+// TestMarkMergedWithoutWorktreeAgainstPostgres closes an in_review ticket
+// directly from MarkMerged, with no run or worktree involved: the signed (or
+// recovered) github.pull_request.closed event is enough to move it to done
+// and post the system note once.
+func TestMarkMergedWithoutWorktreeAgainstPostgres(t *testing.T) {
+	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SeedDefaults(ctx, pool, db.SeedConfig{Issuer: "https://id.example/realms/x", OperatorSub: "op"}); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	lc := lifecycle.New(st, nil)
+	suffix := fmt.Sprintf("%06d", time.Now().UnixNano()%1_000_000)
+	proj, err := st.CreateProject(ctx, "lc-merge-"+suffix, "M"+suffix, "MarkMerged without worktree", "", nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTicket(ctx, store.CreateTicketParams{
+		ProjectID: proj.ID, Title: "merged without a run or worktree", Status: model.StatusReady, SourceTrust: model.TrustInternal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pr = "https://github.com/ShamrockSystems/infrastructure/pull/777"
+	tk, err = st.TransitionTicket(ctx, tk.ID, model.StatusReady, model.StatusInReview, pr, nil, "system")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tk.ActiveRunCount != 0 {
+		t.Fatalf("test setup has active runs: %+v", tk)
+	}
+	if ok, err := lc.MarkMerged(ctx, tk.Key, pr); err != nil || !ok {
+		t.Fatalf("MarkMerged = %v, %v; want true, nil", ok, err)
+	}
+	closed, err := st.GetTicketByKey(ctx, tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closed.Status != model.StatusDone || closed.ClosedAt == nil {
+		t.Fatalf("ticket after MarkMerged = %s (closed %v), want done", closed.Status, closed.ClosedAt != nil)
+	}
+	msgs, err := st.ListMessages(ctx, model.OwnerTicket, tk.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Content, "**PR merged:** "+pr) {
+		t.Fatalf("merge note = %+v, want one system note", msgs)
+	}
+	// A second MarkMerged (a replayed delivery) is a no-op on the done ticket.
+	if ok, err := lc.MarkMerged(ctx, tk.Key, pr); err != nil || ok {
+		t.Fatalf("second MarkMerged = %v, %v; want false, nil", ok, err)
+	}
+	if msgs, err := st.ListMessages(ctx, model.OwnerTicket, tk.ID, 10); err != nil || len(msgs) != 1 {
+		t.Fatalf("notes after second MarkMerged = %d err=%v, want 1", len(msgs), err)
+	}
+}
+
 // TestSweepRequeuesOrphanedClaims covers the lost-claim case: a booting run
 // with no hc terminal, never seen by the runner, still unclaimed after two
 // minutes goes back to queued (not blocked); tracked or fresh claims stay.

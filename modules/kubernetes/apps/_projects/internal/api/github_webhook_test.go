@@ -406,7 +406,10 @@ func TestGitHubWebhookReconciledAcrossFixtures(t *testing.T) {
 }
 
 func TestGitHubWebhookReconciledReplayInsertsOnce(t *testing.T) {
-	const delivery = "delivery-reconciled-replay"
+	const (
+		delivery = "delivery-reconciled-replay"
+		prURL    = "https://github.com/ShamrockSystems/infrastructure/pull/135"
+	)
 	st := &fakeGitHubStore{
 		project:             model.Project{ID: "proj-1", Slug: "infrastructure"},
 		hasProject:          true,
@@ -430,15 +433,25 @@ func TestGitHubWebhookReconciledReplayInsertsOnce(t *testing.T) {
 	if len(st.inserted) != 2 || !st.inserted[0] || st.inserted[1] {
 		t.Fatalf("inserted flags = %v, want [true false]", st.inserted)
 	}
-	if got, present := eventReconciledFlag(t, st.events[0].Data); !present || !got {
-		t.Fatalf("stored data reconciled = %v (present %v), want present true", got, present)
+	ev := st.events[0]
+	if ev.Type != events.TypeGithubPullRequestClosed || ev.DedupeKey != delivery {
+		t.Fatalf("stored event = %+v", ev)
 	}
-	if st.markerHits != 2 {
-		t.Fatalf("marker lookups = %d, want 2", st.markerHits)
+	data, ok := ev.Data.(events.PullRequestData)
+	if !ok {
+		t.Fatalf("event data type = %T", ev.Data)
 	}
-	// A merged pull_request.closed still drives MarkMerged on the replay.
-	if len(merger.calls) != 2 {
-		t.Fatalf("MarkMerged calls = %v, want 2", merger.calls)
+	if !data.Merged || data.MergeSHA != "merge789mergedsha" || data.Actor != "GreenCappuccino" ||
+		!data.Reconciled || data.Number != 135 {
+		t.Fatalf("stored merged reconciled data = %+v", data)
+	}
+	if st.markerHits != 2 || st.gotMarkerProjectID != "proj-1" || st.gotMarkerGUID != delivery {
+		t.Fatalf("marker lookups = %d project %q guid %q, want 2 for delivery", st.markerHits, st.gotMarkerProjectID, st.gotMarkerGUID)
+	}
+	// A merged pull_request.closed still drives MarkMerged on the replay;
+	// MarkMerged itself is idempotent, so the second call is expected too.
+	if len(merger.calls) != 2 || merger.calls[0] != "INFRA-55 "+prURL || merger.calls[1] != "INFRA-55 "+prURL {
+		t.Fatalf("MarkMerged calls = %v, want 2 for %s", merger.calls, prURL)
 	}
 }
 
