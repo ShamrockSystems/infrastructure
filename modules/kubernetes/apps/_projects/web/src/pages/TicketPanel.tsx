@@ -5,7 +5,8 @@
 // and the audit trail, saying what changed. Runs on the ticket are listed
 // with a way to start one.
 import { For, Show, batch, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
-import { AgentRun, ChannelMessage, Epic, PRIORITIES, Priority, STATUSES, Ticket, TicketEvent, TicketStatus, api, isActiveRun, statusLabel } from '../api';
+import { AgentRun, ChannelMessage, Clarification, Epic, PRIORITIES, Priority, STATUSES, Ticket, TicketEvent, TicketStatus, api, isActiveRun, statusLabel } from '../api';
+import { ClarificationCard } from '../components/Clarification';
 import { LabelsInput, OutcomeBadge, PriorityIcon, RoleBadge, RunStatusBadge, TicketFlags, TicketStatusBadge, WaitingBadge, describeBlockers, runModel } from '../components/bits';
 import { EventLog } from '../components/Events';
 import { MarkdownEditor, openCreate } from '../components/CreateDialogs';
@@ -24,6 +25,7 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
   const [ticket, setTicket] = createSignal<Ticket | null>(null);
   const [events, setEvents] = createSignal<TicketEvent[]>([]);
   const [messages, setMessages] = createSignal<ChannelMessage[]>([]);
+  const [clarifications, setClarifications] = createSignal<Clarification[]>([]);
   const [runs, setRuns] = createSignal<AgentRun[]>([]);
   const [missing, setMissing] = createSignal('');
   const [editingTitle, setEditingTitle] = createSignal(false);
@@ -51,6 +53,7 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
         if (!editingTitle() || !ticket()) setTicket((prev) => (prev && sameValue(prev, t) ? prev : t));
         setEvents((prev) => replaceStable(prev, data.events || [], (e) => e.id));
         setMessages((prev) => replaceStable(prev, data.messages || [], (m) => m.id));
+        setClarifications((prev) => replaceStable(prev, data.clarifications || [], (c) => c.id));
         setRuns((prev) => replaceStable(prev, rs || [], (r) => r.id));
         upsertTicket(t, true, true);
         setMissing('');
@@ -261,6 +264,7 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
     const selected = epics().find((e) => e.id === chosen);
     return selected ? [...list, selected] : [...list, { id: chosen, project_id: '', slug: '', title: 'Selected epic', description: '', status: 'closed' }];
   });
+  const openClarifications = createMemo(() => clarifications().filter((c) => c.status === 'open'));
   const timeline = createMemo<Entry[]>(() =>
     [...messages().map((m) => ({ at: m.created_at, kind: 'message' as const, m })), ...events().map((e) => ({ at: e.created_at, kind: 'event' as const, e }))].sort(
       (a, b) => new Date(a.at).getTime() - new Date(b.at).getTime(),
@@ -340,6 +344,10 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
                   </Badge>
                 </Show>
               </div>
+
+              <For each={openClarifications()}>
+                {(c) => <ClarificationCard clarification={c} onAnswered={() => void load(true)} />}
+              </For>
 
               <section class="section">
                 <div class="section-head">
@@ -612,7 +620,13 @@ export function TicketPanel(props: { ticketKey: string; slug: string; onClose: (
                   >
                     <textarea
                       rows={2}
-                      placeholder={t().labels.includes('needs-info') ? 'Answer the questions above…' : 'Write to the thread… (Ctrl+Enter to send)'}
+                      placeholder={
+                        openClarifications().length
+                          ? 'Add a comment to the thread… (Ctrl+Enter to send)'
+                          : t().labels.includes('needs-info')
+                            ? 'Answer the questions above…'
+                            : 'Write to the thread… (Ctrl+Enter to send)'
+                      }
                       value={reply()}
                       onInput={(e) => setReply(e.currentTarget.value)}
                       onKeyDown={(e) => {

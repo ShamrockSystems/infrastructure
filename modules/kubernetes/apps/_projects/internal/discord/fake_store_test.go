@@ -15,17 +15,19 @@ import (
 )
 
 type fakeStore struct {
-	mu       sync.Mutex
-	seq      int
-	projects map[string]model.Project
-	tickets  map[string]model.Ticket
-	epics    map[string]model.Epic
-	bindings map[string]model.ChannelBinding
-	messages []model.ChannelMessage
-	runs     []model.AgentRun
-	prins    map[string]model.Principal
-	steering []model.SteeringMessage
-	runsHook func()
+	mu             sync.Mutex
+	seq            int
+	projects       map[string]model.Project
+	tickets        map[string]model.Ticket
+	epics          map[string]model.Epic
+	bindings       map[string]model.ChannelBinding
+	messages       []model.ChannelMessage
+	runs           []model.AgentRun
+	prins          map[string]model.Principal
+	steering       []model.SteeringMessage
+	clarifications map[string]model.Clarification
+	completedClars []string
+	runsHook       func()
 
 	ticketsHook  func(string)
 	projectsHook func(string)
@@ -33,11 +35,12 @@ type fakeStore struct {
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		projects: map[string]model.Project{},
-		tickets:  map[string]model.Ticket{},
-		epics:    map[string]model.Epic{},
-		bindings: map[string]model.ChannelBinding{},
-		prins:    map[string]model.Principal{},
+		projects:       map[string]model.Project{},
+		tickets:        map[string]model.Ticket{},
+		epics:          map[string]model.Epic{},
+		bindings:       map[string]model.ChannelBinding{},
+		prins:          map[string]model.Principal{},
+		clarifications: map[string]model.Clarification{},
 	}
 }
 
@@ -430,4 +433,76 @@ func (s *fakeStore) CreateRun(_ context.Context, r model.AgentRun) (model.AgentR
 		s.runsHook()
 	}
 	return r, nil
+}
+
+func (s *fakeStore) GetClarification(_ context.Context, id string) (model.Clarification, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.clarifications[id]
+	if !ok {
+		return model.Clarification{}, store.ErrNotFound
+	}
+	return c, nil
+}
+
+func (s *fakeStore) CompleteClarificationAnswer(_ context.Context, p store.CompleteClarificationParams) (model.Clarification, model.ChannelMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.clarifications[p.ClarificationID]
+	if !ok {
+		return model.Clarification{}, model.ChannelMessage{}, store.ErrNotFound
+	}
+	if c.Status != model.ClarificationOpen {
+		return c, model.ChannelMessage{}, store.ErrConflict
+	}
+	answers, err := model.NormalizeClarificationAnswers(c.Questions, p.Answers)
+	if err != nil {
+		return c, model.ChannelMessage{}, err
+	}
+	answerMD := model.FormatClarificationAnswer(c.TicketKey, answers)
+	var msg model.ChannelMessage
+	if p.AnswerMessageID != "" {
+		for _, m := range s.messages {
+			if m.ID == p.AnswerMessageID {
+				msg = m
+				break
+			}
+		}
+		if msg.ID == "" {
+			return model.Clarification{}, model.ChannelMessage{}, store.ErrNotFound
+		}
+	} else {
+		if p.Source == "" {
+			p.Source = "web"
+		}
+		msg = model.ChannelMessage{
+			ID:            s.nextID("message"),
+			OwnerType:     model.OwnerTicket,
+			OwnerID:       c.TicketID,
+			Source:        p.Source,
+			AssumedRole:   p.AssumedRole,
+			AuthorDisplay: p.AuthorDisplay,
+			TrustTier:     p.Trust,
+			Content:       answerMD,
+			Attachments:   []byte(`[]`),
+			CreatedAt:     time.Now(),
+		}
+		if p.ActorPrincipalID != "" {
+			id := p.ActorPrincipalID
+			msg.ActorPrincipalID = &id
+		}
+		s.messages = append(s.messages, msg)
+	}
+	now := time.Now()
+	c.Status = model.ClarificationAnswered
+	c.Answers = answers
+	c.AnswerMD = answerMD
+	c.AnswerMessageID = msg.ID
+	c.AnswerSource = p.Source
+	c.AnsweredAt = &now
+	c.AnsweredBy = p.ActorPrincipalID
+	c.AnsweredByDisplay = p.AuthorDisplay
+	s.clarifications[c.ID] = c
+	s.completedClars = append(s.completedClars, c.ID)
+	return c, msg, nil
 }

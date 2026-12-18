@@ -62,6 +62,20 @@ type PostTarget struct {
 	OwnerID   string
 }
 
+// ClarificationPoster is the optional ChannelManager extension request_clarification
+// uses to attach the Discord answer button to its question message. Managers
+// that only implement ChannelManager still work: their post has no button.
+type ClarificationPoster interface {
+	PostClarification(ctx context.Context, target PostTarget, actorID *string, assumedRole, sessionID, authorDisplay string, trust model.TrustTier, content string, pingOperator bool, clarificationID string) (model.ChannelMessage, error)
+}
+
+// interactionTransport is the InteractionRespond slice of *discordgo.Session,
+// so slash-command and clarification interaction flows can be tested with a
+// recording fake.
+type interactionTransport interface {
+	InteractionRespond(interaction *discordgo.Interaction, resp *discordgo.InteractionResponse, options ...discordgo.RequestOption) error
+}
+
 // botStore is the subset of *store.Store the bot uses. Tests substitute an
 // in-memory implementation so the Discord behaviour can be exercised with
 // the recording fake API and no database.
@@ -92,6 +106,8 @@ type botStore interface {
 	ListActiveRunsForProject(ctx context.Context, projectID string, noTicket bool) ([]model.AgentRun, error)
 	EnqueueSteering(ctx context.Context, runID, senderDiscordID string, mode model.SteeringMode, message string) (model.SteeringMessage, error)
 	CreateRun(ctx context.Context, r model.AgentRun) (model.AgentRun, error)
+	GetClarification(ctx context.Context, id string) (model.Clarification, error)
+	CompleteClarificationAnswer(ctx context.Context, p store.CompleteClarificationParams) (model.Clarification, model.ChannelMessage, error)
 }
 
 type MessageEmbed struct {
@@ -657,7 +673,7 @@ func (b *Bot) postThreadMeta(ctx context.Context, api discordAPI, ticket model.T
 		return binding
 	}
 	content := ThreadMeta(ticket, b.publicURL(), b.metaThreadURLs(ctx, ticket))
-	msgID := b.deliver(api, boardID, binding.DiscordChannelID, metaAuthor, "", content, false, nil)
+	msgID := b.deliver(api, boardID, binding.DiscordChannelID, metaAuthor, "", content, false, nil, nil)
 	if msgID == nil || *msgID == "" {
 		slog.Warn("discord: thread meta message was not delivered", "ticket", ticket.Key, "thread", binding.DiscordChannelID)
 		return binding
@@ -749,6 +765,36 @@ func (b *Bot) Post(
 	pingOperator bool,
 	embed *MessageEmbed,
 ) (model.ChannelMessage, error) {
+	return b.post(ctx, target, actorID, assumedRole, sessionID, authorDisplay, trust, content, pingOperator, embed, nil, "mcp")
+}
+
+// PostClarification posts request_clarification's questions with the
+// Discord answer button that starts the interactive answering flow.
+func (b *Bot) PostClarification(
+	ctx context.Context,
+	target PostTarget,
+	actorID *string,
+	assumedRole, sessionID, authorDisplay string,
+	trust model.TrustTier,
+	content string,
+	pingOperator bool,
+	clarificationID string,
+) (model.ChannelMessage, error) {
+	return b.post(ctx, target, actorID, assumedRole, sessionID, authorDisplay, trust, content, pingOperator, nil, ClarificationButtonComponents(clarificationID), "mcp")
+}
+
+func (b *Bot) post(
+	ctx context.Context,
+	target PostTarget,
+	actorID *string,
+	assumedRole, sessionID, authorDisplay string,
+	trust model.TrustTier,
+	content string,
+	pingOperator bool,
+	embed *MessageEmbed,
+	components []discordgo.MessageComponent,
+	source string,
+) (model.ChannelMessage, error) {
 	if target.OwnerType == model.OwnerTicket {
 		// Posting and syncing share the ticket's lock, so a late post to a
 		// closed ticket reopens the thread, posts and closes it again with
@@ -820,7 +866,7 @@ func (b *Bot) Post(
 
 	var discordMsgID *string
 	if apiErr == nil && boardID != "" {
-		discordMsgID = b.deliver(api, boardID, threadID, authorDisplay, sessionID, displayContent, pingOperator, embed)
+		discordMsgID = b.deliver(api, boardID, threadID, authorDisplay, sessionID, displayContent, pingOperator, embed, components)
 	}
 
 	var sidPtr *string
@@ -831,11 +877,14 @@ func (b *Bot) Post(
 	if binding.ID != "" {
 		bindPtr = &binding.ID
 	}
+	if source == "" {
+		source = "mcp"
+	}
 	msg, err := b.store.AppendMessage(ctx, model.ChannelMessage{
 		BindingID:        bindPtr,
 		OwnerType:        target.OwnerType,
 		OwnerID:          target.OwnerID,
-		Source:           "mcp",
+		Source:           source,
 		DiscordMessageID: discordMsgID,
 		ActorPrincipalID: actorID,
 		AssumedRole:      assumedRole,
@@ -867,7 +916,7 @@ func (b *Bot) threadBoardID(ctx context.Context, binding model.ChannelBinding, p
 // (into threadID when set, with the per-session avatar), or as a plain bot
 // message when the webhook is unavailable. Long content is split. It returns
 // the first Discord message id, or nil when nothing was sent.
-func (b *Bot) deliver(api discordAPI, boardID, threadID, authorDisplay, sessionID, content string, pingOperator bool, embed *MessageEmbed) *string {
+func (b *Bot) deliver(api discordAPI, boardID, threadID, authorDisplay, sessionID, content string, pingOperator bool, embed *MessageEmbed, components []discordgo.MessageComponent) *string {
 	allowed := &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}
 	fullContent := content
 	if pingOperator {
@@ -907,8 +956,13 @@ func (b *Bot) deliver(api discordAPI, boardID, threadID, authorDisplay, sessionI
 			Content:         part,
 			AllowedMentions: allowed,
 		}
-		if i == 0 && len(embeds) > 0 {
-			params.Embeds = embeds
+		if i == 0 {
+			if len(embeds) > 0 {
+				params.Embeds = embeds
+			}
+			if len(components) > 0 {
+				params.Components = components
+			}
 		}
 		var (
 			msg *discordgo.Message
@@ -932,8 +986,13 @@ func (b *Bot) deliver(api discordAPI, boardID, threadID, authorDisplay, sessionI
 				Content:         clipStr(fmt.Sprintf("**%s**: %s", authorDisplay, part), maxPostRunes),
 				AllowedMentions: allowed,
 			}
-			if i == 0 && len(embeds) > 0 {
-				send.Embeds = embeds
+			if i == 0 {
+				if len(embeds) > 0 {
+					send.Embeds = embeds
+				}
+				if len(components) > 0 {
+					send.Components = components
+				}
 			}
 			msg, err = api.ChannelMessageSendComplex(targetChannel, send)
 		}
@@ -1318,45 +1377,72 @@ func (b *Bot) isOperatorActor(userID string, roles []string) bool {
 func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	b.handleInteraction(ctx, s, i)
+}
 
+func (b *Bot) handleInteraction(ctx context.Context, rt interactionTransport, i *discordgo.InteractionCreate) {
 	uid, roles := interactionUserID(i)
-	if i.Type == discordgo.InteractionApplicationCommandAutocomplete {
+	switch i.Type {
+	case discordgo.InteractionApplicationCommandAutocomplete:
 		if !b.isOperatorActor(uid, roles) {
-			_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+			_ = rt.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 				Type: discordgo.InteractionApplicationCommandAutocompleteResult,
 				Data: &discordgo.InteractionResponseData{},
 			})
 			return
 		}
-		b.handleAutocomplete(ctx, s, i)
+		b.handleAutocomplete(ctx, rt, i)
 		return
-	}
-	if i.Type != discordgo.InteractionApplicationCommand {
+	case discordgo.InteractionMessageComponent:
+		if !b.isOperatorActor(uid, roles) {
+			respondEphemeral(rt, i, "Permission denied: only Shamrock Wrangler operators may answer clarification questions.")
+			return
+		}
+		data := i.MessageComponentData()
+		if id, ok := strings.CutPrefix(data.CustomID, clarificationButtonPrefix); ok && strings.TrimSpace(id) != "" {
+			b.handleClarificationButton(ctx, rt, i, strings.TrimSpace(id))
+			return
+		}
+		respondEphemeral(rt, i, "This button is not supported.")
+		return
+	case discordgo.InteractionModalSubmit:
+		if !b.isOperatorActor(uid, roles) {
+			respondEphemeral(rt, i, "Permission denied: only Shamrock Wrangler operators may answer clarification questions.")
+			return
+		}
+		data := i.ModalSubmitData()
+		if id, ok := strings.CutPrefix(data.CustomID, clarificationModalPrefix); ok && strings.TrimSpace(id) != "" {
+			b.handleClarificationModal(ctx, rt, i, uid, strings.TrimSpace(id))
+			return
+		}
+		return
+	case discordgo.InteractionApplicationCommand:
+	default:
 		return
 	}
 	if !b.isOperatorActor(uid, roles) {
-		respondEphemeral(s, i, "Permission denied: only Shamrock Wrangler operators may control herdr sessions.")
+		respondEphemeral(rt, i, "Permission denied: only Shamrock Wrangler operators may control herdr sessions.")
 		return
 	}
 
 	binding, err := b.store.GetBindingByChannelID(ctx, i.ChannelID)
 	if _, _, ok := bindingScope(binding); err != nil || !ok {
-		respondEphemeral(s, i, "This thread or board channel is not managed by Projects.")
+		respondEphemeral(rt, i, "This thread or board channel is not managed by Projects.")
 		return
 	}
 
 	data := i.ApplicationCommandData()
 	switch data.Name {
 	case "sessions":
-		b.cmdSessions(ctx, s, i, binding)
+		b.cmdSessions(ctx, rt, i, binding)
 	case "run":
-		b.cmdRun(ctx, s, i, binding, uid)
+		b.cmdRun(ctx, rt, i, binding, uid)
 	case "steer":
-		b.cmdSteer(ctx, s, i, binding, uid)
+		b.cmdSteer(ctx, rt, i, binding, uid)
 	case "broadcast":
-		b.cmdBroadcast(ctx, s, i, binding, uid)
+		b.cmdBroadcast(ctx, rt, i, binding, uid)
 	case "stop":
-		b.cmdStop(ctx, s, i, binding, uid)
+		b.cmdStop(ctx, rt, i, binding, uid)
 	}
 }
 
@@ -1383,7 +1469,7 @@ func (b *Bot) activeRunsForBindingScope(ctx context.Context, binding model.Chann
 	return b.store.ListActiveRunsForProject(ctx, binding.OwnerID, !all)
 }
 
-func (b *Bot) handleAutocomplete(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate) {
+func (b *Bot) handleAutocomplete(ctx context.Context, s interactionTransport, i *discordgo.InteractionCreate) {
 	binding, err := b.store.GetBindingByChannelID(ctx, i.ChannelID)
 	if _, _, ok := bindingScope(binding); err != nil || !ok {
 		return
@@ -1455,7 +1541,7 @@ func ResolveTargetRun(runs []model.AgentRun, selector string) (model.AgentRun, e
 	return model.AgentRun{}, fmt.Errorf("session %q not found among active sessions in this channel", selector)
 }
 
-func (b *Bot) cmdSessions(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding) {
+func (b *Bot) cmdSessions(ctx context.Context, s interactionTransport, i *discordgo.InteractionCreate, binding model.ChannelBinding) {
 	all := optBool(i.ApplicationCommandData().Options, "all")
 	runs, err := b.activeRunsForBindingScope(ctx, binding, all)
 	if err != nil {
@@ -1507,7 +1593,7 @@ func (b *Bot) runScopeForBinding(ctx context.Context, binding model.ChannelBindi
 	}
 }
 
-func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
+func (b *Bot) cmdRun(ctx context.Context, s interactionTransport, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
 	opts := i.ApplicationCommandData().Options
 	prompt := optString(opts, "prompt")
 	ticketKey := optString(opts, "ticket")
@@ -1559,7 +1645,7 @@ func (b *Bot) cmdRun(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	respondPublic(s, i, fmt.Sprintf("Queued session `%s` (`%s`, role `%s`): %s", run.ID[:8], backend, role, choice.Note))
 }
 
-func (b *Bot) cmdSteer(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
+func (b *Bot) cmdSteer(ctx context.Context, s interactionTransport, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
 	opts := i.ApplicationCommandData().Options
 	msg := optString(opts, "message")
 	selector := optString(opts, "session")
@@ -1595,7 +1681,7 @@ func (b *Bot) cmdSteer(ctx context.Context, s *discordgo.Session, i *discordgo.I
 	respondPublic(s, i, fmt.Sprintf("Steer (%s) queued for `%s` (`%s`): %s", mode, target.ID[:8], target.HCAddr, clipStr(msg, 200)))
 }
 
-func (b *Bot) cmdBroadcast(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
+func (b *Bot) cmdBroadcast(ctx context.Context, s interactionTransport, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
 	opts := i.ApplicationCommandData().Options
 	msg := optString(opts, "message")
 	mode := model.SteeringMode(optString(opts, "mode"))
@@ -1618,7 +1704,7 @@ func (b *Bot) cmdBroadcast(ctx context.Context, s *discordgo.Session, i *discord
 	respondPublic(s, i, fmt.Sprintf("Broadcast (%s) queued to %d attached session(s): %s", mode, len(runs), clipStr(msg, 200)))
 }
 
-func (b *Bot) cmdStop(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
+func (b *Bot) cmdStop(ctx context.Context, s interactionTransport, i *discordgo.InteractionCreate, binding model.ChannelBinding, uid string) {
 	opts := i.ApplicationCommandData().Options
 	selector := optString(opts, "session")
 	kill := optBool(opts, "kill")
@@ -1649,7 +1735,7 @@ func (b *Bot) cmdStop(ctx context.Context, s *discordgo.Session, i *discordgo.In
 	respondPublic(s, i, fmt.Sprintf("%s requested for session `%s` (`%s`)", action, target.ID[:8], target.HCAddr))
 }
 
-func respondEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, text string) {
+func respondEphemeral(s interactionTransport, i *discordgo.InteractionCreate, text string) {
 	_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
@@ -1659,7 +1745,7 @@ func respondEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, text
 	})
 }
 
-func respondPublic(s *discordgo.Session, i *discordgo.InteractionCreate, text string) {
+func respondPublic(s interactionTransport, i *discordgo.InteractionCreate, text string) {
 	_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{

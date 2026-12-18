@@ -15,10 +15,12 @@ import (
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/discord"
 	"shamrock.systems/projects/internal/dispatch"
+	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/orchestration"
 	"shamrock.systems/projects/internal/store"
+	"shamrock.systems/projects/internal/subscriptions"
 	"shamrock.systems/projects/internal/workspace"
 )
 
@@ -1039,13 +1041,14 @@ func (s *Server) registerOrchestrationTools() {
 	})
 
 	type clarifyArgs struct {
-		Key       string   `json:"key" jsonschema:"Ticket key"`
-		Questions []string `json:"questions" jsonschema:"1 to 5 specific questions, each answerable in a line or two, each saying why it matters"`
+		Key       string `json:"key" jsonschema:"Ticket key"`
+		Questions []any  `json:"questions" jsonschema:"1 to 5 specific questions, each answerable in a line or two and saying why it matters; each is a string or an object {question, options} where options are choices the operator can pick"`
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name: "request_clarification",
-		Description: "Ask the operator about a ticket whose requirements are unclear: posts numbered questions to its thread, pings the operator, " +
-			"and labels it needs-info so no run picks it up until they answer (the brief lists it under answered then).",
+		Description: "Ask the operator about a ticket whose requirements are unclear: posts numbered questions (each optionally with options to choose from) to its thread, pings the operator, and labels it needs-info. " +
+			"When called by a run it parks the run on a wait for the operator's interactive answer (web UI or Discord answer button); if the result says parked: true, END YOUR TURN now (do not call finish_run) — " +
+			"you will be woken in this session with the operator's answer (or wait.timeout). The brief lists the ticket under answered once they reply.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args clarifyArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -1058,42 +1061,135 @@ func (s *Server) registerOrchestrationTools() {
 		if err := c.RequireCap(model.CapDiscordPing, t.ProjectSlug); err != nil {
 			return errResult(err.Error())
 		}
-		var qs []string
-		for _, q := range args.Questions {
-			if q = strings.TrimSpace(q); q != "" {
-				qs = append(qs, q)
+		qs, err := parseClarificationQuestions(args.Questions)
+		if err != nil {
+			return errResult(err.Error())
+		}
+
+		runID := model.RunIDFromSessionRef(c.SessionRef)
+		var run *model.AgentRun
+		var timeout time.Duration
+		if runID != "" {
+			r, err := s.store.GetRun(ctx, runID)
+			if err != nil {
+				return errResult("run not found")
 			}
+			if !r.Status.IsActive() {
+				return errResult(fmt.Sprintf("run %s already ended (%s)", shortID(r.ID), r.Status))
+			}
+			if len(c.ProjectScope) > 0 && !containsStr(c.ProjectScope, r.ProjectSlug) {
+				return errResult(fmt.Sprintf("run %s is outside this session's project scope", shortID(r.ID)))
+			}
+			if r.ProjectID != t.ProjectID {
+				return errResult(fmt.Sprintf("%s is not in run %s's project", t.Key, shortID(r.ID)))
+			}
+			if n, err := s.store.CountOpenWaits(ctx, r.ID); err != nil {
+				return errResult(err.Error())
+			} else if n >= model.MaxOpenWaitsPerRun {
+				return errResult(fmt.Sprintf("run already has %d open waits (limit %d); cancel_wait one before asking the operator", n, model.MaxOpenWaitsPerRun))
+			}
+			if n, err := s.store.CountParkedRuns(ctx, r.ID); err != nil {
+				return errResult(err.Error())
+			} else if n >= model.MaxWarmParkedRuns {
+				return errResult(fmt.Sprintf("warm parking is full: %d runs are already parked (limit %d); finish_run or retry after one wakes", n, model.MaxWarmParkedRuns))
+			}
+			timeout = model.WaitTimeoutLimit(r.AssumedRole)
+			run = &r
 		}
-		if len(qs) == 0 || len(qs) > 5 {
-			return errResult("give 1 to 5 questions")
+
+		pid := c.Principal.ID
+		cl, err := s.store.CreateClarification(ctx, model.Clarification{
+			ProjectID: t.ProjectID, TicketID: t.ID, RunID: runID, Questions: qs, CreatedBy: pid,
+		})
+		if err != nil {
+			return errResult(err.Error())
 		}
-		var body strings.Builder
-		fmt.Fprintf(&body, "**Questions about %s** before any work starts:\n", t.Key)
-		for i, q := range qs {
-			fmt.Fprintf(&body, "%d. %s\n", i+1, q)
-		}
-		body.WriteString("Reply in this thread; the next orchestrator pass folds the answers into the ticket.")
+		cleanup := func() { _ = s.store.CancelClarification(ctx, cl.ID) }
+		body := model.RenderClarificationMessage(t.Key, cl.Questions, run != nil)
+
 		labels := append([]string{}, t.Labels...)
 		if !containsStr(labels, orchestration.LabelNeedsInfo) {
 			labels = append(labels, orchestration.LabelNeedsInfo)
 		}
-		pid := c.Principal.ID
 		if _, err := s.store.UpdateTicket(ctx, t.ID, store.UpdateTicketParams{Labels: labels, HasLabels: true}, &pid, c.Role.Name); err != nil {
+			cleanup()
 			return errResult(err.Error())
 		}
 		ping, _ := s.store.CheckAndTouchPingCooldown(ctx, t.ID, c.Role.Name, time.Duration(c.Role.PingCooldownSeconds)*time.Second)
 		display := fmt.Sprintf("%s [%s]", c.Principal.DisplayName, c.Role.Name)
+		var posted model.ChannelMessage
 		if s.discord != nil {
-			if _, err := s.discord.Post(ctx, discord.PostTarget{OwnerType: model.OwnerTicket, OwnerID: t.ID}, &pid, c.Role.Name, model.RunIDFromSessionRef(c.SessionRef), display, c.Principal.TrustTier, body.String(), ping, nil); err != nil {
-				return errResult(err.Error())
+			target := discord.PostTarget{OwnerType: model.OwnerTicket, OwnerID: t.ID}
+			if cp, ok := s.discord.(discord.ClarificationPoster); ok {
+				posted, err = cp.PostClarification(ctx, target, &pid, c.Role.Name, runID, display, c.Principal.TrustTier, body, ping, cl.ID)
+			} else {
+				posted, err = s.discord.Post(ctx, target, &pid, c.Role.Name, runID, display, c.Principal.TrustTier, body, ping, nil)
 			}
-		} else if _, err := s.store.AppendMessage(ctx, model.ChannelMessage{
-			OwnerType: model.OwnerTicket, OwnerID: t.ID, Source: "mcp", ActorPrincipalID: &pid,
-			AssumedRole: c.Role.Name, AuthorDisplay: display, TrustTier: c.Principal.TrustTier, Content: body.String(),
-		}); err != nil {
+		} else {
+			posted, err = s.store.AppendMessage(ctx, model.ChannelMessage{
+				OwnerType: model.OwnerTicket, OwnerID: t.ID, Source: "mcp", ActorPrincipalID: &pid,
+				AssumedRole: c.Role.Name, AuthorDisplay: display, TrustTier: c.Principal.TrustTier, Content: body,
+			})
+		}
+		if err != nil {
+			cleanup()
 			return errResult(err.Error())
 		}
-		return jsonResult(map[string]any{"ticket": t.Key, "questions": len(qs), "operator_pinged": ping, "label": orchestration.LabelNeedsInfo})
+		if err := s.store.AttachClarificationMessage(ctx, cl.ID, posted.ID); err != nil {
+			cleanup()
+			return errResult(err.Error())
+		}
+
+		var sub subscriptions.Subscription
+		if run != nil {
+			latest, err := s.store.LatestEventSeq(ctx, run.ProjectID)
+			if err != nil {
+				cleanup()
+				return errResult(err.Error())
+			}
+			sub, err = s.store.CreateSubscription(ctx, store.CreateSubscriptionParams{
+				ProjectID: run.ProjectID,
+				OwnerKind: subscriptions.OwnerRun,
+				RunID:     run.ID,
+				TicketID:  t.ID,
+				Filter: subscriptions.Filter{
+					Types:    []string{events.TypeClarificationAnswered},
+					Project:  t.ProjectSlug,
+					Ticket:   t.Key,
+					Source:   events.SourceProjects,
+					MinTrust: model.TrustOperator,
+				},
+				WhereExpr: "event.data.clarification_id == '" + cl.ID + "'",
+				AfterSeq:  latest,
+				CreatedBy: c.Principal.ID,
+				ExpiresAt: time.Now().UTC().Add(timeout),
+				Note:      "operator answer on " + t.Key,
+			})
+			if err != nil {
+				cleanup()
+				return errResult(err.Error())
+			}
+			if err := s.store.AttachClarificationSubscription(ctx, cl.ID, sub.ID); err != nil {
+				_ = s.store.CancelSubscription(ctx, sub.ID)
+				cleanup()
+				return errResult(err.Error())
+			}
+		}
+
+		out := map[string]any{
+			"ticket": t.Key, "clarification_id": cl.ID, "questions": len(cl.Questions),
+			"operator_pinged": ping, "label": orchestration.LabelNeedsInfo, "parked": false,
+		}
+		if sub.ID != "" {
+			out["parked"] = true
+			out["subscription_id"] = sub.ID
+			out["waiting_on"] = sub.Note
+			out["wait_until"] = sub.ExpiresAt
+			out["next"] = "Parked. END YOUR TURN now: do not call finish_run and do not answer with a message. Your run is waiting, frees its model lane, and you will be woken in this session with the operator's answer (or wait.timeout)."
+		} else {
+			out["next"] = "Questions posted; the operator's answer arrives in this ticket's thread."
+		}
+		return jsonResult(out)
 	})
 
 	type reviewArgs struct {
