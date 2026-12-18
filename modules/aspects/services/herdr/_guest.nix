@@ -512,11 +512,12 @@ in
     # The "Shamrock Agents" GitHub App, which git and gh act as (see
     # `herdr-gh-token`). Created by the operator on 2026-12-04 and installed
     # on ShamrockSystems/infrastructure only, with contents, pull requests
-    # and issues (write) and metadata (read). Deliberately without checks,
-    # statuses, workflows or administration: agents must not be able to
-    # report CI results, edit Actions workflows, or change repository
-    # settings. Its private key is in OpenBao only (githubTokens). None of
-    # these ids is secret.
+    # and issues (write), repository Webhooks read/write (granted by the
+    # operator on 2026-12-17 for failed webhook delivery recovery) and
+    # metadata (read). Deliberately without checks, statuses, workflows or
+    # administration: agents must not be able to report CI results, edit
+    # Actions workflows, or change repository settings. Its private key is in
+    # OpenBao only (githubTokens). None of these ids is secret.
     githubTokens = lib.mkOption {
       description = ''
         Where herdr-gh-token gets the app's installation tokens: OpenBao's
@@ -689,6 +690,13 @@ in
         # (INFRA-65). The local lanes keep their defaults of 1: Strata and
         # the P4000 each serve one model request at a time.
         PROJECTS_LANE_CLOUD_MAX = "8";
+        # Failed GitHub webhook delivery recovery (INFRA-93): every 5m the
+        # runner scans the repository webhook's deliveries and executes the
+        # redeliveries Projects schedules, through gh as the app. On by
+        # default; "off" disables the loop. Projects owns retry state and
+        # policy and the reconciler never reads the webhook secret.
+        PROJECTS_WEBHOOK_RECOVERY = "on";
+        PROJECTS_WEBHOOK_RECOVERY_INTERVAL = "5m";
       };
       serviceConfig = {
         ExecStart = "${lib.getExe projectsCli} runner";
