@@ -29,6 +29,22 @@ spec:
               value: :8081
             - name: PROJECTS_ARM_AUTO_MERGE
               value: "off"
+            - name: PROJECTS_CI_APP_ID
+              value: "6092523"
+            - name: PROJECTS_CI_BUILD_STUCK_AFTER
+              value: 30m
+            - name: PROJECTS_CI_EFFECTS_STUCK_AFTER
+              value: 1h
+            - name: PROJECTS_CI_FAILURE_CONFIRM
+              value: 10m
+            - name: PROJECTS_CI_HISTORY_RETENTION
+              value: 168h
+            - name: PROJECTS_CI_MAX_RUNS_PER_HEAD
+              value: "300"
+            - name: PROJECTS_CI_NO_CHECKS_AFTER
+              value: 15m
+            - name: PROJECTS_CI_RECONCILE_INTERVAL
+              value: 60s
             - name: PROJECTS_CLIENT_ID
               value: projects
             - name: PROJECTS_CLIENT_SECRET_FILE
@@ -63,7 +79,7 @@ spec:
               value: :8080
             - name: PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS
               value: "5"
-          image: nix:0/nix/store/hi2nnndw472bqnf97yjk1gys4zcks3d2-nix-image-projects.tar
+          image: nix:0/nix/store/555m9n3qp5rqpz64ad0rb8n092mw3vxs-nix-image-projects.tar
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
