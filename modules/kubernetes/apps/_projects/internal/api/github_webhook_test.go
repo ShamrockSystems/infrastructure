@@ -246,12 +246,21 @@ func TestGitHubWebhookRecordsClosedMergedAndMapsTicket(t *testing.T) {
 	if !ok {
 		t.Fatalf("event data type = %T", ev.Data)
 	}
-	if data.Number != 135 || !data.Merged || data.HeadSHA != "abc123headsha456" || data.Branch != "agent/infra-55" || data.Reconciled {
+	if data.Number != 135 || !data.Merged || data.HeadSHA != "abc123headsha456" ||
+		data.MergeSHA != "merge789mergedsha" || data.Actor != "GreenCappuccino" ||
+		data.Branch != "agent/infra-55" || data.Reconciled {
 		t.Fatalf("event data: %+v", data)
 	}
 	encoded, _ := json.Marshal(ev.Data)
 	if strings.Contains(string(encoded), "SECRET_") {
 		t.Fatalf("raw payload marker in event data: %s", encoded)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields["merge_sha"] != "merge789mergedsha" || fields["actor"] != "GreenCappuccino" {
+		t.Fatalf("merged event data JSON = %s, want merge_sha and actor", encoded)
 	}
 	if len(merger.calls) != 1 || merger.calls[0] != "INFRA-55 "+prURL {
 		t.Fatalf("MarkMerged calls = %v", merger.calls)
@@ -367,6 +376,19 @@ func TestGitHubWebhookReconciledAcrossFixtures(t *testing.T) {
 					}
 				} else if present {
 					t.Fatalf("normal delivery has reconciled flag = %v", got)
+				}
+				if tc.fixture == "pull_request_closed_merged.json" {
+					encoded, err := json.Marshal(st.events[0].Data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var fields map[string]any
+					if err := json.Unmarshal(encoded, &fields); err != nil {
+						t.Fatal(err)
+					}
+					if fields["merge_sha"] != "merge789mergedsha" || fields["actor"] != "GreenCappuccino" {
+						t.Fatalf("merged provenance = %s, want merge_sha and actor", encoded)
+					}
 				}
 				wantMergedCalls := 0
 				if tc.fixture == "pull_request_closed_merged.json" {

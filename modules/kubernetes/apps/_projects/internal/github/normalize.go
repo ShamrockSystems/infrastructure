@@ -79,12 +79,19 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 		n.Merged = pr.Merged
 		n.PRURL = firstNonEmpty(pr.HTMLURL, BuildPRURL(n.Repo, n.Number))
 		n.Subject = subject(n.Repo, n.Number)
-		n.TrustTier = ClassifyTrust(actorLogin(p.Sender, pr.User), pr.AuthorAssociation, operatorLogin)
+		login := actorLogin(p.Sender, pr.User)
+		n.TrustTier = ClassifyTrust(login, pr.AuthorAssociation, operatorLogin)
+		mergeSHA := ""
+		if pr.Merged {
+			mergeSHA = strings.TrimSpace(pr.MergeCommitSHA)
+		}
 		n.Data = events.PullRequestData{
-			Number:  n.Number,
-			Merged:  n.Merged,
-			HeadSHA: pr.Head.SHA,
-			Branch:  n.Branch,
+			Number:   n.Number,
+			Merged:   n.Merged,
+			HeadSHA:  pr.Head.SHA,
+			MergeSHA: mergeSHA,
+			Actor:    login,
+			Branch:   n.Branch,
 		}
 		return n, true, nil
 
@@ -420,6 +427,7 @@ type pullRequest struct {
 	Number            int    `json:"number"`
 	HTMLURL           string `json:"html_url"`
 	Merged            bool   `json:"merged"`
+	MergeCommitSHA    string `json:"merge_commit_sha"`
 	AuthorAssociation string `json:"author_association"`
 	User              user   `json:"user"`
 	Head              head   `json:"head"`
