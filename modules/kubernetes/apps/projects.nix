@@ -109,8 +109,9 @@ let
   #          (internal/usage); none for local models. Command Code's
   #          deepseek-cc entries use their own "commandcode" key, distinct
   #          from OpenCode Go's "opencode-go", so the two subscriptions
-  #          pace independently once Command Code is probed; until then
-  #          its quota is unknown and counted as available.
+  #          pace independently: the runner probes Command Code's 5h and
+  #          weekly windows (INFRA-117); a failed probe reads as quota
+  #          unknown and counts as available, like any provider.
   #   max_concurrent: Hydrogen is held to one at a time: the antigravity
   #          bridge warns that automation beyond one person's normal use
   #          risks the account. Flash Next is Strata's single request lane.
