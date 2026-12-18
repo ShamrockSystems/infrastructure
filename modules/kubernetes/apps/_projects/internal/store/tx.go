@@ -12,8 +12,9 @@ import (
 // close applies alongside the run update. CloseRunWithEffects owns the
 // transaction and lifetime of the handle.
 type Tx struct {
-	tx      pgx.Tx
-	touched []string
+	tx             pgx.Tx
+	touched        []string
+	stackedNotices []StackedDepNotice
 }
 
 // touch records a ticket whose write must trigger the ticket-changed hook
@@ -25,6 +26,22 @@ func (tx *Tx) touch(ticketID string) {
 		}
 	}
 	tx.touched = append(tx.touched, ticketID)
+}
+
+func (tx *Tx) addStackedNotices(notices []StackedDepNotice) {
+	for _, n := range notices {
+		replaced := false
+		for i := range tx.stackedNotices {
+			if tx.stackedNotices[i].DependentID == n.DependentID && tx.stackedNotices[i].BlockerKey == n.BlockerKey {
+				tx.stackedNotices[i] = n
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			tx.stackedNotices = append(tx.stackedNotices, n)
+		}
+	}
 }
 
 // GetTicketByKey returns the ticket (with its active lease, if any) and locks
@@ -52,17 +69,25 @@ func (tx *Tx) ReleaseLease(ctx context.Context, ticketID, principalID string, fo
 }
 
 func (tx *Tx) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicketParams, actorID *string, assumedRole string) (model.Ticket, error) {
-	t, err := updateTicket(ctx, tx.tx, ticketID, p, actorID, assumedRole)
+	t, notices, touched, err := updateTicketEffects(ctx, tx.tx, ticketID, p, actorID, assumedRole)
 	if err == nil {
 		tx.touch(t.ID)
+		for _, id := range touched {
+			tx.touch(id)
+		}
+		tx.addStackedNotices(notices)
 	}
 	return t, err
 }
 
 func (tx *Tx) TransitionTicket(ctx context.Context, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
-	t, err := transitionTicket(ctx, tx.tx, ticketID, from, to, prURL, actorID, assumedRole, false)
+	t, notices, touched, err := transitionTicketEffects(ctx, tx.tx, ticketID, from, to, prURL, actorID, assumedRole, false)
 	if err == nil {
 		tx.touch(t.ID)
+		for _, id := range touched {
+			tx.touch(id)
+		}
+		tx.addStackedNotices(notices)
 	}
 	return t, err
 }
@@ -71,9 +96,13 @@ func (tx *Tx) TransitionTicket(ctx context.Context, ticketID string, from, to mo
 // transitions (finish_run/abandon/watchdog); it bypasses the dependency
 // blocker guard so delivered work is still recorded.
 func (tx *Tx) TransitionTicketSystem(ctx context.Context, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string) (model.Ticket, error) {
-	t, err := transitionTicket(ctx, tx.tx, ticketID, from, to, prURL, actorID, assumedRole, true)
+	t, notices, touched, err := transitionTicketEffects(ctx, tx.tx, ticketID, from, to, prURL, actorID, assumedRole, true)
 	if err == nil {
 		tx.touch(t.ID)
+		for _, id := range touched {
+			tx.touch(id)
+		}
+		tx.addStackedNotices(notices)
 	}
 	return t, err
 }

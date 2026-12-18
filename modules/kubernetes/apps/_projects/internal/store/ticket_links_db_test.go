@@ -130,7 +130,7 @@ func TestTicketRelationshipsAgainstPostgres(t *testing.T) {
 	`).Scan(&parentFK, &cascadeFKs, &setNullFKs); err != nil {
 		t.Fatal(err)
 	}
-	if parentFK != 1 || cascadeFKs != 2 || setNullFKs != 1 {
+	if parentFK != 1 || cascadeFKs != 2 || setNullFKs != 2 {
 		t.Fatalf("relationship foreign keys: parent=%d cascade=%d setnull=%d", parentFK, cascadeFKs, setNullFKs)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO tickets (project_id, number, key, title) VALUES ($1, 900, 'REL-900', 'x')`, proj.ID); err != nil {

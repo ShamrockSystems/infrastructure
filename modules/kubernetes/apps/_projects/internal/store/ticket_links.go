@@ -226,17 +226,35 @@ func recordTicketLinkChange(ctx context.Context, tx pgx.Tx, t linkChangeTarget, 
 }
 
 // unresolvedBlockers returns the ticket's blockers whose status is not
-// done/wontfix, ordered by key. These are exactly the dependencies that block
-// dispatch and forward transitions.
+// done/wontfix and that are not currently stack-satisfied, ordered by key.
+// These are the dependencies that block dispatch and forward transitions
+// other than done.
 func unresolvedBlockers(ctx context.Context, q querier, ticketID string) ([]model.TicketDependency, error) {
+	return unresolvedBlockersFor(ctx, q, ticketID, true)
+}
+
+// unresolvedBlockersFor returns unfinished blockers ordered by key. When
+// allowStacked is false (used when transitioning to done), even a satisfied
+// stacked edge still blocks until the blocker is done/wontfix.
+func unresolvedBlockersFor(ctx context.Context, q querier, ticketID string, allowStacked bool) ([]model.TicketDependency, error) {
 	rows, err := q.Query(ctx, `
 		SELECT b.key, b.title, b.status,
-		       EXISTS(SELECT 1 FROM agent_runs r WHERE r.ticket_id = b.id AND r.status IN `+activeRunStatusesSQL+`)
+		       EXISTS(SELECT 1 FROM agent_runs r WHERE r.ticket_id = b.id AND r.status IN `+activeRunStatusesSQL+`),
+		       d.stacked,
+		       `+stackSatisfiedSQL+`,
+		       d.stack_base_ref,
+		       d.stack_base_pr_url,
+		       d.stack_link_status
 		FROM ticket_dependencies d
 		JOIN tickets b ON b.id = d.blocker_id
-		WHERE d.ticket_id = $1 AND b.status NOT IN ('done', 'wontfix')
+		JOIN projects bp ON bp.id = b.project_id
+		LEFT JOIN pull_requests bpr ON bpr.ticket_id = b.id AND bpr.pr_url = d.stack_base_pr_url
+		LEFT JOIN ticket_dependencies bd ON bd.ticket_id = b.id AND bd.stacked
+		WHERE d.ticket_id = $1
+		  AND b.status NOT IN ('done', 'wontfix')
+		  AND (NOT $2 OR NOT `+stackSatisfiedSQL+`)
 		ORDER BY b.key
-	`, ticketID)
+	`, ticketID, allowStacked)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +262,7 @@ func unresolvedBlockers(ctx context.Context, q querier, ticketID string) ([]mode
 	var out []model.TicketDependency
 	for rows.Next() {
 		var d model.TicketDependency
-		if err := rows.Scan(&d.Key, &d.Title, &d.Status, &d.InFlight); err != nil {
+		if err := rows.Scan(&d.Key, &d.Title, &d.Status, &d.InFlight, &d.Stacked, &d.StackSatisfied, &d.StackBaseRef, &d.StackBasePRURL, &d.StackLinkStatus); err != nil {
 			return nil, err
 		}
 		d.Resolved = d.Status.SatisfiesDependency()
@@ -299,9 +317,17 @@ func listTicketSubtasks(ctx context.Context, q querier, ticketID string) ([]mode
 func listTicketBlockedBy(ctx context.Context, q querier, ticketID string) ([]model.TicketDependency, error) {
 	rows, err := q.Query(ctx, `
 		SELECT b.key, b.title, b.status,
-		       EXISTS(SELECT 1 FROM agent_runs r WHERE r.ticket_id = b.id AND r.status IN `+activeRunStatusesSQL+`)
+		       EXISTS(SELECT 1 FROM agent_runs r WHERE r.ticket_id = b.id AND r.status IN `+activeRunStatusesSQL+`),
+		       d.stacked,
+		       `+stackSatisfiedSQL+`,
+		       d.stack_base_ref,
+		       d.stack_base_pr_url,
+		       d.stack_link_status
 		FROM ticket_dependencies d
 		JOIN tickets b ON b.id = d.blocker_id
+		JOIN projects bp ON bp.id = b.project_id
+		LEFT JOIN pull_requests bpr ON bpr.ticket_id = b.id AND bpr.pr_url = d.stack_base_pr_url
+		LEFT JOIN ticket_dependencies bd ON bd.ticket_id = b.id AND bd.stacked
 		WHERE d.ticket_id = $1
 		ORDER BY b.key
 	`, ticketID)
@@ -312,7 +338,7 @@ func listTicketBlockedBy(ctx context.Context, q querier, ticketID string) ([]mod
 	var out []model.TicketDependency
 	for rows.Next() {
 		var d model.TicketDependency
-		if err := rows.Scan(&d.Key, &d.Title, &d.Status, &d.InFlight); err != nil {
+		if err := rows.Scan(&d.Key, &d.Title, &d.Status, &d.InFlight, &d.Stacked, &d.StackSatisfied, &d.StackBaseRef, &d.StackBasePRURL, &d.StackLinkStatus); err != nil {
 			return nil, err
 		}
 		d.Resolved = d.Status.SatisfiesDependency()
@@ -324,9 +350,18 @@ func listTicketBlockedBy(ctx context.Context, q querier, ticketID string) ([]mod
 func listTicketBlocks(ctx context.Context, q querier, ticketID string) ([]model.TicketDependency, error) {
 	rows, err := q.Query(ctx, `
 		SELECT t.key, t.title, t.status,
-		       EXISTS(SELECT 1 FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN `+activeRunStatusesSQL+`)
+		       EXISTS(SELECT 1 FROM agent_runs r WHERE r.ticket_id = t.id AND r.status IN `+activeRunStatusesSQL+`),
+		       d.stacked,
+		       `+stackSatisfiedSQL+`,
+		       d.stack_base_ref,
+		       d.stack_base_pr_url,
+		       d.stack_link_status
 		FROM ticket_dependencies d
 		JOIN tickets t ON t.id = d.ticket_id
+		JOIN tickets b ON b.id = d.blocker_id
+		JOIN projects bp ON bp.id = b.project_id
+		LEFT JOIN pull_requests bpr ON bpr.ticket_id = b.id AND bpr.pr_url = d.stack_base_pr_url
+		LEFT JOIN ticket_dependencies bd ON bd.ticket_id = b.id AND bd.stacked
 		WHERE d.blocker_id = $1
 		ORDER BY t.key
 	`, ticketID)
@@ -337,7 +372,7 @@ func listTicketBlocks(ctx context.Context, q querier, ticketID string) ([]model.
 	var out []model.TicketDependency
 	for rows.Next() {
 		var d model.TicketDependency
-		if err := rows.Scan(&d.Key, &d.Title, &d.Status, &d.InFlight); err != nil {
+		if err := rows.Scan(&d.Key, &d.Title, &d.Status, &d.InFlight, &d.Stacked, &d.StackSatisfied, &d.StackBaseRef, &d.StackBasePRURL, &d.StackLinkStatus); err != nil {
 			return nil, err
 		}
 		d.Resolved = d.Status.SatisfiesDependency()
@@ -386,7 +421,7 @@ func populateTicketRelations(ctx context.Context, q querier, t *model.Ticket) er
 	t.BlockedByKeys = nil
 	t.BlockedByCount = 0
 	for _, b := range t.BlockedBy {
-		if !b.Status.SatisfiesDependency() {
+		if !b.Status.SatisfiesDependency() && !b.StackSatisfied {
 			t.DependencyBlocked = true
 			t.BlockedByKeys = append(t.BlockedByKeys, b.Key)
 			t.BlockedByCount++
@@ -444,7 +479,12 @@ func populateTicketSummaries(ctx context.Context, q querier, tickets []model.Tic
 		SELECT d.ticket_id, b.key
 		FROM ticket_dependencies d
 		JOIN tickets b ON b.id = d.blocker_id
-		WHERE d.ticket_id = ANY($1) AND b.status NOT IN ('done', 'wontfix')
+		JOIN projects bp ON bp.id = b.project_id
+		LEFT JOIN pull_requests bpr ON bpr.ticket_id = b.id AND bpr.pr_url = d.stack_base_pr_url
+		LEFT JOIN ticket_dependencies bd ON bd.ticket_id = b.id AND bd.stacked
+		WHERE d.ticket_id = ANY($1)
+		  AND b.status NOT IN ('done', 'wontfix')
+		  AND NOT `+stackSatisfiedSQL+`
 		ORDER BY d.ticket_id, b.key
 	`, ids)
 	if err != nil {
@@ -749,6 +789,18 @@ func (s *Store) RemoveTicketDependency(ctx context.Context, ticketID, blockerKey
 	if err != nil {
 		return model.Ticket{}, err
 	}
+	var wasStacked bool
+	var prevLinkStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT stacked, stack_link_status
+		FROM ticket_dependencies WHERE ticket_id = $1 AND blocker_id = $2
+	`, subject.ID, blocker.ID).Scan(&wasStacked, &prevLinkStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Ticket{}, fmt.Errorf("%w: %s does not depend on %s", ErrNotFound, subject.Key, blocker.Key)
+	}
+	if err != nil {
+		return model.Ticket{}, err
+	}
 	tag, err := tx.Exec(ctx, `
 		DELETE FROM ticket_dependencies WHERE ticket_id = $1 AND blocker_id = $2
 	`, subject.ID, blocker.ID)
@@ -781,6 +833,19 @@ func (s *Store) RemoveTicketDependency(ctx context.Context, ticketID, blockerKey
 		return model.Ticket{}, err
 	}
 	s.notifyTicketsChanged(updated.ID)
+	if wasStacked {
+		msg := fmt.Sprintf("Stacked dependency %s -> %s removed.", subject.Key, blocker.Key)
+		if prevLinkStatus == StackLinkStatusLinked {
+			msg += " Projects does not automatically run gh stack unstack on GitHub—unstack manually there if desired."
+		}
+		s.postStackedDepNotices(ctx, []StackedDepNotice{{
+			ProjectID:    subject.ProjectID,
+			DependentID:  subject.ID,
+			DependentKey: subject.Key,
+			BlockerKey:   blocker.Key,
+			Content:      msg,
+		}})
+	}
 	return updated, nil
 }
 

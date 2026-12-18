@@ -176,6 +176,8 @@ func (s *Store) RecordPullRequestWebhookState(ctx context.Context, projectID, pr
 		return false, err
 	}
 	changed := false
+	var stackedNotices []StackedDepNotice
+	var stackedTouched []string
 	if baseRef != "" && (prev.BaseRef != baseRef || (baseSHA != "" && prev.BaseSHA != baseSHA)) {
 		sha := baseSHA
 		if sha == "" && prev.BaseRef == baseRef {
@@ -183,6 +185,22 @@ func (s *Store) RecordPullRequestWebhookState(ctx context.Context, projectID, pr
 		}
 		if _, err := tx.Exec(ctx, `UPDATE pull_requests SET base_ref = $2, base_sha = $3, updated_at = now() WHERE pr_url = $1`, url, baseRef, sha); err != nil {
 			return false, err
+		}
+		if prev.BaseRef != "" && prev.BaseRef != baseRef {
+			expectedBase, err := expectedBlockerBaseTx(ctx, tx, prev.TicketID)
+			if err != nil {
+				return false, err
+			}
+			if baseRef != expectedBase {
+				ns, ts, err := stackedBlockerPRNoticesTx(ctx, tx, prev.TicketID, prev.TicketKey, url, func(dep stackedDependentRow) string {
+					return fmt.Sprintf("Stacked blocker %s PR %s retargeted from %s to %s (expected %s). Dependent %s is re-blocked until this is inspected or unstacked. In-flight runs continue.", prev.TicketKey, url, prev.BaseRef, baseRef, expectedBase, dep.Key)
+				})
+				if err != nil {
+					return false, err
+				}
+				stackedNotices = append(stackedNotices, ns...)
+				stackedTouched = append(stackedTouched, ts...)
+			}
 		}
 		changed = true
 	}
@@ -202,7 +220,14 @@ func (s *Store) RecordPullRequestWebhookState(ctx context.Context, projectID, pr
 	if !changed {
 		return false, nil
 	}
-	return true, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	for _, id := range stackedTouched {
+		s.notifyTicketsChanged(id)
+	}
+	s.postStackedDepNotices(ctx, stackedNotices)
+	return true, nil
 }
 
 // ListStackPullRequests returns the stored open-PR rows of a project's
