@@ -10,11 +10,11 @@ import (
 )
 
 func TestOrchestratorPrompt(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
 	if strings.Contains(p, "{{") {
 		t.Fatal("unfilled placeholder")
 	}
-	for _, want := range []string{"get_capacity", "get_orchestration_brief infrastructure", "request_clarification", "dispatch_review", "dispatch_conflict_fix", "queued 3 runs", "trivial=true", "finish_run"} {
+	for _, want := range []string{"get_capacity", "get_orchestration_brief infrastructure", "request_clarification", "dispatch_review", "dispatch_conflict_fix", "queued 6 runs", "trivial=true", "finish_run"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("orchestrator prompt lacks %q", want)
 		}
@@ -28,7 +28,7 @@ func TestOrchestratorPrompt(t *testing.T) {
 }
 
 func TestOrchestratorPromptCanCreateSubTickets(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
 	if strings.Contains(p, "Don't create the sub-tickets yourself") {
 		t.Fatal("orchestrator prompt still forbids creating sub-tickets")
 	}
@@ -44,7 +44,7 @@ func TestOrchestratorPromptCanCreateSubTickets(t *testing.T) {
 }
 
 func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
 	if strings.Contains(p, "only when idle") {
 		t.Fatal("backlog step must not be restricted to fully idle passes")
 	}
@@ -63,7 +63,7 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 		"spare capacity",
 		// INFRA-118: spare capacity is dispatch slots left plus a tier with
 		// budget, so a pass that already dispatched some runs still looks.
-		"dispatch slots left: you have queued fewer than 3 runs in this pass",
+		"dispatch slots left: you have queued fewer than 6 runs in this pass",
 		"is not a reason to skip this step while slots remain",
 		"a tier with budget: get_capacity shows at least one tier with budget that a backlog ticket could fit",
 		"Skip this step only when the dispatch limit is used or no tier has budget",
@@ -108,7 +108,7 @@ func TestOrchestratorPromptBacklogMaintenance(t *testing.T) {
 // through finish_run alone (it posts the summary to the project channel), and
 // no longer asks for a project post_message with the same summary first.
 func TestOrchestratorPromptReportsOnce(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
 	iFinish := strings.Index(p, "## 3. Finish")
 	iRules := strings.Index(p, "## Rules")
 	if iFinish < 0 || iRules < iFinish {
@@ -160,8 +160,11 @@ func TestWorkerPromptExplainsWaiting(t *testing.T) {
 // TestOrchestratorPromptGolden pins the orchestrator prompt, including the
 // INFRA-75 conflict step and its place in the lettering. Regenerate with
 // go test ./internal/orchestration -run OrchestratorPromptGolden -update.
+// It renders with the production defaults (6 dispatches, 2 conflict fixes)
+// so the golden reads like the live prompt; the prompt itself only says
+// {{max_dispatches}}, never a fixed number (INFRA-118).
 func TestOrchestratorPromptGolden(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 3, 2)
+	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
 	golden := filepath.Join("testdata", "orchestrator_prompt.golden")
 	if *update {
 		if err := os.MkdirAll("testdata", 0o755); err != nil {
