@@ -24,6 +24,11 @@
 # not ignore them. The patch drops them on webhook submit, on dispatch
 # (work queued before) and in the reconcile sweep after restarts.
 #
+# Discord alerts (#nixbot, ./nixbot-notify.patch) cover main and merge-queue
+# branches (`gh-readonly-queue/*`, INFRA-125): merge-queue builds only alert
+# on a failed evaluation or build and link the PR parsed from `pr-<N>` in
+# the branch, so green queue builds stay silent.
+#
 #   GitHub --webhook--> Cloudflare (Access bypass, /webhooks/github only)
 #     -> hellebore tunnel -> Istio Gateway -> HTTPRoute nixbot.shamrock.systems
 #     -> Service nixbot-http (ClusterIP) -> VM :80 nginx -> nixbot (unix socket)
@@ -536,6 +541,10 @@ in
               IETS_CACHE_DIR = ietsEvalCache;
               NIXBOT_EFFECT_CHECKS = "0";
               NIXBOT_IGNORE_FORK_PRS = "1";
+              # The `"default"` sentinel means the repo's default branch only
+              # and can't be combined with patterns, so main is spelled out
+              # beside the merge-queue branches (INFRA-125).
+              NIXBOT_NOTIFY_BRANCHES = "main,gh-readonly-queue/*";
             };
           }
           (lib.mkIf (haveSecrets && discordWebhookEnabled) {
