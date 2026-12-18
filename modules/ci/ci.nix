@@ -205,7 +205,7 @@ in
           '';
 
       # Holds herdr's global agent guide to its 3 KB budget (it targets
-      # <= 2.5 KB) and requires every ~/.config/herdr/docs/* link in it to
+      # about 2.5 KB) and requires every ~/.config/herdr/docs/* link in it to
       # exist in the docs directory seeded beside it. Also holds the repo's
       # root AGENTS.md to 8 KB (it targets <= 6 KB) and requires every
       # docs/... path it names to exist under docs/.

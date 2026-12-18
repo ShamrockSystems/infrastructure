@@ -225,7 +225,7 @@ func SeedDefaults(ctx context.Context, pool *pgxpool.Pool, cfg SeedConfig) error
 				'herdr_run',
 				'worker',
 				'qwen:low',
-				'Run weekly Patch Tuesday flake bump in /home/shamrock/work/infrastructure: create topic branch, run nix flake update, verify nix flake check, create/update tracking ticket in project infrastructure, and open a PR as shamrock-agents[bot]. Never push to main or merge.',
+				'Run weekly Patch Tuesday flake bump in /home/shamrock/work/infrastructure: create topic branch, run nix flake update, verify nix flake check, create/update tracking ticket in project infrastructure, and open a PR as shamrock-agents[bot]. Never push to main, merge, enqueue, arm or approve: the Projects runner arms reviewed PRs, the operator approves, the merge queue merges.',
 				'forbid',
 				false
 			)
@@ -340,10 +340,11 @@ func defaultVirtualRoles() []model.VirtualRole {
 		},
 		{
 			// Reviews a PR and reports a verdict (finish_run). It comments
-			// on the PR through gh; approving and merging stay the
-			// operator's. finish_run applies the verdict to the ticket.
+			// on the PR through gh; the Projects runner arms reviewed PRs,
+			// the operator approves, the merge queue merges. finish_run
+			// applies the verdict to the ticket.
 			Name:        "reviewer",
-			Description: "Review agent: reads a ticket's pull request, comments on it, and reports a verdict; never approves, merges or pushes.",
+			Description: "Review agent: reads a ticket's pull request, comments on it, and reports a verdict; never approves, merges, enqueues, arms or pushes.",
 			Capabilities: []string{
 				model.CapDiscordPost,
 				model.CapDiscordPing,

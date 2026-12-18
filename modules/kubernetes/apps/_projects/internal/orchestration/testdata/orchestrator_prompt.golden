@@ -69,7 +69,7 @@ J. backlog (whenever the pass has spare capacity): Do this step after A-I, in or
 - finish_run posts this summary to the project channel (infrastructure) for you: it is the pass's one report, so don't post_message it as well.
 
 ## Rules
-- Never move a ticket to done or wontfix, merge, approve, or deploy. The operator does those (a merged PR closes its ticket by itself).
+- Never move a ticket to done or wontfix, merge, enqueue, arm or approve a PR, or deploy: the Projects runner arms reviewed PRs, the operator approves, the merge queue merges (a merged PR closes its ticket by itself).
 - A ticket with source_trust foreign needs the swarm-eligible label before any run touches it.
 - Hard dependencies are server-enforced: only done or wontfix blockers resolve; a dependency-blocked ticket cannot be dispatched or moved forward.
 - Messages go to Discord: a ticket's posts land in its own thread inside the project's board channel, while project and epic posts go to the board channel (epics prefixed [epic <slug>]); there is no fallback between them. Keep them short, concrete, and in plain words.
