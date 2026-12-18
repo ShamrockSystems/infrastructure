@@ -76,7 +76,7 @@ func TestCheckConflictFixRefusals(t *testing.T) {
 		{"other branch", "main", func(_ *model.Ticket, pr **model.PullRequest) { (*pr).HeadRef = "fix-things" }, true, `not "agent/infra-12"`},
 		{"another ticket's branch", "main", func(_ *model.Ticket, pr **model.PullRequest) { (*pr).HeadRef = "agent/infra-13" }, true, `not "agent/infra-12"`},
 		{"cross repo", "main", func(_ *model.Ticket, pr **model.PullRequest) { (*pr).CrossRepo = true }, true, "another repository"},
-		{"stacked PR", "main", func(_ *model.Ticket, pr **model.PullRequest) { (*pr).BaseRef = "agent/infra-11" }, true, "not the project's base branch"},
+		{"stacked PR", "main", func(_ *model.Ticket, pr **model.PullRequest) { (*pr).BaseRef = "agent/infra-11" }, true, "not the project's base branch \"main\" (stacked PRs are resolved manually; use GitHub's Rebase stack or gh stack rebase/push after dequeue)"},
 		{"native stack bottom layer", "main", func(_ *model.Ticket, pr **model.PullRequest) {
 			(*pr).Stack = &model.PRStack{Number: 223, Position: 1, Size: 3, BaseRef: "main"}
 		}, true, "layer 1 of stack #223"},

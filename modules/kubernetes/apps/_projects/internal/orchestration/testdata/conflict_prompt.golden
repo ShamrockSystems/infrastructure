@@ -36,4 +36,5 @@ What the PR probe saw (conflict-fix attempt 2 of 2):
 
 ## Rules
 - Follow the repository's AGENTS.md. No deploys, no switch/apply/tofu apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
+- Stacked PRs are refused by CheckConflictFix and handled manually (server-side Rebase stack or gh stack rebase + gh stack push after dequeue). If the PR's base branch (`main`) is another PR's branch rather than the project's base branch, stop, run git rebase --abort if started, push nothing, and finish_run failed — never improvise a cascade rebase. Fail closed when unsure.
 - Don't change the ticket's status, labels or body: finish_run does the bookkeeping.

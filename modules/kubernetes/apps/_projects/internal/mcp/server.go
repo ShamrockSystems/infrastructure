@@ -1147,7 +1147,7 @@ func (s *Server) registerOrchestrationTools() {
 		Name: "dispatch_conflict_fix",
 		Description: "Queue a worker to rebase an in-review ticket's conflicting pull request onto the base branch and update the same PR. " +
 			"The server writes the brief and enforces the rules: the PR must be the agents' own (branch agent/<key>, same repository, " +
-			"against the project's base branch, opened by shamrock-agents), foreign tickets need swarm-eligible, no sops files and at most " +
+			"against the project's base branch (no stacked PRs; those go to conflicts_manual), opened by shamrock-agents), foreign tickets need swarm-eligible, no sops files and at most " +
 			"8 conflicting files, no run in flight, at most 2 attempts per PR and never twice on the same head and base. " +
 			"The model is chosen by tier (2, or 3 for a retry). Refuses a ticket blocked by unfinished dependencies, listing the blockers. " +
 			"A refusal says why; 'manual' ones need a human, the others may pass later.",

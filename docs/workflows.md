@@ -182,6 +182,127 @@ refresh automatically after green main builds; only optionally switch to
 follow-up (https://github.com/Mic92/nixbot/issues/328) and when to drop the
 patch; re-check it when the nixbot input is next bumped.
 
+### Stacked PRs
+
+**Status (INFRA-145, 2026-12-18):** ordinary one-PR-per-ticket branches
+against `main` and hard `depends_on` gating remain the default. The
+initial conflict/ops policy below is enforced today (`CheckConflictFix`
+refuses stacked PRs as `conflicts_manual`, `store/arm.go` refuses non-`main`
+bases, and `gh stack` v0.3.0 is installed on `herdr`). Opt-in stacked
+dispatch (**INFRA-143**) and stack-aware review/arming/queue handling
+(**INFRA-144**) are approved directions, **not yet implemented**.
+
+**Rules (every surface):**
+
+- **One PR per layer** in a linear chain (small chain cap, recommended max
+  3). Subtasks stay on the existing parent-bundle / single-PR path.
+- **The operator approves every layer:** the `main` ruleset evaluates each
+  layer against `main` (required reviews, `nixbot/nix-eval`,
+  `nixbot/nix-build`), so stacking never reduces operator approvals.
+- **Agents never merge, enqueue, arm or approve.** Until INFRA-144 lands,
+  arming refuses stacked PRs and the operator enqueues stacks manually. The
+  approved direction for INFRA-144 is to arm only the top PR with
+  `enablePullRequestAutoMerge(includeStack:true)` once every layer is
+  agent-review-approved (never a bottom PR alone).
+- **Orchestrator discretion (how and why):** once INFRA-143 lands, stacking
+  is chosen at the orchestrator's discretion for explicit hard dependencies
+  whose blocker has an open non-draft PR on `agent/<key>` — weigh unblocking
+  dependent work earlier against cascade-rebase/CI churn and the same *N*
+  operator approvals.
+- **Stack linking is runner/operator-owned** via the `gh stack` extension on
+  `herdr` (with REST `POST /repos/{owner}/{repo}/stacks` as runner fallback).
+  Workers do not unilaterally link, restack or unstack PRs.
+- **Conflicts are manual (`conflicts_manual`):** `CheckConflictFix` refuses
+  any PR whose base is not the project's base branch. Agents never improvise
+  a cascade rebase.
+- **Fail closed when unsure:** if stack membership, base branch, queue state
+  or conflict scope is unclear, stop, abort any rebase, push nothing and
+  escalate to the operator.
+
+**INFRA-141 pilot findings (verified on this repo's ruleset):**
+
+- `gh stack` v0.3.0 works on `herdr` worktrees (`init`/`add`/`submit`/`link`/
+  `rebase`/`push`/`sync`, conflict continue/abort; `push`/`sync` use
+  `--force-with-lease`). `gh stack link <PRs>` links on GitHub without
+  populating local tracking.
+- `enablePullRequestAutoMerge(includeStack:true)` works as `shamrock-agents`
+  (API version `2026-03-10`). Arming the top covers all downstack layers;
+  arming the bottom covers only the bottom. `expectedHeadOid` is a
+  mutation-time guard only, and auto-merge persists across stack rebases
+  (so INFRA-144 must track its own diff/head identity).
+- A `main` move does **not** auto-rebase a stack. GitHub's server-side
+  **Rebase stack** rewrites all layer heads, updates the bottom base to new
+  `main`, retains approvals (`dismiss_stale_reviews_on_push=false`; review
+  commit SHAs remain old), and re-runs CI on every layer.
+- Running local `gh stack sync` after a server-side **Rebase stack** does
+  **not** fast-forward: it re-rebases and force-pushes different SHAs,
+  causing a second full CI rerun.
+- Pushing to a lower branch re-runs only lower CI and does **not** update
+  upper layers.
+- A partial merge (bottom PR alone) auto-retargets and auto-rebases/
+  force-pushes the remaining upper PRs onto `main` and deletes the merged
+  branch (`delete_branch_on_merge=true`).
+- Pushing to a queued branch is rejected with `GH006` until dequeued.
+- Merge queue (`max_entries_to_merge=16`, `max_entries_to_build=1`): a 3-PR
+  stack enters as 3 `MergeQueueEntry` rows, builds sequentially on the prior
+  queue head (`gh-readonly-queue/main/pr-<N>-<baseSHA>`), and merges
+  atomically. Closing/removing a middle layer removes upper layers from the
+  queue while lower layers keep merging.
+- **Not yet verified (explicit follow-ups):** REST
+  `PUT /pulls/{n}/merge-async` success path (pilot used UI "Enqueue stack"),
+  stacks larger than the ~24-entry queue buffer, actual failed-check
+  ejection, and `queue-failed` labeling on mapped Projects tickets.
+
+**Operator runbook — rebasing or resolving a conflicted stack:**
+
+1. **Check queue state first:** if any PR in the stack is in the merge
+   queue, remove/dequeue it before pushing (`GH006` blocks pushes to queued
+   branches).
+2. **Pick *one* rebase path (never combine blindly):**
+   - **Preferred for clean rebases / `main` moves — server-side:** click
+     **Rebase stack** in the GitHub merge box. All layer heads rewrite,
+     approvals persist (`dismiss_stale_reviews_on_push=false`), and CI
+     re-runs on every layer. Afterwards, **do not** run `gh stack sync` from
+     a worktree (that re-rebases and force-pushes again); fetch and reset
+     local branches to `origin/*` instead.
+   - **When conflicts need resolution — local `gh stack`:** in a clean
+     worktree tracking the stack, `git fetch origin`, run
+     `gh stack rebase` to walk each layer, resolve conflicts keeping both
+     sides' intent (never merge `secrets/` or `.sops.yaml` blindly; abort
+     with `gh stack rebase --abort` if unsure), verify touched checks and
+     `git range-diff` per layer, then run `gh stack push` (uses
+     `--force-with-lease`).
+3. **Wait for green CI** (`nixbot/nix-eval` + `nixbot/nix-build`) on every
+   layer. Note that pushing to a lower layer alone does not update upper
+   layers. Re-approve any layer whose diff changed.
+
+**Rollout and rollback:**
+
+- **Rollout order:** A (INFRA-141 pilot, done) → B (INFRA-142 read-only
+  stack awareness) → C (INFRA-143 opt-in stacked dispatch) → D (INFRA-144
+  stack-aware review/arming/queue) → E (this policy/docs PR, INFRA-145).
+  `shamrock.kubernetes.projects.armAutoMerge` stays dormant (`false`) until
+  explicitly enabled after INFRA-144.
+- **Rollback:** unstack open PRs via the GitHub UI (**Unstack**) or the
+  GitHub Stacks REST API (merged or queued PRs cannot be unstacked). Because
+  unstacking keeps each PR's current base branch, retarget upper PRs to
+  `main` (or rebase/merge sequentially) when reverting to ordinary
+  `depends_on` gating. Disable `armAutoMerge` if enabled.
+
+**Follow-up design (not in INFRA-145) — automated cascade-aware conflict
+fixes:** if automated conflict resolution for stacked PRs is wanted later,
+implement it as a separate tested ticket covering:
+
+- worktree and `gh stack` chain tracking (refusing to run `gh stack sync`
+  after a server-side Rebase stack);
+- per-branch exact `--force-with-lease=<branch>:$OLD` leases across every
+  layer (aborting if any branch moved or is queued/`GH006`);
+- stack-scoped attempt limits and head/base tracking (not just per-PR);
+- off-limits (`secrets/`, `.sops.yaml`) and file-count checks across the
+  whole stack, plus per-layer `git range-diff` verification;
+- coordinated abort (`git rebase --abort` / push nothing) if any layer
+  fails.
+
 ## Checklists
 
 - **New host:** add it to `modules/hosts.nix` (pick a platform aspect; set
