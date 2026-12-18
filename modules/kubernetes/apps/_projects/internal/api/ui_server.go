@@ -52,6 +52,7 @@ type UIServer struct {
 	// Test overrides for the store/lifecycle dependencies.
 	githubStore  githubEventStore
 	githubMerger githubTicketMerger
+	githubQueue  githubQueueHandler
 
 	// eventHub signals the Events page's live tails (SSE) when an event
 	// commits; nil disables GET /api/v1/events/stream. streams counts open

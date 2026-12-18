@@ -29,12 +29,21 @@ type githubEventStore interface {
 	FindGitHubTicket(ctx context.Context, projectID, prURL, branch string) (model.Ticket, bool, error)
 	WebhookDeliveryRedeliveryRequested(ctx context.Context, projectID, guid string) (bool, error)
 	EmitEventOnce(ctx context.Context, ev events.Event) (events.Event, bool, error)
+	QueueCheckFailures(ctx context.Context, ticketID string, limit int) ([]string, error)
 }
 
 // githubTicketMerger is the lifecycle action a merged pull_request.closed
 // event drives. *lifecycle.Service implements it; tests can fake it.
 type githubTicketMerger interface {
 	MarkMerged(ctx context.Context, key, prURL string) (bool, error)
+}
+
+// githubQueueHandler is the slice of *lifecycle.Service the merge-queue
+// events drive (INFRA-124): a failed dequeue labels the ticket queue-failed
+// and posts its reason, while a new head, enqueue or merged close clears it.
+type githubQueueHandler interface {
+	MarkQueueFailed(ctx context.Context, key, prURL, repo string, prNumber int, reason string, checks []string) (bool, error)
+	ClearQueueFailed(ctx context.Context, key string) (bool, error)
 }
 
 // ConfigureGitHubWebhook enables POST /webhooks/github with secret and the
@@ -69,6 +78,16 @@ func (s *UIServer) webhookStore() githubEventStore {
 func (s *UIServer) webhookMerger() githubTicketMerger {
 	if s.githubMerger != nil {
 		return s.githubMerger
+	}
+	if s.store == nil {
+		return nil
+	}
+	return lifecycle.New(s.store, s.discord)
+}
+
+func (s *UIServer) webhookQueue() githubQueueHandler {
+	if s.githubQueue != nil {
+		return s.githubQueue
 	}
 	if s.store == nil {
 		return nil
@@ -191,6 +210,15 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		"type", normalized.Type, "project", proj.Slug, "ticket", ticketKey,
 		"trust", string(normalized.TrustTier), "reconciled", reconciled, "inserted", inserted)
 
+	// Queue side effects run once per delivery: EmitEventOnce dedupes on the
+	// delivery GUID, so a replay neither re-posts the failure nor clears a
+	// label a later event set. MarkMerged below is unconditional and
+	// idempotent, so a merged close still recovers a crash between insert
+	// and close.
+	if inserted && hasTicket {
+		s.applyGitHubQueueEffects(r.Context(), st, normalized, ticket)
+	}
+
 	// A merged pull_request.closed drives MarkMerged. Call it even on a
 	// replayed delivery: MarkMerged is idempotent, so a retry after a crash
 	// between the event insert and the ticket transition still closes it.
@@ -205,6 +233,57 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+}
+
+// applyGitHubQueueEffects applies what a newly recorded merge-queue PR event
+// means for its ticket: a failed dequeue adds queue-failed and posts the
+// reason (with failing queue check names and a nixbot link); a synchronize,
+// enqueue or merged close clears the label. Failures are logged and leave
+// the accepted webhook response alone because the event is already in the
+// log; the orchestrator brief and ticket label/message are the observable
+// surface.
+func (s *UIServer) applyGitHubQueueEffects(ctx context.Context, st githubEventStore, n github.Normalized, ticket model.Ticket) {
+	qh := s.webhookQueue()
+	if qh == nil {
+		return
+	}
+	switch n.Type {
+	case events.TypeGithubPullRequestSynchronize, events.TypeGithubPullRequestEnqueued:
+		if _, err := qh.ClearQueueFailed(ctx, ticket.Key); err != nil {
+			slog.Warn("github webhook: clear queue-failed failed", "ticket", ticket.Key, "err", err)
+		}
+	case events.TypeGithubPullRequestClosed:
+		if n.Merged {
+			if _, err := qh.ClearQueueFailed(ctx, ticket.Key); err != nil {
+				slog.Warn("github webhook: clear queue-failed on merge failed", "ticket", ticket.Key, "err", err)
+			}
+		}
+	case events.TypeGithubPullRequestDequeued:
+		data, _ := n.Data.(events.PullRequestData)
+		reason := data.Reason
+		if queueDequeueMerged(reason) {
+			return
+		}
+		checks, err := st.QueueCheckFailures(ctx, ticket.ID, 10)
+		if err != nil {
+			slog.Warn("github webhook: queue check failures lookup failed", "ticket", ticket.Key, "err", err)
+			checks = nil
+		}
+		if _, err := qh.MarkQueueFailed(ctx, ticket.Key, n.PRURL, n.Repo, n.Number, reason, checks); err != nil {
+			slog.Warn("github webhook: mark queue-failed failed", "ticket", ticket.Key, "err", err)
+		}
+	}
+}
+
+// queueDequeueMerged reports whether a pull_request.dequeued reason means the
+// PR left the queue because it merged, not because it failed. Those values
+// must not add queue-failed.
+func queueDequeueMerged(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "MERGED", "ALREADY_MERGED":
+		return true
+	}
+	return false
 }
 
 func verifyGitHubSignature(header string, body, secret []byte) bool {

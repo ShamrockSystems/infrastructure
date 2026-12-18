@@ -28,6 +28,7 @@ func TestNormalizeFixtures(t *testing.T) {
 	const repoKey = "shamrocksystems/infrastructure"
 	const prURL = "https://github.com/ShamrockSystems/infrastructure/pull/135"
 	const mergedSHA = "merge789mergedsha"
+	const queueBranchFixture = "gh-readonly-queue/main/pr-135-abc123def456"
 
 	tests := []struct {
 		fixture      string
@@ -78,6 +79,30 @@ func TestNormalizeFixtures(t *testing.T) {
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
 		},
 		{
+			fixture: "pull_request_enqueued.json", event: EventPullRequest,
+			wantType: events.TypeGithubPullRequestEnqueued, wantTrust: model.TrustInternal,
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-agents[bot]", Branch: "agent/infra-55"},
+			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
+		},
+		{
+			fixture: "pull_request_dequeued.json", event: EventPullRequest,
+			wantType: events.TypeGithubPullRequestDequeued, wantTrust: model.TrustInternal,
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-ci[bot]", Branch: "agent/infra-55", Reason: "CI_FAILURE"},
+			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
+		},
+		{
+			fixture: "pull_request_auto_merge_enabled.json", event: EventPullRequest,
+			wantType: events.TypeGithubPullRequestAutoMergeEnabled, wantTrust: model.TrustInternal,
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "shamrock-agents[bot]", Branch: "agent/infra-55"},
+			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
+		},
+		{
+			fixture: "pull_request_auto_merge_disabled.json", event: EventPullRequest,
+			wantType: events.TypeGithubPullRequestAutoMergeDisabled, wantTrust: model.TrustOperator,
+			wantData:  events.PullRequestData{Number: 135, HeadSHA: "abc123headsha456", Actor: "GreenCappuccino", Branch: "agent/infra-55"},
+			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
+		},
+		{
 			fixture: "pull_request_review_submitted.json", event: EventPullRequestReview,
 			wantType: events.TypeGithubPullRequestReviewSubmitted, wantTrust: model.TrustInternal,
 			wantData:  events.PullRequestReviewData{State: "approved"},
@@ -94,6 +119,18 @@ func TestNormalizeFixtures(t *testing.T) {
 			wantType: events.TypeGithubCheckSuiteCompleted, wantTrust: model.TrustInternal,
 			wantData:  events.CheckData{Name: "Shamrock CI", Conclusion: "failure", HeadSHA: "abc123headsha456"},
 			wantPRURL: prURL, wantBranch: "agent/infra-55", wantNumber: 135,
+		},
+		{
+			fixture: "check_run_queue_failed.json", event: EventCheckRun,
+			wantType: events.TypeGithubCheckRunCompleted, wantTrust: model.TrustInternal,
+			wantData:  events.CheckData{Name: "nixbot/nix-build", Conclusion: "failure", HeadSHA: "abc123def456", QueueBranch: queueBranchFixture},
+			wantPRURL: prURL, wantBranch: queueBranchFixture, wantNumber: 135,
+		},
+		{
+			fixture: "check_suite_queue_completed.json", event: EventCheckSuite,
+			wantType: events.TypeGithubCheckSuiteCompleted, wantTrust: model.TrustInternal,
+			wantData:  events.CheckData{Name: "Shamrock CI", Conclusion: "failure", HeadSHA: "abc123def456", QueueBranch: queueBranchFixture},
+			wantPRURL: prURL, wantBranch: queueBranchFixture, wantNumber: 135,
 		},
 		{
 			fixture: "issue_comment_created.json", event: EventIssueComment,
@@ -182,9 +219,15 @@ func TestMarkReconciledFixtures(t *testing.T) {
 		{"pull_request_reopened.json", EventPullRequest},
 		{"pull_request_synchronize.json", EventPullRequest},
 		{"pull_request_ready_for_review.json", EventPullRequest},
+		{"pull_request_enqueued.json", EventPullRequest},
+		{"pull_request_dequeued.json", EventPullRequest},
+		{"pull_request_auto_merge_enabled.json", EventPullRequest},
+		{"pull_request_auto_merge_disabled.json", EventPullRequest},
 		{"pull_request_review_submitted.json", EventPullRequestReview},
 		{"check_run_completed.json", EventCheckRun},
+		{"check_run_queue_failed.json", EventCheckRun},
 		{"check_suite_completed.json", EventCheckSuite},
+		{"check_suite_queue_completed.json", EventCheckSuite},
 		{"issue_comment_created.json", EventIssueComment},
 		{"push.json", EventPush},
 	}
@@ -263,6 +306,66 @@ func TestNormalizePingAndUnsupported(t *testing.T) {
 	}
 }
 
+func TestPullRequestReasonBounded(t *testing.T) {
+	long := strings.Repeat("A", maxPullRequestReason+20)
+	body := `{"action":"dequeued","reason":"` + long + `","pull_request":{"number":135,"html_url":"https://github.com/ShamrockSystems/infrastructure/pull/135","head":{"ref":"agent/infra-55","sha":"sha"}},"repository":{"full_name":"ShamrockSystems/infrastructure"},"sender":{"login":"shamrock-ci[bot]"}}`
+	n, handled, err := Normalize(EventPullRequest, []byte(body), testOperatorLogin)
+	if err != nil || !handled {
+		t.Fatalf("Normalize: handled=%v err=%v", handled, err)
+	}
+	data, ok := n.Data.(events.PullRequestData)
+	if !ok {
+		t.Fatalf("data type = %T", n.Data)
+	}
+	if len([]rune(data.Reason)) != maxPullRequestReason {
+		t.Fatalf("reason length = %d, want %d", len([]rune(data.Reason)), maxPullRequestReason)
+	}
+	if data.Reason != long[:maxPullRequestReason] {
+		t.Fatalf("reason = %q", data.Reason)
+	}
+}
+
+func TestMergeQueueBranchMapping(t *testing.T) {
+	cases := map[string]int{
+		"gh-readonly-queue/main/pr-135-abcdef123456":        135,
+		"gh-readonly-queue/release/1.2/pr-7-0123abcd":       7,
+		"gh-readonly-queue/main/pr-42-0123456789abcdef0123": 42,
+		"gh-readonly-queue/main/pr-135":                     0,
+		"gh-readonly-queue/main/pr-x-abc":                   0,
+		"gh-readonly-queue/main/pr-0-abc":                   0,
+		"gh-readonly-queue/main/pr-135-nothex":              0,
+		"agent/infra-55":                                    0,
+		"":                                                  0,
+	}
+	for branch, want := range cases {
+		if got := mergeQueuePRNumber(branch); got != want {
+			t.Errorf("mergeQueuePRNumber(%q) = %d, want %d", branch, got, want)
+		}
+	}
+
+	// A queue-branch check without pull_requests maps to PR N; one whose branch
+	// does not match the queue pattern stays unattached.
+	body := `{"action":"completed","check_run":{"name":"nixbot/nix-build","conclusion":"failure","head_sha":"abc","head_branch":"gh-readonly-queue/main/pr-135-abcdef","pull_requests":[],"app":{"name":"Shamrock CI"}},"repository":{"full_name":"ShamrockSystems/infrastructure"},"sender":{"login":"shamrock-ci[bot]"}}`
+	n, handled, err := Normalize(EventCheckRun, []byte(body), testOperatorLogin)
+	if err != nil || !handled {
+		t.Fatalf("queue check: handled=%v err=%v", handled, err)
+	}
+	if n.Number != 135 || n.PRURL != "https://github.com/ShamrockSystems/infrastructure/pull/135" {
+		t.Fatalf("queue check mapping = number %d url %q", n.Number, n.PRURL)
+	}
+	if !strings.Contains(n.Data.(events.CheckData).QueueBranch, "gh-readonly-queue/main/pr-135-abcdef") {
+		t.Fatalf("queue branch not recorded: %+v", n.Data)
+	}
+	bad := strings.Replace(body, "gh-readonly-queue/main/pr-135-abcdef", "gh-readonly-queue/main/pr-135", 1)
+	badN, handled, err := Normalize(EventCheckRun, []byte(bad), testOperatorLogin)
+	if err != nil || !handled {
+		t.Fatalf("bad queue check: handled=%v err=%v", handled, err)
+	}
+	if badN.Number != 0 || badN.PRURL != "" {
+		t.Fatalf("malformed queue branch mapped to %d %q", badN.Number, badN.PRURL)
+	}
+}
+
 func TestClassifyTrust(t *testing.T) {
 	tests := []struct {
 		login, assoc, operator string
@@ -326,9 +429,12 @@ func TestNormalizedDataHasNoRawPayload(t *testing.T) {
 	fixtures := map[string]string{
 		"pull_request_opened.json":           EventPullRequest,
 		"pull_request_closed_merged.json":    EventPullRequest,
+		"pull_request_dequeued.json":         EventPullRequest,
 		"pull_request_review_submitted.json": EventPullRequestReview,
 		"check_run_completed.json":           EventCheckRun,
+		"check_run_queue_failed.json":        EventCheckRun,
 		"check_suite_completed.json":         EventCheckSuite,
+		"check_suite_queue_completed.json":   EventCheckSuite,
 		"issue_comment_created.json":         EventIssueComment,
 		"push.json":                          EventPush,
 	}

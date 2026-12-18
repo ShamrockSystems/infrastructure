@@ -24,8 +24,14 @@ const LabelMergeConflict = "merge-conflict"
 // ticket that carries it.
 const LabelMergeConflictManual = "merge-conflict-manual"
 
+// LabelQueueFailed marks a ticket whose PR was removed from the merge queue
+// for a failure (INFRA-124). The webhook handler sets it and clears it on a
+// new head, enqueue, or a merged close; the orchestrator brief lists
+// in_review tickets carrying it.
+const LabelQueueFailed = "queue-failed"
+
 // ServerManagedLabels are the labels only the server sets.
-var ServerManagedLabels = []string{LabelMergeConflict}
+var ServerManagedLabels = []string{LabelMergeConflict, LabelQueueFailed}
 
 // IsServerManagedLabel reports whether only the server may add or remove l.
 func IsServerManagedLabel(l string) bool {

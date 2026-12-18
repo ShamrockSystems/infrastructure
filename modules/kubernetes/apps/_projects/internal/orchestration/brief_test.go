@@ -411,6 +411,79 @@ func TestBuildBriefConflictOrdering(t *testing.T) {
 	}
 }
 
+func TestBuildBriefQueueFailedList(t *testing.T) {
+	fs := newFakeBriefStore()
+	old := briefNow.Add(-2 * time.Hour)
+	prURL := "https://github.com/Example/Repo/pull/7"
+	mk := func(id, key string, status model.TicketStatus, labels ...string) model.Ticket {
+		tk := model.Ticket{
+			ID: id, ProjectID: "p-1", ProjectSlug: "infra", Key: key, Title: key, Status: status,
+			Priority: "medium", Labels: labels, PRURL: prURL, SourceTrust: model.TrustInternal,
+			CreatedAt: old, UpdatedAt: old,
+		}
+		fs.tickets = append(fs.tickets, tk)
+		fs.transitions[tk.ID] = old
+		return tk
+	}
+	prFor := func(tk model.Ticket, mergeable model.Mergeable, files ...string) {
+		fs.prs[tk.ID] = model.PullRequest{
+			PRURL: prURL, TicketID: tk.ID, Number: 7,
+			HeadRef: "agent/" + strings.ToLower(tk.Key), HeadSHA: "head", BaseRef: "main", BaseSHA: "base",
+			Author: AgentPRAuthor, Mergeable: mergeable, ConflictFiles: files,
+			ConflictSince: ptrTime(old), CheckedAt: ptrTime(old),
+		}
+	}
+	queued := mk("qf", "QUEUE-1", model.StatusInReview, LabelQueueFailed, LabelReviewApproved)
+	prFor(queued, model.MergeableMergeable)
+	fs.messages[queued.ID] = []model.ChannelMessage{{
+		AuthorDisplay: "herdr-runner [watchdog]", TrustTier: model.TrustInternal,
+		Content: "**PR #7 removed from merge queue:** CI_FAILURE; failing checks: nixbot/nix-build",
+	}}
+	queuedConflict := mk("qfc", "QUEUE-2", model.StatusInReview, LabelQueueFailed, LabelReviewApproved)
+	prFor(queuedConflict, model.MergeableConflicting, "AGENTS.md")
+	readyLabeled := mk("qfr", "QUEUE-3", model.StatusReady, LabelQueueFailed)
+	_ = readyLabeled
+	unlabeled := mk("plain", "QUEUE-4", model.StatusInReview)
+	prFor(unlabeled, model.MergeableMergeable)
+
+	b, err := BuildBrief(context.Background(), fs, fs.project.Slug, time.Hour, DefaultConflictSettleAfter, briefNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := findItem(b.QueueFailed, queued.Key)
+	if it == nil {
+		t.Fatalf("queue-failed ticket missing from queue_failed: %+v", b.QueueFailed)
+	}
+	if !strings.Contains(it.Why, "removed from the merge queue") {
+		t.Fatalf("queue_failed why = %q", it.Why)
+	}
+	if !strings.Contains(it.LastMessage, "CI_FAILURE") || !strings.Contains(it.LastMessage, "nixbot/nix-build") {
+		t.Fatalf("queue_failed last message = %q", it.LastMessage)
+	}
+	if findItem(b.StaleReviews, queued.Key) != nil {
+		t.Fatalf("queue-failed ticket also listed in stale_reviews")
+	}
+	if findItem(b.QueueFailed, queuedConflict.Key) != nil || findItem(b.Conflicted, queuedConflict.Key) == nil {
+		t.Fatalf("conflicting queue-failed ticket should use the conflict path: queue_failed=%+v conflicted=%+v", b.QueueFailed, b.Conflicted)
+	}
+	for _, key := range []string{readyLabeled.Key, unlabeled.Key} {
+		if findItem(b.QueueFailed, key) != nil {
+			t.Fatalf("ticket %s wrongly listed in queue_failed", key)
+		}
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["queue_failed"]; !ok {
+		t.Fatalf("brief JSON lacks queue_failed: %s", raw)
+	}
+}
+
 func keysOfItems(items []Item) []string {
 	out := make([]string, len(items))
 	for i, it := range items {

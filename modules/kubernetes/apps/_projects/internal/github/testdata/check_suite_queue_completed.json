@@ -1,0 +1,25 @@
+{
+  "action": "completed",
+  "check_suite": {
+    "conclusion": "failure",
+    "head_sha": "abc123def456",
+    "head_branch": "gh-readonly-queue/main/pr-135-abc123def456",
+    "pull_requests": [],
+    "app": {
+      "name": "Shamrock CI"
+    }
+  },
+  "repository": {
+    "name": "infrastructure",
+    "full_name": "ShamrockSystems/infrastructure",
+    "html_url": "https://github.com/ShamrockSystems/infrastructure",
+    "url": "https://api.github.com/repos/ShamrockSystems/infrastructure",
+    "owner": {
+      "login": "ShamrockSystems"
+    }
+  },
+  "sender": {
+    "login": "shamrock-ci[bot]",
+    "type": "Bot"
+  }
+}

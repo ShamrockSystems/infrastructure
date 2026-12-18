@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,11 @@ type fakeGitHubStore struct {
 	gotPRURL   string
 	gotBranch  string
 	lookupHits int
+
+	queueChecks      []string
+	queueChecksErr   error
+	gotQueueTicketID string
+	queueCheckHits   int
 }
 
 func (f *fakeGitHubStore) FindGitHubProject(_ context.Context, repo string) (model.Project, bool, error) {
@@ -76,6 +82,15 @@ func (f *fakeGitHubStore) WebhookDeliveryRedeliveryRequested(_ context.Context, 
 		return false, f.markerErr
 	}
 	return f.redeliveryRequested[guid], nil
+}
+
+func (f *fakeGitHubStore) QueueCheckFailures(_ context.Context, ticketID string, _ int) ([]string, error) {
+	f.queueCheckHits++
+	f.gotQueueTicketID = ticketID
+	if f.queueChecksErr != nil {
+		return nil, f.queueChecksErr
+	}
+	return append([]string(nil), f.queueChecks...), nil
 }
 
 func (f *fakeGitHubStore) EmitEventOnce(_ context.Context, ev events.Event) (events.Event, bool, error) {
@@ -109,6 +124,29 @@ func (f *fakeMerger) MarkMerged(_ context.Context, key, prURL string) (bool, err
 		return false, f.err
 	}
 	return f.closed, nil
+}
+
+type fakeQueueHandler struct {
+	markCalls  []string
+	clearCalls []string
+	markErr    error
+	clearErr   error
+}
+
+func (f *fakeQueueHandler) MarkQueueFailed(_ context.Context, key, prURL, repo string, prNumber int, reason string, checks []string) (bool, error) {
+	f.markCalls = append(f.markCalls, key+" "+prURL+" "+repo+"#"+fmt.Sprint(prNumber)+" "+reason+" ["+strings.Join(checks, ",")+"]")
+	if f.markErr != nil {
+		return false, f.markErr
+	}
+	return true, nil
+}
+
+func (f *fakeQueueHandler) ClearQueueFailed(_ context.Context, key string) (bool, error) {
+	f.clearCalls = append(f.clearCalls, key)
+	if f.clearErr != nil {
+		return false, f.clearErr
+	}
+	return true, nil
 }
 
 func webhookFixture(t *testing.T, name string) []byte {
@@ -333,9 +371,15 @@ func TestGitHubWebhookReconciledAcrossFixtures(t *testing.T) {
 		{"pull_request_reopened.json", "pull_request"},
 		{"pull_request_synchronize.json", "pull_request"},
 		{"pull_request_ready_for_review.json", "pull_request"},
+		{"pull_request_enqueued.json", "pull_request"},
+		{"pull_request_dequeued.json", "pull_request"},
+		{"pull_request_auto_merge_enabled.json", "pull_request"},
+		{"pull_request_auto_merge_disabled.json", "pull_request"},
 		{"pull_request_review_submitted.json", "pull_request_review"},
 		{"check_run_completed.json", "check_run"},
+		{"check_run_queue_failed.json", "check_run"},
 		{"check_suite_completed.json", "check_suite"},
+		{"check_suite_queue_completed.json", "check_suite"},
 		{"issue_comment_created.json", "issue_comment"},
 		{"push.json", "push"},
 	}
@@ -599,9 +643,15 @@ func TestGitHubWebhookHandlesAllEventTypes(t *testing.T) {
 		wantData any
 	}{
 		{"pull_request_opened.json", "pull_request", events.TypeGithubPullRequestOpened, events.PullRequestData{}},
+		{"pull_request_enqueued.json", "pull_request", events.TypeGithubPullRequestEnqueued, events.PullRequestData{}},
+		{"pull_request_dequeued.json", "pull_request", events.TypeGithubPullRequestDequeued, events.PullRequestData{}},
+		{"pull_request_auto_merge_enabled.json", "pull_request", events.TypeGithubPullRequestAutoMergeEnabled, events.PullRequestData{}},
+		{"pull_request_auto_merge_disabled.json", "pull_request", events.TypeGithubPullRequestAutoMergeDisabled, events.PullRequestData{}},
 		{"pull_request_review_submitted.json", "pull_request_review", events.TypeGithubPullRequestReviewSubmitted, events.PullRequestReviewData{}},
 		{"check_run_completed.json", "check_run", events.TypeGithubCheckRunCompleted, events.CheckData{}},
+		{"check_run_queue_failed.json", "check_run", events.TypeGithubCheckRunCompleted, events.CheckData{}},
 		{"check_suite_completed.json", "check_suite", events.TypeGithubCheckSuiteCompleted, events.CheckData{}},
+		{"check_suite_queue_completed.json", "check_suite", events.TypeGithubCheckSuiteCompleted, events.CheckData{}},
 		{"issue_comment_created.json", "issue_comment", events.TypeGithubIssueCommentCreated, events.IssueCommentData{}},
 		{"push.json", "push", events.TypeGithubPush, events.PushData{}},
 	}
@@ -632,6 +682,158 @@ func TestGitHubWebhookHandlesAllEventTypes(t *testing.T) {
 			t.Fatalf("%s ticket mapping pr_url = %q, want %q", tc.fixture, st.gotPRURL, prURL)
 		}
 		_ = i
+	}
+}
+
+func TestGitHubWebhookQueueDequeueFailureAndReplay(t *testing.T) {
+	const prURL = "https://github.com/ShamrockSystems/infrastructure/pull/135"
+	st := &fakeGitHubStore{
+		project:     model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject:  true,
+		ticket:      model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55", PRURL: prURL},
+		hasTicket:   true,
+		queueChecks: []string{"nixbot/nix-build", "nixbot/nix-eval"},
+	}
+	qh := &fakeQueueHandler{}
+	s := newWebhookServer(webhookTestSecret, st, &fakeMerger{})
+	s.githubQueue = qh
+	body := webhookFixture(t, "pull_request_dequeued.json")
+	sig := signWebhook(body, webhookTestSecret)
+	for attempt := 0; attempt < 2; attempt++ {
+		rec := postWebhook(t, s, "pull_request", "delivery-dequeued-1", body, sig)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("attempt %d status = %d %s", attempt, rec.Code, rec.Body.String())
+		}
+	}
+	if len(st.events) != 1 {
+		t.Fatalf("replay stored %d events, want 1", len(st.events))
+	}
+	if len(st.inserted) != 2 || !st.inserted[0] || st.inserted[1] {
+		t.Fatalf("inserted flags = %v, want [true false]", st.inserted)
+	}
+	ev := st.events[0]
+	if ev.Type != events.TypeGithubPullRequestDequeued || ev.TicketID != "ticket-1" {
+		t.Fatalf("dequeued event = %+v", ev)
+	}
+	data := ev.Data.(events.PullRequestData)
+	if data.Reason != "CI_FAILURE" || data.Number != 135 {
+		t.Fatalf("dequeued data = %+v", data)
+	}
+	if st.gotQueueTicketID != "ticket-1" || st.queueCheckHits != 1 {
+		t.Fatalf("queue check lookup = ticket %q hits %d, want ticket-1 once", st.gotQueueTicketID, st.queueCheckHits)
+	}
+	if len(qh.markCalls) != 1 || qh.markCalls[0] != "INFRA-55 "+prURL+" ShamrockSystems/infrastructure#135 CI_FAILURE [nixbot/nix-build,nixbot/nix-eval]" {
+		t.Fatalf("MarkQueueFailed calls = %v", qh.markCalls)
+	}
+	if len(qh.clearCalls) != 0 {
+		t.Fatalf("dequeue failure cleared label: %v", qh.clearCalls)
+	}
+}
+
+func TestGitHubWebhookQueueDequeueMergedReasonsIgnored(t *testing.T) {
+	for _, reason := range []string{"MERGED", "ALREADY_MERGED", "already_merged"} {
+		t.Run(reason, func(t *testing.T) {
+			st := &fakeGitHubStore{
+				project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+				hasProject: true,
+				ticket:     model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+				hasTicket:  true,
+			}
+			qh := &fakeQueueHandler{}
+			s := newWebhookServer(webhookTestSecret, st, &fakeMerger{})
+			s.githubQueue = qh
+			body := bytes.Replace(webhookFixture(t, "pull_request_dequeued.json"), []byte(`"CI_FAILURE"`), []byte(`"`+reason+`"`), 1)
+			rec := postWebhook(t, s, "pull_request", "delivery-merged-"+reason, body, signWebhook(body, webhookTestSecret))
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
+			}
+			if len(qh.markCalls) != 0 || len(qh.clearCalls) != 0 || st.queueCheckHits != 0 {
+				t.Fatalf("merged dequeue side effects: mark=%v clear=%v checks=%d", qh.markCalls, qh.clearCalls, st.queueCheckHits)
+			}
+			if len(st.events) != 1 || st.events[0].Data.(events.PullRequestData).Reason != reason {
+				t.Fatalf("stored events = %+v", st.events)
+			}
+		})
+	}
+}
+
+func TestGitHubWebhookQueueClearEvents(t *testing.T) {
+	const prURL = "https://github.com/ShamrockSystems/infrastructure/pull/135"
+	st := &fakeGitHubStore{
+		project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject: true,
+		ticket:     model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55", PRURL: prURL},
+		hasTicket:  true,
+	}
+	qh := &fakeQueueHandler{}
+	merger := &fakeMerger{closed: true}
+	s := newWebhookServer(webhookTestSecret, st, merger)
+	s.githubQueue = qh
+	cases := []struct {
+		fixture  string
+		delivery string
+	}{
+		{"pull_request_synchronize.json", "d-clear-sync"},
+		{"pull_request_enqueued.json", "d-clear-enqueued"},
+		{"pull_request_closed_merged.json", "d-clear-merged"},
+	}
+	for _, tc := range cases {
+		body := webhookFixture(t, tc.fixture)
+		sig := signWebhook(body, webhookTestSecret)
+		for attempt := 0; attempt < 2; attempt++ {
+			rec := postWebhook(t, s, "pull_request", tc.delivery, body, sig)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("%s attempt %d status = %d %s", tc.fixture, attempt, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	if len(qh.clearCalls) != 3 {
+		t.Fatalf("clear calls = %v, want one per clear event and none on replays", qh.clearCalls)
+	}
+	for _, key := range qh.clearCalls {
+		if key != "INFRA-55" {
+			t.Fatalf("clear call key = %q", key)
+		}
+	}
+	if len(qh.markCalls) != 0 {
+		t.Fatalf("clear events marked queue-failed: %v", qh.markCalls)
+	}
+	if len(merger.calls) != 2 {
+		t.Fatalf("MarkMerged calls = %v, want original + replay", merger.calls)
+	}
+}
+
+func TestGitHubWebhookQueueFailureCheckLookupErrorStillMarks(t *testing.T) {
+	st := &fakeGitHubStore{
+		project:        model.Project{ID: "proj-1", Slug: "infrastructure"},
+		hasProject:     true,
+		ticket:         model.Ticket{ID: "ticket-1", ProjectID: "proj-1", Key: "INFRA-55"},
+		hasTicket:      true,
+		queueChecksErr: errors.New("event query failed"),
+	}
+	qh := &fakeQueueHandler{}
+	s := newWebhookServer(webhookTestSecret, st, &fakeMerger{})
+	s.githubQueue = qh
+	body := webhookFixture(t, "pull_request_dequeued.json")
+	rec := postWebhook(t, s, "pull_request", "d-queue-check-err", body, signWebhook(body, webhookTestSecret))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
+	}
+	if len(qh.markCalls) != 1 || !strings.HasSuffix(qh.markCalls[0], "CI_FAILURE []") {
+		t.Fatalf("MarkQueueFailed calls = %v, want nil checks after lookup error", qh.markCalls)
+	}
+}
+
+func TestQueueDequeueMergedReasons(t *testing.T) {
+	for _, reason := range []string{"MERGED", "merged", "ALREADY_MERGED", " already_merged "} {
+		if !queueDequeueMerged(reason) {
+			t.Errorf("queueDequeueMerged(%q) = false, want true", reason)
+		}
+	}
+	for _, reason := range []string{"", "CI_FAILURE", "CI_TIMEOUT", "MERGE_CONFLICT", "MANUAL", "QUEUE_CLEARED"} {
+		if queueDequeueMerged(reason) {
+			t.Errorf("queueDequeueMerged(%q) = true, want false", reason)
+		}
 	}
 }
 

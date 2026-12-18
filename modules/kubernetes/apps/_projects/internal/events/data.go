@@ -22,16 +22,20 @@ const (
 
 	TypeMessagePosted = "message.posted"
 
-	TypeGithubPullRequestOpened          = "github.pull_request.opened"
-	TypeGithubPullRequestClosed          = "github.pull_request.closed"
-	TypeGithubPullRequestReopened        = "github.pull_request.reopened"
-	TypeGithubPullRequestSynchronize     = "github.pull_request.synchronize"
-	TypeGithubPullRequestReadyForReview  = "github.pull_request.ready_for_review"
-	TypeGithubPullRequestReviewSubmitted = "github.pull_request_review.submitted"
-	TypeGithubCheckRunCompleted          = "github.check_run.completed"
-	TypeGithubCheckSuiteCompleted        = "github.check_suite.completed"
-	TypeGithubIssueCommentCreated        = "github.issue_comment.created"
-	TypeGithubPush                       = "github.push"
+	TypeGithubPullRequestOpened            = "github.pull_request.opened"
+	TypeGithubPullRequestClosed            = "github.pull_request.closed"
+	TypeGithubPullRequestReopened          = "github.pull_request.reopened"
+	TypeGithubPullRequestSynchronize       = "github.pull_request.synchronize"
+	TypeGithubPullRequestReadyForReview    = "github.pull_request.ready_for_review"
+	TypeGithubPullRequestEnqueued          = "github.pull_request.enqueued"
+	TypeGithubPullRequestDequeued          = "github.pull_request.dequeued"
+	TypeGithubPullRequestAutoMergeEnabled  = "github.pull_request.auto_merge_enabled"
+	TypeGithubPullRequestAutoMergeDisabled = "github.pull_request.auto_merge_disabled"
+	TypeGithubPullRequestReviewSubmitted   = "github.pull_request_review.submitted"
+	TypeGithubCheckRunCompleted            = "github.check_run.completed"
+	TypeGithubCheckSuiteCompleted          = "github.check_suite.completed"
+	TypeGithubIssueCommentCreated          = "github.issue_comment.created"
+	TypeGithubPush                         = "github.push"
 	// TypeGithubPullRequestMergeability is synthetic: the runner's PR probe
 	// (INFRA-73) saw a PR start or stop conflicting with its base, or its
 	// conflicting files change. GitHub sends no webhook for that.
@@ -130,6 +134,7 @@ type MessagePostedData struct {
 // PullRequestData is the payload of github.pull_request.*. MergeSHA is the
 // merge commit SHA from pull_request.merge_commit_sha, set on merged PRs;
 // Actor is the webhook sender login (falling back to the PR author).
+// Reason is the merge-queue removal reason (bounded by normalize, INFRA-124).
 // Reconciled marks a recovered event recorded from a reconciler-requested
 // redelivery (INFRA-98).
 type PullRequestData struct {
@@ -139,6 +144,7 @@ type PullRequestData struct {
 	MergeSHA   string `json:"merge_sha,omitempty"`
 	Actor      string `json:"actor,omitempty"`
 	Branch     string `json:"branch,omitempty"`
+	Reason     string `json:"reason,omitempty"`
 	Reconciled bool   `json:"reconciled,omitempty"`
 }
 
@@ -164,13 +170,16 @@ type PullRequestReviewData struct {
 }
 
 // CheckData is the payload of github.check_run.completed and
-// github.check_suite.completed. Reconciled is true when the event came from a
-// reconciler-requested webhook redelivery.
+// github.check_suite.completed. QueueBranch is set when the check ran on a
+// gh-readonly-queue/<base>/pr-<N>-<sha> merge-group branch (INFRA-124), so
+// queue failures can be tied to the PR and its ticket. Reconciled is true when
+// the event came from a reconciler-requested webhook redelivery.
 type CheckData struct {
-	Name       string `json:"name,omitempty"`
-	Conclusion string `json:"conclusion,omitempty"`
-	HeadSHA    string `json:"head_sha,omitempty"`
-	Reconciled bool   `json:"reconciled,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Conclusion  string `json:"conclusion,omitempty"`
+	HeadSHA     string `json:"head_sha,omitempty"`
+	QueueBranch string `json:"queue_branch,omitempty"`
+	Reconciled  bool   `json:"reconciled,omitempty"`
 }
 
 // IssueCommentData is the payload of github.issue_comment.created. Reconciled

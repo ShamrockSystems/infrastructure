@@ -14,6 +14,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"shamrock.systems/projects/internal/events"
@@ -92,6 +94,7 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 			MergeSHA: mergeSHA,
 			Actor:    login,
 			Branch:   n.Branch,
+			Reason:   clipPullRequestReason(firstNonEmpty(p.Reason, pr.Reason)),
 		}
 		return n, true, nil
 
@@ -127,16 +130,20 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 		n := base(p.Repository, eventName)
 		n.Type = events.TypeGithubCheckRunCompleted
 		n.Branch = cr.HeadBranch
+		queueBranch := ""
 		if len(cr.PullRequests) > 0 {
 			n.Number = cr.PullRequests[0].Number
 			if n.Branch == "" {
 				n.Branch = cr.PullRequests[0].Head.Ref
 			}
+		} else if num := mergeQueuePRNumber(cr.HeadBranch); num > 0 {
+			n.Number = num
+			queueBranch = strings.TrimSpace(cr.HeadBranch)
 		}
 		n.PRURL = BuildPRURL(n.Repo, n.Number)
 		n.Subject = subject(n.Repo, n.Number)
 		n.TrustTier = ClassifyTrust(p.Sender.Login, "", operatorLogin)
-		n.Data = events.CheckData{Name: cr.Name, Conclusion: cr.Conclusion, HeadSHA: cr.HeadSHA}
+		n.Data = events.CheckData{Name: cr.Name, Conclusion: cr.Conclusion, HeadSHA: cr.HeadSHA, QueueBranch: queueBranch}
 		return n, true, nil
 
 	case EventCheckSuite:
@@ -151,16 +158,20 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 		n := base(p.Repository, eventName)
 		n.Type = events.TypeGithubCheckSuiteCompleted
 		n.Branch = cs.HeadBranch
+		queueBranch := ""
 		if len(cs.PullRequests) > 0 {
 			n.Number = cs.PullRequests[0].Number
 			if n.Branch == "" {
 				n.Branch = cs.PullRequests[0].Head.Ref
 			}
+		} else if num := mergeQueuePRNumber(cs.HeadBranch); num > 0 {
+			n.Number = num
+			queueBranch = strings.TrimSpace(cs.HeadBranch)
 		}
 		n.PRURL = BuildPRURL(n.Repo, n.Number)
 		n.Subject = subject(n.Repo, n.Number)
 		n.TrustTier = ClassifyTrust(p.Sender.Login, "", operatorLogin)
-		n.Data = events.CheckData{Name: cs.App.Name, Conclusion: cs.Conclusion, HeadSHA: cs.HeadSHA}
+		n.Data = events.CheckData{Name: cs.App.Name, Conclusion: cs.Conclusion, HeadSHA: cs.HeadSHA, QueueBranch: queueBranch}
 		return n, true, nil
 
 	case EventIssueComment:
@@ -335,9 +346,52 @@ func pullRequestType(action string) string {
 		return events.TypeGithubPullRequestSynchronize
 	case "ready_for_review":
 		return events.TypeGithubPullRequestReadyForReview
+	case "enqueued":
+		return events.TypeGithubPullRequestEnqueued
+	case "dequeued":
+		return events.TypeGithubPullRequestDequeued
+	case "auto_merge_enabled":
+		return events.TypeGithubPullRequestAutoMergeEnabled
+	case "auto_merge_disabled":
+		return events.TypeGithubPullRequestAutoMergeDisabled
 	default:
 		return ""
 	}
+}
+
+// maxPullRequestReason bounds PullRequestData.Reason. GitHub's dequeue
+// reasons are short enum strings; the cap keeps an unexpected or malicious
+// value from bloating the event log and ticket message.
+const maxPullRequestReason = 64
+
+// clipPullRequestReason trims and bounds a webhook reason string.
+func clipPullRequestReason(raw string) string {
+	s := []rune(strings.TrimSpace(raw))
+	if len(s) > maxPullRequestReason {
+		s = s[:maxPullRequestReason]
+	}
+	return string(s)
+}
+
+var mergeQueueBranchPattern = regexp.MustCompile(`^gh-readonly-queue/(.+)/pr-([0-9]+)-([0-9a-fA-F]+)$`)
+
+// mergeQueuePRNumber parses PR N from a merge-group head branch
+// gh-readonly-queue/<base>/pr-<N>-<sha>. The branch names the merge group's
+// last PR, which is exact only while the queue's maximum group size is 1
+// (INFRA-121's initial setting); larger groups cannot be mapped from the
+// branch alone. A check_run/check_suite on the queue commit arrives with an
+// empty pull_requests list, so this is how its result attaches to PR N and
+// its ticket. No merge_group webhook subscription is needed for that.
+func mergeQueuePRNumber(branch string) int {
+	m := mergeQueueBranchPattern.FindStringSubmatch(strings.TrimSpace(branch))
+	if len(m) != 4 {
+		return 0
+	}
+	n, err := strconv.Atoi(m[2])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 func base(r repository, eventName string) Normalized {
@@ -429,6 +483,7 @@ type pullRequest struct {
 	Merged            bool   `json:"merged"`
 	MergeCommitSHA    string `json:"merge_commit_sha"`
 	AuthorAssociation string `json:"author_association"`
+	Reason            string `json:"reason"`
 	User              user   `json:"user"`
 	Head              head   `json:"head"`
 }
@@ -436,6 +491,7 @@ type pullRequest struct {
 type pullRequestPayload struct {
 	Action      string      `json:"action"`
 	Number      int         `json:"number"`
+	Reason      string      `json:"reason"`
 	PullRequest pullRequest `json:"pull_request"`
 	Repository  repository  `json:"repository"`
 	Sender      user        `json:"sender"`
