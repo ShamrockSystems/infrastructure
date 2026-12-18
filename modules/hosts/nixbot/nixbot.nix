@@ -29,6 +29,46 @@
 # on a failed evaluation or build and link the PR parsed from `pr-<N>` in
 # the branch, so green queue builds stay silent.
 #
+# PR builds and base refresh (./nixbot-base-refresh.patch, INFRA-129,
+# INFRA-130, INFRA-132; upstream follow-up
+# https://github.com/Mic92/nixbot/issues/328): nixbot builds a PR on
+# opened/synchronize/reopened and on edited when the base ref is retargeted,
+# not when main advances: a push to main builds only main (reusing the
+# merged PR's tree hash), and GitHub Re-run / `nbo build restart` re-runs the
+# recorded commit/eval rather than merging the new base. The opt-in
+# `[base_refresh]` config in the default branch's nixbot.toml (default off;
+# comments there and in docs/workflows.md) queues coalesced refreshes
+# through the normal pipeline with no new secret: after a green non-PR main
+# build (in mode near or all) one scan is debounced 90 s after the latest
+# green build and capped at 600 s from the first pending request, skipping
+# closed/merged/draft/fork/conflict PRs, reusable merge trees and failed
+# head+base+tree fingerprints; one persisted pending intent per PR (latest
+# base fetched at start); near-merge first then oldest request; at most one
+# active refresh per project, pausing while a non-refresh main build or a
+# deploy/render push effect runs; PR updates supersede and a main move
+# cancels/follows up once. Near-merge is the PR label ci:ready (configurable)
+# or an approving trusted review; mode near (default when enabled) refreshes
+# only near-merge PRs, mode all every eligible open PR, mode off on-demand
+# only. On-demand `/refresh` PR comments and
+# `POST /api/repos/<forge>/<owner>/<name>/pulls/<n>/refresh` from repo
+# writers/owner/member/collaborator, the PR author or a nixbot admin
+# coalesce into the same queue in any mode, bypass automatic filters and the
+# failed cache, and record skip reasons (unauthorized/fork PRs rejected);
+# GET .../refreshes and the repo/build UI show pending/active/skipped/failed
+# state. Projects adds ci:ready to the ticket's open non-draft PR as
+# shamrock-agents on review-approved, removes it on changes-requested, relies
+# on the automatic near-merge refresh after main moves, and posts a targeted
+# /refresh comment only when that PR is not marked, its last refresh failed,
+# or one was explicitly requested. Rollout: after deploy, enable on main's
+# nixbot.toml in mode off and verify /refresh on one PR, then mode near,
+# optionally mode all.
+#
+# The five patches below each say why and when to drop them in their header.
+# Base refresh: issue https://github.com/Mic92/nixbot/issues/328; re-check
+# the patch when the nixbot input is bumped (or drop it once upstream
+# implements opt-in base refresh with equivalent coalescing/caps/priority)
+# and update this note and the patch header at that bump.
+#
 #   GitHub --webhook--> Cloudflare (Access bypass, /webhooks/github only)
 #     -> hellebore tunnel -> Istio Gateway -> HTTPRoute nixbot.shamrock.systems
 #     -> Service nixbot-http (ClusterIP) -> VM :80 nginx -> nixbot (unix socket)
@@ -153,6 +193,9 @@ in
         patchedNixbot = pkgs.applyPatches {
           name = "nixbot-source-patched";
           src = inputs.nixbot;
+          # Each patch header says why and when to drop it; base-refresh's
+          # upstream follow-up is https://github.com/Mic92/nixbot/issues/328
+          # (re-check and update when the nixbot input is bumped).
           patches = [
             ./nixbot-eval-jobs.patch
             ./nixbot-effects-iets.patch
