@@ -1,0 +1,3310 @@
+Coalesced base-branch PR refresh scheduler (opt-in via the default
+branch's nixbot.toml `[base_refresh] enabled = true`; default off).
+Applied to the pinned nixbot after ./nixbot-ignore-fork-prs.patch by
+./nixbot.nix; see the note there.
+
+What it does / why: GitHub emits no event when a PR's base branch moves,
+so open PRs keep green check runs against an old main and `main` pushes
+only build `main` (reusing the merged PR's tree by tree hash). A green
+non-PR default-branch build now schedules one debounced scan per
+project+base (quiet 90 s after the latest build, capped at 600 s from the
+first; both configurable in `[base_refresh]`). Scans list open
+same-repository PRs targeting the default branch, skip closed/merged/
+draft/fork PRs, merge-conflict PRs, PRs whose current merge tree already
+has a reusable build, and PRs whose failed head+base+tree fingerprint
+matches, then persist one pending intent per PR keyed project+PR with no
+base SHA (migration 0039). The loop starts at most one refresh per
+project at a time, pauses while a non-refresh default-branch build or a
+deploy/render (kind=push) effect is pending/running, fetches the latest
+base when the refresh starts, and submits a normal PR `ChangeRequest`
+through the existing merge/eval/build/cancel pipeline (same head SHA
+checks and PR effects; effects_on_pull_requests stays false; no new
+secret or notify changes). A PR push/retarget/close supersedes its pending
+intent and active refresh; a main move during an active refresh
+cancels/supersedes it and leaves one follow-up pending intent for the
+newest base. A failed refresh records its fingerprint and is not
+auto-retried for the same head+base+tree until the tree changes (or an
+on-demand request, added separately). Pending intents and scan debounce
+state live in local Postgres tables, so they survive restarts.
+
+Tried/rejected: pushing a merge into every PR branch mutates agent
+branches and creates bot merge commits; a GitHub Actions fan-out has no
+fresh merge-tree evaluation API; `nbo build restart`/GitHub Re-run reuses
+the old recorded commit/eval and is not a base refresh. Triggering from
+raw `push` events without a green build would refresh against a red
+main; scheduling every main push would stack obsolete refreshes, so only
+green default-branch builds feed a coalesced debounced scan.
+
+Scope: this patch is the scheduler/queue only (INFRA-129). Near-merge
+selection/priority and the on-demand `/refresh` comment + endpoint are
+the follow-up patch (INFRA-130); the operator-approved rollout defaults
+to near-merge when that lands (mode near), with mode all opt-in only.
+
+Upstream: github:Mic92/nixbot has no opt-in base-refresh scheduler yet;
+the follow-up to propose this upstream is tracked in INFRA-132. Drop
+this patch when upstream implements opt-in PR base refresh with
+equivalent coalescing/caps (re-check at each bump of the nixbot input:
+the patch failing to apply is the reminder).
+
+diff --git a/nixbot/nixbot/after_build.py b/nixbot/nixbot/after_build.py
+index 0ac9ad2..9b5a22f 100644
+--- a/nixbot/nixbot/after_build.py
++++ b/nixbot/nixbot/after_build.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ import logging
+ from typing import TYPE_CHECKING
+ 
++from . import base_refresh
+ from .db import BuildStatus
+ from .db_gen import builds as q
+ from .db_gen import events as ev_q
+@@ -46,6 +47,20 @@ async def after_build(  # noqa: PLR0913
+                 _effects(o, event, build, worktree_path, credentials, reused),
+             )
+         await _step("schedules", build, o.refresh_schedules(event))
++        await _step(
++            "base-refresh", build, o.refresh_base(event, credentials)
++        )
++    await _step(
++        "base-refresh-outcome",
++        build,
++        base_refresh.build_settled(
++            o.pool,
++            build.id_,
++            status,
++            tree_hash=build.tree_hash,
++            error=build.error,
++        ),
++    )
+     await _step("deliveries", build, _deliveries(o, event, build, reused))
+     await _step("notify", build, _notify_build(o, event, build, status, reused))
+ 
+diff --git a/nixbot/nixbot/base_refresh.py b/nixbot/nixbot/base_refresh.py
+new file mode 100644
+index 0000000..eb45dd5
+--- /dev/null
++++ b/nixbot/nixbot/base_refresh.py
+@@ -0,0 +1,719 @@
++"""Coalesced pull-request base-branch refresh scheduler.
++
++Opt-in through `[base_refresh] enabled = true` in the default branch's
++`nixbot.toml`. A green non-PR default-branch build schedules one dirty
++scan per project+base, debounced `quiet_seconds` after the latest build
++and capped `max_delay_seconds` after the first pending request. A scan
++lists open same-repository PRs targeting the default branch, skips
++closed/merged/draft/fork PRs, PRs whose current merge tree already has a
++reusable build, and PRs whose failed fingerprint matches, then records
++one pending intent per PR (keyed project+PR, no base SHA).
++
++The loop starts at most one refresh per project at a time, pauses while
++a non-refresh default-branch build or a deploy/render effect is
++pending/running, fetches the latest base when the refresh starts, and
++submits a normal PR `ChangeRequest` (same merge/eval/build/cancel
++pipeline, head SHA checks and PR comment effects). A main move during
++an active refresh cancels/supersedes it and leaves one pending follow-up
++for the newest base. A failed refresh records its head+base+tree
++fingerprint and is not auto-retried until the tree changes (or an
++on-demand request arrives in a later patch).
++
++This is the opt-in part of the base-refresh scheduler; near-merge
++selection, priority and on-demand `/refresh` are separate follow-ups.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import logging
++import uuid
++from typing import TYPE_CHECKING
++
++import asyncpg
++
++from .db import BuildStatus
++from .db_gen import base_refresh as q
++from .db_gen import builds as builds_q
++from .forge import ForgeError
++from .gitrepo import MergeConflictError, pr_refspec
++from .repos import repo_info
++from .webhooks import ChangeRequest
++
++if TYPE_CHECKING:
++    from .db_gen.models import BaseRefreshScan, Project
++    from .events import ChangeEvent, RepoInfo
++    from .forge_pr import ForgePrClient, PullRequestInfo
++    from .gitrepo import FetchCredentials
++    from .orchestrator import Orchestrator
++    from .service import CIService
++
++logger = logging.getLogger(__name__)
++
++# Tick interval of the scheduler loop (seconds). Debounce and pause
++# deadlines are checked in SQL; this only bounds reaction latency.
++POLL_INTERVAL = 2.0
++# When a scan fails transiently (forge/network), leave it dirty and
++# retry after this delay instead of spinning every tick.
++SCAN_RETRY_DELAY = 30.0
++
++
++async def loop(service: CIService) -> None:
++    """Background loop: run one scheduler tick, then sleep."""
++    while True:
++        try:
++            await run_once(service)
++        except Exception:
++            logger.exception("base refresh tick failed")
++        await asyncio.sleep(POLL_INTERVAL)
++
++
++async def request_scan(
++    pool: asyncpg.Pool,
++    *,
++    project_id: int,
++    branch: str,
++    quiet_seconds: float,
++    max_delay_seconds: float,
++) -> None:
++    """A green default-branch build arrived: coalesce into the pending
++    debounced scan for project+branch."""
++    await q.request_base_refresh_scan(
++        pool,
++        project_id=project_id,
++        branch=branch,
++        quiet_seconds=quiet_seconds,
++        max_delay_seconds=max_delay_seconds,
++    )
++
++
++async def on_main_build_success(
++    o: Orchestrator,
++    event: ChangeEvent,
++    credentials: FetchCredentials | None = None,
++) -> None:
++    """Hook from after_build for a successful non-PR default-branch
++    build. No-op unless base_refresh is enabled in the default branch's
++    nixbot.toml."""
++    if (
++        event.pr_number is not None
++        or event.tag is not None
++        or event.branch != event.repo.default_branch
++    ):
++        return
++    config = await o.default_branch_repo_config(
++        event.repo, credentials=credentials
++    )
++    if not config.base_refresh.enabled:
++        return
++    superseded = await supersede_active_for_main_move(
++        o.pool, event.repo.id, event.commit_sha
++    )
++    for build_id in superseded:
++        await _cancel_build(o, build_id)
++    await request_scan(
++        o.pool,
++        project_id=event.repo.id,
++        branch=event.branch,
++        quiet_seconds=config.base_refresh.quiet_seconds,
++        max_delay_seconds=config.base_refresh.max_delay_seconds,
++    )
++
++
++async def _cancel_build(o: Orchestrator, build_id: int) -> None:
++    if o.cancel_build is not None:
++        await o.cancel_build(build_id)
++        return
++    cancel = o.cancel_events.get(build_id)
++    if cancel is not None:
++        cancel.set()
++        return
++    from .db_gen import maintenance as maintenance_q  # noqa: PLC0415
++
++    await maintenance_q.cancel_build(o.pool, id_=build_id)
++
++
++async def build_settled(
++    pool: asyncpg.Pool,
++    build_id: int,
++    status: str,
++    tree_hash: str | None = None,
++    error: str | None = None,
++) -> None:
++    """Record the terminal outcome of a build. Only the active refresh
++    build id is matched, so superseded/canceled stale builds do not
++    clear or overwrite a newer pending/active refresh."""
++    if status == BuildStatus.SUCCEEDED:
++        row = await q.finish_base_refresh_success(pool, build_id=build_id)
++        if row is not None:
++            logger.info(
++                "base refresh succeeded",
++                extra={
++                    "project_id": row.project_id,
++                    "pr": row.pr_number,
++                    "build_id": build_id,
++                },
++            )
++    elif status in (BuildStatus.FAILED, BuildStatus.CANCELLED):
++        row = await q.finish_base_refresh_failure(
++            pool, build_id=build_id, error=error or status
++        )
++        if row is not None:
++            logger.info(
++                "base refresh failed",
++                extra={
++                    "project_id": row.project_id,
++                    "pr": row.pr_number,
++                    "build_id": build_id,
++                    "status": status,
++                    "tree_hash": tree_hash,
++                },
++            )
++
++
++async def refresh_token_active(
++    pool: asyncpg.Pool,
++    *,
++    project_id: int,
++    pr_number: int | None,
++    token: str | None,
++) -> bool:
++    """Whether a refresh ChangeRequest still owns its active slot. A
++    stale request (superseded by a main move or PR update while queued)
++    must not start a build."""
++    if pr_number is None or token is None:
++        return True
++    row = await q.refresh_token_active(
++        pool, project_id=project_id, pr_number=pr_number, token=token
++    )
++    return row is not None
++
++
++async def attach_build(
++    pool: asyncpg.Pool,
++    *,
++    project_id: int,
++    pr_number: int | None,
++    token: str | None,
++    build_id: int,
++) -> bool:
++    """Link the active refresh slot to the build that will run it.
++    False when the token was superseded while the build was created."""
++    if pr_number is None or token is None:
++        return True
++    n = await q.attach_base_refresh_build(
++        pool,
++        build_id=build_id,
++        project_id=project_id,
++        pr_number=pr_number,
++        token=token,
++    )
++    return n > 0
++
++
++async def supersede_pr(
++    pool: asyncpg.Pool,
++    project_id: int,
++    pr_number: int,
++    *,
++    reason: str,
++) -> int | None:
++    """PR push/retarget/close supersedes its pending intent and active
++    refresh. Returns the active build id (to cancel) when one existed."""
++    async with pool.acquire() as conn, conn.transaction():
++        row = await q.get_base_refresh_for_update(
++            conn, project_id=project_id, pr_number=pr_number
++        )
++        if row is None:
++            return None
++        old_build_id = row.active_build_id
++        await q.clear_base_refresh(
++            conn,
++            project_id=project_id,
++            pr_number=pr_number,
++            skip_reason=reason,
++        )
++        return old_build_id
++
++
++async def supersede_active_for_main_move(
++    pool: asyncpg.Pool, project_id: int, main_sha: str
++) -> list[int]:
++    """Main moved: cancel/supersede the project's active refresh (if it
++    was for another base) and leave one pending follow-up intent."""
++    canceled: list[int] = []
++    async with pool.acquire() as conn, conn.transaction():
++        rows = await q.active_base_refreshes_for_project(
++            conn, project_id=project_id
++        )
++        for row in rows:
++            if row.active_base_sha == main_sha:
++                continue
++            if row.active_build_id is not None:
++                canceled.append(row.active_build_id)
++            await q.supersede_active_base_refresh(
++                conn, project_id=project_id, pr_number=row.pr_number
++            )
++    return canceled
++
++
++async def run_once(
++    service: CIService, *, forge_pr: ForgePrClient | None = None
++) -> None:
++    """One scheduler tick: recover orphaned active slots, run due scans,
++    then start at most one pending refresh per project."""
++    pool = service.pool
++    await _reconcile_active(service)
++    for scan in await q.due_base_refresh_scans(pool):
++        try:
++            await _run_scan(service, scan, forge_pr=forge_pr)
++        except Exception:
++            logger.exception(
++                "base refresh scan failed",
++                extra={"project_id": scan.project_id, "branch": scan.branch},
++            )
++            await q.defer_base_refresh_scan(
++                pool,
++                project_id=scan.project_id,
++                branch=scan.branch,
++                delay=SCAN_RETRY_DELAY,
++            )
++    await _start_pending(service, forge_pr=forge_pr)
++
++
++async def _reconcile_active(service: CIService) -> None:
++    """Recover active slots after a crash: settle rows whose build is
++    already terminal, and requeue an active slot whose change work item
++    vanished before creating a build."""
++    pool = service.pool
++    for row in await q.active_base_refreshes(pool):
++        if row.active_token is None:
++            continue
++        if row.active_build_id is not None:
++            build = await builds_q.get_build(pool, id_=row.active_build_id)
++            if build is None:
++                await q.release_base_refresh_active(
++                    pool,
++                    project_id=row.project_id,
++                    pr_number=row.pr_number,
++                    token=row.active_token,
++                    skip_reason="refresh build disappeared",
++                )
++                continue
++            if build.status in BuildStatus.TERMINAL:
++                await build_settled(
++                    pool,
++                    row.active_build_id,
++                    build.status,
++                    tree_hash=build.tree_hash,
++                    error=build.error or build.status,
++                )
++            continue
++        queued = await q.base_refresh_change_queued(pool, token=row.active_token)
++        if queued is None:
++            await q.release_base_refresh_active(
++                pool,
++                project_id=row.project_id,
++                pr_number=row.pr_number,
++                token=row.active_token,
++                skip_reason="refresh dispatch lost",
++            )
++
++
++async def _run_scan(
++    service: CIService,
++    scan: BaseRefreshScan,
++    *,
++    forge_pr: ForgePrClient | None,
++) -> None:
++    pool = service.pool
++    project = await service.repo_store.by_id(scan.project_id)
++    if project is None or not project.enabled:
++        await _finish_scan(service, scan)
++        return
++    info = repo_info(project)
++    forge = forge_pr or service.forge_pr
++    async with service.fetch_credentials(info) as credentials:
++        # Fetch the default branch first: repoToml and the base SHA
++        # must both be the latest at scan execution.
++        await service.orchestrator.repos.fetch(
++            info.key,
++            info.clone_url,
++            [f"+refs/heads/{info.default_branch}:refs/heads/{info.default_branch}"],
++            credentials,
++        )
++        config = await service.orchestrator.default_branch_repo_config(
++            info, credentials=credentials
++        )
++        if not config.base_refresh.enabled:
++            await _finish_scan(service, scan)
++            return
++        pulls = await forge.open_pull_requests(info)
++        eligible: list[PullRequestInfo] = []
++        for pull in pulls:
++            reason = _pull_skip_reason(pull, info.default_branch)
++            if reason is not None:
++                if reason != "other-base-branch":
++                    await q.clear_base_refresh_pending(
++                        pool,
++                        project_id=project.id_,
++                        pr_number=pull.number,
++                        skip_reason=reason,
++                    )
++                continue
++            eligible.append(pull)
++        if eligible:
++            refspecs = ["+refs/heads/*:refs/heads/*"] + [
++                pr_refspec(info.forge, pull.number) for pull in eligible
++            ]
++            await service.orchestrator.repos.fetch(
++                info.key, info.clone_url, refspecs, credentials
++            )
++            base_sha = await service.orchestrator.repos.rev_parse(
++                info.key, f"refs/heads/{info.default_branch}"
++            )
++            for pull in eligible:
++                await _scan_pull(
++                    service,
++                    info,
++                    pull,
++                    base_sha=base_sha,
++                    credentials=credentials,
++                )
++    await _finish_scan(service, scan)
++
++
++def _pull_skip_reason(pull: PullRequestInfo, default_branch: str) -> str | None:
++    if pull.base_ref != default_branch:
++        return "other-base-branch"
++    if not pull.open or pull.merged:
++        return "closed-or-merged"
++    if pull.draft:
++        return "draft"
++    if pull.is_fork:
++        return "fork"
++    if not pull.head_rev:
++        return "missing-head"
++    return None
++
++
++async def _scan_pull(
++    service: CIService,
++    info: RepoInfo,
++    pull: PullRequestInfo,
++    *,
++    base_sha: str,
++    credentials: FetchCredentials,
++) -> None:
++    pool = service.pool
++    try:
++        tree_hash = await _merge_tree(
++            service.orchestrator,
++            info,
++            pull.number,
++            base_sha=base_sha,
++            head_sha=pull.head_rev,
++            credentials=credentials,
++        )
++    except MergeConflictError as e:
++        await q.fail_pending_base_refresh(
++            pool,
++            project_id=info.id,
++            pr_number=pull.number,
++            head_sha=pull.head_rev,
++            base_sha=base_sha,
++            tree_hash=None,
++            error=str(e),
++            skip_reason="merge conflict",
++        )
++        return
++    if await _failed_fingerprint_matches(
++        pool,
++        info.id,
++        pull.number,
++        head_sha=pull.head_rev,
++        base_sha=base_sha,
++        tree_hash=tree_hash,
++    ):
++        await q.clear_base_refresh_pending(
++            pool,
++            project_id=info.id,
++            pr_number=pull.number,
++            skip_reason="failed refresh recorded",
++        )
++        return
++    if (
++        await builds_q.find_reusable_build(
++            pool, project_id=info.id, tree_hash=tree_hash
++        )
++        is not None
++    ):
++        await q.clear_base_refresh_pending(
++            pool,
++            project_id=info.id,
++            pr_number=pull.number,
++            skip_reason="reusable build",
++        )
++        return
++    await q.upsert_base_refresh_pending(
++        pool, project_id=info.id, pr_number=pull.number
++    )
++
++
++async def _finish_scan(service: CIService, scan: BaseRefreshScan) -> None:
++    await q.finish_base_refresh_scan(
++        service.pool,
++        project_id=scan.project_id,
++        branch=scan.branch,
++        last_requested_at=scan.last_requested_at,
++    )
++
++
++async def _failed_fingerprint_matches(  # noqa: PLR0913
++    pool: asyncpg.Pool,
++    project_id: int,
++    pr_number: int,
++    *,
++    head_sha: str,
++    base_sha: str,
++    tree_hash: str | None,
++) -> bool:
++    row = await q.get_base_refresh(
++        pool, project_id=project_id, pr_number=pr_number
++    )
++    if row is None or row.failed_at is None:
++        return False
++    return (
++        row.failed_head_sha == head_sha
++        and row.failed_base_sha == base_sha
++        and row.failed_tree_hash == tree_hash
++    )
++
++
++async def _merge_tree(  # noqa: PLR0913
++    o: Orchestrator,
++    info: RepoInfo,
++    pr_number: int,
++    *,
++    base_sha: str,
++    head_sha: str,
++    credentials: FetchCredentials,
++) -> str:
++    worktree = await o.repos.checkout_for_build(
++        info.key,
++        f"base-refresh-{pr_number}-{base_sha[:12]}-{head_sha[:12]}",
++        base_commit=base_sha,
++        head_commit=head_sha,
++        credentials=credentials,
++    )
++    try:
++        return await worktree.tree_hash()
++    finally:
++        await o.repos.remove_worktree(worktree)
++
++
++async def _start_pending(
++    service: CIService, *, forge_pr: ForgePrClient | None
++) -> None:
++    pool = service.pool
++    active_projects: set[int] = set()
++    for row in await q.pending_base_refreshes(pool):
++        if row.project_id in active_projects:
++            continue
++        if (
++            await q.project_has_active_base_refresh(
++                pool, project_id=row.project_id
++            )
++            is not None
++        ):
++            active_projects.add(row.project_id)
++            continue
++        # A dirty scan (including one still debouncing or retrying) owns
++        # the next latest-base pass; wait for it before starting a refresh.
++        if (
++            await q.project_has_dirty_base_refresh_scan(
++                pool, project_id=row.project_id
++            )
++            is not None
++        ):
++            continue
++        project = await service.repo_store.by_id(row.project_id)
++        if project is None or not project.enabled:
++            continue
++        info = repo_info(project)
++        if await _paused(pool, project):
++            continue
++        forge = forge_pr or service.forge_pr
++        try:
++            async with service.fetch_credentials(info) as credentials:
++                started = await _start_refresh(
++                    service,
++                    project,
++                    info,
++                    row.pr_number,
++                    credentials=credentials,
++                    forge=forge,
++                )
++        except ForgeError:
++            logger.warning(
++                "base refresh forge lookup failed",
++                extra={"project_id": project.id_, "pr": row.pr_number},
++                exc_info=True,
++            )
++            continue
++        if started:
++            active_projects.add(row.project_id)
++
++
++async def _paused(pool: asyncpg.Pool, project: Project) -> bool:
++    if (
++        await q.project_has_active_main_build(
++            pool, project_id=project.id_, branch=project.default_branch
++        )
++        is not None
++    ):
++        return True
++    return (
++        await q.project_has_active_push_effects(pool, project_id=project.id_)
++        is not None
++    )
++
++
++async def _start_refresh(  # noqa: C901, PLR0911, PLR0913
++    service: CIService,
++    project: Project,
++    info: RepoInfo,
++    pr_number: int,
++    *,
++    credentials: FetchCredentials,
++    forge: ForgePrClient,
++) -> bool:
++    pool = service.pool
++    repos = service.orchestrator.repos
++    await repos.fetch(
++        info.key,
++        info.clone_url,
++        [f"+refs/heads/{info.default_branch}:refs/heads/{info.default_branch}"],
++        credentials,
++    )
++    config = await service.orchestrator.default_branch_repo_config(
++        info, credentials=credentials
++    )
++    if not config.base_refresh.enabled:
++        await q.clear_base_refresh_pending(
++            pool,
++            project_id=project.id_,
++            pr_number=pr_number,
++            skip_reason="base refresh disabled",
++        )
++        return False
++    pull = await forge.pull_request(info, pr_number)
++    reason = _pull_skip_reason(pull, info.default_branch)
++    if reason is not None:
++        if reason != "other-base-branch":
++            await q.clear_base_refresh_pending(
++                pool,
++                project_id=project.id_,
++                pr_number=pr_number,
++                skip_reason=reason,
++            )
++        return False
++    if await _paused(pool, project):
++        return False
++    refspecs = [
++        "+refs/heads/*:refs/heads/*",
++        pr_refspec(info.forge, pr_number),
++    ]
++    await repos.fetch(info.key, info.clone_url, refspecs, credentials)
++    base_sha = await repos.rev_parse(
++        info.key, f"refs/heads/{info.default_branch}"
++    )
++    try:
++        tree_hash = await _merge_tree(
++            service.orchestrator,
++            info,
++            pr_number,
++            base_sha=base_sha,
++            head_sha=pull.head_rev,
++            credentials=credentials,
++        )
++    except MergeConflictError as e:
++        await q.fail_pending_base_refresh(
++            pool,
++            project_id=project.id_,
++            pr_number=pr_number,
++            head_sha=pull.head_rev,
++            base_sha=base_sha,
++            tree_hash=None,
++            error=str(e),
++            skip_reason="merge conflict",
++        )
++        return False
++    if await _failed_fingerprint_matches(
++        pool,
++        project.id_,
++        pr_number,
++        head_sha=pull.head_rev,
++        base_sha=base_sha,
++        tree_hash=tree_hash,
++    ):
++        await q.clear_base_refresh_pending(
++            pool,
++            project_id=project.id_,
++            pr_number=pr_number,
++            skip_reason="failed refresh recorded",
++        )
++        return False
++    if (
++        await builds_q.find_reusable_build(
++            pool, project_id=project.id_, tree_hash=tree_hash
++        )
++        is not None
++    ):
++        await q.clear_base_refresh_pending(
++            pool,
++            project_id=project.id_,
++            pr_number=pr_number,
++            skip_reason="reusable build",
++        )
++        return False
++    token = uuid.uuid4().hex
++    try:
++        claimed = await q.claim_base_refresh_active(
++            pool,
++            project_id=project.id_,
++            pr_number=pr_number,
++            token=token,
++            head_sha=pull.head_rev,
++            base_sha=base_sha,
++            tree_hash=tree_hash,
++        )
++    except asyncpg.UniqueViolationError:
++        # Another refresh in this project won the active slot.
++        return False
++    if claimed is None:
++        return False
++    change = ChangeRequest(
++        forge=info.forge,
++        forge_repo_id=project.forge_repo_id,
++        branch=pull.base_ref,
++        commit_sha=pull.head_rev,
++        pr_number=pr_number,
++        pr_author=pull.author,
++        base_sha=base_sha,
++        head_in_base_repo=not pull.is_fork,
++        head_ref=pull.head_ref,
++        refresh_token=token,
++    )
++    try:
++        await service.submit(change)
++    except Exception:
++        await q.release_base_refresh_active(
++            pool,
++            project_id=project.id_,
++            pr_number=pr_number,
++            token=token,
++            skip_reason="refresh dispatch failed",
++        )
++        raise
++    return True
+diff --git a/nixbot/nixbot/bootstrap.py b/nixbot/nixbot/bootstrap.py
+index 20c47d3..c2f908c 100644
+--- a/nixbot/nixbot/bootstrap.py
++++ b/nixbot/nixbot/bootstrap.py
+@@ -16,6 +16,7 @@ import asyncpg
+ import httpx
+ import uvicorn
+ 
++from . import base_refresh
+ from .api_tokens import ApiTokenStore
+ from .auth import (
+     AuthzConfig,
+@@ -328,6 +329,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
+     )
+     if reporter is not None:
+         orchestrator.reporter = RetryingReporter(reporter, service)
++    orchestrator.cancel_build = service.cancel_build
+ 
+     # Web application.
+     app = create_app(
+@@ -524,6 +526,7 @@ async def run_service(config: Config) -> None:
+         asyncio.create_task(_run_startup(service)),
+         asyncio.create_task(service.maintenance_loop()),
+         asyncio.create_task(service.scheduled_effects_loop()),
++        asyncio.create_task(base_refresh.loop(service)),
+         asyncio.create_task(service.work_loop()),
+     ]
+ 
+diff --git a/nixbot/nixbot/build_run.py b/nixbot/nixbot/build_run.py
+index 477c0a9..3118966 100644
+--- a/nixbot/nixbot/build_run.py
++++ b/nixbot/nixbot/build_run.py
+@@ -16,7 +16,7 @@ import shutil
+ import time
+ from typing import TYPE_CHECKING, Any
+ 
+-from . import db
++from . import base_refresh, db
+ from .after_build import after_build
+ from .build_scheduler import (
+     AttributeResult,
+@@ -252,6 +252,13 @@ async def _settle_aborted(
+         BuildResult(status, build.status_generation, []),
+         eval_success=None if status == BuildStatus.CANCELLED else False,
+     )
++    await base_refresh.build_settled(
++        o.pool,
++        build.id_,
++        status,
++        tree_hash=build.tree_hash,
++        error=error,
++    )
+     refreshed = await q.get_build(o.pool, id_=build.id_)
+     if refreshed is not None:
+         await o.deliver_events(event, refreshed)
+diff --git a/nixbot/nixbot/db_gen/base_refresh.py b/nixbot/nixbot/db_gen/base_refresh.py
+new file mode 100644
+index 0000000..d0ebd8d
+--- /dev/null
++++ b/nixbot/nixbot/db_gen/base_refresh.py
+@@ -0,0 +1,737 @@
++# Code generated by sqlc. DO NOT EDIT.
++# versions:
++#   sqlc v1.31.1
++#   sqlc-gen-better-python v0.9.0
++# source file: base_refresh.sql
++from __future__ import annotations
++
++__all__: collections.abc.Sequence[str] = (
++    "QueryResults",
++    "active_base_refreshes",
++    "active_base_refreshes_for_project",
++    "attach_base_refresh_build",
++    "base_refresh_change_queued",
++    "claim_base_refresh_active",
++    "clear_base_refresh",
++    "clear_base_refresh_pending",
++    "defer_base_refresh_scan",
++    "due_base_refresh_scans",
++    "fail_pending_base_refresh",
++    "finish_base_refresh_failure",
++    "finish_base_refresh_scan",
++    "finish_base_refresh_success",
++    "get_base_refresh",
++    "get_base_refresh_for_update",
++    "pending_base_refreshes",
++    "project_has_active_base_refresh",
++    "project_has_active_main_build",
++    "project_has_active_push_effects",
++    "project_has_dirty_base_refresh_scan",
++    "refresh_token_active",
++    "release_base_refresh_active",
++    "request_base_refresh_scan",
++    "supersede_active_base_refresh",
++    "upsert_base_refresh_pending",
++)
++
++import typing
++
++if typing.TYPE_CHECKING:
++    import asyncpg
++    import asyncpg.cursor
++    import collections.abc
++    import datetime
++
++    type QueryResultsArgsType = int | float | str | memoryview | datetime.date | datetime.time | datetime.datetime | datetime.timedelta | collections.abc.Sequence[QueryResultsArgsType] | None
++
++    type ConnectionLike = asyncpg.Connection[asyncpg.Record] | asyncpg.pool.PoolConnectionProxy[asyncpg.Record]
++
++from nixbot.db_gen import models
++
++
++REQUEST_BASE_REFRESH_SCAN: typing.Final[str] = """-- name: RequestBaseRefreshScan :one
++
++INSERT INTO base_refresh_scans (project_id, branch, dirty,
++    first_requested_at, last_requested_at, next_run_at)
++VALUES ($1::bigint, $2::text, TRUE,
++        now(), now(),
++        now() + make_interval(secs => $3::double precision))
++ON CONFLICT (project_id, branch) DO UPDATE SET
++    dirty = TRUE,
++    first_requested_at = CASE
++        WHEN base_refresh_scans.dirty THEN base_refresh_scans.first_requested_at
++        ELSE now()
++    END,
++    last_requested_at = now(),
++    next_run_at = LEAST(
++        (CASE
++            WHEN base_refresh_scans.dirty THEN base_refresh_scans.first_requested_at
++            ELSE now()
++        END) + make_interval(secs => $4::double precision),
++        now() + make_interval(secs => $3::double precision)
++    )
++RETURNING project_id, branch, dirty, first_requested_at, last_requested_at, next_run_at
++"""
++
++DUE_BASE_REFRESH_SCANS: typing.Final[str] = """-- name: DueBaseRefreshScans :many
++SELECT project_id, branch, dirty, first_requested_at, last_requested_at, next_run_at FROM base_refresh_scans
++WHERE dirty AND next_run_at <= now()
++ORDER BY next_run_at, project_id
++"""
++
++FINISH_BASE_REFRESH_SCAN: typing.Final[str] = """-- name: FinishBaseRefreshScan :execrows
++UPDATE base_refresh_scans SET dirty = FALSE
++WHERE project_id = $1::bigint
++  AND branch = $2::text
++  AND last_requested_at = $3::timestamptz
++  AND dirty = TRUE
++"""
++
++DEFER_BASE_REFRESH_SCAN: typing.Final[str] = """-- name: DeferBaseRefreshScan :exec
++UPDATE base_refresh_scans
++SET next_run_at = GREATEST(next_run_at,
++    now() + make_interval(secs => $1::double precision))
++WHERE project_id = $2::bigint
++  AND branch = $3::text
++  AND dirty = TRUE
++"""
++
++PROJECT_HAS_DIRTY_BASE_REFRESH_SCAN: typing.Final[str] = """-- name: ProjectHasDirtyBaseRefreshScan :one
++SELECT 1 AS one FROM base_refresh_scans
++WHERE project_id = $1::bigint AND dirty
++LIMIT 1
++"""
++
++GET_BASE_REFRESH: typing.Final[str] = """-- name: GetBaseRefresh :one
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++WHERE project_id = $1::bigint
++  AND pr_number = $2::bigint
++"""
++
++GET_BASE_REFRESH_FOR_UPDATE: typing.Final[str] = """-- name: GetBaseRefreshForUpdate :one
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++WHERE project_id = $1::bigint
++  AND pr_number = $2::bigint
++FOR UPDATE
++"""
++
++UPSERT_BASE_REFRESH_PENDING: typing.Final[str] = """-- name: UpsertBaseRefreshPending :one
++INSERT INTO base_refreshes (project_id, pr_number, pending, requested_at,
++                            skip_reason, updated_at)
++VALUES ($1::bigint, $2::bigint,
++        TRUE, now(), NULL, now())
++ON CONFLICT (project_id, pr_number) DO UPDATE SET
++    pending = TRUE,
++    requested_at = CASE
++        WHEN base_refreshes.pending THEN base_refreshes.requested_at
++        ELSE now()
++    END,
++    skip_reason = NULL,
++    updated_at = now()
++WHERE base_refreshes.active_token IS NULL
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++"""
++
++CLEAR_BASE_REFRESH_PENDING: typing.Final[str] = """-- name: ClearBaseRefreshPending :exec
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    skip_reason = COALESCE($1::text, skip_reason),
++    updated_at = now()
++WHERE project_id = $2::bigint
++  AND pr_number = $3::bigint
++  AND pending = TRUE
++  AND active_token IS NULL
++"""
++
++CLAIM_BASE_REFRESH_ACTIVE: typing.Final[str] = """-- name: ClaimBaseRefreshActive :one
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    active_token = $1::text,
++    active_build_id = NULL,
++    active_head_sha = $2::text,
++    active_base_sha = $3::text,
++    active_tree_hash = $4::text,
++    active_started_at = now(),
++    skip_reason = NULL,
++    updated_at = now()
++WHERE project_id = $5::bigint
++  AND pr_number = $6::bigint
++  AND pending = TRUE
++  AND active_token IS NULL
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++"""
++
++ATTACH_BASE_REFRESH_BUILD: typing.Final[str] = """-- name: AttachBaseRefreshBuild :execrows
++UPDATE base_refreshes
++SET active_build_id = $1::bigint, updated_at = now()
++WHERE project_id = $2::bigint
++  AND pr_number = $3::bigint
++  AND active_token = $4::text
++  AND active_token IS NOT NULL
++"""
++
++REFRESH_TOKEN_ACTIVE: typing.Final[str] = """-- name: RefreshTokenActive :one
++SELECT 1 AS one FROM base_refreshes
++WHERE project_id = $1::bigint
++  AND pr_number = $2::bigint
++  AND active_token = $3::text
++  AND active_token IS NOT NULL
++"""
++
++BASE_REFRESH_CHANGE_QUEUED: typing.Final[str] = """-- name: BaseRefreshChangeQueued :one
++SELECT 1 AS one FROM work_queue
++WHERE kind = 'change' AND status IN ('pending', 'running')
++  AND payload->>'refresh_token' = $1::text
++LIMIT 1
++"""
++
++RELEASE_BASE_REFRESH_ACTIVE: typing.Final[str] = """-- name: ReleaseBaseRefreshActive :one
++UPDATE base_refreshes
++SET active_token = NULL, active_build_id = NULL,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    pending = TRUE,
++    requested_at = COALESCE(requested_at, now()),
++    skip_reason = $1::text,
++    updated_at = now()
++WHERE project_id = $2::bigint
++  AND pr_number = $3::bigint
++  AND active_token = $4::text
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++"""
++
++FINISH_BASE_REFRESH_SUCCESS: typing.Final[str] = """-- name: FinishBaseRefreshSuccess :one
++UPDATE base_refreshes
++SET active_token = NULL, active_build_id = NULL,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    failed_head_sha = NULL, failed_base_sha = NULL,
++    failed_tree_hash = NULL, failed_at = NULL, failed_error = NULL,
++    pending = FALSE, requested_at = NULL,
++    skip_reason = NULL, updated_at = now()
++WHERE active_build_id = $1::bigint
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++"""
++
++FINISH_BASE_REFRESH_FAILURE: typing.Final[str] = """-- name: FinishBaseRefreshFailure :one
++UPDATE base_refreshes
++SET active_token = NULL, active_build_id = NULL,
++    failed_head_sha = active_head_sha,
++    failed_base_sha = active_base_sha,
++    failed_tree_hash = active_tree_hash,
++    failed_at = now(),
++    failed_error = $1::text,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    pending = FALSE, requested_at = NULL,
++    updated_at = now()
++WHERE active_build_id = $2::bigint
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++"""
++
++FAIL_PENDING_BASE_REFRESH: typing.Final[str] = """-- name: FailPendingBaseRefresh :one
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    failed_head_sha = $1::text,
++    failed_base_sha = $2::text,
++    failed_tree_hash = $3::text,
++    failed_at = now(), failed_error = $4::text,
++    skip_reason = $5::text,
++    updated_at = now()
++WHERE project_id = $6::bigint
++  AND pr_number = $7::bigint
++  AND pending = TRUE
++  AND active_token IS NULL
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++"""
++
++CLEAR_BASE_REFRESH: typing.Final[str] = """-- name: ClearBaseRefresh :execrows
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    active_token = NULL, active_build_id = NULL,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    skip_reason = $1::text,
++    updated_at = now()
++WHERE project_id = $2::bigint
++  AND pr_number = $3::bigint
++"""
++
++ACTIVE_BASE_REFRESHES: typing.Final[str] = """-- name: ActiveBaseRefreshes :many
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++WHERE active_token IS NOT NULL
++ORDER BY updated_at, project_id, pr_number
++"""
++
++ACTIVE_BASE_REFRESHES_FOR_PROJECT: typing.Final[str] = """-- name: ActiveBaseRefreshesForProject :many
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++WHERE project_id = $1::bigint
++  AND active_token IS NOT NULL
++FOR UPDATE
++"""
++
++SUPERSEDE_ACTIVE_BASE_REFRESH: typing.Final[str] = """-- name: SupersedeActiveBaseRefresh :one
++UPDATE base_refreshes
++SET pending = TRUE,
++    requested_at = now(),
++    active_token = NULL, active_build_id = NULL,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    skip_reason = NULL,
++    updated_at = now()
++WHERE project_id = $1::bigint
++  AND pr_number = $2::bigint
++  AND active_token IS NOT NULL
++RETURNING project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at
++"""
++
++PENDING_BASE_REFRESHES: typing.Final[str] = """-- name: PendingBaseRefreshes :many
++SELECT project_id, pr_number, pending, requested_at, active_token, active_build_id, active_head_sha, active_base_sha, active_tree_hash, active_started_at, failed_head_sha, failed_base_sha, failed_tree_hash, failed_at, failed_error, skip_reason, updated_at FROM base_refreshes
++WHERE pending
++ORDER BY requested_at, pr_number
++"""
++
++PROJECT_HAS_ACTIVE_BASE_REFRESH: typing.Final[str] = """-- name: ProjectHasActiveBaseRefresh :one
++SELECT 1 AS one FROM base_refreshes
++WHERE project_id = $1::bigint
++  AND active_token IS NOT NULL
++LIMIT 1
++"""
++
++PROJECT_HAS_ACTIVE_MAIN_BUILD: typing.Final[str] = """-- name: ProjectHasActiveMainBuild :one
++SELECT 1 AS one FROM builds
++WHERE project_id = $1::bigint
++  AND branch = $2::text
++  AND pr_number IS NULL
++  AND status IN ('pending', 'evaluating', 'building')
++LIMIT 1
++"""
++
++PROJECT_HAS_ACTIVE_PUSH_EFFECTS: typing.Final[str] = """-- name: ProjectHasActivePushEffects :one
++SELECT 1 AS one FROM effect_runs
++WHERE project_id = $1::bigint
++  AND status IN ('pending', 'running')
++  AND (kind = 'push' OR name LIKE 'deploy-%' OR name LIKE '%render%')
++LIMIT 1
++"""
++
++
++class QueryResults[T]:
++    __slots__ = ("_args", "_conn", "_cursor", "_decode_hook", "_iterator", "_sql")
++
++    def __init__(
++        self,
++        conn: ConnectionLike,
++        sql: str,
++        decode_hook: collections.abc.Callable[[asyncpg.Record], T],
++        *args: QueryResultsArgsType,
++    ) -> None:
++        self._conn = conn
++        self._sql = sql
++        self._decode_hook = decode_hook
++        self._args = args
++        self._cursor: asyncpg.cursor.CursorFactory[asyncpg.Record] | None = None
++        self._iterator: asyncpg.cursor.CursorIterator[asyncpg.Record] | None = None
++
++    def __aiter__(self) -> QueryResults[T]:
++        return self
++
++    def __await__(
++        self,
++    ) -> collections.abc.Generator[None, None, collections.abc.Sequence[T]]:
++        async def _wrapper() -> collections.abc.Sequence[T]:
++            result = await self._conn.fetch(self._sql, *self._args)
++            return [self._decode_hook(row) for row in result]
++
++        return _wrapper().__await__()
++
++    async def __anext__(self) -> T:
++        if self._cursor is None or self._iterator is None:
++            self._cursor = self._conn.cursor(self._sql, *self._args)
++            self._iterator = self._cursor.__aiter__()
++        try:
++            record = await self._iterator.__anext__()
++        except StopAsyncIteration:
++            self._cursor = None
++            self._iterator = None
++            raise
++        return self._decode_hook(record)
++
++
++async def request_base_refresh_scan(conn: ConnectionLike, *, project_id: int, branch: str, quiet_seconds: float, max_delay_seconds: float) -> models.BaseRefreshScan | None:
++    row = await conn.fetchrow(REQUEST_BASE_REFRESH_SCAN, project_id, branch, quiet_seconds, max_delay_seconds)
++    if row is None:
++        return None
++    return models.BaseRefreshScan(project_id=row[0], branch=row[1], dirty=row[2], first_requested_at=row[3], last_requested_at=row[4], next_run_at=row[5])
++
++
++def due_base_refresh_scans(conn: ConnectionLike) -> QueryResults[models.BaseRefreshScan]:
++    def _decode_hook(row: asyncpg.Record) -> models.BaseRefreshScan:
++        return models.BaseRefreshScan(project_id=row[0], branch=row[1], dirty=row[2], first_requested_at=row[3], last_requested_at=row[4], next_run_at=row[5])
++
++    return QueryResults(conn, DUE_BASE_REFRESH_SCANS, _decode_hook)
++
++
++async def finish_base_refresh_scan(conn: ConnectionLike, *, project_id: int, branch: str, last_requested_at: datetime.datetime) -> int:
++    r = await conn.execute(FINISH_BASE_REFRESH_SCAN, project_id, branch, last_requested_at)
++    return int(n) if (p := r.split()) and (n := p[-1]).isdigit() else 0
++
++
++async def defer_base_refresh_scan(conn: ConnectionLike, *, delay: float, project_id: int, branch: str) -> None:
++    await conn.execute(DEFER_BASE_REFRESH_SCAN, delay, project_id, branch)
++
++
++async def project_has_dirty_base_refresh_scan(conn: ConnectionLike, *, project_id: int) -> int | None:
++    row = await conn.fetchrow(PROJECT_HAS_DIRTY_BASE_REFRESH_SCAN, project_id)
++    if row is None:
++        return None
++    return row[0]
++
++
++async def get_base_refresh(conn: ConnectionLike, *, project_id: int, pr_number: int) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(GET_BASE_REFRESH, project_id, pr_number)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++    )
++
++
++async def get_base_refresh_for_update(conn: ConnectionLike, *, project_id: int, pr_number: int) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(GET_BASE_REFRESH_FOR_UPDATE, project_id, pr_number)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++    )
++
++
++async def upsert_base_refresh_pending(conn: ConnectionLike, *, project_id: int, pr_number: int) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(UPSERT_BASE_REFRESH_PENDING, project_id, pr_number)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++    )
++
++
++async def clear_base_refresh_pending(conn: ConnectionLike, *, skip_reason: str | None, project_id: int, pr_number: int) -> None:
++    await conn.execute(CLEAR_BASE_REFRESH_PENDING, skip_reason, project_id, pr_number)
++
++
++async def claim_base_refresh_active(conn: ConnectionLike, *, token: str, head_sha: str, base_sha: str, tree_hash: str, project_id: int, pr_number: int) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(CLAIM_BASE_REFRESH_ACTIVE, token, head_sha, base_sha, tree_hash, project_id, pr_number)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++    )
++
++
++async def attach_base_refresh_build(conn: ConnectionLike, *, build_id: int, project_id: int, pr_number: int, token: str) -> int:
++    r = await conn.execute(ATTACH_BASE_REFRESH_BUILD, build_id, project_id, pr_number, token)
++    return int(n) if (p := r.split()) and (n := p[-1]).isdigit() else 0
++
++
++async def refresh_token_active(conn: ConnectionLike, *, project_id: int, pr_number: int, token: str) -> int | None:
++    row = await conn.fetchrow(REFRESH_TOKEN_ACTIVE, project_id, pr_number, token)
++    if row is None:
++        return None
++    return row[0]
++
++
++async def base_refresh_change_queued(conn: ConnectionLike, *, token: str) -> int | None:
++    row = await conn.fetchrow(BASE_REFRESH_CHANGE_QUEUED, token)
++    if row is None:
++        return None
++    return row[0]
++
++
++async def release_base_refresh_active(conn: ConnectionLike, *, skip_reason: str | None, project_id: int, pr_number: int, token: str) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(RELEASE_BASE_REFRESH_ACTIVE, skip_reason, project_id, pr_number, token)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++    )
++
++
++async def finish_base_refresh_success(conn: ConnectionLike, *, build_id: int) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(FINISH_BASE_REFRESH_SUCCESS, build_id)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++    )
++
++
++async def finish_base_refresh_failure(conn: ConnectionLike, *, error: str, build_id: int) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(FINISH_BASE_REFRESH_FAILURE, error, build_id)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++    )
++
++
++async def fail_pending_base_refresh(conn: ConnectionLike, *, head_sha: str, base_sha: str, tree_hash: str | None, error: str, skip_reason: str | None, project_id: int, pr_number: int) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(FAIL_PENDING_BASE_REFRESH, head_sha, base_sha, tree_hash, error, skip_reason, project_id, pr_number)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++    )
++
++
++async def clear_base_refresh(conn: ConnectionLike, *, skip_reason: str | None, project_id: int, pr_number: int) -> int:
++    r = await conn.execute(CLEAR_BASE_REFRESH, skip_reason, project_id, pr_number)
++    return int(n) if (p := r.split()) and (n := p[-1]).isdigit() else 0
++
++
++def active_base_refreshes(conn: ConnectionLike) -> QueryResults[models.BaseRefresh]:
++    def _decode_hook(row: asyncpg.Record) -> models.BaseRefresh:
++        return models.BaseRefresh(
++            project_id=row[0],
++            pr_number=row[1],
++            pending=row[2],
++            requested_at=row[3],
++            active_token=row[4],
++            active_build_id=row[5],
++            active_head_sha=row[6],
++            active_base_sha=row[7],
++            active_tree_hash=row[8],
++            active_started_at=row[9],
++            failed_head_sha=row[10],
++            failed_base_sha=row[11],
++            failed_tree_hash=row[12],
++            failed_at=row[13],
++            failed_error=row[14],
++            skip_reason=row[15],
++            updated_at=row[16],
++        )
++
++    return QueryResults(conn, ACTIVE_BASE_REFRESHES, _decode_hook)
++
++
++def active_base_refreshes_for_project(conn: ConnectionLike, *, project_id: int) -> QueryResults[models.BaseRefresh]:
++    def _decode_hook(row: asyncpg.Record) -> models.BaseRefresh:
++        return models.BaseRefresh(
++            project_id=row[0],
++            pr_number=row[1],
++            pending=row[2],
++            requested_at=row[3],
++            active_token=row[4],
++            active_build_id=row[5],
++            active_head_sha=row[6],
++            active_base_sha=row[7],
++            active_tree_hash=row[8],
++            active_started_at=row[9],
++            failed_head_sha=row[10],
++            failed_base_sha=row[11],
++            failed_tree_hash=row[12],
++            failed_at=row[13],
++            failed_error=row[14],
++            skip_reason=row[15],
++            updated_at=row[16],
++        )
++
++    return QueryResults(conn, ACTIVE_BASE_REFRESHES_FOR_PROJECT, _decode_hook, project_id)
++
++
++async def supersede_active_base_refresh(conn: ConnectionLike, *, project_id: int, pr_number: int) -> models.BaseRefresh | None:
++    row = await conn.fetchrow(SUPERSEDE_ACTIVE_BASE_REFRESH, project_id, pr_number)
++    if row is None:
++        return None
++    return models.BaseRefresh(
++        project_id=row[0],
++        pr_number=row[1],
++        pending=row[2],
++        requested_at=row[3],
++        active_token=row[4],
++        active_build_id=row[5],
++        active_head_sha=row[6],
++        active_base_sha=row[7],
++        active_tree_hash=row[8],
++        active_started_at=row[9],
++        failed_head_sha=row[10],
++        failed_base_sha=row[11],
++        failed_tree_hash=row[12],
++        failed_at=row[13],
++        failed_error=row[14],
++        skip_reason=row[15],
++        updated_at=row[16],
++    )
++
++
++def pending_base_refreshes(conn: ConnectionLike) -> QueryResults[models.BaseRefresh]:
++    def _decode_hook(row: asyncpg.Record) -> models.BaseRefresh:
++        return models.BaseRefresh(
++            project_id=row[0],
++            pr_number=row[1],
++            pending=row[2],
++            requested_at=row[3],
++            active_token=row[4],
++            active_build_id=row[5],
++            active_head_sha=row[6],
++            active_base_sha=row[7],
++            active_tree_hash=row[8],
++            active_started_at=row[9],
++            failed_head_sha=row[10],
++            failed_base_sha=row[11],
++            failed_tree_hash=row[12],
++            failed_at=row[13],
++            failed_error=row[14],
++            skip_reason=row[15],
++            updated_at=row[16],
++        )
++
++    return QueryResults(conn, PENDING_BASE_REFRESHES, _decode_hook)
++
++
++async def project_has_active_base_refresh(conn: ConnectionLike, *, project_id: int) -> int | None:
++    row = await conn.fetchrow(PROJECT_HAS_ACTIVE_BASE_REFRESH, project_id)
++    if row is None:
++        return None
++    return row[0]
++
++
++async def project_has_active_main_build(conn: ConnectionLike, *, project_id: int, branch: str) -> int | None:
++    row = await conn.fetchrow(PROJECT_HAS_ACTIVE_MAIN_BUILD, project_id, branch)
++    if row is None:
++        return None
++    return row[0]
++
++
++async def project_has_active_push_effects(conn: ConnectionLike, *, project_id: int) -> int | None:
++    row = await conn.fetchrow(PROJECT_HAS_ACTIVE_PUSH_EFFECTS, project_id)
++    if row is None:
++        return None
++    return row[0]
+diff --git a/nixbot/nixbot/db_gen/models.py b/nixbot/nixbot/db_gen/models.py
+index c5b1f64..4fd3716 100644
+--- a/nixbot/nixbot/db_gen/models.py
++++ b/nixbot/nixbot/db_gen/models.py
+@@ -5,6 +5,8 @@
+ from __future__ import annotations
+ 
+ __all__: collections.abc.Sequence[str] = (
++    "BaseRefresh",
++    "BaseRefreshScan",
+     "Build",
+     "BuildAttribute",
+     "EffectEvalError",
+@@ -22,6 +24,37 @@ if typing.TYPE_CHECKING:
+     import uuid
+ 
+ 
++@dataclasses.dataclass()
++class BaseRefresh:
++    project_id: int
++    pr_number: int
++    pending: bool
++    requested_at: datetime.datetime | None
++    active_token: str | None
++    active_build_id: int | None
++    active_head_sha: str | None
++    active_base_sha: str | None
++    active_tree_hash: str | None
++    active_started_at: datetime.datetime | None
++    failed_head_sha: str | None
++    failed_base_sha: str | None
++    failed_tree_hash: str | None
++    failed_at: datetime.datetime | None
++    failed_error: str | None
++    skip_reason: str | None
++    updated_at: datetime.datetime
++
++
++@dataclasses.dataclass()
++class BaseRefreshScan:
++    project_id: int
++    branch: str
++    dirty: bool
++    first_requested_at: datetime.datetime
++    last_requested_at: datetime.datetime
++    next_run_at: datetime.datetime
++
++
+ @dataclasses.dataclass()
+ class Build:
+     id_: int
+diff --git a/nixbot/nixbot/events.py b/nixbot/nixbot/events.py
+index 7908295..c898378 100644
+--- a/nixbot/nixbot/events.py
++++ b/nixbot/nixbot/events.py
+@@ -53,6 +53,9 @@ class ChangeEvent:
+     # Tag pushes: the tag, also held in `branch`. Its onPush effects run
+     # as a delivery of their own, see deliver.py.
+     tag: str | None = None
++    # Base-refresh scheduler slot token (base_refresh.py), if this build
++    # was submitted as a PR base refresh.
++    refresh_token: str | None = None
+ 
+ 
+ def event_for_build(repo: RepoInfo, build: BuildRecord) -> ChangeEvent:
+diff --git a/nixbot/nixbot/forge_pr.py b/nixbot/nixbot/forge_pr.py
+index 74b3a51..4b20cd5 100644
+--- a/nixbot/nixbot/forge_pr.py
++++ b/nixbot/nixbot/forge_pr.py
+@@ -58,6 +58,24 @@ def _raise(response: Any, forge: str, what: str) -> None:
+         raise ForgeError(msg, status_code=response.status_code)
+ 
+ 
++def _gitlab_like(mr: dict[str, Any]) -> PullRequestInfo:
++    username = (mr.get("author") or {}).get("username")
++    return PullRequestInfo(
++        number=mr["iid"],
++        title=mr.get("title", ""),
++        url=mr.get("web_url", ""),
++        draft=bool(mr.get("draft", False)),
++        is_fork=mr.get("source_project_id") != mr.get("target_project_id"),
++        head_rev=mr.get("sha", ""),
++        head_ref=mr.get("source_branch", ""),
++        base_ref=mr.get("target_branch", ""),
++        labels=tuple(mr.get("labels") or ()),
++        author=f"gitlab:{username}" if username else None,
++        merged=mr.get("state") == "merged",
++        open=mr.get("state") == "opened",
++    )
++
++
+ def _github_like(forge: str, pr: dict[str, Any]) -> PullRequestInfo:
+     """GitHub and Gitea share the pulls/:n response shape."""
+     head = pr.get("head") or {}
+@@ -140,22 +158,38 @@ class ForgePrClient:
+                 headers=gl.auth_headers(),
+             )
+             _raise(response, "GitLab", "merge request lookup")
+-            mr = response.json()
+-            username = (mr.get("author") or {}).get("username")
+-            return PullRequestInfo(
+-                number=mr["iid"],
+-                title=mr.get("title", ""),
+-                url=mr.get("web_url", ""),
+-                draft=bool(mr.get("draft", False)),
+-                is_fork=mr.get("source_project_id") != mr.get("target_project_id"),
+-                head_rev=mr.get("sha", ""),
+-                head_ref=mr.get("source_branch", ""),
+-                base_ref=mr.get("target_branch", ""),
+-                labels=tuple(mr.get("labels") or []),
+-                author=f"gitlab:{username}" if username else None,
+-                merged=mr.get("state") == "merged",
+-                open=mr.get("state") == "opened",
++            return _gitlab_like(response.json())
++        msg = f"no {info.forge} client configured"
++        raise ForgeError(msg)
++
++    async def open_pull_requests(self, info: RepoInfo) -> list[PullRequestInfo]:
++        """All open pull requests of a repository, for the base-refresh
++        scanner and near-merge selection."""
++        if info.forge == "github" and self.github is not None:
++            c = self.github
++            installation = await c.installation_for_repo(info.name)
++            if installation is None:
++                msg = f"no GitHub installation for {info.name}"
++                raise ForgeError(msg)
++            token = await c.installation_token(installation, (info.repo,))
++            pulls = await c.paginated(
++                f"{c.api_url}/repos/{info.name}/pulls?state=open&per_page=100",
++                token,
++            )
++            return [_github_like("github", pr) for pr in pulls]
++        if info.forge == "gitea" and self.gitea is not None:
++            g = self.gitea
++            pulls = await g.paginated(
++                f"{g.instance_url}/api/v1/repos/{info.name}/pulls?state=open&limit=50"
++            )
++            return [_github_like("gitea", pr) for pr in pulls]
++        if info.forge == "gitlab" and self.gitlab is not None:
++            gl = self.gitlab
++            mrs = await gl.paginated(
++                f"{gl.project_api_url(info.owner, info.repo)}"
++                "/merge_requests?state=opened&per_page=100"
+             )
++            return [_gitlab_like(mr) for mr in mrs]
+         msg = f"no {info.forge} client configured"
+         raise ForgeError(msg)
+ 
+diff --git a/nixbot/nixbot/migrations/0039_base_refresh.sql b/nixbot/nixbot/migrations/0039_base_refresh.sql
+new file mode 100644
+index 0000000..6f1bcef
+--- /dev/null
++++ b/nixbot/nixbot/migrations/0039_base_refresh.sql
+@@ -0,0 +1,46 @@
++-- Coalesced base-branch refresh scheduler (base_refresh.py).
++-- One debounced scan per project and base branch: repeated green
++-- default-branch builds coalesce into one dirty row whose next_run_at
++-- is quiet after the last build and capped from the first.
++CREATE TABLE base_refresh_scans (
++    project_id BIGINT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
++    branch TEXT NOT NULL,
++    dirty BOOLEAN NOT NULL DEFAULT TRUE,
++    first_requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
++    last_requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
++    next_run_at TIMESTAMPTZ NOT NULL,
++    PRIMARY KEY (project_id, branch)
++);
++
++-- One refresh intent per PR, keyed project+PR. The pending intent
++-- carries no base SHA: repeated main moves coalesce and the latest base
++-- is fetched when the refresh actually starts. active_* is the single
++-- in-flight refresh build (one per project). failed_* is the last failed
++-- refresh fingerprint, so the same head+base+tree is not auto-retried
++-- until the tree changes (or an on-demand request arrives).
++CREATE TABLE base_refreshes (
++    project_id BIGINT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
++    pr_number BIGINT NOT NULL,
++    pending BOOLEAN NOT NULL DEFAULT FALSE,
++    requested_at TIMESTAMPTZ,
++    active_token TEXT,
++    active_build_id BIGINT REFERENCES builds (id) ON DELETE SET NULL,
++    active_head_sha TEXT,
++    active_base_sha TEXT,
++    active_tree_hash TEXT,
++    active_started_at TIMESTAMPTZ,
++    failed_head_sha TEXT,
++    failed_base_sha TEXT,
++    failed_tree_hash TEXT,
++    failed_at TIMESTAMPTZ,
++    failed_error TEXT,
++    skip_reason TEXT,
++    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
++    PRIMARY KEY (project_id, pr_number)
++);
++
++CREATE UNIQUE INDEX base_refreshes_active_uniq ON base_refreshes (project_id)
++    WHERE active_token IS NOT NULL;
++CREATE INDEX base_refreshes_pending_idx
++    ON base_refreshes (project_id, requested_at)
++    WHERE pending;
+diff --git a/nixbot/nixbot/orchestrator.py b/nixbot/nixbot/orchestrator.py
+index d2dfda7..d780324 100644
+--- a/nixbot/nixbot/orchestrator.py
++++ b/nixbot/nixbot/orchestrator.py
+@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Protocol
+ 
+ from . import (
++    base_refresh,
+     build_reuse,
+     build_run,
+     db,
+@@ -163,6 +164,8 @@ class Orchestrator:
+     log_registry: LogRegistry = field(default_factory=LogRegistry)
+     # Per-run bearer tokens for the hercules state API.
+     task_tokens: TaskTokens = field(default_factory=TaskTokens)
++    # Base-refresh scheduler cancels a superseded active refresh build.
++    cancel_build: Callable[[int], Awaitable[None]] | None = None
+     # Second contexts attached to an in-flight build, for status fan-out.
+     linked_events: dict[int, list[ChangeEvent]] = field(default_factory=dict)
+     # Caps concurrent evaluations to bound memory use.
+@@ -242,6 +245,15 @@ class Orchestrator:
+     def gcroots_dir(self, build: BuildRecord) -> Path:
+         return self.config.state_dir / "eval-gcroots" / str(build.id_)
+ 
++    async def refresh_base(
++        self,
++        event: ChangeEvent,
++        credentials: FetchCredentials | None = None,
++    ) -> None:
++        """After a green default-branch build, schedule the coalesced
++        base-refresh scan (base_refresh.py, opt-in nixbot.toml)."""
++        await base_refresh.on_main_build_success(self, event, credentials)
++
+     async def default_branch_repo_config(
+         self,
+         repo: RepoInfo,
+@@ -318,12 +330,30 @@ class Orchestrator:
+                 pr_number=event.pr_number,
+                 pr_author=event.pr_author,
+             )
++            if not await base_refresh.attach_build(
++                self.pool,
++                project_id=repo.id,
++                pr_number=event.pr_number,
++                token=event.refresh_token,
++                build_id=build.id_,
++            ):
++                await db.set_build_status(
++                    self.pool, build.id_, BuildStatus.CANCELLED
++                )
++                return build
+             await self.reporter.eval_finished(
+                 event, build, EvalReport(success=False, error=str(e))
+             )
+             await self.reporter.build_finished(
+                 event, build, BuildResult(BuildStatus.FAILED, 0, [])
+             )
++            await base_refresh.build_settled(
++                self.pool,
++                build.id_,
++                BuildStatus.FAILED,
++                tree_hash=None,
++                error=str(e),
++            )
+             return build
+ 
+         try:
+@@ -338,6 +368,29 @@ class Orchestrator:
+                 pr_author=event.pr_author,
+                 actor=event.actor,
+             )
++            if event.refresh_token is not None and not await base_refresh.attach_build(
++                self.pool,
++                project_id=repo.id,
++                pr_number=event.pr_number,
++                token=event.refresh_token,
++                build_id=build.id_,
++            ):
++                # The refresh was superseded while its build was being
++                # created. Never run a stale refresh build.
++                if created:
++                    await db.set_build_status(
++                        self.pool, build.id_, BuildStatus.CANCELLED
++                    )
++                    await self.reporter.build_finished(
++                        event,
++                        build,
++                        BuildResult(
++                            BuildStatus.CANCELLED,
++                            build.status_generation,
++                            [],
++                        ),
++                    )
++                return build
+             await self._dispatch_build(
+                 event,
+                 build,
+@@ -434,6 +487,13 @@ class Orchestrator:
+                     build,
+                     BuildResult(BuildStatus.CANCELLED, build.status_generation, []),
+                 )
++                await base_refresh.build_settled(
++                    self.pool,
++                    build.id_,
++                    BuildStatus.CANCELLED,
++                    tree_hash=build.tree_hash,
++                    error="stale change event",
++                )
+             return
+         if not rebuild:
+             await build_reuse.attach_linked_event(self, event, build)
+diff --git a/nixbot/nixbot/queries/base_refresh.sql b/nixbot/nixbot/queries/base_refresh.sql
+new file mode 100644
+index 0000000..214cbd5
+--- /dev/null
++++ b/nixbot/nixbot/queries/base_refresh.sql
+@@ -0,0 +1,255 @@
++-- Base-branch refresh scheduler queries (base_refresh.py).
++
++-- name: RequestBaseRefreshScan :one
++-- Coalesce a green default-branch build into the pending scan: reset
++-- the quiet deadline after the latest build, capped max_delay_seconds
++-- after the first dirty request. A finished (not dirty) row starts a
++-- new window.
++INSERT INTO base_refresh_scans (project_id, branch, dirty,
++    first_requested_at, last_requested_at, next_run_at)
++VALUES (sqlc.arg(project_id)::bigint, sqlc.arg(branch)::text, TRUE,
++        now(), now(),
++        now() + make_interval(secs => sqlc.arg(quiet_seconds)::double precision))
++ON CONFLICT (project_id, branch) DO UPDATE SET
++    dirty = TRUE,
++    first_requested_at = CASE
++        WHEN base_refresh_scans.dirty THEN base_refresh_scans.first_requested_at
++        ELSE now()
++    END,
++    last_requested_at = now(),
++    next_run_at = LEAST(
++        (CASE
++            WHEN base_refresh_scans.dirty THEN base_refresh_scans.first_requested_at
++            ELSE now()
++        END) + make_interval(secs => sqlc.arg(max_delay_seconds)::double precision),
++        now() + make_interval(secs => sqlc.arg(quiet_seconds)::double precision)
++    )
++RETURNING *;
++
++-- name: DueBaseRefreshScans :many
++SELECT * FROM base_refresh_scans
++WHERE dirty AND next_run_at <= now()
++ORDER BY next_run_at, project_id;
++
++-- name: FinishBaseRefreshScan :execrows
++-- A request that landed while the scan ran (new last_requested_at)
++-- keeps dirty TRUE and its newer deadline.
++UPDATE base_refresh_scans SET dirty = FALSE
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND branch = sqlc.arg(branch)::text
++  AND last_requested_at = sqlc.arg(last_requested_at)::timestamptz
++  AND dirty = TRUE;
++
++-- name: DeferBaseRefreshScan :exec
++UPDATE base_refresh_scans
++SET next_run_at = GREATEST(next_run_at,
++    now() + make_interval(secs => sqlc.arg(delay)::double precision))
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND branch = sqlc.arg(branch)::text
++  AND dirty = TRUE;
++
++-- name: ProjectHasDirtyBaseRefreshScan :one
++SELECT 1 AS one FROM base_refresh_scans
++WHERE project_id = sqlc.arg(project_id)::bigint AND dirty
++LIMIT 1;
++
++-- name: GetBaseRefresh :one
++SELECT * FROM base_refreshes
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint;
++
++-- name: GetBaseRefreshForUpdate :one
++SELECT * FROM base_refreshes
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint
++FOR UPDATE;
++
++-- name: UpsertBaseRefreshPending :one
++-- One pending intent per project+PR. No-op while the PR already has an
++-- active refresh; requested_at stays the oldest pending time.
++INSERT INTO base_refreshes (project_id, pr_number, pending, requested_at,
++                            skip_reason, updated_at)
++VALUES (sqlc.arg(project_id)::bigint, sqlc.arg(pr_number)::bigint,
++        TRUE, now(), NULL, now())
++ON CONFLICT (project_id, pr_number) DO UPDATE SET
++    pending = TRUE,
++    requested_at = CASE
++        WHEN base_refreshes.pending THEN base_refreshes.requested_at
++        ELSE now()
++    END,
++    skip_reason = NULL,
++    updated_at = now()
++WHERE base_refreshes.active_token IS NULL
++RETURNING *;
++
++-- name: ClearBaseRefreshPending :exec
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    skip_reason = COALESCE(sqlc.narg(skip_reason)::text, skip_reason),
++    updated_at = now()
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint
++  AND pending = TRUE
++  AND active_token IS NULL;
++
++-- name: ClaimBaseRefreshActive :one
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    active_token = sqlc.arg(token)::text,
++    active_build_id = NULL,
++    active_head_sha = sqlc.arg(head_sha)::text,
++    active_base_sha = sqlc.arg(base_sha)::text,
++    active_tree_hash = sqlc.arg(tree_hash)::text,
++    active_started_at = now(),
++    skip_reason = NULL,
++    updated_at = now()
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint
++  AND pending = TRUE
++  AND active_token IS NULL
++RETURNING *;
++
++-- name: AttachBaseRefreshBuild :execrows
++UPDATE base_refreshes
++SET active_build_id = sqlc.arg(build_id)::bigint, updated_at = now()
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint
++  AND active_token = sqlc.arg(token)::text
++  AND active_token IS NOT NULL;
++
++-- name: RefreshTokenActive :one
++SELECT 1 AS one FROM base_refreshes
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint
++  AND active_token = sqlc.arg(token)::text
++  AND active_token IS NOT NULL;
++
++-- name: BaseRefreshChangeQueued :one
++SELECT 1 AS one FROM work_queue
++WHERE kind = 'change' AND status IN ('pending', 'running')
++  AND payload->>'refresh_token' = sqlc.arg(token)::text
++LIMIT 1;
++
++-- name: ReleaseBaseRefreshActive :one
++-- Dispatch failed after claiming the active slot: keep the pending
++-- intent for the next tick.
++UPDATE base_refreshes
++SET active_token = NULL, active_build_id = NULL,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    pending = TRUE,
++    requested_at = COALESCE(requested_at, now()),
++    skip_reason = sqlc.narg(skip_reason)::text,
++    updated_at = now()
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint
++  AND active_token = sqlc.arg(token)::text
++RETURNING *;
++
++-- name: FinishBaseRefreshSuccess :one
++UPDATE base_refreshes
++SET active_token = NULL, active_build_id = NULL,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    failed_head_sha = NULL, failed_base_sha = NULL,
++    failed_tree_hash = NULL, failed_at = NULL, failed_error = NULL,
++    pending = FALSE, requested_at = NULL,
++    skip_reason = NULL, updated_at = now()
++WHERE active_build_id = sqlc.arg(build_id)::bigint
++RETURNING *;
++
++-- name: FinishBaseRefreshFailure :one
++UPDATE base_refreshes
++SET active_token = NULL, active_build_id = NULL,
++    failed_head_sha = active_head_sha,
++    failed_base_sha = active_base_sha,
++    failed_tree_hash = active_tree_hash,
++    failed_at = now(),
++    failed_error = sqlc.arg(error)::text,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    pending = FALSE, requested_at = NULL,
++    updated_at = now()
++WHERE active_build_id = sqlc.arg(build_id)::bigint
++RETURNING *;
++
++-- name: FailPendingBaseRefresh :one
++-- A refresh that fails before a build exists (e.g. merge conflict):
++-- clear the pending intent and record the fingerprint.
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    failed_head_sha = sqlc.arg(head_sha)::text,
++    failed_base_sha = sqlc.arg(base_sha)::text,
++    failed_tree_hash = sqlc.narg(tree_hash)::text,
++    failed_at = now(), failed_error = sqlc.arg(error)::text,
++    skip_reason = sqlc.narg(skip_reason)::text,
++    updated_at = now()
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint
++  AND pending = TRUE
++  AND active_token IS NULL
++RETURNING *;
++
++-- name: ClearBaseRefresh :execrows
++UPDATE base_refreshes
++SET pending = FALSE, requested_at = NULL,
++    active_token = NULL, active_build_id = NULL,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    skip_reason = sqlc.narg(skip_reason)::text,
++    updated_at = now()
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint;
++
++-- name: ActiveBaseRefreshes :many
++SELECT * FROM base_refreshes
++WHERE active_token IS NOT NULL
++ORDER BY updated_at, project_id, pr_number;
++
++-- name: ActiveBaseRefreshesForProject :many
++SELECT * FROM base_refreshes
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND active_token IS NOT NULL
++FOR UPDATE;
++
++-- name: SupersedeActiveBaseRefresh :one
++-- Main moved during an active refresh: cancel/supersede it and leave
++-- one pending follow-up intent for the newest base.
++UPDATE base_refreshes
++SET pending = TRUE,
++    requested_at = now(),
++    active_token = NULL, active_build_id = NULL,
++    active_head_sha = NULL, active_base_sha = NULL,
++    active_tree_hash = NULL, active_started_at = NULL,
++    skip_reason = NULL,
++    updated_at = now()
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND pr_number = sqlc.arg(pr_number)::bigint
++  AND active_token IS NOT NULL
++RETURNING *;
++
++-- name: PendingBaseRefreshes :many
++SELECT * FROM base_refreshes
++WHERE pending
++ORDER BY requested_at, pr_number;
++
++-- name: ProjectHasActiveBaseRefresh :one
++SELECT 1 AS one FROM base_refreshes
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND active_token IS NOT NULL
++LIMIT 1;
++
++-- name: ProjectHasActiveMainBuild :one
++SELECT 1 AS one FROM builds
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND branch = sqlc.arg(branch)::text
++  AND pr_number IS NULL
++  AND status IN ('pending', 'evaluating', 'building')
++LIMIT 1;
++
++-- name: ProjectHasActivePushEffects :one
++SELECT 1 AS one FROM effect_runs
++WHERE project_id = sqlc.arg(project_id)::bigint
++  AND status IN ('pending', 'running')
++  AND (kind = 'push' OR name LIKE 'deploy-%' OR name LIKE '%render%')
++LIMIT 1;
+diff --git a/nixbot/nixbot/repo_config.py b/nixbot/nixbot/repo_config.py
+index accdb08..5b493b5 100644
+--- a/nixbot/nixbot/repo_config.py
++++ b/nixbot/nixbot/repo_config.py
+@@ -6,7 +6,7 @@ from __future__ import annotations
+ import tomllib
+ from typing import TYPE_CHECKING, Self
+ 
+-from pydantic import BaseModel, ValidationError
++from pydantic import BaseModel, ConfigDict, ValidationError
+ 
+ if TYPE_CHECKING:
+     from pathlib import Path
+@@ -29,6 +29,19 @@ def _validate_flake_dir(flake_dir: str, repo_root: Path) -> None:
+         raise RepoConfigError(msg)
+ 
+ 
++class BaseRefreshConfig(BaseModel):
++    """Base-branch refresh scheduler (see base_refresh.py). Off unless
++    the default branch's nixbot.toml opts in."""
++
++    model_config = ConfigDict(extra="forbid")
++
++    enabled: bool = False
++    # Quiet period after the last green default-branch build, and the
++    # maximum wait from the first one while main keeps moving.
++    quiet_seconds: float = 90.0
++    max_delay_seconds: float = 600.0
++
++
+ class BranchConfig(BaseModel):
+     flake_dir: str = "."
+     lock_file: str = "flake.lock"
+@@ -41,6 +54,8 @@ class BranchConfig(BaseModel):
+     build_branches: list[str] | None = None
+     # False opts out of the instance-wide contributor approval gate.
+     require_approval: bool = True
++    # Opt-in coalesced PR refresh after a green default-branch build.
++    base_refresh: BaseRefreshConfig = BaseRefreshConfig()
+ 
+     @classmethod
+     def loads(cls, text: str | None) -> Self:
+diff --git a/nixbot/nixbot/service.py b/nixbot/nixbot/service.py
+index 55f90d2..ef06f47 100644
+--- a/nixbot/nixbot/service.py
++++ b/nixbot/nixbot/service.py
+@@ -16,7 +16,14 @@ from datetime import UTC, datetime
+ from fnmatch import fnmatch
+ from typing import TYPE_CHECKING, Any
+ 
+-from . import approval, db, discovery, restart_dispatch, schedule_runner
++from . import (
++    approval,
++    base_refresh,
++    db,
++    discovery,
++    restart_dispatch,
++    schedule_runner,
++)
+ from .config import ScheduleWhen
+ from .db import BuildStatus
+ from .db_gen import approvals as approvals_q
+@@ -219,10 +226,14 @@ class CIService:
+     # rows started after this are live deploys, not crash leftovers.
+     _started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+     event_listings: EventListingCache = field(default_factory=EventListingCache)
++    # Test seam: override the forge PR client used by base refresh.
++    forge_pr_override: ForgePrClient | None = None
+ 
+     @property
+     def forge_pr(self) -> ForgePrClient:
+-        return ForgePrClient(self.github, self.gitea, self.gitlab)
++        return self.forge_pr_override or ForgePrClient(
++            self.github, self.gitea, self.gitlab
++        )
+ 
+     def credentials_provider(self, forge: str) -> CredentialsProvider:
+         return self.credentials_providers.get(forge, _STATIC_CREDENTIALS)
+@@ -280,12 +291,21 @@ class CIService:
+             await self._submit_change(event)
+ 
+     async def _submit_pr_closed(self, event: PrClosed) -> None:
++        project = await self.repo_store.by_forge_id(
++            event.forge, event.forge_repo_id
++        )
++        if project is not None:
++            superseded = await base_refresh.supersede_pr(
++                self.pool,
++                project.id_,
++                event.pr_number,
++                reason="pull request closed",
++            )
++            if superseded is not None:
++                await self.cancel_build(superseded)
+         if not event.merged:
+             # A merged PR is not cancelled: the merge commit has the same
+             # tree, so its push reuses the PR build.
+-            project = await self.repo_store.by_forge_id(
+-                event.forge, event.forge_repo_id
+-            )
+             if project is not None:
+                 self.orchestrator.canceller.cancel_pr(project.id_, event.pr_number)
+                 await approvals_q.drop_pending_approval(
+@@ -372,6 +392,22 @@ class CIService:
+         supersede needs newer commits to run concurrently."""
+         if self._ignored_fork(change):
+             return
++        # A PR push/retarget supersedes its base-refresh intent and any
++        # active refresh build before the normal PR event is queued. A
++        # refresh's own ChangeRequest (refresh_token) must not.
++        if change.pr_number is not None and change.refresh_token is None:
++            project = await self.repo_store.by_forge_id(
++                change.forge, change.forge_repo_id
++            )
++            if project is not None:
++                superseded = await base_refresh.supersede_pr(
++                    self.pool,
++                    project.id_,
++                    change.pr_number,
++                    reason="superseded by pull request update",
++                )
++                if superseded is not None:
++                    await self.cancel_build(superseded)
+         await self.enqueue_work(
+             "change",
+             f"change-{change.forge}-{change.forge_repo_id}-{change.commit_sha}",
+@@ -465,6 +501,17 @@ class CIService:
+         *,
+         last_attempt: bool,
+     ) -> None:
++        if not await base_refresh.refresh_token_active(
++            self.pool,
++            project_id=project.id_,
++            pr_number=change.pr_number,
++            token=change.refresh_token,
++        ):
++            logger.info(
++                "dropping superseded base refresh request",
++                extra={"pr": change.pr_number, "repo": info.name},
++            )
++            return
+         if change.pr_number is not None and await self._gated(
+             project.id_, change.pr_number, info, change, credentials
+         ):
+@@ -510,6 +557,7 @@ class CIService:
+             commit_message=change.commit_message,
+             actor=change.actor,
+             tag=change.tag,
++            refresh_token=change.refresh_token,
+         )
+         await self.orchestrator.handle_change_event(event, credentials)
+ 
+diff --git a/nixbot/nixbot/tests/test_base_refresh.py b/nixbot/nixbot/tests/test_base_refresh.py
+new file mode 100644
+index 0000000..1909789
+--- /dev/null
++++ b/nixbot/nixbot/tests/test_base_refresh.py
+@@ -0,0 +1,960 @@
++"""Coalesced base-branch refresh scheduler (base_refresh.py)."""
++
++# ruff: noqa: ARG002, PLR0913, PLR2004, RUF059, F841
++
++from __future__ import annotations
++
++import dataclasses
++import uuid
++from dataclasses import dataclass, field
++from datetime import timedelta
++from typing import TYPE_CHECKING, Any
++
++import asyncpg
++import pytest
++
++from nixbot import base_refresh
++from nixbot.after_build import after_build
++from nixbot.build_scheduler import BuildOutcome
++from nixbot.db import BuildStatus
++from nixbot.events import BuildResult, ChangeEvent, EvalReport, NullStatusReporter
++from nixbot.forge_pr import PullRequestInfo
++from nixbot.nix_eval import EvalResult
++from nixbot.repo_config import BranchConfig
++from nixbot.repos import repo_info
++from nixbot.webhooks import ChangeRequest, PrClosed
++
++from .support import (
++    git,
++    init_upstream,
++    insert_build,
++    insert_project,
++    make_config,
++    mk_job,
++    run_sync,
++)
++
++if TYPE_CHECKING:
++    from pathlib import Path
++
++    from nixbot.db_gen.models import Project
++    from nixbot.events import RepoInfo
++    from nixbot.service import CIService
++
++pytestmark = pytest.mark.usefixtures("fresh_work_queue")
++
++CONFIG = (
++    "effects_on_pull_requests = false\n"
++    "[base_refresh]\n"
++    "enabled = true\n"
++    "quiet_seconds = 90\n"
++    "max_delay_seconds = 600\n"
++)
++
++
++@dataclass
++class FakeForgePr:
++    pulls: dict[int, PullRequestInfo] = field(default_factory=dict)
++    open_calls: int = 0
++
++    async def open_pull_requests(self, _info: RepoInfo) -> list[PullRequestInfo]:
++        self.open_calls += 1
++        return list(self.pulls.values())
++
++    async def pull_request(self, _info: RepoInfo, number: int) -> PullRequestInfo:
++        return self.pulls[number]
++
++
++class RecordingReporter(NullStatusReporter):
++    def __init__(self) -> None:
++        self.events: list[tuple[Any, ...]] = []
++
++    async def build_started(self, event: ChangeEvent, build: Any) -> None:
++        self.events.append(("started", event.commit_sha, event.pr_number))
++
++    async def eval_finished(
++        self, event: ChangeEvent, build: Any, report: EvalReport
++    ) -> None:
++        self.events.append(("eval", event.commit_sha, event.pr_number, report.success))
++
++    async def build_finished(
++        self, event: ChangeEvent, build: Any, result: BuildResult
++    ) -> None:
++        self.events.append(
++            ("finished", event.commit_sha, event.pr_number, result.status)
++        )
++
++
++@dataclass
++class FakeEval:
++    jobs: list[Any]
++
++    async def run(
++        self,
++        worktree_path: Path,
++        branch_config: BranchConfig,
++        settings: Any,
++        on_jobs: Any = None,
++        on_stderr_line: Any = None,
++    ) -> EvalResult:
++        return EvalResult(jobs=list(self.jobs), duration_ms=1)
++
++
++@dataclass
++class FakeExec:
++    async def build_attribute(
++        self,
++        build_key: object,
++        job: Any,
++        log_writer: Any,
++        cwd: Path,
++        cancel_event: Any = None,
++        on_start: Any = None,
++        on_built: Any = None,
++        identity: Any = None,
++        store: Any = None,
++    ) -> BuildOutcome:
++        if on_start is not None and not await on_start():
++            return BuildOutcome.cancelled
++        await log_writer.write(b"ok\n")
++        return BuildOutcome.success
++
++
++def pr_info(
++    number: int,
++    head_rev: str,
++    *,
++    head_ref: str | None = None,
++    base_ref: str = "main",
++    draft: bool = False,
++    is_fork: bool = False,
++    open_: bool = True,
++    merged: bool = False,
++) -> PullRequestInfo:
++    return PullRequestInfo(
++        number=number,
++        title=f"PR {number}",
++        url=f"https://example.test/pr/{number}",
++        draft=draft,
++        is_fork=is_fork,
++        head_rev=head_rev,
++        head_ref=head_ref or f"pr-{number}",
++        base_ref=base_ref,
++        labels=(),
++        author="github:alice",
++        merged=merged,
++        open=open_,
++    )
++
++
++def _truncate(dsn: str) -> None:
++    async def run() -> None:
++        conn = await asyncpg.connect(dsn)
++        try:
++            await conn.execute(
++                "TRUNCATE base_refreshes, base_refresh_scans, work_queue,"
++                " builds, projects RESTART IDENTITY CASCADE"
++            )
++        finally:
++            await conn.close()
++
++    run_sync(run())
++
++
++@pytest.fixture(autouse=True)
++def _clean_database(postgres_dsn: str) -> None:
++    _truncate(postgres_dsn)
++
++
++@pytest.fixture
++async def service(postgres_dsn: str, tmp_path: Path) -> CIService:
++    from nixbot.bootstrap import build_service  # noqa: PLC0415
++
++    svc, _app = await build_service(
++        make_config(postgres_dsn, tmp_path / "state")
++    )
++    try:
++        yield svc
++    finally:
++        await svc.aclose()
++        await svc.pool.close()
++
++
++def make_repo(tmp_path: Path, toml: str = CONFIG) -> Path:
++    return init_upstream(
++        tmp_path / "repo",
++        {"flake.nix": "{ outputs = _: { }; }", "nixbot.toml": toml},
++    )
++
++
++def add_pr(repo: Path, number: int, filename: str = "") -> str:
++    branch = f"pr-{number}"
++    git(repo, "checkout", "-b", branch, "main")
++    path = repo / (filename or f"pr-{number}.txt")
++    path.write_text(f"PR {number}\n")
++    git(repo, "add", path.name)
++    git(repo, "commit", "-m", f"PR {number}")
++    sha = git(repo, "rev-parse", "HEAD")
++    git(repo, "update-ref", f"refs/pull/{number}/head", sha)
++    git(repo, "checkout", "main")
++    return sha
++
++
++def commit_main(repo: Path, content: str) -> str:
++    git(repo, "checkout", "main")
++    path = repo / f"main-{uuid.uuid4().hex}.txt"
++    path.write_text(content)
++    git(repo, "add", path.name)
++    git(repo, "commit", "-m", f"main {content}")
++    return git(repo, "rev-parse", "HEAD")
++
++
++async def make_project(
++    service: CIService, repo: Path, name: str = "widget"
++) -> tuple[Project, RepoInfo]:
++    project_id = await insert_project(
++        service.pool,
++        name=name,
++        forge_repo_id=f"br-{uuid.uuid4().hex}",
++        url=f"file://{repo}",
++    )
++    project = await service.repo_store.by_id(project_id)
++    assert project is not None
++    return project, repo_info(project)
++
++
++async def sync_clone(service: CIService, info: RepoInfo) -> None:
++    await service.orchestrator.repos.fetch(
++        info.key,
++        info.clone_url,
++        [
++            "+refs/heads/*:refs/heads/*",
++            "+refs/pull/*/head:refs/pull/*/head",
++        ],
++        None,
++    )
++
++
++async def merge_tree(
++    service: CIService, info: RepoInfo, pr_number: int, base: str, head: str
++) -> str:
++    await sync_clone(service, info)
++    worktree = await service.orchestrator.repos.checkout_for_build(
++        info.key,
++        f"test-{pr_number}-{head[:8]}",
++        base_commit=base,
++        head_commit=head,
++    )
++    try:
++        return await worktree.tree_hash()
++    finally:
++        await service.orchestrator.repos.remove_worktree(worktree)
++
++
++async def force_scan_due(pool: asyncpg.Pool, project_id: int) -> None:
++    await pool.execute(
++        "UPDATE base_refresh_scans SET next_run_at = now() - interval '1 second'"
++        " WHERE project_id = $1",
++        project_id,
++    )
++
++
++async def request_scan(service: CIService, project_id: int) -> None:
++    config = BranchConfig.loads(CONFIG)
++    await base_refresh.request_scan(
++        service.pool,
++        project_id=project_id,
++        branch="main",
++        quiet_seconds=config.base_refresh.quiet_seconds,
++        max_delay_seconds=config.base_refresh.max_delay_seconds,
++    )
++
++
++def capture_submissions(service: CIService) -> list[ChangeRequest]:
++    submissions: list[ChangeRequest] = []
++
++    async def fake_submit(event: Any) -> None:
++        assert isinstance(event, ChangeRequest)
++        submissions.append(event)
++
++    service.submit = fake_submit  # type: ignore[method-assign]
++    return submissions
++
++
++def test_repo_config_base_refresh_options(tmp_path: Path) -> None:
++    defaults = BranchConfig.load(tmp_path)
++    assert defaults.base_refresh.enabled is False
++    assert defaults.base_refresh.quiet_seconds == 90.0
++    assert defaults.base_refresh.max_delay_seconds == 600.0
++    (tmp_path / "nixbot.toml").write_text(
++        "[base_refresh]\nenabled = true\nquiet_seconds = 75\n"
++        "max_delay_seconds = 300\n"
++    )
++    config = BranchConfig.load(tmp_path)
++    assert config.base_refresh.enabled
++    assert config.base_refresh.quiet_seconds == 75.0
++    assert config.base_refresh.max_delay_seconds == 300.0
++
++
++async def test_main_pushes_coalesce_to_one_scan(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path)
++    project, info = await make_project(service, repo)
++    forge = FakeForgePr()
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    await sync_clone(service, info)
++
++    for _ in range(4):
++        await request_scan(service, project.id_)
++    rows = await service.pool.fetch(
++        "SELECT * FROM base_refresh_scans WHERE project_id = $1", project.id_
++    )
++    assert len(rows) == 1
++    row = rows[0]
++    assert row["dirty"] is True
++    assert row["next_run_at"] <= row["last_requested_at"] + _interval(90)
++    assert row["next_run_at"] <= row["first_requested_at"] + _interval(600)
++
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    assert forge.open_calls == 1
++    assert (
++        await service.pool.fetchval(
++            "SELECT dirty FROM base_refresh_scans WHERE project_id = $1",
++            project.id_,
++        )
++        is False
++    )
++
++    # The max delay caps a continuously moving main below the quiet period.
++    project_id = await insert_project(
++        service.pool, name="burst", forge_repo_id=f"br-{uuid.uuid4().hex}"
++    )
++    await service.pool.execute(
++        "INSERT INTO base_refresh_scans (project_id, branch, dirty,"
++        " first_requested_at, last_requested_at, next_run_at)"
++        " VALUES ($1, 'main', FALSE, now(), now(), now())",
++        project_id,
++    )
++    # Make the existing row look finished (dirty FALSE) so a new window starts.
++    await base_refresh.request_scan(
++        service.pool,
++        project_id=project_id,
++        branch="main",
++        quiet_seconds=120,
++        max_delay_seconds=1,
++    )
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refresh_scans WHERE project_id = $1", project_id
++    )
++    assert row["dirty"] is True
++    assert row["next_run_at"] <= row["first_requested_at"] + _interval(1.5)
++
++
++def _interval(seconds: float) -> timedelta:
++    return timedelta(seconds=seconds)
++
++
++async def test_scan_skips_ineligible_prs(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path)
++    project, info = await make_project(service, repo)
++    base = git(repo, "rev-parse", "HEAD")
++    heads = {}
++    for number in (1, 2, 3, 4, 5):
++        heads[number] = add_pr(repo, number)
++    # extra head for an other-base PR
++    git(repo, "checkout", "-b", "other", "main")
++    (repo / "other.txt").write_text("other\n")
++    git(repo, "add", "other.txt")
++    git(repo, "commit", "-m", "other")
++    other_head = git(repo, "rev-parse", "HEAD")
++    git(repo, "checkout", "main")
++    await sync_clone(service, info)
++
++    reusable_tree = await merge_tree(service, info, 5, base, heads[5])
++    await insert_build(
++        service.pool,
++        project.id_,
++        branch="main",
++        commit_sha=heads[5],
++        tree_hash=reusable_tree,
++        status="succeeded",
++        pr_number=5,
++    )
++    forge = FakeForgePr(
++        {
++            1: pr_info(1, heads[1], head_ref="pr-1"),
++            2: pr_info(2, heads[2], head_ref="pr-2", draft=True),
++            3: pr_info(3, heads[3], head_ref="pr-3", open_=False, merged=True),
++            4: pr_info(4, heads[4], head_ref="pr-4", is_fork=True),
++            5: pr_info(5, heads[5], head_ref="pr-5"),
++            6: pr_info(6, other_head, base_ref="other"),
++        }
++    )
++    service.forge_pr_override = forge  # type: ignore[assignment]
++
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++
++    rows = await service.pool.fetch(
++        "SELECT pr_number, pending, active_token FROM base_refreshes"
++    )
++    assert len(rows) == 1
++    assert rows[0]["pr_number"] == 1
++    assert rows[0]["pending"] is False
++    assert rows[0]["active_token"] is not None
++    assert forge.open_calls == 1
++
++
++async def test_repeated_main_moves_one_pending_latest_base(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path)
++    project, info = await make_project(service, repo)
++    base_a = git(repo, "rev-parse", "HEAD")
++    head = add_pr(repo, 7)
++    forge = FakeForgePr({7: pr_info(7, head, head_ref="pr-7")})
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    submissions = capture_submissions(service)
++
++    # Pause starts while main is building so repeated scans only add one
++    # pending intent.
++    main_build = await insert_build(
++        service.pool,
++        project.id_,
++        branch="main",
++        commit_sha=base_a,
++        status="building",
++    )
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE project_id = $1 AND pr_number = 7",
++        project.id_,
++    )
++    assert row["pending"] is True
++    assert row["active_token"] is None
++    first_requested = row["requested_at"]
++
++    base_b = commit_main(repo, "b")
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    rows = await service.pool.fetch("SELECT * FROM base_refreshes")
++    assert len(rows) == 1
++    assert rows[0]["pending"] is True
++    assert rows[0]["requested_at"] == first_requested
++    assert submissions == []
++
++    # Unpause: the pending intent executes once, using the latest base.
++    await service.pool.execute(
++        "UPDATE builds SET status = 'succeeded' WHERE id = $1", main_build
++    )
++    await base_refresh.run_once(service)
++    assert len(submissions) == 1
++    change = submissions[0]
++    assert change.commit_sha == head
++    assert change.base_sha == base_b
++    assert change.pr_number == 7
++    assert change.head_in_base_repo is True
++    assert change.refresh_token is not None
++
++
++async def test_only_green_main_schedules_scan(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path)
++    project, info = await make_project(service, repo)
++    sha = git(repo, "rev-parse", "HEAD")
++    await sync_clone(service, info)
++    main = ChangeEvent(repo=info, branch="main", commit_sha=sha)
++
++    # PR, tag and non-default branch builds never schedule a scan.
++    for event in (
++        dataclasses.replace(main, pr_number=3),
++        dataclasses.replace(main, branch="v1.0", tag="v1.0"),
++        dataclasses.replace(main, branch="release"),
++        dataclasses.replace(main, branch="gh-readonly-queue/main/pr-1"),
++    ):
++        await base_refresh.on_main_build_success(service.orchestrator, event)
++
++    build = await insert_build(
++        service.pool,
++        project.id_,
++        branch="main",
++        commit_sha=sha,
++        status="failed",
++        tree_hash=None,
++    )
++    from nixbot.db_gen import builds as builds_q  # noqa: PLC0415
++
++    rec = await builds_q.get_build(service.orchestrator.pool, id_=build)
++    assert rec is not None
++    # Red/canceled main builds schedule nothing through after_build.
++    await after_build(
++        service.orchestrator,
++        main,
++        rec,
++        BuildStatus.FAILED,
++        worktree_path=repo,
++        credentials=None,
++    )
++    await after_build(
++        service.orchestrator,
++        main,
++        rec,
++        BuildStatus.CANCELLED,
++        worktree_path=repo,
++        credentials=None,
++    )
++    assert (
++        await service.pool.fetchval("SELECT count(*) FROM base_refresh_scans") == 0
++    )
++
++    # A green main build schedules the dirty debounced scan.
++    await base_refresh.on_main_build_success(service.orchestrator, main)
++    row = await service.pool.fetchrow("SELECT * FROM base_refresh_scans")
++    assert row["project_id"] == project.id_
++    assert row["dirty"] is True
++
++
++async def test_one_active_and_pause_for_main_or_effect(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path)
++    project, info = await make_project(service, repo)
++    base = git(repo, "rev-parse", "HEAD")
++    h1 = add_pr(repo, 1)
++    h2 = add_pr(repo, 2)
++    forge = FakeForgePr(
++        {
++            1: pr_info(1, h1, head_ref="pr-1"),
++            2: pr_info(2, h2, head_ref="pr-2"),
++        }
++    )
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    submissions = capture_submissions(service)
++    main_build = await insert_build(
++        service.pool,
++        project.id_,
++        branch="main",
++        commit_sha=base,
++        status="building",
++    )
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    pending = await service.pool.fetch(
++        "SELECT * FROM base_refreshes WHERE pending ORDER BY pr_number"
++    )
++    assert [r["pr_number"] for r in pending] == [1, 2]
++
++    await service.pool.execute(
++        "UPDATE builds SET status = 'succeeded' WHERE id = $1", main_build
++    )
++    await service.pool.execute(
++        "INSERT INTO effect_runs (project_id, kind, build_id, name, status)"
++        " VALUES ($1, 'push', $2, 'deploy-nixbot', 'pending')",
++        project.id_,
++        main_build,
++    )
++    await base_refresh.run_once(service)
++    assert submissions == []
++    assert (
++        await service.pool.fetchval(
++            "SELECT count(*) FROM base_refreshes WHERE active_token IS NOT NULL"
++        )
++        == 0
++    )
++
++    await service.pool.execute("UPDATE effect_runs SET status = 'succeeded'")
++    await base_refresh.run_once(service)
++    assert len(submissions) == 1
++    assert submissions[0].pr_number == 1
++    assert (
++        await service.pool.fetchval(
++            "SELECT count(*) FROM base_refreshes WHERE active_token IS NOT NULL"
++        )
++        == 1
++    )
++
++    active = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 1"
++    )
++    build_id = await insert_build(
++        service.pool,
++        project.id_,
++        number=2,
++        branch="main",
++        commit_sha=h1,
++        status="succeeded",
++        tree_hash=active["active_tree_hash"],
++        pr_number=1,
++    )
++    assert await base_refresh.attach_build(
++        service.pool,
++        project_id=project.id_,
++        pr_number=1,
++        token=active["active_token"],
++        build_id=build_id,
++    )
++    await base_refresh.build_settled(
++        service.pool, build_id, BuildStatus.SUCCEEDED, active["active_tree_hash"]
++    )
++    await base_refresh.run_once(service)
++    assert len(submissions) == 2
++    assert submissions[1].pr_number == 2
++    assert (
++        await service.pool.fetchval(
++            "SELECT count(*) FROM base_refreshes WHERE active_token IS NOT NULL"
++        )
++        == 1
++    )
++
++
++async def test_failed_refresh_not_retried_until_tree_changes(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path)
++    project, info = await make_project(service, repo)
++    base = git(repo, "rev-parse", "HEAD")
++    head = add_pr(repo, 4)
++    forge = FakeForgePr({4: pr_info(4, head, head_ref="pr-4")})
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    submissions = capture_submissions(service)
++
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    assert len(submissions) == 1
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 4"
++    )
++    failed_tree = row["active_tree_hash"]
++    build_id = await insert_build(
++        service.pool,
++        project.id_,
++        branch="main",
++        commit_sha=head,
++        status="failed",
++        tree_hash=failed_tree,
++        pr_number=4,
++    )
++    await base_refresh.attach_build(
++        service.pool,
++        project_id=project.id_,
++        pr_number=4,
++        token=row["active_token"],
++        build_id=build_id,
++    )
++    await base_refresh.build_settled(
++        service.pool, build_id, BuildStatus.FAILED, row["active_tree_hash"], "red"
++    )
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 4"
++    )
++    assert row["active_token"] is None
++    assert row["failed_head_sha"] == head
++    assert row["failed_base_sha"] == base
++    assert row["failed_tree_hash"] == failed_tree
++
++    submissions.clear()
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    assert submissions == []
++
++    # Moving main changes base and tree: the refresh is allowed again.
++    commit_main(repo, "c")
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    assert len(submissions) == 1
++
++
++async def test_pr_push_and_close_supersede_pending_and_active(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path)
++    project, info = await make_project(service, repo)
++    base = git(repo, "rev-parse", "HEAD")
++    head = add_pr(repo, 3)
++    forge = FakeForgePr({3: pr_info(3, head, head_ref="pr-3")})
++    service.forge_pr_override = forge  # type: ignore[assignment]
++
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 3"
++    )
++    build_id = await insert_build(
++        service.pool,
++        project.id_,
++        branch="main",
++        commit_sha=head,
++        status="pending",
++        tree_hash=row["active_tree_hash"],
++        pr_number=3,
++    )
++    await base_refresh.attach_build(
++        service.pool,
++        project_id=project.id_,
++        pr_number=3,
++        token=row["active_token"],
++        build_id=build_id,
++    )
++
++    # A normal PR push supersedes both the active slot and its build.
++    await service.submit(
++        ChangeRequest(
++            forge="github",
++            forge_repo_id=project.forge_repo_id,
++            branch="main",
++            commit_sha=head,
++            pr_number=3,
++            head_in_base_repo=True,
++            head_ref="pr-3",
++        )
++    )
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 3"
++    )
++    assert row["pending"] is False
++    assert row["active_token"] is None
++    status = await service.pool.fetchval(
++        "SELECT status FROM builds WHERE id = $1", build_id
++    )
++    assert status == BuildStatus.CANCELLED
++
++    # A stale pending intent is dropped when execution sees the PR merged.
++    await service.pool.execute("TRUNCATE work_queue")
++    await base_refresh.request_scan(
++        service.pool,
++        project_id=project.id_,
++        branch="main",
++        quiet_seconds=0,
++        max_delay_seconds=0,
++    )
++    # Create a pending row directly to survive any immediate start pause.
++    await service.pool.execute(
++        "INSERT INTO base_refreshes (project_id, pr_number, pending, requested_at)"
++        " VALUES ($1, 3, TRUE, now()) ON CONFLICT (project_id, pr_number)"
++        " DO UPDATE SET pending = TRUE, requested_at = now()",
++        project.id_,
++    )
++    forge.pulls[3] = pr_info(3, head, head_ref="pr-3", open_=False, merged=True)
++    await base_refresh.run_once(service)
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 3"
++    )
++    assert row["pending"] is False
++
++    # Close event clears a pending intent.
++    await service.pool.execute(
++        "UPDATE base_refreshes SET pending = TRUE, requested_at = now()"
++        " WHERE pr_number = 3"
++    )
++    await service.submit(
++        PrClosed(forge="github", forge_repo_id=project.forge_repo_id, pr_number=3)
++    )
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 3"
++    )
++    assert row["pending"] is False
++    assert row["active_token"] is None
++
++
++async def test_main_move_cancels_refresh_and_leaves_one_followup(
++    service: CIService, tmp_path: Path
++) -> None:
++    repo = make_repo(tmp_path)
++    project, info = await make_project(service, repo)
++    head = add_pr(repo, 5)
++    forge = FakeForgePr({5: pr_info(5, head, head_ref="pr-5")})
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    submissions = capture_submissions(service)
++
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    assert len(submissions) == 1
++    old_change = submissions[0]
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 5"
++    )
++    old_build = await insert_build(
++        service.pool,
++        project.id_,
++        branch="main",
++        commit_sha=head,
++        status="pending",
++        tree_hash=row["active_tree_hash"],
++        pr_number=5,
++    )
++    await base_refresh.attach_build(
++        service.pool,
++        project_id=project.id_,
++        pr_number=5,
++        token=row["active_token"],
++        build_id=old_build,
++    )
++
++    main_b = commit_main(repo, "move")
++    await sync_clone(service, info)
++    await base_refresh.on_main_build_success(
++        service.orchestrator,
++        ChangeEvent(repo=info, branch="main", commit_sha=main_b),
++    )
++    assert (
++        await service.pool.fetchval(
++            "SELECT status FROM builds WHERE id = $1", old_build
++        )
++        == BuildStatus.CANCELLED
++    )
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE pr_number = 5"
++    )
++    assert row["pending"] is True
++    assert row["active_token"] is None
++
++    # A second main move coalesces into the same single follow-up and scan.
++    main_c = commit_main(repo, "move-again")
++    await sync_clone(service, info)
++    await base_refresh.on_main_build_success(
++        service.orchestrator,
++        ChangeEvent(repo=info, branch="main", commit_sha=main_c),
++    )
++    rows = await service.pool.fetch(
++        "SELECT * FROM base_refreshes WHERE pending"
++    )
++    assert len(rows) == 1
++    assert (
++        await service.pool.fetchval("SELECT count(*) FROM base_refresh_scans")
++        == 1
++    )
++
++    submissions.clear()
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    assert len(submissions) == 1
++    assert submissions[0].base_sha == main_c
++    assert submissions[0].commit_sha == head
++    assert submissions[0].refresh_token != old_change.refresh_token
++
++
++async def test_pending_and_scan_survive_restart(
++    postgres_dsn: str, tmp_path: Path
++) -> None:
++    from nixbot.bootstrap import build_service  # noqa: PLC0415
++
++    repo = make_repo(tmp_path)
++    state = tmp_path / "state"
++    config = make_config(postgres_dsn, state)
++    service1, _ = await build_service(config)
++    try:
++        project, info = await make_project(service1, repo)
++        base = git(repo, "rev-parse", "HEAD")
++        head = add_pr(repo, 9)
++        forge = FakeForgePr({9: pr_info(9, head, head_ref="pr-9")})
++        service1.forge_pr_override = forge  # type: ignore[assignment]
++        main_build = await insert_build(
++            service1.pool,
++            project.id_,
++            branch="main",
++            commit_sha=base,
++            status="building",
++        )
++        await request_scan(service1, project.id_)
++        await force_scan_due(service1.pool, project.id_)
++        await base_refresh.run_once(service1)
++        row = await service1.pool.fetchrow(
++            "SELECT * FROM base_refreshes WHERE pr_number = 9"
++        )
++        assert row["pending"] is True
++        await service1.pool.execute(
++            "UPDATE builds SET status = 'succeeded' WHERE id = $1", main_build
++        )
++        # Leave a fresh dirty scan pending across the restart too.
++        await base_refresh.request_scan(
++            service1.pool,
++            project_id=project.id_,
++            branch="main",
++            quiet_seconds=120,
++            max_delay_seconds=600,
++        )
++    finally:
++        await service1.aclose()
++        await service1.pool.close()
++
++    service2, _ = await build_service(config)
++    try:
++        project2 = await service2.repo_store.by_id(project.id_)
++        assert project2 is not None
++        info2 = repo_info(project2)
++        forge2 = FakeForgePr({9: pr_info(9, head, head_ref="pr-9")})
++        service2.forge_pr_override = forge2  # type: ignore[assignment]
++        submissions = capture_submissions(service2)
++        await force_scan_due(service2.pool, project.id_)
++        await base_refresh.run_once(service2)
++        assert len(submissions) == 1
++        assert submissions[0].pr_number == 9
++        assert submissions[0].commit_sha == head
++        assert (await service2.repo_store.by_id(project.id_)) is not None
++        assert info2.default_branch == "main"
++    finally:
++        await service2.aclose()
++        await service2.pool.close()
++
++
++async def test_refresh_uses_normal_pr_pipeline(
++    service: CIService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    repo = make_repo(tmp_path)
++    project, info = await make_project(service, repo)
++    head = add_pr(repo, 11)
++    forge = FakeForgePr({11: pr_info(11, head, head_ref="pr-11")})
++    service.forge_pr_override = forge  # type: ignore[assignment]
++    reporter = RecordingReporter()
++    service.orchestrator.reporter = reporter
++    service.orchestrator.eval_runner = FakeEval([mk_job()])
++    service.orchestrator.executor = FakeExec()
++
++    async def no_prefetch(*_args: Any, **_kwargs: Any) -> None:
++        return None
++
++    monkeypatch.setattr("nixbot.build_run._prefetch_inputs", no_prefetch)
++
++    await request_scan(service, project.id_)
++    await force_scan_due(service.pool, project.id_)
++    await base_refresh.run_once(service)
++    await service.drain_work()
++
++    build = await service.pool.fetchrow(
++        "SELECT * FROM builds WHERE project_id = $1 AND pr_number = 11",
++        project.id_,
++    )
++    assert build is not None
++    assert build["commit_sha"] == head
++    assert build["status"] == BuildStatus.SUCCEEDED
++    assert any(
++        e == ("started", head, 11) for e in reporter.events
++    )
++    assert any(
++        e[:3] == ("finished", head, 11) and e[3] == BuildStatus.SUCCEEDED
++        for e in reporter.events
++    )
++    row = await service.pool.fetchrow(
++        "SELECT * FROM base_refreshes WHERE project_id = $1 AND pr_number = 11",
++        project.id_,
++    )
++    assert row["active_token"] is None
++    assert row["pending"] is False
++    # effects_on_pull_requests stays false: no PR effect checks ran.
++    effects = service.orchestrator.effects
++    assert getattr(effects, "ran", []) == []
+diff --git a/nixbot/nixbot/webhooks.py b/nixbot/nixbot/webhooks.py
+index ec7244c..c9995e3 100644
+--- a/nixbot/nixbot/webhooks.py
++++ b/nixbot/nixbot/webhooks.py
+@@ -147,6 +147,10 @@ class ChangeRequest:
+     # own context. commit_sha may be an annotated tag object until the
+     # service peels it.
+     tag: str | None = None
++    # Set only for base-refresh scheduler requests: the active slot
++    # token (base_refresh.py). None for ordinary forge events; older
++    # queued rows without the key decode to None.
++    refresh_token: str | None = None
+ 
+ 
+ def _actor(forge: str, payload: dict[str, Any]) -> str | None:

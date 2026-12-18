@@ -11,3 +11,18 @@
 # (NIXBOT_IGNORE_FORK_PRS, modules/hosts/nixbot/nixbot.nix), not a setting
 # here, so a PR can't turn it off by editing this file.
 effects_on_pull_requests = false
+
+# Base-branch PR refresh (modules/hosts/nixbot/nixbot-base-refresh.patch,
+# INFRA-129). Off by default: only a green non-PR build of the default
+# branch schedules a debounced scan when enabled, and the scan queues open
+# same-repository PRs one at a time against the latest base (skipping
+# closed/merged/draft/fork PRs, reusable merge trees, and failed
+# head+base+tree fingerprints).
+#
+# [base_refresh]
+# # Opt in on the default branch's copy only (PRs cannot grant this).
+# enabled = true
+# # Quiet period after the latest green main build, and the cap from the
+# # first pending request while main keeps moving (seconds).
+# quiet_seconds = 90
+# max_delay_seconds = 600
