@@ -53,6 +53,24 @@ func TestMCPWhoamiAndExtractJSON(t *testing.T) {
 	}
 }
 
+func TestDependencyBlockedMessage(t *testing.T) {
+	blocked := model.Ticket{
+		Key: "INFRA-12",
+		BlockedBy: []model.TicketDependency{
+			{Key: "INFRA-10", Status: model.StatusDone, Resolved: true},
+			{Key: "INFRA-11", Status: model.StatusInProgress},
+		},
+		DependencyBlocked: true,
+	}
+	if got, want := dependencyBlockedMessage(blocked), "INFRA-12 is blocked by INFRA-11 (in_progress)"; got != want {
+		t.Fatalf("dependencyBlockedMessage = %q, want %q", got, want)
+	}
+	resolved := model.Ticket{Key: "INFRA-12", BlockedBy: []model.TicketDependency{{Key: "INFRA-10", Status: model.StatusWontFix, Resolved: true}}}
+	if got := dependencyBlockedMessage(resolved); got != "" {
+		t.Fatalf("resolved blockers still refused: %q", got)
+	}
+}
+
 func TestFinishRunNeedsRunSession(t *testing.T) {
 	srv := NewServer(nil, nil, nil, nil, "https://project.shamrock.systems")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
