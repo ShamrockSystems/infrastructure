@@ -83,10 +83,10 @@
   `iceman-contributor-free`).
 - Claude (claude-bridge): `claude-haiku-5-5`, `claude-sonnet-5-5`,
   `claude-opus-5-5` and `claude-fable-5-2` are current; older ids still work.
-- Gemini via Antigravity is limited to Gemini 4 Hydrogen
-  (`gemini-4-hydrogen-{low,medium,high,xhigh}`; `agy models`, which
-  no longer offers 3.8 Flash) until the operator's bundled Google
-  AI Pro trial becomes paid (around May 2027).
+- Gemini via Antigravity is limited to Gemini Helium (High)
+  (`gemini-helium-high`; `agy models`, which no longer offers 3.8
+  Flash) until the operator's bundled Google AI Pro trial becomes
+  paid (around May 2027).
 - hc templates live in `~/.config/herdr-core/templates/*.md` (seeded
   from `_agents.nix`): `pi` = Strata Qwen `low`, `opencode` = local Qwen,
   `claude` = Claude Code, `agy` = Antigravity.

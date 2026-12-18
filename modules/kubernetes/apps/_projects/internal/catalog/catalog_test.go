@@ -15,7 +15,7 @@ const testCatalog = `{
     {"id": "deepseek", "label": "DeepSeek", "tier": 2, "backend": "go:deepseek-v4.1-flash:high", "quota": "opencode-go", "max_concurrent": 3},
     {"id": "deepseek-cc", "label": "DeepSeek (Command Code)", "tier": 2, "backend": "pi:commandcode/deepseek/deepseek-v4.1-flash:high", "quota": "commandcode", "max_concurrent": 2},
     {"id": "opus", "label": "Opus", "tier": 4, "backend": "pi:claude-bridge/claude-opus-5-5:high", "quota": "claude", "max_concurrent": 2, "cache_ttl": "5m"},
-    {"id": "hydrogen", "label": "Hydrogen", "tier": 3, "backend": "pi:antigravity/gemini-4-hydrogen:high", "quota": "antigravity", "max_concurrent": 1},
+    {"id": "helium", "label": "Helium", "tier": 3, "backend": "pi:antigravity/gemini-helium-high:high", "quota": "antigravity", "max_concurrent": 1},
     {"id": "deepseek-cc-max", "label": "DeepSeek max (Command Code)", "tier": 3, "backend": "pi:commandcode/deepseek/deepseek-v4.1-flash:max", "quota": "commandcode", "max_concurrent": 2}
   ],
   "tiers": {"4": "strong", "3": "high-mid", "2": "mid", "1": "low-mid"},
@@ -45,7 +45,7 @@ func mustParse(t *testing.T) *Catalog {
 
 func TestStrongestFirst(t *testing.T) {
 	c := mustParse(t)
-	if got := c.ids(); !slices.Equal(got, []string{"opus", "hydrogen", "deepseek-cc-max", "deepseek", "deepseek-cc", "flash-next"}) {
+	if got := c.ids(); !slices.Equal(got, []string{"opus", "helium", "deepseek-cc-max", "deepseek", "deepseek-cc", "flash-next"}) {
 		t.Fatalf("not ordered strongest first: %v", got)
 	}
 	ch, err := c.Resolve(Request{Role: "worker"}, healthy())
@@ -81,13 +81,13 @@ func TestBudgetFallsThroughTiers(t *testing.T) {
 	st := healthy()
 	st.Usage["claude"].Windows[0].UsedPct = 85 // 5h past the reserve
 	ch, err := c.Resolve(Request{Role: "worker", TierMin: 3}, st)
-	if err != nil || ch.ModelID != "hydrogen" || !strings.Contains(ch.Note, "opus: 5h window 85% used") {
+	if err != nil || ch.ModelID != "helium" || !strings.Contains(ch.Note, "opus: 5h window 85% used") {
 		t.Fatalf("claude reserve: %+v %v", ch, err)
 	}
 	// Weekly ahead of pace: 3 of 7 days left means 57% elapsed; 80% used.
 	st.Usage["antigravity"].Windows[1] = Window{Name: "weekly", UsedPct: 80, ResetsAt: at(3 * 24 * time.Hour)}
 	ch, err = c.Resolve(Request{Role: "worker", TierMin: 3}, st)
-	if err != nil || ch.ModelID != "deepseek-cc-max" || !strings.Contains(ch.Note, "hydrogen: weekly window ahead of pace") {
+	if err != nil || ch.ModelID != "deepseek-cc-max" || !strings.Contains(ch.Note, "helium: weekly window ahead of pace") {
 		t.Fatalf("Command Code max is the tier-3 fallback: %+v %v", ch, err)
 	}
 	// Command Code out of budget too: nothing at tier >= 3.
@@ -119,11 +119,11 @@ func TestLimitedAndUnknownQuota(t *testing.T) {
 func TestPreferenceAndReviewer(t *testing.T) {
 	c := mustParse(t)
 	ch, _ := c.Resolve(Request{Role: "worker", TierMin: 1, TierPref: 3}, healthy())
-	if ch.ModelID != "hydrogen" {
+	if ch.ModelID != "helium" {
 		t.Fatalf("pref 3: %+v", ch)
 	}
 	st := healthy()
-	st.Active["pi:antigravity/gemini-4-hydrogen:high"] = 1
+	st.Active["pi:antigravity/gemini-helium-high:high"] = 1
 	ch, _ = c.Resolve(Request{Role: "worker", TierMin: 1, TierPref: 3}, st)
 	if ch.ModelID != "deepseek-cc-max" {
 		t.Fatalf("pref 3 busy falls to the next tier-3 model: %+v", ch)
@@ -150,8 +150,8 @@ func TestNamedAndSpecs(t *testing.T) {
 	if err != nil || ch.ModelID != "deepseek" {
 		t.Fatalf("orchestrator default: %+v %v", ch, err)
 	}
-	ch, err = c.Resolve(Request{Backend: "hydrogen"}, healthy())
-	if err != nil || ch.Backend != "pi:antigravity/gemini-4-hydrogen:high" {
+	ch, err = c.Resolve(Request{Backend: "helium"}, healthy())
+	if err != nil || ch.Backend != "pi:antigravity/gemini-helium-high:high" {
 		t.Fatalf("by id: %+v %v", ch, err)
 	}
 	ch, err = c.Resolve(Request{Backend: "deepseek-cc"}, healthy())
@@ -244,7 +244,7 @@ func TestRenderedCatalog(t *testing.T) {
 	}
 	// cache_ttl (INFRA-37-D): the operator's values, Nix-only.
 	for id, want := range map[string]time.Duration{
-		"opus": 5 * time.Minute, "hydrogen": 5 * time.Minute,
+		"opus": 5 * time.Minute, "helium": 5 * time.Minute,
 		"deepseek-max": 30 * time.Minute, "deepseek-cc-max": 30 * time.Minute,
 		"deepseek": 30 * time.Minute, "deepseek-cc": 30 * time.Minute,
 		"flash-next": 0,
@@ -297,7 +297,7 @@ func TestTiersWithBudget(t *testing.T) {
 	// Tier 3 has two models: one spent keeps the tier, both spent drop it.
 	st.Usage["antigravity"].Windows[1].Limited = true
 	if got := c.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2, 3}) {
-		t.Fatalf("hydrogen spent, Command Code max left: %v", got)
+		t.Fatalf("helium spent, Command Code max left: %v", got)
 	}
 	st.Usage["commandcode"].Windows[0].UsedPct = 90
 	if got := c.TiersWithBudget(st.Usage, now); !slices.Equal(got, []int{1, 2}) {

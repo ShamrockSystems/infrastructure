@@ -17,7 +17,7 @@
 #   go:MODEL[:LEVEL]     pi on OpenCode Go: muse-ember-1.1-free or deepseek-v4.1-flash
 #                        (default thinking: high)
 #   claude[:MODEL]       Claude Code CLI, e.g. claude:claude-sonnet-5-5 (default: its configured model)
-#   agy[:MODEL]          Antigravity CLI, e.g. agy:gemini-4-hydrogen-high
+#   agy[:MODEL]          Antigravity CLI, e.g. agy:gemini-helium-high
 #
 # Why this exists instead of `hc run pi "task"`:
 #   * `hc run pi --model X` does NOT pass flags to pi: `pi` matches the hc

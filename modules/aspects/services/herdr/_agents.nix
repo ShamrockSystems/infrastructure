@@ -39,7 +39,7 @@ let
   # The 1M window shared by the hosted models the operator compacts at
   # 400k: pi-claude-bridge's ONE_M_CONTEXT (claude-opus-5-5 is in its
   # measured-1M set), pi-antigravity-bridge's contextWindow for every
-  # Antigravity model (gemini-4-hydrogen), and Command Code's
+  # Antigravity model (gemini-helium-high), and Command Code's
   # deepseek/deepseek-v4.1-flash (1M in its catalog).
   hostedOneMContextWindow = 1000000;
   # Where pi should start auto-compacting on those three hosted models
@@ -51,7 +51,7 @@ let
   autoCompactAt = 400000;
   piCompactionModelOverrides = {
     "claude-bridge/claude-opus-5-5".reserveTokens = hostedOneMContextWindow - autoCompactAt;
-    "antigravity/gemini-4-hydrogen".reserveTokens = hostedOneMContextWindow - autoCompactAt;
+    "antigravity/gemini-helium-high".reserveTokens = hostedOneMContextWindow - autoCompactAt;
     "commandcode/deepseek/deepseek-v4.1-flash".reserveTokens = hostedOneMContextWindow - autoCompactAt;
     "dandelion0/${strataModelId}".reserveTokens = strataContextWindow - autoCompactAt;
   };
@@ -520,7 +520,7 @@ in
           enabledModels = [
             "dandelion0/${strataModelId}"
             "claude-bridge/claude-opus-5-5"
-            "antigravity/gemini-4-hydrogen"
+            "antigravity/gemini-helium-high"
             "opencode-go/deepseek-v4.1-flash"
             "commandcode/deepseek/deepseek-v4.1-flash"
           ];

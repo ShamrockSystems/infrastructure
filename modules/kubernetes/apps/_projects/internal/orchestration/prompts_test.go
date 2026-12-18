@@ -20,7 +20,7 @@ func TestOrchestratorPrompt(t *testing.T) {
 		}
 	}
 	// Tiers, not models: the catalog decides which model a tier is.
-	for _, model := range []string{"opus", "Opus", "hydrogen", "Hydrogen", "deepseek", "DeepSeek", "qwen", "Qwen", "sonnet"} {
+	for _, model := range []string{"opus", "Opus", "helium", "Helium", "deepseek", "DeepSeek", "qwen", "Qwen", "sonnet"} {
 		if strings.Contains(p, model) {
 			t.Fatalf("orchestrator prompt names a model: %q", model)
 		}

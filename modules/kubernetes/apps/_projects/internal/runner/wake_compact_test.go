@@ -175,7 +175,7 @@ func TestWakeCompactionSkips(t *testing.T) {
 		why     string
 	}{
 		{"claude backend", "claude:claude-opus-5-5", ttlSeconds(5 * time.Minute), time.Hour, true, 90000, "does not run pi"},
-		{"agy backend", "agy:gemini-4-hydrogen", ttlSeconds(5 * time.Minute), time.Hour, true, 90000, "does not run pi"},
+		{"agy backend", "agy:gemini-helium-high", ttlSeconds(5 * time.Minute), time.Hour, true, 90000, "does not run pi"},
 		{"not parked", pi, ttlSeconds(5 * time.Minute), 0, false, 90000, "not parked"},
 		{"no cache_ttl", pi, nil, time.Hour, true, 90000, "no cache_ttl"},
 		{"within cache_ttl", pi, ttlSeconds(5 * time.Minute), 4 * time.Minute, true, 90000, "within cache_ttl"},
@@ -213,7 +213,7 @@ func TestWakeCompactionSkips(t *testing.T) {
 // compacts after any wait; go: (OpenCode Go) and qwen: (local) runs are pi
 // runs too, so they compact like pi: specs.
 func TestWakeCompactionPiBackends(t *testing.T) {
-	for _, b := range []string{"qwen:high", "go:deepseek-v4.1-flash:high", "pi:commandcode/deepseek/deepseek-v4.1-flash:high", "pi:antigravity/gemini-4-hydrogen:high"} {
+	for _, b := range []string{"qwen:high", "go:deepseek-v4.1-flash:high", "pi:commandcode/deepseek/deepseek-v4.1-flash:high", "pi:antigravity/gemini-helium-high:high"} {
 		ttl := ttlSeconds(30 * time.Minute)
 		waited := 31 * time.Minute
 		if strings.HasPrefix(b, "qwen") {

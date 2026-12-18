@@ -13,6 +13,9 @@ import (
 	"shamrock.systems/projects/internal/workspace"
 )
 
+// The agy-1.5.13-golden fixtures are real captured statusLine payloads whose
+// model text is historical: agyModelName passes model.display_name through
+// unchanged, so the tests assert the fixture's captured model string.
 const (
 	agyGoldenID    = "0b5c7a1e-2f4d-4a6b-9c8e-7d1f3a5b6c8e"
 	agyPendingID   = "c35609ed-8d9c-4c7d-9386-f763ccd9a0e2"
@@ -177,7 +180,7 @@ func TestAgyPendingConfirmationBlocksAndClears(t *testing.T) {
 }
 
 func TestAgyPrepareAndForBackend(t *testing.T) {
-	run := model.AgentRun{ID: "f746044b0253b8154d39decc", Backend: "agy:Gemini 4 Hydrogen (High)"}
+	run := model.AgentRun{ID: "f746044b0253b8154d39decc", Backend: "agy:Gemini Helium (High)"}
 	layer := NewAgyLayer(run)
 	layer.Executable = "/nix/store/abc/bin/projects"
 	argv, env := layer.Prepare(run, workspace.Workspace{Dir: agyGoldenCwd})

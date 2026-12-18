@@ -24,6 +24,8 @@ func TestAdoptionReadsAgyStatusLine(t *testing.T) {
 	)
 	runtime := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	// The golden fixture is historical agy 1.5.13 output; its captured model
+	// text passes through unchanged, so the assertion below matches it.
 	raw, err := os.ReadFile(filepath.Join("observe", "testdata", "agy-1.5.13-golden", "working.json"))
 	if err != nil {
 		t.Fatalf("read golden fixture: %v", err)
@@ -56,7 +58,7 @@ func TestAdoptionReadsAgyStatusLine(t *testing.T) {
 		active: map[string]*activeRun{},
 	}
 	adoptRun := model.AgentRun{
-		ID: runID, Backend: "agy:Gemini 4 Hydrogen (High)",
+		ID: runID, Backend: "agy:Gemini Helium (High)",
 		AssumedRole: "worker", Status: model.RunWorking, HCAddr: "t1", HCName: "proj-agy",
 	}
 	var posts []model.RunActivity

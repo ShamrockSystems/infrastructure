@@ -70,9 +70,9 @@ func TestApplyPolicyKnobsBeatDefaults(t *testing.T) {
 	}
 	st.Active["pi:claude-bridge/claude-opus-5-5:high"] = 2
 	if _, err := got.Resolve(Request{Role: "reviewer"}, st); !errors.Is(err, ErrNoCapacity) {
-		t.Fatalf("reviewer_min_tier 4 with opus full must not fall to hydrogen: %v", err)
+		t.Fatalf("reviewer_min_tier 4 with opus full must not fall to helium: %v", err)
 	}
-	if ch, err := c.Resolve(Request{Role: "reviewer"}, st); err != nil || ch.ModelID != "hydrogen" {
+	if ch, err := c.Resolve(Request{Role: "reviewer"}, st); err != nil || ch.ModelID != "helium" {
 		t.Fatalf("base reviewer: %+v %v", ch, err)
 	}
 }
@@ -110,12 +110,12 @@ func TestApplyBudgetKnobsFlipBudget(t *testing.T) {
 
 func TestApplyModelOverrides(t *testing.T) {
 	c := mustParse(t)
-	if got := ids(c); !slices.Equal(got, []string{"opus", "hydrogen", "deepseek-cc-max", "deepseek", "deepseek-cc", "flash-next"}) {
+	if got := ids(c); !slices.Equal(got, []string{"opus", "helium", "deepseek-cc-max", "deepseek", "deepseek-cc", "flash-next"}) {
 		t.Fatalf("base order %v", got)
 	}
 
 	// Opus down to tier 3: still first among the tier-3s (catalog order:
-	// opus is listed before hydrogen), but nothing is tier 4 any more.
+	// opus is listed before helium), but nothing is tier 4 any more.
 	demoted, _ := c.Apply(Overrides{Models: map[string]ModelOverride{"opus": {Tier: ptr(3)}}})
 	if m, _ := demoted.ByID("opus"); m.Tier != 3 {
 		t.Fatalf("tier override: %+v", m)
@@ -123,13 +123,13 @@ func TestApplyModelOverrides(t *testing.T) {
 	if _, err := demoted.Resolve(Request{Role: "worker", TierMin: 4}, healthy()); !errors.Is(err, ErrNoCapacity) {
 		t.Fatalf("tier_min 4 with opus demoted: %v", err)
 	}
-	// Opus down to tier 2: hydrogen is the strongest; at tier 2 the catalog
+	// Opus down to tier 2: helium is the strongest; at tier 2 the catalog
 	// order is deepseek, deepseek-cc, opus.
 	demoted, _ = c.Apply(Overrides{Models: map[string]ModelOverride{"opus": {Tier: ptr(2)}}})
-	if got := ids(demoted); !slices.Equal(got, []string{"hydrogen", "deepseek-cc-max", "deepseek", "deepseek-cc", "opus", "flash-next"}) {
+	if got := ids(demoted); !slices.Equal(got, []string{"helium", "deepseek-cc-max", "deepseek", "deepseek-cc", "opus", "flash-next"}) {
 		t.Fatalf("re-sorted order %v", got)
 	}
-	if ch, err := demoted.Resolve(Request{Role: "worker"}, healthy()); err != nil || ch.ModelID != "hydrogen" {
+	if ch, err := demoted.Resolve(Request{Role: "worker"}, healthy()); err != nil || ch.ModelID != "helium" {
 		t.Fatalf("pick after demotion: %+v %v", ch, err)
 	}
 	if m, ok := demoted.ByBackend("pi:claude-bridge/claude-opus-5-5:high"); !ok || m.ID != "opus" || m.Tier != 2 {
@@ -138,19 +138,19 @@ func TestApplyModelOverrides(t *testing.T) {
 	// Flash Next up to tier 4 joins opus there, before it: the catalog
 	// lists it first.
 	promoted, _ := c.Apply(Overrides{Models: map[string]ModelOverride{"flash-next": {Tier: ptr(4)}}})
-	if got := ids(promoted); !slices.Equal(got, []string{"flash-next", "opus", "hydrogen", "deepseek-cc-max", "deepseek", "deepseek-cc"}) {
+	if got := ids(promoted); !slices.Equal(got, []string{"flash-next", "opus", "helium", "deepseek-cc-max", "deepseek", "deepseek-cc"}) {
 		t.Fatalf("promoted order %v", got)
 	}
 
 	// max_concurrent flips availability, either way.
 	st := healthy()
-	st.Active["pi:antigravity/gemini-4-hydrogen:high"] = 1
-	if c.Availability(mustModel(t, c, "hydrogen"), st).Available {
-		t.Fatal("hydrogen at its default limit of 1")
+	st.Active["pi:antigravity/gemini-helium-high:high"] = 1
+	if c.Availability(mustModel(t, c, "helium"), st).Available {
+		t.Fatal("helium at its default limit of 1")
 	}
-	raised, warnings := c.Apply(Overrides{Models: map[string]ModelOverride{"hydrogen": {MaxConcurrent: ptr(2)}}})
-	if a := raised.Availability(mustModel(t, raised, "hydrogen"), st); !a.Available || !a.ConcurrentOK {
-		t.Fatalf("hydrogen raised to 2: %+v", a)
+	raised, warnings := c.Apply(Overrides{Models: map[string]ModelOverride{"helium": {MaxConcurrent: ptr(2)}}})
+	if a := raised.Availability(mustModel(t, raised, "helium"), st); !a.Available || !a.ConcurrentOK {
+		t.Fatalf("helium raised to 2: %+v", a)
 	}
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "above its Nix default of 1") {
 		t.Fatalf("raising above the default must warn: %v", warnings)
@@ -207,10 +207,10 @@ func TestApplySkipsStaleOverrides(t *testing.T) {
 			Orchestrator:    ptr("sonnet"),
 		},
 		Models: map[string]ModelOverride{
-			"gone":     {Tier: ptr(4)},
-			"opus":     {Tier: ptr(7), MaxConcurrent: ptr(1)},
-			"hydrogen": {MaxConcurrent: ptr(0)},
-			"empty":    {},
+			"gone":   {Tier: ptr(4)},
+			"opus":   {Tier: ptr(7), MaxConcurrent: ptr(1)},
+			"helium": {MaxConcurrent: ptr(0)},
+			"empty":  {},
 		},
 	})
 	if got.Policy != c.Policy {
@@ -219,11 +219,11 @@ func TestApplySkipsStaleOverrides(t *testing.T) {
 	if m, _ := got.ByID("opus"); m.Tier != 4 || m.MaxConcurrent != 1 {
 		t.Fatalf("opus: the bad tier must be skipped and the good limit kept: %+v", m)
 	}
-	if m, _ := got.ByID("hydrogen"); m.MaxConcurrent != 1 {
-		t.Fatalf("hydrogen's 0 must be skipped: %+v", m)
+	if m, _ := got.ByID("helium"); m.MaxConcurrent != 1 {
+		t.Fatalf("helium's 0 must be skipped: %+v", m)
 	}
 	all := strings.Join(warnings, "\n")
-	for _, want := range []string{"reserve_5h_pct", "pace_slack_pct", "reviewer_min_tier", "trivial_max_tier", `"sonnet" is not a model id`, `model "gone" ignored`, `tier for model "opus"`, `max_concurrent for model "hydrogen"`} {
+	for _, want := range []string{"reserve_5h_pct", "pace_slack_pct", "reviewer_min_tier", "trivial_max_tier", `"sonnet" is not a model id`, `model "gone" ignored`, `tier for model "opus"`, `max_concurrent for model "helium"`} {
 		if !strings.Contains(all, want) {
 			t.Errorf("no warning about %s in:\n%s", want, all)
 		}
@@ -241,7 +241,7 @@ func TestValidate(t *testing.T) {
 	good := Overrides{
 		Policy: PolicyOverride{Reserve5hPct: ptr(100.0), PaceSlackPct: ptr(0.0), ReviewerMinTier: ptr(4), TrivialMaxTier: ptr(1), Orchestrator: ptr("opus")},
 		Models: map[string]ModelOverride{
-			"hydrogen":    {MaxConcurrent: ptr(5)}, // above the Nix default is allowed
+			"helium":      {MaxConcurrent: ptr(5)}, // above the Nix default is allowed
 			"opus":        {Tier: ptr(1)},
 			"deepseek-cc": {MaxConcurrent: ptr(3)},
 		},
