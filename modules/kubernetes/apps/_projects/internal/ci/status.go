@@ -13,7 +13,8 @@ import (
 const statusSelect = `
 	SELECT project_id, branch, repo, head_sha, head_at, state, why, unknown_reason, stuck_phase,
 	       red_since, stuck_since, first_bad_sha, culprit_pr, culprit_ticket, last_green_sha,
-	       last_green_at, last_finished_sha, fingerprints, last_event_seq, changed_at, updated_at
+	       last_green_at, last_finished_sha, fingerprints, last_event_seq, changed_at, updated_at,
+	       webhook_missing_events
 	FROM ci_status`
 
 func scanStatus(row pgx.Row) (Status, error) {
@@ -21,9 +22,12 @@ func scanStatus(row pgx.Row) (Status, error) {
 	err := row.Scan(&st.projectID, &st.Branch, &st.Repo, &st.HeadSHA, &st.HeadAt, &st.State, &st.Why,
 		&st.UnknownReason, &st.StuckPhase, &st.RedSince, &st.StuckSince, &st.FirstBadSHA, &st.CulpritPR,
 		&st.CulpritTicket, &st.LastGreenSHA, &st.LastGreenAt, &st.LastFinishedSHA, &st.Fingerprints,
-		&st.LastEventSeq, &st.ChangedAt, &st.UpdatedAt)
+		&st.LastEventSeq, &st.ChangedAt, &st.UpdatedAt, &st.WebhookMissingEvents)
 	if st.Fingerprints == nil {
 		st.Fingerprints = []string{}
+	}
+	if st.WebhookMissingEvents == nil {
+		st.WebhookMissingEvents = []string{}
 	}
 	return st, err
 }
@@ -53,16 +57,21 @@ func saveStatus(ctx context.Context, tx pgx.Tx, projectID string, st Status, seq
 	if fps == nil {
 		fps = []string{}
 	}
+	missing := st.WebhookMissingEvents
+	if missing == nil {
+		missing = []string{}
+	}
 	_, err := tx.Exec(ctx, `
 		UPDATE ci_status SET repo = $3, head_sha = $4, head_at = $5, state = $6, why = $7,
 			unknown_reason = $8, stuck_phase = $9, red_since = $10, stuck_since = $11,
 			first_bad_sha = $12, culprit_pr = $13, culprit_ticket = $14, last_green_sha = $15,
 			last_green_at = $16, last_finished_sha = $17, fingerprints = $18,
-			last_event_seq = GREATEST(last_event_seq, $19), changed_at = $20, updated_at = $21
+			last_event_seq = GREATEST(last_event_seq, $19), changed_at = $20, updated_at = $21,
+			webhook_missing_events = $22
 		WHERE project_id = $1 AND branch = $2
 	`, projectID, st.Branch, st.Repo, st.HeadSHA, st.HeadAt, st.State, st.Why, st.UnknownReason,
 		st.StuckPhase, st.RedSince, st.StuckSince, st.FirstBadSHA, st.CulpritPR, st.CulpritTicket,
-		st.LastGreenSHA, st.LastGreenAt, st.LastFinishedSHA, fps, seq, st.ChangedAt, st.UpdatedAt)
+		st.LastGreenSHA, st.LastGreenAt, st.LastFinishedSHA, fps, seq, st.ChangedAt, st.UpdatedAt, missing)
 	return err
 }
 

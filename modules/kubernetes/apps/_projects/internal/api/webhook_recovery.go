@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"shamrock.systems/projects/internal/lifecycle"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
 )
@@ -85,6 +86,17 @@ func (s *InternalServer) handleRunnerWebhookDeliveryReport(w http.ResponseWriter
 	if err != nil {
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// A newly unhealthy repository hook posts one project note (the store
+	// persists the notified marker so later scans stay quiet until recovery).
+	// The note carries only required event names, never payloads or secrets.
+	if res.HookHealth != nil && res.HookHealth.Notify {
+		note := model.WebhookMissingEventsNote(res.HookHealth.Missing)
+		if s.lifecycle != nil {
+			s.lifecycle.ProjectNote(r.Context(), res.HookHealth.ProjectID, note)
+		} else {
+			lifecycle.New(s.store, nil).ProjectNote(r.Context(), res.HookHealth.ProjectID, note)
+		}
 	}
 	writeJSON(w, http.StatusOK, res)
 }

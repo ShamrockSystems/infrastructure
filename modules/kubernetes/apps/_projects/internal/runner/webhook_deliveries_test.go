@@ -105,6 +105,18 @@ func TestParseGHHooksFixture(t *testing.T) {
 		t.Fatalf("bad hooks JSON error = %v", err)
 	}
 
+	// A single cached-hook response also omits config.secret from the type.
+	single := []byte(`{"id":7,"active":true,"events":["push"],"config":{"url":"https://project.shamrock.systems/webhooks/github","secret":"` + hookSecretSentinel + `"}}`)
+	hook, err := parseGHHook(single)
+	if err != nil || hook.ID != 7 || !hook.Active || !slices.Equal(hook.Events, []string{"push"}) {
+		t.Fatalf("parseGHHook = %+v, err=%v", hook, err)
+	}
+	rendered, _ = json.Marshal(hook)
+	assertNoSecrets(t, "parsed single hook", string(rendered))
+	if _, err := parseGHHook(nil); err == nil || !strings.Contains(err.Error(), "gh api hook") {
+		t.Fatalf("empty hook error = %v", err)
+	}
+
 	// `gh api --paginate` without --slurp emits concatenated arrays.
 	multi := []byte(`[{"id":1,"active":true,"config":{"url":"https://a.example/h"}}]` + "\n" +
 		`[{"id":2,"active":true,"config":{"url":"https://b.example/h"}}]`)
@@ -259,6 +271,25 @@ func fixedWebhookNotBefore() time.Time {
 	return time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 }
 
+func singleHookFixture(t *testing.T, hooksFixture []byte, id int64) []byte {
+	t.Helper()
+	hooks, err := parseGHHooks(hooksFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hooks {
+		if h.ID == id {
+			raw, err := json.Marshal(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+	}
+	t.Fatalf("hook %d not in fixture", id)
+	return nil
+}
+
 func TestRecoverWebhookDeliveriesCycle(t *testing.T) {
 	logs := captureRunnerLogs(t)
 	hooksFixture := readRunnerFixture(t, "gh-hooks.json")
@@ -373,6 +404,12 @@ func TestRecoverWebhookDeliveriesCycle(t *testing.T) {
 	if rep.Project != "infrastructure" || rep.HookID != 4242 || !rep.ScannedUntil.Equal(now) {
 		t.Fatalf("report header = %+v", rep)
 	}
+	if rep.Hook == nil || !rep.Hook.Active || !slices.Equal(rep.Hook.Events, []string{"push", "pull_request", "check_run", "issue_comment"}) {
+		t.Fatalf("report hook health = %+v, want discovered hook events", rep.Hook)
+	}
+	if got := model.MissingWebhookEvents(rep.Hook.Events); len(got) != 1 || got[0] != "check_suite" {
+		t.Fatalf("hook missing events = %v, want [check_suite]", got)
+	}
 	if len(rep.Deliveries) != 5 {
 		t.Fatalf("report deliveries = %d, want 5: %+v", len(rep.Deliveries), rep.Deliveries)
 	}
@@ -396,7 +433,8 @@ func TestRecoverWebhookDeliveriesCycle(t *testing.T) {
 	assertNoSecrets(t, "attempts payload", string(attJSON))
 
 	logText := logs.String()
-	for _, want := range []string{"redelivery accepted", "delivery recovered", "delivery abandoned", "attempts_exhausted"} {
+	for _, want := range []string{"redelivery accepted", "delivery recovered", "delivery abandoned", "attempts_exhausted",
+		"missing required events", "missing_events", "check_suite"} {
 		if !strings.Contains(logText, want) {
 			t.Fatalf("logs missing %q:\n%s", want, logText)
 		}
@@ -455,9 +493,10 @@ func TestRecoverWebhookDeliveriesTargetsFailureNoGitHubCalls(t *testing.T) {
 func TestRecoverWebhookDeliveriesUsesCachedHookAndRediscover404(t *testing.T) {
 	hooksFixture := readRunnerFixture(t, "gh-hooks.json")
 	deliveriesFixture := readRunnerFixture(t, "gh-deliveries.json")
+	hook4242Raw := singleHookFixture(t, hooksFixture, 4242)
 
-	t.Run("cached hook id skips hooks discovery", func(t *testing.T) {
-		captureRunnerLogs(t)
+	t.Run("cached hook id re-reads hook health instead of full discovery", func(t *testing.T) {
+		logs := captureRunnerLogs(t)
 		var ghCalls [][]string
 		var rep model.WebhookDeliveryReport
 		r := &Runner{
@@ -465,11 +504,15 @@ func TestRecoverWebhookDeliveriesUsesCachedHookAndRediscover404(t *testing.T) {
 			now: fixedWebhookNow,
 			ghFn: func(_ context.Context, args ...string) ([]byte, error) {
 				ghCalls = append(ghCalls, append([]string(nil), args...))
-				if slices.Equal(args, []string{"api", "--paginate", "--slurp", "repos/ShamrockSystems/infrastructure/hooks/4242/deliveries?per_page=100"}) {
+				switch {
+				case slices.Equal(args, []string{"api", "repos/ShamrockSystems/infrastructure/hooks/4242"}):
+					return hook4242Raw, nil
+				case slices.Equal(args, []string{"api", "--paginate", "--slurp", "repos/ShamrockSystems/infrastructure/hooks/4242/deliveries?per_page=100"}):
 					return deliveriesFixture, nil
+				default:
+					t.Errorf("unexpected gh call %v", args)
+					return nil, errors.New("unexpected")
 				}
-				t.Errorf("unexpected gh call %v", args)
-				return nil, errors.New("unexpected")
 			},
 		}
 		r.apiPostFn = func(_ context.Context, path string, payload any, dst any) (int, error) {
@@ -491,9 +534,20 @@ func TestRecoverWebhookDeliveriesUsesCachedHookAndRediscover404(t *testing.T) {
 			}
 		}
 		r.recoverWebhookDeliveries(context.Background())
-		if len(ghCalls) != 1 || rep.HookID != 4242 {
-			t.Fatalf("gh calls = %v, report hook_id = %d, want cached deliveries-only call", ghCalls, rep.HookID)
+		want := [][]string{
+			{"api", "repos/ShamrockSystems/infrastructure/hooks/4242"},
+			{"api", "--paginate", "--slurp", "repos/ShamrockSystems/infrastructure/hooks/4242/deliveries?per_page=100"},
 		}
+		if !slices.EqualFunc(ghCalls, want, slices.Equal[[]string]) || rep.HookID != 4242 {
+			t.Fatalf("gh calls = %v, report hook_id = %d, want cached hook check + deliveries", ghCalls, rep.HookID)
+		}
+		if rep.Hook == nil || !rep.Hook.Active || len(rep.Hook.Events) != 4 {
+			t.Fatalf("report hook health = %+v", rep.Hook)
+		}
+		if !strings.Contains(logs.String(), "missing required events") || !strings.Contains(logs.String(), "check_suite") {
+			t.Fatalf("missing hook-health warning:\n%s", logs.String())
+		}
+		assertNoSecrets(t, "cached hook logs", logs.String())
 	})
 
 	t.Run("404 rediscovers hook and retries deliveries", func(t *testing.T) {
@@ -506,8 +560,8 @@ func TestRecoverWebhookDeliveriesUsesCachedHookAndRediscover404(t *testing.T) {
 			ghFn: func(_ context.Context, args ...string) ([]byte, error) {
 				ghCalls = append(ghCalls, append([]string(nil), args...))
 				switch {
-				case slices.Equal(args, []string{"api", "--paginate", "--slurp", "repos/ShamrockSystems/infrastructure/hooks/999/deliveries?per_page=100"}):
-					return nil, errors.New("gh api: HTTP 404: Not Found (https://api.github.com/repos/ShamrockSystems/infrastructure/hooks/999/deliveries)")
+				case slices.Equal(args, []string{"api", "repos/ShamrockSystems/infrastructure/hooks/999"}):
+					return nil, errors.New("gh api: HTTP 404: Not Found (https://api.github.com/repos/ShamrockSystems/infrastructure/hooks/999)")
 				case slices.Equal(args, []string{"api", "--paginate", "repos/ShamrockSystems/infrastructure/hooks?per_page=100"}):
 					return hooksFixture, nil
 				case slices.Equal(args, []string{"api", "--paginate", "--slurp", "repos/ShamrockSystems/infrastructure/hooks/4242/deliveries?per_page=100"}):
@@ -538,15 +592,15 @@ func TestRecoverWebhookDeliveriesUsesCachedHookAndRediscover404(t *testing.T) {
 		}
 		r.recoverWebhookDeliveries(context.Background())
 		want := [][]string{
-			{"api", "--paginate", "--slurp", "repos/ShamrockSystems/infrastructure/hooks/999/deliveries?per_page=100"},
+			{"api", "repos/ShamrockSystems/infrastructure/hooks/999"},
 			{"api", "--paginate", "repos/ShamrockSystems/infrastructure/hooks?per_page=100"},
 			{"api", "--paginate", "--slurp", "repos/ShamrockSystems/infrastructure/hooks/4242/deliveries?per_page=100"},
 		}
 		if !slices.EqualFunc(ghCalls, want, slices.Equal[[]string]) {
 			t.Fatalf("gh calls = %v, want %v", ghCalls, want)
 		}
-		if rep.HookID != 4242 {
-			t.Fatalf("report hook_id = %d, want rediscovered 4242", rep.HookID)
+		if rep.HookID != 4242 || rep.Hook == nil {
+			t.Fatalf("report hook_id = %d hook = %+v, want rediscovered 4242 with health", rep.HookID, rep.Hook)
 		}
 		if !strings.Contains(logs.String(), "rediscovered webhook hook") {
 			t.Fatalf("missing rediscovery log:\n%s", logs.String())
@@ -622,8 +676,8 @@ func TestRecoverWebhookDeliveriesListFailureStopsCycle(t *testing.T) {
 		err  error
 		log  string
 	}{
-		{"rate limited 403", errors.New("gh api: HTTP 403: API rate limit exceeded (https://api.github.com/repos/x/y/hooks/1/deliveries)"), "listing deliveries failed"},
-		{"generic gh error", errors.New("gh api: exit status 1: connection reset"), "listing deliveries failed"},
+		{"rate limited 403", errors.New("gh api: HTTP 403: API rate limit exceeded (https://api.github.com/repos/x/y/hooks/1)"), "hook check failed"},
+		{"generic gh error", errors.New("gh api: exit status 1: connection reset"), "hook check failed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -675,6 +729,7 @@ func TestRecoverWebhookDeliveriesListFailureStopsCycle(t *testing.T) {
 
 func TestRecoverWebhookDeliveriesRedeliveryOutcomes(t *testing.T) {
 	deliveriesFixture := readRunnerFixture(t, "gh-deliveries.json")
+	hook4242Raw := singleHookFixture(t, readRunnerFixture(t, "gh-hooks.json"), 4242)
 
 	type actionOutcome struct {
 		raw []byte
@@ -689,6 +744,8 @@ func TestRecoverWebhookDeliveriesRedeliveryOutcomes(t *testing.T) {
 			ghFn: func(_ context.Context, args ...string) ([]byte, error) {
 				*ghCalls = append(*ghCalls, append([]string(nil), args...))
 				switch {
+				case slices.Equal(args, []string{"api", "repos/ShamrockSystems/infrastructure/hooks/4242"}):
+					return hook4242Raw, nil
 				case slices.Equal(args, []string{"api", "--paginate", "--slurp", "repos/ShamrockSystems/infrastructure/hooks/4242/deliveries?per_page=100"}):
 					return deliveriesFixture, nil
 				case len(args) == 5 && args[0] == "api" && args[1] == "--include" && args[2] == "-X" && args[3] == "POST":
@@ -763,8 +820,8 @@ func TestRecoverWebhookDeliveriesRedeliveryOutcomes(t *testing.T) {
 		if attempts[1].HTTPStatus != 422 || attempts[1].Error != "HTTP 422 Unprocessable Entity" {
 			t.Fatalf("422 attempt = %+v", attempts[1])
 		}
-		if len(*ghCalls) != 3 {
-			t.Fatalf("gh calls = %v, want deliveries + 2 attempts", *ghCalls)
+		if len(*ghCalls) != 4 {
+			t.Fatalf("gh calls = %v, want hook + deliveries + 2 attempts", *ghCalls)
 		}
 		logText := logs.String()
 		for _, want := range []string{"http_404", "http_422", `"http_status":404`, `"http_status":422`} {
@@ -790,8 +847,8 @@ func TestRecoverWebhookDeliveriesRedeliveryOutcomes(t *testing.T) {
 		if len(attempts) != 1 || attempts[0].HTTPStatus != 429 || attempts[0].Error != "HTTP 429 Too Many Requests" {
 			t.Fatalf("rate-limited attempts = %+v, want one 429 report", attempts)
 		}
-		if len(*ghCalls) != 2 {
-			t.Fatalf("gh calls = %v, want deliveries + one attempt (second action skipped)", *ghCalls)
+		if len(*ghCalls) != 3 {
+			t.Fatalf("gh calls = %v, want hook + deliveries + one attempt (second action skipped)", *ghCalls)
 		}
 		if !strings.Contains(logs.String(), "redelivery rate limited; stopping cycle") {
 			t.Fatalf("missing rate limit log:\n%s", logs.String())
@@ -814,8 +871,8 @@ func TestRecoverWebhookDeliveriesRedeliveryOutcomes(t *testing.T) {
 			!strings.Contains(strings.ToLower(attempts[0].Error), "rate limit") {
 			t.Fatalf("rate-limit message attempt = %+v", attempts)
 		}
-		if len(*ghCalls) != 2 {
-			t.Fatalf("gh calls = %v, want deliveries + one attempt", *ghCalls)
+		if len(*ghCalls) != 3 {
+			t.Fatalf("gh calls = %v, want hook + deliveries + one attempt", *ghCalls)
 		}
 	})
 
@@ -835,8 +892,8 @@ func TestRecoverWebhookDeliveriesRedeliveryOutcomes(t *testing.T) {
 			!strings.Contains(attempts[0].Error, "connection reset") {
 			t.Fatalf("generic gh error attempt = %+v", attempts)
 		}
-		if len(*ghCalls) != 2 {
-			t.Fatalf("gh calls = %v, want deliveries + one attempt", *ghCalls)
+		if len(*ghCalls) != 3 {
+			t.Fatalf("gh calls = %v, want hook + deliveries + one attempt", *ghCalls)
 		}
 		if !strings.Contains(logs.String(), "redelivery failed; stopping cycle") {
 			t.Fatalf("missing failure log:\n%s", logs.String())
@@ -858,8 +915,8 @@ func TestRecoverWebhookDeliveriesRedeliveryOutcomes(t *testing.T) {
 		if len(attempts) != 1 || attempts[0].HTTPStatus != 500 || attempts[0].Error != "HTTP 500 Internal Server Error" {
 			t.Fatalf("500 attempt = %+v", attempts)
 		}
-		if len(*ghCalls) != 2 {
-			t.Fatalf("gh calls = %v, want deliveries + one attempt", *ghCalls)
+		if len(*ghCalls) != 3 {
+			t.Fatalf("gh calls = %v, want hook + deliveries + one attempt", *ghCalls)
 		}
 	})
 }

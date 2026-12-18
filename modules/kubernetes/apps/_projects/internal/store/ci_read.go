@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"shamrock.systems/projects/internal/events"
 	"shamrock.systems/projects/internal/model"
 )
 
@@ -50,17 +51,49 @@ type CIFailure struct {
 }
 
 // CISnapshot is a project's base-branch CI status and open failures.
+// LastEventAt is when the project last received a GitHub CI webhook event
+// (push, check_run or check_suite), independent of whether a ci_status row
+// exists yet; it is the freshness input for brief.ci (INFRA-137).
 type CISnapshot struct {
-	Status   CIStatus
-	Failures []CIFailure
+	Status      CIStatus
+	Failures    []CIFailure
+	LastEventAt *time.Time
 }
 
-// LoadCISnapshot reads the project's base-branch CI row and open failures.
-// ok is false when no ci_status row exists yet (unknown, no backfill).
+// LatestCIEventAt returns the occurred_at of the project's newest recorded
+// GitHub CI event (push/check_run/check_suite), or nil when none is in the
+// 30-day event log. It only reads the event log; it never backfills
+// ci_status.
+func (s *Store) LatestCIEventAt(ctx context.Context, projectID string) (*time.Time, error) {
+	var at *time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT max(occurred_at)
+		FROM events
+		WHERE project_id = $1 AND source = $2
+		  AND type IN ($3, $4, $5, $6, $7)
+	`, projectID, events.SourceGitHub,
+		events.TypeGithubPush,
+		events.TypeGithubCheckRunCreated, events.TypeGithubCheckRunCompleted,
+		events.TypeGithubCheckSuiteRequested, events.TypeGithubCheckSuiteCompleted).Scan(&at)
+	if err != nil {
+		return nil, err
+	}
+	return at, nil
+}
+
+// LoadCISnapshot reads the project's base-branch CI row and open failures,
+// plus the last CI webhook event time for freshness. ok is false when no
+// ci_status row exists yet (unknown, no backfill); LastEventAt may still be
+// set from the event log.
 func (s *Store) LoadCISnapshot(ctx context.Context, projectID, branch string) (CISnapshot, bool, error) {
+	lastEventAt, err := s.LatestCIEventAt(ctx, projectID)
+	if err != nil {
+		return CISnapshot{}, false, err
+	}
+	snap := CISnapshot{LastEventAt: lastEventAt, Failures: []CIFailure{}}
 	var st CIStatus
 	var updated time.Time
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		SELECT repo, branch, head_sha, head_at, state, why, unknown_reason, stuck_phase,
 		       red_since, stuck_since, first_bad_sha, culprit_pr, culprit_ticket,
 		       last_green_sha, last_finished_sha, fingerprints, updated_at
@@ -72,7 +105,7 @@ func (s *Store) LoadCISnapshot(ctx context.Context, projectID, branch string) (C
 		&st.LastGreenSHA, &st.LastFinishedSHA, &st.Fingerprints, &updated,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return CISnapshot{}, false, nil
+		return snap, false, nil
 	}
 	if err != nil {
 		return CISnapshot{}, false, err
@@ -88,7 +121,7 @@ func (s *Store) LoadCISnapshot(ctx context.Context, projectID, branch string) (C
 		return CISnapshot{}, false, err
 	}
 	defer rows.Close()
-	snap := CISnapshot{Status: st, Failures: []CIFailure{}}
+	snap.Status = st
 	for rows.Next() {
 		var f CIFailure
 		if err := rows.Scan(&f.Fingerprint, &f.Kind, &f.Name, &f.Conclusion, &f.HeadSHA, &f.FirstBadSHA,

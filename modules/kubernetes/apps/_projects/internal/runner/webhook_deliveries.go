@@ -13,13 +13,18 @@ package runner
 //     delivery-time floor not_before derived from the server watermark/oldest
 //     unresolved failure. A failed targets call means no GitHub calls at all.
 //  2. Per project, discover the repository webhook when hook_id is 0 with
-//     `gh api --paginate repos/{owner}/{repo}/hooks?per_page=100`. The decode
-//     type deliberately keeps only id/active/events/config.url: the hooks
-//     response contains config.secret, and the runner must never decode,
-//     log or store it. config.url is matched exactly (scheme/host
+//     `gh api --paginate repos/{owner}/{repo}/hooks?per_page=100`, or re-read
+//     the cached hook with `gh api repos/{owner}/{repo}/hooks/{id}` on every
+//     scan so a subscription edited after discovery is still noticed. The
+//     decode type deliberately keeps only id/active/events/config.url: the
+//     hooks response contains config.secret, and the runner must never
+//     decode, log or store it. config.url is matched exactly (scheme/host
 //     case-insensitive, trailing slash ignored), preferring a unique active
 //     hook; zero matches or remaining ambiguity skip the project, never
-//     guess. A cached hook id that 404s is rediscovered once.
+//     guess. A cached hook id that 404s is rediscovered once. When the
+//     hook's events lack push, check_run or check_suite (INFRA-137), the
+//     runner logs a warning with only the missing event names and includes
+//     the observed hook health in the report so the server can flag it.
 //  3. List deliveries with `gh api --paginate --slurp .../deliveries` (all
 //     pages flattened). Do not ask GitHub for ?status=failure: timeout
 //     deliveries can have status_code outside 400-599 and GitHub itself
@@ -36,8 +41,8 @@ package runner
 //     blindly; the server defers rate-limited attempts without burning one.
 //
 // Logs are structured slog fields only: IDs, event/action/status, attempt
-// counts and HTTP statuses. Never payloads, request/response headers, tokens
-// or the webhook secret.
+// counts, HTTP statuses and missing required event names. Never payloads,
+// request/response headers, tokens or the webhook secret.
 
 import (
 	"bytes"
@@ -154,6 +159,18 @@ func parseGHHooks(raw []byte) ([]ghHook, error) {
 		return nil, fmt.Errorf("gh api hooks: %w", err)
 	}
 	return hooks, nil
+}
+
+func parseGHHook(raw []byte) (ghHook, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return ghHook{}, fmt.Errorf("gh api hook: empty response")
+	}
+	var hook ghHook
+	if err := json.Unmarshal(raw, &hook); err != nil {
+		return ghHook{}, fmt.Errorf("gh api hook: %w", err)
+	}
+	return hook, nil
 }
 
 func parseGHDeliveries(raw []byte) ([]ghDelivery, error) {
@@ -311,8 +328,10 @@ func (r *Runner) recoverProjectWebhookDeliveries(ctx context.Context, target mod
 	}
 
 	hookID := target.HookID
+	var hook ghHook
+	haveHook := false
 	if hookID <= 0 {
-		hook, ok, err := r.discoverWebhookHook(ctx, target.Slug, repoPath, target.WebhookURL)
+		h, ok, err := r.discoverWebhookHook(ctx, target.Slug, repoPath, target.WebhookURL)
 		if err != nil {
 			slog.Warn("runner: webhook recovery: hook discovery failed; stopping cycle", "project", target.Slug, "err", err)
 			return webhookCycleStop
@@ -320,15 +339,45 @@ func (r *Runner) recoverProjectWebhookDeliveries(ctx context.Context, target mod
 		if !ok {
 			return webhookCycleContinue
 		}
-		hookID = hook.ID
+		hook, hookID, haveHook = h, h.ID, true
+	} else {
+		h, err := r.getWebhookHook(ctx, repoPath, hookID)
+		switch {
+		case err == nil:
+			hook, haveHook = h, true
+		case isGHNotFound(err):
+			// A cached hook id can go stale if the hook is deleted/recreated:
+			// rediscover once, then list deliveries with the new id.
+			h, ok, derr := r.discoverWebhookHook(ctx, target.Slug, repoPath, target.WebhookURL)
+			if derr != nil {
+				slog.Warn("runner: webhook recovery: hook rediscovery failed; stopping cycle", "project", target.Slug, "hook_id", hookID, "err", derr)
+				return webhookCycleStop
+			}
+			if !ok {
+				return webhookCycleContinue
+			}
+			if h.ID != hookID {
+				slog.Info("runner: webhook recovery: rediscovered webhook hook", "project", target.Slug, "old_hook_id", hookID, "hook_id", h.ID)
+			}
+			hook, hookID, haveHook = h, h.ID, true
+		default:
+			logWebhookGHFailure("runner: webhook recovery: hook check failed; stopping cycle", target.Slug, hookID, err)
+			return webhookCycleStop
+		}
+	}
+	if haveHook {
+		if missing := model.MissingWebhookEvents(hook.Events); len(missing) > 0 {
+			slog.Warn("runner: webhook recovery: repository webhook is missing required events",
+				"project", target.Slug, "hook_id", hookID, "missing_events", missing)
+		}
 	}
 
 	scanStart := r.nowUTC()
 	raw, err := r.listWebhookDeliveries(ctx, repoPath, hookID)
 	if err != nil && isGHNotFound(err) {
-		// A cached hook id can go stale if the hook is deleted/recreated:
+		// The deliveries listing can 404 just after a hook is recreated:
 		// rediscover once and retry the listing with the new id.
-		hook, ok, derr := r.discoverWebhookHook(ctx, target.Slug, repoPath, target.WebhookURL)
+		h, ok, derr := r.discoverWebhookHook(ctx, target.Slug, repoPath, target.WebhookURL)
 		if derr != nil {
 			slog.Warn("runner: webhook recovery: hook rediscovery failed; stopping cycle", "project", target.Slug, "hook_id", hookID, "err", derr)
 			return webhookCycleStop
@@ -336,10 +385,12 @@ func (r *Runner) recoverProjectWebhookDeliveries(ctx context.Context, target mod
 		if !ok {
 			return webhookCycleContinue
 		}
-		if hook.ID != hookID {
-			slog.Info("runner: webhook recovery: rediscovered webhook hook", "project", target.Slug, "old_hook_id", hookID, "hook_id", hook.ID)
-			hookID = hook.ID
+		if h.ID != hookID {
+			slog.Info("runner: webhook recovery: rediscovered webhook hook", "project", target.Slug, "old_hook_id", hookID, "hook_id", h.ID)
+			hook, hookID, haveHook = h, h.ID, true
 			raw, err = r.listWebhookDeliveries(ctx, repoPath, hookID)
+		} else {
+			hook, haveHook = h, true
 		}
 	}
 	if err != nil {
@@ -357,6 +408,9 @@ func (r *Runner) recoverProjectWebhookDeliveries(ctx context.Context, target mod
 		HookID:       hookID,
 		ScannedUntil: scanStart,
 		Deliveries:   selectWebhookDeliveries(deliveries, target.NotBefore),
+	}
+	if haveHook {
+		rep.Hook = &model.WebhookHookHealth{Active: hook.Active, Events: append([]string{}, hook.Events...)}
 	}
 	var res model.WebhookDeliveryReportResult
 	code, err := r.apiPost(ctx, "/v1/runner/webhook-deliveries/report", rep, &res)
@@ -379,6 +433,14 @@ func (r *Runner) recoverProjectWebhookDeliveries(ctx context.Context, target mod
 		}
 	}
 	return webhookCycleContinue
+}
+
+func (r *Runner) getWebhookHook(ctx context.Context, repoPath string, hookID int64) (ghHook, error) {
+	raw, err := r.gh(ctx, "api", fmt.Sprintf("repos/%s/hooks/%d", repoPath, hookID))
+	if err != nil {
+		return ghHook{}, err
+	}
+	return parseGHHook(raw)
 }
 
 func (r *Runner) discoverWebhookHook(ctx context.Context, project, repoPath, webhookURL string) (ghHook, bool, error) {

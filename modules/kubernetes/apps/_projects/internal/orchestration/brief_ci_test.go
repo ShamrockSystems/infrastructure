@@ -195,3 +195,70 @@ func TestBuildBriefCIStuckItem(t *testing.T) {
 		t.Fatalf("stuck item = %+v", item)
 	}
 }
+
+func TestBuildBriefCIFreshness(t *testing.T) {
+	// Recent event: age is shown, no stale warning.
+	st := newBriefCITestStore()
+	recent := briefNow.Add(-2 * time.Hour)
+	st.has = true
+	st.snapshot = store.CISnapshot{
+		LastEventAt: &recent,
+		Status: store.CIStatus{
+			Branch: "main", State: ci.StateGreen, Why: "eval, build and effects green",
+			UpdatedAt: &recent,
+		},
+	}
+	b, err := BuildBrief(context.Background(), st, st.project.Slug, time.Hour, DefaultConflictSettleAfter, briefNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.CI == nil || b.CI.LastEventAt == nil || !b.CI.LastEventAt.Equal(recent) ||
+		b.CI.LastEventAgeMin != 120 || b.CI.Stale || b.CI.StaleWarning != "" {
+		t.Fatalf("recent CI freshness = %+v", b.CI)
+	}
+
+	// No ci_status row yet, but an old event in the log: state stays unknown
+	// (no backfill) while freshness still warns that the feed is stale.
+	old := briefNow.Add(-25 * time.Hour)
+	st2 := newBriefCITestStore()
+	st2.snapshot = store.CISnapshot{LastEventAt: &old}
+	b, err = BuildBrief(context.Background(), st2, st2.project.Slug, time.Hour, DefaultConflictSettleAfter, briefNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.CI == nil || b.CI.State != ci.StateUnknown || !strings.Contains(b.CI.UnknownReason, "no push to main") ||
+		b.CI.LastEventAgeMin != 1500 || !b.CI.Stale ||
+		!strings.Contains(strings.ToLower(b.CI.StaleWarning), "no ci event") ||
+		!strings.Contains(b.CI.StaleWarning, "stale") {
+		t.Fatalf("stale unknown CI freshness = %+v", b.CI)
+	}
+
+	// The stale threshold is configurable through BuildBriefWithCIStaleAfter.
+	st3 := newBriefCITestStore()
+	st3.has = true
+	st3.snapshot = store.CISnapshot{
+		LastEventAt: &recent,
+		Status: store.CIStatus{
+			Branch: "main", State: ci.StateGreen,
+			UnknownReason: model.WebhookMissingEventsReason([]string{"check_suite"}),
+			UpdatedAt:     &recent,
+		},
+	}
+	b, err = BuildBriefWithCIStaleAfter(context.Background(), st3, st3.project.Slug, time.Hour, DefaultConflictSettleAfter, briefNow, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.CI == nil || !b.CI.Stale || !strings.Contains(b.CI.UnknownReason, "check_suite") {
+		t.Fatalf("custom stale threshold / hook health CI = %+v", b.CI)
+	}
+
+	// No event in the log at all: no baseline, no warning.
+	st4 := newBriefCITestStore()
+	b, err = BuildBrief(context.Background(), st4, st4.project.Slug, time.Hour, DefaultConflictSettleAfter, briefNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.CI == nil || b.CI.LastEventAt != nil || b.CI.LastEventAgeMin != 0 || b.CI.Stale {
+		t.Fatalf("no-event CI freshness = %+v", b.CI)
+	}
+}

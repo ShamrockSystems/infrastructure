@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"shamrock.systems/projects/internal/db"
@@ -105,6 +107,7 @@ func TestWebhookRecoveryAgainstPostgres(t *testing.T) {
 	expectColumns := map[string][]string{
 		"github_webhook_scans": {
 			"project_id", "hook_id", "hook_url", "watermark", "last_scan_at", "last_scan_error", "updated_at",
+			"hook_missing_events", "hook_health_notified",
 		},
 		"github_webhook_deliveries": {
 			"project_id", "guid", "delivery_id", "event", "action", "status", "status_code",
@@ -643,5 +646,189 @@ func TestWebhookRecoveryAgainstPostgres(t *testing.T) {
 	}
 	if code, _ := post(handler, "/v1/runner/webhook-deliveries/attempts", bytes.Repeat([]byte("a"), 1<<16+1), nil); code != http.StatusBadRequest {
 		t.Fatalf("oversized attempts = %d, want 400", code)
+	}
+}
+
+// TestWebhookHookHealthAgainstPostgres covers INFRA-137's server side: a
+// report whose hook observation lacks push/check_run/check_suite records the
+// missing names in github_webhook_scans and ci_status.unknown_reason, logs
+// the transition, and posts exactly one project note per unhealthy episode
+// (reset on recovery). State stays unknown with no event-log backfill.
+func TestWebhookHookHealthAgainstPostgres(t *testing.T) {
+	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool := ownWebhookRecoveryTestDatabase(t, ctx, url)
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	proj, err := st.CreateProject(ctx, "webhook-health", "WH", "Webhook health", "", nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoURL := "https://github.com/Example/Repo.git"
+	if _, err := st.UpdateProject(ctx, proj.Slug, store.UpdateProjectParams{RepoURL: &repoURL}); err != nil {
+		t.Fatal(err)
+	}
+	// A second project that only ever reports a healthy hook must not get a
+	// ci_status row created (no backfill; state stays absent/unknown).
+	healthyOnly, err := st.CreateProject(ctx, "healthy-only", "HO", "Healthy only", "", nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateProject(ctx, healthyOnly.Slug, store.UpdateProjectParams{RepoURL: &repoURL}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewInternalServer(st, fakeWorkloadVerifier{}, nil, nil, nil, nil)
+	srv.ConfigureWebhookRecovery(true, "https://project.example", 2)
+	handler := srv.Handler()
+	report := func(project string, hook *model.WebhookHookHealth) model.WebhookDeliveryReportResult {
+		t.Helper()
+		body, err := json.Marshal(model.WebhookDeliveryReport{
+			Project: project, HookID: 4242, ScannedUntil: time.Now().UTC(), Hook: hook,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/runner/webhook-deliveries/report", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer fake")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("report = %d %s", rec.Code, rec.Body.String())
+		}
+		var res model.WebhookDeliveryReportResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	scanHealth := func(projectID string) (missing []string, notified bool) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `
+			SELECT hook_missing_events, hook_health_notified
+			FROM github_webhook_scans WHERE project_id = $1
+		`, projectID).Scan(&missing, &notified); err != nil {
+			t.Fatal(err)
+		}
+		return missing, notified
+	}
+	ciRow := func(projectID string) (state, reason string, missing []string, exists bool) {
+		t.Helper()
+		err := pool.QueryRow(ctx, `
+			SELECT state, unknown_reason, webhook_missing_events
+			FROM ci_status WHERE project_id = $1 AND branch = 'main'
+		`, projectID).Scan(&state, &reason, &missing)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", nil, false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state, reason, missing, true
+	}
+	notes := func(projectID string) int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `
+			SELECT count(*) FROM channel_messages
+			WHERE owner_type = 'project' AND owner_id = $1 AND source = 'system'
+		`, projectID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Healthy-only report: no ci_status row, no note, health recorded healthy.
+	report(healthyOnly.Slug, &model.WebhookHookHealth{Active: true, Events: []string{"push", "check_run", "check_suite"}})
+	if _, _, _, ok := ciRow(healthyOnly.ID); ok {
+		t.Fatal("healthy report created a ci_status row without a push (backfill)")
+	}
+	if n := notes(healthyOnly.ID); n != 0 {
+		t.Fatalf("healthy report posted %d notes", n)
+	}
+
+	// First unhealthy observation: missing events stored, ci_status unknown
+	// carries the hook-health reason, one project note posted and the
+	// transition logged once without any payload/secret.
+	var logBuf bytes.Buffer
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	unhealthy := &model.WebhookHookHealth{Active: true, Events: []string{"push"}}
+	res := report(proj.Slug, unhealthy)
+	slog.SetDefault(oldLogger)
+	if res.HookHealth == nil || !res.HookHealth.Notify || res.HookHealth.ProjectID != proj.ID {
+		t.Fatalf("first unhealthy report HookHealth = %+v", res.HookHealth)
+	}
+	if missing, notified := scanHealth(proj.ID); !slices.Equal(missing, []string{"check_run", "check_suite"}) || !notified {
+		t.Fatalf("scan health after unhealthy = %v notified=%v", missing, notified)
+	}
+	state, reason, missing, ok := ciRow(proj.ID)
+	if !ok || state != "unknown" || !strings.Contains(reason, "check_run, check_suite") ||
+		!slices.Equal(missing, []string{"check_run", "check_suite"}) {
+		t.Fatalf("ci_status after unhealthy = state %q reason %q missing %v ok=%v", state, reason, missing, ok)
+	}
+	if n := notes(proj.ID); n != 1 {
+		t.Fatalf("project notes after first unhealthy = %d, want 1", n)
+	}
+	var noteContent string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM channel_messages
+		WHERE owner_type = 'project' AND owner_id = $1 AND source = 'system'
+	`, proj.ID).Scan(&noteContent); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(noteContent, "missing required events: check_run, check_suite") ||
+		strings.Contains(noteContent, "SECRET") {
+		t.Fatalf("project note = %q", noteContent)
+	}
+	logText := logBuf.String()
+	if !strings.Contains(logText, "repository hook is missing required events") ||
+		!strings.Contains(logText, "check_run") || !strings.Contains(logText, "check_suite") {
+		t.Fatalf("missing hook-health log:\n%s", logText)
+	}
+
+	// Repeat the same unhealthy report: no second note, no duplicate
+	// transition log, health state unchanged.
+	logBuf.Reset()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	res = report(proj.Slug, unhealthy)
+	slog.SetDefault(oldLogger)
+	if res.HookHealth == nil || res.HookHealth.Notify || res.HookHealth.Changed {
+		t.Fatalf("repeat unhealthy report HookHealth = %+v", res.HookHealth)
+	}
+	if n := notes(proj.ID); n != 1 {
+		t.Fatalf("project notes after repeat unhealthy = %d, want 1", n)
+	}
+	if strings.Contains(logBuf.String(), "repository hook is missing required events") {
+		t.Fatalf("repeat unhealthy logged transition again:\n%s", logBuf.String())
+	}
+
+	// Recovery: missing cleared, marker reset, reason falls back to no-push
+	// and no extra note is posted.
+	report(proj.Slug, &model.WebhookHookHealth{Active: true, Events: []string{"push", "check_run", "check_suite"}})
+	if missing, notified := scanHealth(proj.ID); len(missing) != 0 || notified {
+		t.Fatalf("scan health after recovery = %v notified=%v", missing, notified)
+	}
+	state, reason, missing, ok = ciRow(proj.ID)
+	if !ok || state != "unknown" || !strings.Contains(reason, "no push to main") || len(missing) != 0 {
+		t.Fatalf("ci_status after recovery = state %q reason %q missing %v ok=%v", state, reason, missing, ok)
+	}
+	if n := notes(proj.ID); n != 1 {
+		t.Fatalf("project notes after recovery = %d, want 1", n)
+	}
+
+	// A later outage is a new episode: one more note, not repeating.
+	report(proj.Slug, unhealthy)
+	if n := notes(proj.ID); n != 2 {
+		t.Fatalf("project notes after second outage = %d, want 2", n)
+	}
+	report(proj.Slug, unhealthy)
+	if n := notes(proj.ID); n != 2 {
+		t.Fatalf("project notes after repeated second outage = %d, want 2", n)
 	}
 }

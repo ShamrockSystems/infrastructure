@@ -52,7 +52,9 @@ type Config struct {
 	// CINoChecksAfter, CIBuildStuckAfter and CIEffectsStuckAfter are the
 	// stuck rules; CIReconcileInterval is the confirmation/stuck ticker;
 	// CIHistoryRetention prunes old heads, runs and cleared failures;
-	// CIMaxRunsPerHead caps recorded check runs per head.
+	// CIMaxRunsPerHead caps recorded check runs per head; CIEventStaleAfter
+	// is how long brief.ci tolerates no CI webhook event before warning the
+	// feed may be silent (INFRA-137, default 24h).
 	CIAppID             int64
 	CIFailureConfirm    time.Duration
 	CINoChecksAfter     time.Duration
@@ -61,6 +63,7 @@ type Config struct {
 	CIReconcileInterval time.Duration
 	CIHistoryRetention  time.Duration
 	CIMaxRunsPerHead    int
+	CIEventStaleAfter   time.Duration
 
 	// ModelCatalog is the JSON model catalog (internal/catalog), from Nix.
 	ModelCatalog string
@@ -240,6 +243,7 @@ func LoadServer() Config {
 		CIReconcileInterval: envDurationOr("PROJECTS_CI_RECONCILE_INTERVAL", 60*time.Second),
 		CIHistoryRetention:  envDurationOr("PROJECTS_CI_HISTORY_RETENTION", 7*24*time.Hour),
 		CIMaxRunsPerHead:    envIntOr("PROJECTS_CI_MAX_RUNS_PER_HEAD", 300),
+		CIEventStaleAfter:   envDurationOr("PROJECTS_CI_EVENT_STALE_AFTER", 24*time.Hour),
 
 		ReviewStaleAfter:             envDurationOr("PROJECTS_REVIEW_STALE_AFTER", 24*time.Hour),
 		OrchestratorMaxDispatches:    envIntOr("PROJECTS_ORCHESTRATOR_MAX_DISPATCHES", 6),

@@ -228,6 +228,7 @@ func TestLoadServerCIDefaults(t *testing.T) {
 		"PROJECTS_CI_APP_ID", "PROJECTS_CI_FAILURE_CONFIRM", "PROJECTS_CI_NO_CHECKS_AFTER",
 		"PROJECTS_CI_BUILD_STUCK_AFTER", "PROJECTS_CI_EFFECTS_STUCK_AFTER",
 		"PROJECTS_CI_RECONCILE_INTERVAL", "PROJECTS_CI_HISTORY_RETENTION", "PROJECTS_CI_MAX_RUNS_PER_HEAD",
+		"PROJECTS_CI_EVENT_STALE_AFTER",
 	} {
 		t.Setenv(k, "")
 	}
@@ -238,7 +239,7 @@ func TestLoadServerCIDefaults(t *testing.T) {
 	if c.CIFailureConfirm != 10*time.Minute || c.CINoChecksAfter != 15*time.Minute ||
 		c.CIBuildStuckAfter != 30*time.Minute || c.CIEffectsStuckAfter != time.Hour ||
 		c.CIReconcileInterval != time.Minute || c.CIHistoryRetention != 7*24*time.Hour ||
-		c.CIMaxRunsPerHead != 300 {
+		c.CIMaxRunsPerHead != 300 || c.CIEventStaleAfter != 24*time.Hour {
 		t.Errorf("CI defaults = %+v", c)
 	}
 }
@@ -252,10 +253,12 @@ func TestLoadServerCIOverrides(t *testing.T) {
 	t.Setenv("PROJECTS_CI_RECONCILE_INTERVAL", "30s")
 	t.Setenv("PROJECTS_CI_HISTORY_RETENTION", "72h")
 	t.Setenv("PROJECTS_CI_MAX_RUNS_PER_HEAD", "120")
+	t.Setenv("PROJECTS_CI_EVENT_STALE_AFTER", "6h")
 	c := LoadServer()
 	if c.CIAppID != 6092523 || c.CIFailureConfirm != 5*time.Minute || c.CINoChecksAfter != 20*time.Minute ||
 		c.CIBuildStuckAfter != 45*time.Minute || c.CIEffectsStuckAfter != 90*time.Minute ||
-		c.CIReconcileInterval != 30*time.Second || c.CIHistoryRetention != 72*time.Hour || c.CIMaxRunsPerHead != 120 {
+		c.CIReconcileInterval != 30*time.Second || c.CIHistoryRetention != 72*time.Hour || c.CIMaxRunsPerHead != 120 ||
+		c.CIEventStaleAfter != 6*time.Hour {
 		t.Errorf("CI overrides = %+v", c)
 	}
 	// Invalid values fall back to the defaults.

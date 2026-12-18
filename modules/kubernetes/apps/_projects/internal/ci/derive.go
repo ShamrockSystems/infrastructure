@@ -3,7 +3,10 @@ package ci
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
+
+	"shamrock.systems/projects/internal/model"
 )
 
 // Canonical CI states (ci_status.state). There is no awaiting_operator in
@@ -237,6 +240,10 @@ type Status struct {
 	LastEventSeq    int64
 	ChangedAt       *time.Time
 	UpdatedAt       time.Time
+	// WebhookMissingEvents is the base-branch hook-health observation kept
+	// from the recovery scan (INFRA-137): while non-empty, unknown_reason is
+	// the hook-health text instead of the no-push reason / cleared.
+	WebhookMissingEvents []string
 }
 
 // Decision is the reducer's verdict for the current head.
@@ -254,10 +261,17 @@ func Decide(prev Status, ev Evaluation, open []Failure, now time.Time, th Thresh
 	next := prev
 	next.UpdatedAt = now
 	d := Decision{Previous: prev}
+	healthReason := ""
+	if len(prev.WebhookMissingEvents) > 0 {
+		healthReason = model.WebhookMissingEventsReason(prev.WebhookMissingEvents)
+	}
 	if prev.HeadSHA == "" || prev.HeadAt == nil {
 		next.State = StateUnknown
 		next.Why = ""
-		if next.UnknownReason == "" {
+		switch {
+		case healthReason != "":
+			next.UnknownReason = healthReason
+		case next.UnknownReason == "" || strings.HasPrefix(next.UnknownReason, model.WebhookHealthReasonPrefix):
 			next.UnknownReason = UnknownNoPush(prev.Branch)
 		}
 		next.StuckPhase, next.StuckSince = "", nil
@@ -266,7 +280,11 @@ func Decide(prev Status, ev Evaluation, open []Failure, now time.Time, th Thresh
 		d.Changed = prev.State != next.State
 		return d
 	}
-	next.UnknownReason = ""
+	if healthReason != "" {
+		next.UnknownReason = healthReason
+	} else {
+		next.UnknownReason = ""
+	}
 	head := prev.HeadSHA
 	headAt := *prev.HeadAt
 
@@ -442,7 +460,7 @@ func Decide(prev Status, ev Evaluation, open []Failure, now time.Time, th Thresh
 
 // UnknownNoPush is the unknown_reason of a row that has seen no push yet.
 func UnknownNoPush(branch string) string {
-	return fmt.Sprintf("no push to %s seen since Projects started tracking CI (no backfill)", branch)
+	return model.UnknownNoPushReason(branch)
 }
 
 func short(sha string) string {
