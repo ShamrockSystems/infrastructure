@@ -380,22 +380,12 @@ type TicketRef struct {
 // either something this ticket is blocked by (blocked_by) or something it
 // blocks (blocks). InFlight marks a related ticket with an active run;
 // Resolved is computed from its status and is true only for done/wontfix.
-// Stacked and Stack* carry opt-in stacked dependency metadata (INFRA-148):
-// StackSatisfied is true only while the blocker is in_review with a matching
-// open, non-draft, non-conflicting agent PR on StackBaseRef. The stack
-// fields are always present on dependency JSON so surfaces can distinguish a
-// hard edge from an invalidated stacked one.
 type TicketDependency struct {
-	Key             string       `json:"key"`
-	Title           string       `json:"title"`
-	Status          TicketStatus `json:"status"`
-	InFlight        bool         `json:"in_flight"`
-	Resolved        bool         `json:"resolved"`
-	Stacked         bool         `json:"stacked"`
-	StackSatisfied  bool         `json:"stack_satisfied"`
-	StackBaseRef    string       `json:"stack_base_ref"`
-	StackBasePRURL  string       `json:"stack_base_pr_url"`
-	StackLinkStatus string       `json:"stack_link_status"`
+	Key      string       `json:"key"`
+	Title    string       `json:"title"`
+	Status   TicketStatus `json:"status"`
+	InFlight bool         `json:"in_flight"`
+	Resolved bool         `json:"resolved"`
 }
 
 type Ticket struct {
@@ -428,9 +418,9 @@ type Ticket struct {
 	WaitUntil *time.Time `json:"wait_until,omitempty"`
 
 	// Relationships (INFRA-96): detail reads fill all fields; list reads fill
-	// the light summary fields and blocked_by summaries (with stacked
-	// dependency metadata), leaving parent, subtasks and blocks empty. Empty
-	// lists are omitted in JSON like other optional collections.
+	// the light summary fields and blocked_by summaries, leaving parent,
+	// subtasks and blocks empty. Empty lists are omitted in JSON like other
+	// optional collections.
 	Parent            *TicketRef         `json:"parent,omitempty"`
 	ParentKey         string             `json:"parent_key,omitempty"`
 	Subtasks          []TicketRef        `json:"subtasks,omitempty"`
@@ -760,10 +750,8 @@ type AgentRun struct {
 	RunnerSeenAt           *time.Time `json:"runner_seen_at,omitempty"`
 	LastMCPAt              *time.Time `json:"last_mcp_at,omitempty"`
 	// The project's repository, for the runner's worktree.
-	RepoURL           string `json:"repo_url,omitempty"`
-	BaseBranch        string `json:"base_branch,omitempty"`
-	StackBlockerKey   string `json:"stack_blocker_key,omitempty"`
-	StackBlockerPRURL string `json:"stack_blocker_pr_url,omitempty"`
+	RepoURL    string `json:"repo_url,omitempty"`
+	BaseBranch string `json:"base_branch,omitempty"`
 	// ModelNote says why the run got its model (catalog selection).
 	ModelNote string `json:"model_note,omitempty"`
 	// ParentRunID is the run (an orchestrator pass) that dispatched it.

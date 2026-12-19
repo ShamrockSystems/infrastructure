@@ -10,14 +10,12 @@ import (
 	"errors"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"shamrock.systems/projects/internal/ci"
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
-	"shamrock.systems/projects/internal/workspace"
 )
 
 // Labels with a meaning to the orchestrator. finish_run and the watchdog
@@ -80,54 +78,32 @@ func conflictFlag() *Conflict { return &Conflict{flag: true} }
 // Blocker is one unfinished dependency of a brief item: enough for the
 // orchestrator to see what a dependency_blocked ticket is waiting on without
 // loading the ticket. Done/wontfix blockers are resolved and never listed.
-// InFlight marks a blocker with an active run; it still blocks. The Stack*
-// fields are set only on a stacked dependency edge (INFRA-152): an
-// invalidated stacked edge still blocks and carries the stored base ref/PR
-// so the orchestrator can re-stack or unstack it; ordinary hard edges omit
-// them and stay compact.
+// InFlight marks a blocker with an active run; it still blocks.
 type Blocker struct {
-	Key               string             `json:"key"`
-	Title             string             `json:"title"`
-	Status            model.TicketStatus `json:"status"`
-	InFlight          bool               `json:"in_flight"`
-	Stacked           bool               `json:"stacked,omitempty"`
-	StackSatisfied    bool               `json:"stack_satisfied,omitempty"`
-	StackBaseRef      string             `json:"stack_base_ref,omitempty"`
-	StackBasePRNumber int                `json:"stack_base_pr_number,omitempty"`
-}
-
-// StackedOn is the compact summary a satisfied stacked dependent carries when
-// it flows out of dependency_blocked into its normal list (INFRA-152): the
-// lower ticket and PR branch it builds on, the runner's link state, and
-// whether the lower PR moved since this layer was built on it.
-type StackedOn struct {
-	Key              string `json:"key"`
-	PRNumber         int    `json:"pr_number"`
-	BaseRef          string `json:"base_ref"`
-	LinkStatus       string `json:"link_status"`
-	NeedsStackRebase bool   `json:"needs_stack_rebase,omitempty"`
+	Key      string             `json:"key"`
+	Title    string             `json:"title"`
+	Status   model.TicketStatus `json:"status"`
+	InFlight bool               `json:"in_flight"`
 }
 
 type Item struct {
-	Key           string             `json:"key"`
-	Title         string             `json:"title"`
-	Status        model.TicketStatus `json:"status"`
-	Priority      string             `json:"priority"`
-	Labels        []string           `json:"labels,omitempty"`
-	AgeHours      int                `json:"age_hours"`
-	PRURL         string             `json:"pr_url,omitempty"`
-	PR            *model.PRSummary   `json:"pr,omitempty"`
-	BodyChars     int                `json:"body_chars"`
-	Foreign       bool               `json:"foreign,omitempty"`
-	Conflict      *Conflict          `json:"conflict,omitempty"`
-	ParentKey     string             `json:"parent_key,omitempty"`
-	SubtaskTotal  int                `json:"subtask_total,omitempty"`
-	SubtaskDone   int                `json:"subtask_done,omitempty"`
-	BlockedBy     []Blocker          `json:"blocked_by,omitempty"`
-	StackEligible bool               `json:"stack_eligible,omitempty"`
-	StackedOn     *StackedOn         `json:"stacked_on,omitempty"`
-	LastMessage   string             `json:"last_message,omitempty"`
-	Why           string             `json:"why,omitempty"`
+	Key          string             `json:"key"`
+	Title        string             `json:"title"`
+	Status       model.TicketStatus `json:"status"`
+	Priority     string             `json:"priority"`
+	Labels       []string           `json:"labels,omitempty"`
+	AgeHours     int                `json:"age_hours"`
+	PRURL        string             `json:"pr_url,omitempty"`
+	PR           *model.PRSummary   `json:"pr,omitempty"`
+	BodyChars    int                `json:"body_chars"`
+	Foreign      bool               `json:"foreign,omitempty"`
+	Conflict     *Conflict          `json:"conflict,omitempty"`
+	ParentKey    string             `json:"parent_key,omitempty"`
+	SubtaskTotal int                `json:"subtask_total,omitempty"`
+	SubtaskDone  int                `json:"subtask_done,omitempty"`
+	BlockedBy    []Blocker          `json:"blocked_by,omitempty"`
+	LastMessage  string             `json:"last_message,omitempty"`
+	Why          string             `json:"why,omitempty"`
 
 	// createdAt is the ticket's creation time, kept for ordering the conflict
 	// lists without exposing another JSON field.
@@ -245,12 +221,6 @@ type Brief struct {
 	Unreported        []Item    `json:"unreported"`
 	InFlight          []RunItem `json:"in_flight"`
 	Skipped           []Item    `json:"skipped,omitempty"`
-	// Stacks lists the native GitHub stacked-PR groups among the project's
-	// stored ticket PRs (INFRA-142), bottom layer first, with
-	// needs_stack_rebase and stack_conflict where the stored state shows
-	// them. It is information only: no list above routes on it, and
-	// stacked PRs are never conflict-fixed or armed automatically.
-	Stacks []model.StackGroup `json:"stacks,omitempty"`
 }
 
 func has(labels []string, l string) bool {
@@ -296,14 +266,6 @@ type BriefSource interface {
 	ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error)
 }
 
-// briefStackSource is the optional project-wide PR read the stacks section
-// and the per-item stack flags use (INFRA-142). Optional so existing
-// BriefSource test doubles keep working: without it items carry their own
-// stack layer but no group flags, and the brief has no stacks list.
-type briefStackSource interface {
-	ListPullRequestsForProject(ctx context.Context, projectSlug string) (map[string]model.PullRequest, error)
-}
-
 // briefCISource is the optional slice of the store the CI section reads. It
 // is optional so existing BriefSource test doubles keep working: a source
 // without it gets no ci section.
@@ -315,226 +277,6 @@ type briefCISource interface {
 // used to fill items[].covered_by.
 type briefCoverageSource interface {
 	FingerprintCoverage(ctx context.Context, projectSlug string, now time.Time) (map[string]model.FingerprintCoverage, error)
-}
-
-// briefStackState is the open tickets, stacked dependency edges and stored PR
-// rows assembled once per brief, so stack_eligible checks and stacked_on
-// summaries cost no per-ticket queries (INFRA-152). Eligibility mirrors
-// store.SetDependencyStacked from stored state only; the store still
-// enforces every rule when the orchestrator calls stack_dependency.
-type briefStackState struct {
-	proj         model.Project
-	baseBranch   string
-	tickets      map[string]model.Ticket
-	byID         map[string]model.Ticket
-	prsByTicket  map[string]model.PullRequest
-	prsByURL     map[string]model.PullRequest
-	stackAdj     map[string][]string
-	stackedOut   map[string][]string
-	stackedIn    map[string][]string
-	stackMembers map[int]map[string]bool
-}
-
-func newBriefStackState(proj model.Project, baseBranch string, tickets []model.Ticket, prsByTicket map[string]model.PullRequest) *briefStackState {
-	s := &briefStackState{
-		proj: proj, baseBranch: baseBranch,
-		tickets:     make(map[string]model.Ticket, len(tickets)),
-		byID:        make(map[string]model.Ticket, len(tickets)),
-		prsByTicket: prsByTicket, prsByURL: map[string]model.PullRequest{},
-		stackAdj: map[string][]string{}, stackedOut: map[string][]string{},
-		stackedIn: map[string][]string{}, stackMembers: map[int]map[string]bool{},
-	}
-	for _, t := range tickets {
-		s.tickets[t.Key] = t
-		s.byID[t.ID] = t
-	}
-	for id, pr := range prsByTicket {
-		if u := model.CanonicalPRURL(pr.PRURL); u != "" {
-			s.prsByURL[u] = pr
-		}
-		if t, ok := s.byID[id]; ok && pr.IsStacked() {
-			if s.stackMembers[pr.Stack.Number] == nil {
-				s.stackMembers[pr.Stack.Number] = map[string]bool{}
-			}
-			s.stackMembers[pr.Stack.Number][t.Key] = true
-		}
-	}
-	for _, t := range tickets {
-		for _, d := range t.BlockedBy {
-			if !d.Stacked || d.Status.SatisfiesDependency() {
-				continue
-			}
-			s.stackedOut[t.Key] = append(s.stackedOut[t.Key], d.Key)
-			s.stackedIn[d.Key] = append(s.stackedIn[d.Key], t.Key)
-			s.stackAdj[t.Key] = append(s.stackAdj[t.Key], d.Key)
-			s.stackAdj[d.Key] = append(s.stackAdj[d.Key], t.Key)
-		}
-	}
-	return s
-}
-
-func (s *briefStackState) prForTicket(ctx context.Context, st BriefSource, ticketID string) (model.PullRequest, bool, error) {
-	if s != nil {
-		if pr, ok := s.prsByTicket[ticketID]; ok {
-			return pr, true, nil
-		}
-	}
-	if st == nil {
-		return model.PullRequest{}, false, nil
-	}
-	pr, err := st.GetPullRequestForTicket(ctx, ticketID)
-	if errors.Is(err, store.ErrNotFound) {
-		return model.PullRequest{}, false, nil
-	}
-	if err != nil {
-		return model.PullRequest{}, false, err
-	}
-	return pr, true, nil
-}
-
-func (s *briefStackState) prNumberForURL(u string) int {
-	if s != nil {
-		if pr, ok := s.prsByURL[model.CanonicalPRURL(u)]; ok && pr.Number > 0 {
-			return pr.Number
-		}
-	}
-	n, _ := strconv.Atoi(workspace.PRNumber(u))
-	return n
-}
-
-// canStack reports whether dep -> blockerKey currently satisfies the opt-in
-// stacking rules from stored state (single blocker checked by the caller).
-func (s *briefStackState) canStack(ctx context.Context, st BriefSource, dep model.Ticket, blockerKey string) (bool, error) {
-	blocker, ok := s.tickets[blockerKey]
-	if !ok || strings.TrimSpace(s.proj.RepoURL) == "" {
-		return false, nil
-	}
-	if blocker.Status != model.StatusInReview || has(blocker.Labels, LabelChangesRequested) {
-		return false, nil
-	}
-	trusted := func(t model.Ticket) bool {
-		return t.SourceTrust != model.TrustForeign || has(t.Labels, LabelSwarmEligible)
-	}
-	if !trusted(dep) || !trusted(blocker) {
-		return false, nil
-	}
-	for _, b := range s.stackedOut[dep.Key] {
-		if b != blockerKey {
-			return false, nil
-		}
-	}
-	for _, d := range s.stackedIn[blockerKey] {
-		if d != dep.Key {
-			return false, nil
-		}
-	}
-	blockerPRURL := model.CanonicalPRURL(blocker.PRURL)
-	if blockerPRURL == "" {
-		return false, nil
-	}
-	pr, ok, err := s.prForTicket(ctx, st, blocker.ID)
-	if err != nil || !ok {
-		return false, err
-	}
-	if model.CanonicalPRURL(pr.PRURL) != blockerPRURL || pr.TicketID != blocker.ID {
-		return false, nil
-	}
-	if pr.Draft || pr.CrossRepo || !strings.EqualFold(pr.Author, AgentPRAuthor) {
-		return false, nil
-	}
-	if pr.HeadRef != workspace.BranchFor(blocker.Key, "") || pr.Mergeable == model.MergeableConflicting {
-		return false, nil
-	}
-	parentBase := ""
-	for _, d := range blocker.BlockedBy {
-		if d.Stacked && !d.Status.SatisfiesDependency() && d.StackBaseRef != "" {
-			parentBase = d.StackBaseRef
-			break
-		}
-	}
-	expectedBase := s.baseBranch
-	if parentBase != "" {
-		expectedBase = parentBase
-	}
-	isGHUpper := parentBase == "" && pr.IsStacked() && pr.Stack.Position > 1 && pr.BaseRef != ""
-	if !isGHUpper && pr.BaseRef != expectedBase {
-		return false, nil
-	}
-	if pr.IsStacked() && pr.Stack.BaseRef != "" && pr.Stack.BaseRef != s.baseBranch {
-		return false, nil
-	}
-	if model.CanonicalPRURL(dep.PRURL) != "" {
-		depPR, ok, err := s.prForTicket(ctx, st, dep.ID)
-		if err != nil {
-			return false, err
-		}
-		if ok && (depPR.BaseRef == "" || depPR.BaseRef == s.baseBranch) {
-			return false, nil
-		}
-	}
-	members := map[string]bool{dep.Key: true, blockerKey: true}
-	queue := []string{dep.Key, blockerKey}
-	for len(queue) > 0 {
-		k := queue[0]
-		queue = queue[1:]
-		for _, other := range s.stackAdj[k] {
-			if !members[other] {
-				members[other] = true
-				queue = append(queue, other)
-			}
-		}
-	}
-	stackNums := map[int]bool{}
-	for k := range members {
-		if t, ok := s.tickets[k]; ok {
-			if pr, ok := s.prsByTicket[t.ID]; ok && pr.IsStacked() {
-				stackNums[pr.Stack.Number] = true
-			}
-		}
-	}
-	for n := range stackNums {
-		for k := range s.stackMembers[n] {
-			members[k] = true
-		}
-	}
-	if len(members) > model.MaxStackChainLength {
-		return false, nil
-	}
-	return true, nil
-}
-
-// stackedOn returns the compact summary of t's satisfied stacked edge, if any.
-// A satisfied stacked edge no longer blocks the dependent, so the item flows
-// into its normal list instead of dependency_blocked.
-func (s *briefStackState) stackedOn(t model.Ticket, itemPR *model.PRSummary, groups []model.StackGroup) *StackedOn {
-	for _, d := range t.BlockedBy {
-		if !d.Stacked || !d.StackSatisfied || d.Status.SatisfiesDependency() {
-			continue
-		}
-		so := &StackedOn{
-			Key: d.Key, PRNumber: s.prNumberForURL(d.StackBasePRURL),
-			BaseRef: d.StackBaseRef, LinkStatus: d.StackLinkStatus,
-		}
-		if itemPR != nil && itemPR.Stack != nil && itemPR.Stack.NeedsStackRebase {
-			so.NeedsStackRebase = true
-		} else {
-			for _, g := range groups {
-				if !g.NeedsStackRebase {
-					continue
-				}
-				if _, ok := g.Member(t.PRURL); ok {
-					so.NeedsStackRebase = true
-					break
-				}
-				if _, ok := g.Member(d.StackBasePRURL); ok {
-					so.NeedsStackRebase = true
-					break
-				}
-			}
-		}
-		return so
-	}
-	return nil
 }
 
 type conflictPlacement int
@@ -766,23 +508,6 @@ func BuildBriefWithCIStaleAfter(ctx context.Context, st BriefSource, projectSlug
 	if err != nil {
 		return b, err
 	}
-	var stackGroups []model.StackGroup
-	var prsByTicket map[string]model.PullRequest
-	if src, ok := st.(briefStackSource); ok {
-		prs, err := src.ListPullRequestsForProject(ctx, projectSlug)
-		if err != nil {
-			return b, err
-		}
-		prsByTicket = prs
-		list := make([]model.PullRequest, 0, len(prs))
-		for _, pr := range prs {
-			list = append(list, pr)
-		}
-		stackGroups = model.StackGroups(list)
-		if len(stackGroups) > 0 {
-			b.Stacks = stackGroups
-		}
-	}
 	sort.SliceStable(tickets, func(i, j int) bool {
 		pi, pj := priorityRank[tickets[i].Priority], priorityRank[tickets[j].Priority]
 		if pi != pj {
@@ -790,7 +515,6 @@ func BuildBriefWithCIStaleAfter(ctx context.Context, st BriefSource, projectSlug
 		}
 		return tickets[i].CreatedAt.Before(tickets[j].CreatedAt)
 	})
-	stackState := newBriefStackState(proj, baseBranch, tickets, prsByTicket)
 
 	for _, t := range tickets {
 		it := Item{
@@ -834,17 +558,10 @@ func BuildBriefWithCIStaleAfter(ctx context.Context, st BriefSource, projectSlug
 			case err == nil:
 				pr = &got
 				it.PR = got.Summary()
-				it.PR.Stack = model.StackSummaryFor(stackGroups, got)
 			case !errors.Is(err, store.ErrNotFound):
 				return b, err
 			}
 		}
-
-		// A satisfied stacked dependent is not blocked: it carries the compact
-		// stacked_on summary into its normal list (ready, changes_requested,
-		// stale_reviews, ...) so the orchestrator can dispatch or review it and
-		// spot lower-PR drift (INFRA-152).
-		it.StackedOn = stackState.stackedOn(t, it.PR, stackGroups)
 
 		// Probe an in-review PR for conflicts here, but route it below: a
 		// conflicting PR that needs a human (foreign, off-limits files,
@@ -876,12 +593,8 @@ func BuildBriefWithCIStaleAfter(ctx context.Context, st BriefSource, projectSlug
 
 		// Dependency-blocked tickets are routed before the conflict, stale
 		// review, changes_requested, queue_failed, ready and triage lists.
-		// Only unfinished, unsatisfied blockers count: done/wontfix resolve,
-		// a stack-satisfied edge no longer blocks its dependent, and an
+		// Only unfinished blockers count: done/wontfix resolve, and an
 		// in-flight blocker stays unfinished and is shown with in_flight true.
-		// When exactly one blocker remains and the stored state makes the edge
-		// opt-in stackable, annotate stack_eligible so the orchestrator can
-		// call stack_dependency at its discretion (INFRA-152).
 		if t.DependencyBlocked {
 			blockers, err := st.ListUnresolvedTicketBlockers(ctx, t.ID)
 			if err != nil {
@@ -889,19 +602,12 @@ func BuildBriefWithCIStaleAfter(ctx context.Context, st BriefSource, projectSlug
 			}
 			var unfinished []Blocker
 			for _, d := range blockers {
-				if d.Status.SatisfiesDependency() || (d.Stacked && d.StackSatisfied) {
+				if d.Status.SatisfiesDependency() {
 					continue
 				}
-				bl := Blocker{
+				unfinished = append(unfinished, Blocker{
 					Key: d.Key, Title: d.Title, Status: d.Status, InFlight: d.InFlight,
-				}
-				if d.Stacked {
-					bl.Stacked = true
-					bl.StackSatisfied = d.StackSatisfied
-					bl.StackBaseRef = d.StackBaseRef
-					bl.StackBasePRNumber = stackState.prNumberForURL(d.StackBasePRURL)
-				}
-				unfinished = append(unfinished, bl)
+				})
 			}
 			if len(unfinished) > 0 {
 				it.BlockedBy = unfinished
@@ -910,13 +616,6 @@ func BuildBriefWithCIStaleAfter(ctx context.Context, st BriefSource, projectSlug
 					keys[i] = d.Key
 				}
 				it.Why = "blocked by " + strings.Join(keys, ", ")
-				if len(unfinished) == 1 {
-					eligible, err := stackState.canStack(ctx, st, t, unfinished[0].Key)
-					if err != nil {
-						return b, err
-					}
-					it.StackEligible = eligible
-				}
 				b.DependencyBlocked = append(b.DependencyBlocked, it)
 				continue
 			}

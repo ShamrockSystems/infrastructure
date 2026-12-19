@@ -75,36 +75,3 @@ required before a PR can enter it (normal merge commits, no bypass actors on
 arming duty with the same app token: after the agent reviewer approves a PR,
 the runner enables auto-merge pinned to the reviewed head, so the operator's
 approval queues it; agents never merge, enqueue, arm or approve.
-
-## Stacked PRs and `gh stack`
-
-Ordinary PRs target `main` with hard `depends_on` gating. With
-`PROJECTS_STACKED_DISPATCH=on` (default off) the orchestrator can opt an
-eligible dependency into stacked dispatch via `stack_dependency`; see
-`docs/workflows.md` for the opt-in/unstack/rollback runbook and pilot
-findings. `gh stack` (v0.3.0) is installed on `herdr` for stack operations.
-
-- **One PR per layer**, linear chain, cap 3 open layers (no forks/fan-in).
-  Subtasks keep the parent-bundle/single-PR path.
-- **The operator approves every layer:** the `main` ruleset evaluates each
-  layer against `main`, so stacking does not reduce required reviews.
-- **Agents never merge, enqueue, arm or approve.** Today `CheckConflictFix` and
-  arming both refuse stacked PRs (operator enqueues manually). Opt-in stacked
-  dispatch is implemented behind `PROJECTS_STACKED_DISPATCH`; stack-aware
-  review/arming/queue handling (INFRA-144: arm only the top PR with
-  `includeStack:true` after every layer is agent-review-approved) is planned,
-  not implemented yet.
-- **Linking is runner/operator-owned** via `gh stack link` (PR URLs/numbers
-  only) with REST `POST /stacks` as runner fallback. Workers do not unilaterally
-  link, restack or unstack PRs. Projects detach (`stack_dependency`
-  `stacked:false`) restores hard blocking without touching GitHub; use
-  `gh stack unstack <N>` there when a GitHub stack must be removed.
-- **Conflicts are manual (`conflicts_manual`):** never auto-fix or
-  cascade-rebase a stacked PR. Dequeue first (`GH006` blocks pushing to a
-  queued branch), then use GitHub's server-side **Rebase stack** *or* local
-  `gh stack rebase` + `gh stack push` — do **not** run `gh stack sync` after a
-  server-side Rebase stack (it re-rewrites all layer heads and re-runs CI).
-- **Fail closed when unsure:** if stack membership, base branch, queue state or
-  conflict scope is unclear, abort, push nothing, and escalate to the operator
-  (a deleted `origin/agent/<lower>` fails the worktree setup; never fall back
-  to `main` silently).

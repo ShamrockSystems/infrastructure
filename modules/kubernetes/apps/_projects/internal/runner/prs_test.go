@@ -107,7 +107,7 @@ func TestBuildPRReport(t *testing.T) {
 		}
 	}
 
-	rep := buildPRReport(context.Background(), "infrastructure", targets, prs, false, conflicts, nil)
+	rep := buildPRReport(context.Background(), "infrastructure", targets, prs, false, conflicts)
 	if rep.Project != "infrastructure" || len(rep.Closed) != 0 {
 		t.Fatalf("report header: %+v", rep)
 	}
@@ -154,7 +154,7 @@ func TestBuildPRReport(t *testing.T) {
 
 	// A complete list reports the target whose PR is no longer open as closed.
 	rep = buildPRReport(context.Background(), "infrastructure",
-		[]model.PRProbeTarget{targets[5]}, prs, true, conflicts, nil)
+		[]model.PRProbeTarget{targets[5]}, prs, true, conflicts)
 	if len(rep.PRs) != 0 || !slices.Equal(rep.Closed, []string{"https://github.com/shamrocksystems/infrastructure/pull/999"}) {
 		t.Fatalf("complete report: %+v", rep)
 	}
@@ -181,7 +181,7 @@ func TestBuildPRReportPartialConflictAnswerBecomesUnknown(t *testing.T) {
 			rep := buildPRReport(context.Background(), "infrastructure", []model.PRProbeTarget{target}, prs, true,
 				func(context.Context, ghPR) ([]string, bool, error) {
 					return tc.files, tc.clean, tc.err
-				}, nil)
+				})
 			if len(rep.PRs) != 1 {
 				t.Fatalf("observations: %+v", rep.PRs)
 			}
@@ -202,9 +202,6 @@ func TestProbePRsPostsPerProjectReports(t *testing.T) {
 		cfg: config.Config{PRProbeInterval: 10 * time.Minute},
 		ghFn: func(_ context.Context, args ...string) ([]byte, error) {
 			ghCalls = append(ghCalls, append([]string(nil), args...))
-			if args[0] == "api" {
-				return []byte(stackReadFixture), nil
-			}
 			return fixture, nil
 		},
 	}
@@ -237,12 +234,6 @@ func TestProbePRsPostsPerProjectReports(t *testing.T) {
 				return 200, json.Unmarshal(raw, dst)
 			}
 			return 200, nil
-		case "/v1/runner/stacks/link-targets":
-			raw, _ := json.Marshal(map[string]any{"projects": []model.StackLinkTargetProject{}})
-			if dst != nil {
-				return 200, json.Unmarshal(raw, dst)
-			}
-			return 200, nil
 		case "/v1/runner/prs":
 			rep, ok := payload.(model.PRReport)
 			if !ok {
@@ -270,17 +261,12 @@ func TestProbePRsPostsPerProjectReports(t *testing.T) {
 		"--limit", "100",
 		"--json", prListFields,
 	}
-	// The PR list, then the read-only stack read (INFRA-142); the project
-	// without targets makes neither.
-	if len(ghCalls) != 2 {
-		t.Fatalf("gh called %d times, want 2 (project without targets must not call it): %v", len(ghCalls), ghCalls)
+	// The project without targets makes no call.
+	if len(ghCalls) != 1 {
+		t.Fatalf("gh called %d times, want 1 (project without targets must not call it): %v", len(ghCalls), ghCalls)
 	}
 	if !slices.Equal(ghCalls[0], wantArgs) {
 		t.Fatalf("gh args = %v, want %v", ghCalls[0], wantArgs)
-	}
-	wantStackArgs := []string{"api", "graphql", "-f", "query=" + stackReadQuery, "-f", "owner=ShamrockSystems", "-f", "name=infrastructure"}
-	if !slices.Equal(ghCalls[1], wantStackArgs) {
-		t.Fatalf("stack read args = %v, want %v", ghCalls[1], wantStackArgs)
 	}
 	if len(reports) != 2 {
 		t.Fatalf("posted %d reports, want 2: %+v", len(reports), reports)
@@ -294,31 +280,11 @@ func TestProbePRsPostsPerProjectReports(t *testing.T) {
 		first.PRs[1].Number != 161 || first.PRs[1].Mergeable != model.MergeableUnknown {
 		t.Fatalf("first report observations: %+v", first.PRs)
 	}
-	// 160 is layer 1 of stack #300 (its base commit is the stack's base),
-	// 161 is standalone; both stack reads are known.
-	st := first.PRs[0].Stack
-	if !first.PRs[0].StackKnown || st == nil || st.Number != 300 || st.Position != 1 || st.Size != 2 ||
-		st.BaseRef != "main" || st.BaseSHA != first.PRs[0].BaseSHA || !first.PRs[0].InMergeQueue {
-		t.Fatalf("PR 160 stack = %+v known=%v queued=%v", st, first.PRs[0].StackKnown, first.PRs[0].InMergeQueue)
-	}
-	if !first.PRs[1].StackKnown || first.PRs[1].Stack != nil {
-		t.Fatalf("PR 161 stack = %+v known=%v, want known standalone", first.PRs[1].Stack, first.PRs[1].StackKnown)
-	}
 	second := reports[1]
 	if second.Project != "empty" || len(second.PRs) != 0 || len(second.Closed) != 0 {
 		t.Fatalf("empty project report: %+v", second)
 	}
 }
-
-// stackReadFixture is the stack read's answer for gh-pr-list.json: #160 is
-// the bottom layer of stack #300, #161 standalone (INFRA-142).
-var stackReadFixture = func() string {
-	raw, err := os.ReadFile(filepath.Join("testdata", "gh-stack-read.json"))
-	if err != nil {
-		panic(err)
-	}
-	return string(raw)
-}()
 
 func TestGHRepoArg(t *testing.T) {
 	for in, want := range map[string]string{
@@ -335,56 +301,5 @@ func TestGHRepoArg(t *testing.T) {
 		if got, err := ghRepoArg(in); err == nil {
 			t.Fatalf("ghRepoArg(%q) = %q, want error", in, got)
 		}
-	}
-}
-
-// TestBuildPRReportStacks covers the probe's stack read (INFRA-142): layers
-// get their position and the stack base commit (the base of the lowest open
-// layer on the trunk), a failed read leaves stack_known false so the server
-// keeps what it had, and a PR missing from the read is not unstacked.
-func TestBuildPRReportStacks(t *testing.T) {
-	prs := []ghPR{
-		{URL: "https://github.com/o/r/pull/227", Number: 227, HeadRefName: "agent/x-2", HeadRefOid: "b2", BaseRefName: "main", BaseRefOid: "m1", Mergeable: "MERGEABLE"},
-		{URL: "https://github.com/o/r/pull/228", Number: 228, HeadRefName: "agent/x-3", HeadRefOid: "c3", BaseRefName: "agent/x-2", BaseRefOid: "b1", Mergeable: "CONFLICTING"},
-		{URL: "https://github.com/o/r/pull/300", Number: 300, HeadRefName: "agent/x-9", HeadRefOid: "d4", BaseRefName: "main", BaseRefOid: "m1", Mergeable: "MERGEABLE"},
-	}
-	targets := []model.PRProbeTarget{
-		{Key: "X-2", PRURL: prs[0].URL}, {Key: "X-3", PRURL: prs[1].URL}, {Key: "X-9", PRURL: prs[2].URL},
-	}
-	raw := `{"data":{"repository":{"pullRequests":{"nodes":[
-		{"number":227,"isInMergeQueue":false,"stack":{"number":229,"size":3,"baseRefName":"main"},"stackEntry":{"position":2}},
-		{"number":228,"isInMergeQueue":true,"stack":{"number":229,"size":3,"baseRefName":"main"},"stackEntry":{"position":3}}
-	]}}}}`
-	stacks, err := parseStackRead([]byte(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	conflicts := func(context.Context, ghPR) ([]string, bool, error) { return []string{"a.nix"}, false, nil }
-	rep := buildPRReport(context.Background(), "p", targets, prs, true, conflicts, stacks)
-	if len(rep.PRs) != 3 {
-		t.Fatalf("observations: %+v", rep.PRs)
-	}
-	lower, upper, missing := rep.PRs[0], rep.PRs[1], rep.PRs[2]
-	want := model.PRStack{Number: 229, Position: 2, Size: 3, BaseRef: "main", BaseSHA: "m1"}
-	if !lower.StackKnown || lower.Stack == nil || *lower.Stack != want || lower.InMergeQueue {
-		t.Fatalf("lower = %+v / %+v", lower, lower.Stack)
-	}
-	want.Position = 3
-	if !upper.StackKnown || upper.Stack == nil || *upper.Stack != want || !upper.InMergeQueue {
-		t.Fatalf("upper = %+v / %+v", upper, upper.Stack)
-	}
-	if missing.StackKnown || missing.Stack != nil {
-		t.Fatalf("PR missing from the read = %+v, want unknown", missing)
-	}
-
-	// A failed read: nothing is known, nothing is unstacked.
-	rep = buildPRReport(context.Background(), "p", targets, prs, true, conflicts, nil)
-	for _, o := range rep.PRs {
-		if o.StackKnown || o.Stack != nil {
-			t.Fatalf("failed read reported %+v", o)
-		}
-	}
-	if _, err := parseStackRead([]byte(`{"errors":[{"message":"Field 'stack' doesn't exist"}]}`)); err == nil {
-		t.Fatal("GraphQL error was not an error")
 	}
 }

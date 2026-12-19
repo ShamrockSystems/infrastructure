@@ -312,14 +312,8 @@ type Runner struct {
 
 	// apiPostFn lets tests intercept runner API calls; nil uses the real one.
 	apiPostFn func(ctx context.Context, path string, payload any, dst any) (int, error)
-	// ghFn lets tests replace the gh CLI; nil runs gh. ghDirFn is the
-	// directory-aware variant for `gh stack link`, whose repository lookup
-	// uses the process working directory.
-	ghFn    func(ctx context.Context, args ...string) ([]byte, error)
-	ghDirFn func(ctx context.Context, dir string, args ...string) ([]byte, error)
-	// stackRetryDelay overrides the wait between transient stack-link
-	// retries in tests; 0 uses the default.
-	stackRetryDelay time.Duration
+	// ghFn lets tests replace the gh CLI; nil runs gh.
+	ghFn func(ctx context.Context, args ...string) ([]byte, error)
 	// statusRetryEvery overrides the status retry interval in tests.
 	statusRetryEvery time.Duration
 
@@ -744,23 +738,14 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 		fail(err.Error())
 		return
 	}
-	// For a non-stacked run BaseBranch is the project's trunk; for a
-	// stacked run (StackBlockerKey set) BaseBranch is agent/<lower> and the
-	// trunk defaults to main so the worktree and prompt know both.
-	trunk := "main"
-	if run.StackBlockerKey == "" && strings.TrimSpace(run.BaseBranch) != "" {
-		trunk = run.BaseBranch
-	}
 	ws, err := r.ws.Prepare(ctx, workspace.Spec{
-		Project:      run.ProjectSlug,
-		RepoURL:      run.RepoURL,
-		BaseBranch:   run.BaseBranch,
-		TrunkBranch:  trunk,
-		StackedOnKey: run.StackBlockerKey,
-		TicketKey:    run.TicketKey,
-		RunID:        run.ID,
-		Role:         run.AssumedRole,
-		PRURL:        run.TicketPRURL,
+		Project:    run.ProjectSlug,
+		RepoURL:    run.RepoURL,
+		BaseBranch: run.BaseBranch,
+		TicketKey:  run.TicketKey,
+		RunID:      run.ID,
+		Role:       run.AssumedRole,
+		PRURL:      run.TicketPRURL,
 	})
 	if err != nil {
 		fail("workspace: " + err.Error())
@@ -901,19 +886,13 @@ func workspaceSection(ws workspace.Workspace) string {
 	case ws.Scratch:
 		fmt.Fprintf(&b, "- Your working directory, %s, is an empty scratch directory, removed when the run ends. This project has no repository configured; don't edit any checkout under ~/work.", ws.Dir)
 	default:
-		stacked := ws.TrunkBranch != "" && ws.Base != "" && ws.Base != ws.TrunkBranch
 		fmt.Fprintf(&b, "- Your working directory, %s, is a git worktree of %s of your own, on branch `%s`. ", ws.Dir, ws.Repo, ws.Branch)
 		if ws.Reused {
 			b.WriteString("An earlier run on this ticket worked here: read `git status` and `git log` first and continue from where it stopped.")
 		} else {
 			fmt.Fprintf(&b, "It starts from origin/%s, fetched just now.", ws.Base)
 		}
-		if stacked {
-			fmt.Fprintf(&b, "\n- Commit on `%s` and push it (`git push -u origin %s`); open the pull request against `%s` with `gh pr create --base %s --head %s`. Never push to `%s` or `%s`, and don't touch other checkouts under ~/work: other agents and the operator work there.", ws.Branch, ws.Branch, ws.Base, ws.Base, ws.Branch, ws.Base, ws.TrunkBranch)
-			b.WriteString("\n- This worktree is a stacked layer on `" + ws.Base + "`: never run `gh stack link`, `gh stack merge`, `gh stack submit`, `gh stack push`, `gh stack sync`, `gh stack unstack`, `gh pr merge`, `gh pr review --approve` or arm auto-merge; the runner links the stack and the operator merges.")
-		} else {
-			fmt.Fprintf(&b, "\n- Commit on `%s` and push it (`git push -u origin %s`); open the pull request against `%s` with `gh pr create`. Never push to `%s`, and don't touch other checkouts under ~/work: other agents and the operator work there.", ws.Branch, ws.Branch, ws.Base, ws.Base)
-		}
+		fmt.Fprintf(&b, "\n- Commit on `%s` and push it (`git push -u origin %s`); open the pull request against `%s` with `gh pr create`. Never push to `%s`, and don't touch other checkouts under ~/work: other agents and the operator work there.", ws.Branch, ws.Branch, ws.Base, ws.Base)
 		b.WriteString("\n- The worktree stays until the ticket closes or its PR merges, so a later run on this ticket (a fix-up after review) continues from it.")
 	}
 	return b.String()

@@ -105,8 +105,6 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runner/prs/arm-targets", s.withRunnerAuth(s.handleRunnerPRArmTargets))
 	mux.HandleFunc("POST /v1/runner/prs/armed", s.withRunnerAuth(s.handleRunnerPRArmed))
 	mux.HandleFunc("POST /v1/runner/prs", s.withRunnerAuth(s.handleRunnerPRs))
-	mux.HandleFunc("POST /v1/runner/stacks/link-targets", s.withRunnerAuth(s.handleRunnerStackLinkTargets))
-	mux.HandleFunc("POST /v1/runner/stacks/linked", s.withRunnerAuth(s.handleRunnerStackLinked))
 	mux.HandleFunc("POST /v1/runner/steering/poll", s.withRunnerAuth(s.handleRunnerSteerPoll))
 	mux.HandleFunc("POST /v1/runner/steering/{id}/ack", s.withRunnerAuth(s.handleRunnerSteerAck))
 	return s.metrics.InstrumentMux("api", mux, []string{"GET /metrics"}, nil)
@@ -810,53 +808,6 @@ func (s *InternalServer) handleRunnerPRArmed(w http.ResponseWriter, r *http.Requ
 		s.noteTicket(r.Context(), t, fmt.Sprintf("armed #%d at %s; your approval queues it", pr.Number, req.HeadSHA))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"armed": true, "changed": changed, "number": pr.Number})
-}
-
-// handleRunnerStackLinkTargets lists the stacked dependency edges the
-// runner may link into native GitHub stacks (INFRA-151). With
-// PROJECTS_STACKED_DISPATCH off the list is empty, so the runner calls no
-// GitHub mutation.
-func (s *InternalServer) handleRunnerStackLinkTargets(w http.ResponseWriter, r *http.Request) {
-	projects := []model.StackLinkTargetProject{}
-	if s.store.StackedDispatch {
-		got, err := s.store.ListStackLinkTargets(r.Context())
-		if err != nil {
-			apiErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		projects = got
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
-}
-
-// handleRunnerStackLinked records the outcome of the runner's attempt to
-// link one stacked dependency edge on GitHub. A linked outcome is idempotent;
-// a failed outcome increments stack_link_attempts and, once the bounded
-// attempts are spent, records failed and posts one ticket thread note.
-func (s *InternalServer) handleRunnerStackLinked(w http.ResponseWriter, r *http.Request) {
-	var req model.StackLinkReport
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
-		apiErr(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	if strings.TrimSpace(req.Project) == "" || strings.TrimSpace(req.TicketKey) == "" || strings.TrimSpace(req.PRURL) == "" {
-		apiErr(w, http.StatusBadRequest, "project, ticket_key and pr_url required")
-		return
-	}
-	res, err := s.store.RecordStackLink(r.Context(), req)
-	if errors.Is(err, store.ErrNotFound) {
-		apiErr(w, http.StatusNotFound, err.Error())
-		return
-	}
-	if errors.Is(err, store.ErrStackValidation) {
-		apiErr(w, http.StatusConflict, err.Error())
-		return
-	}
-	if err != nil {
-		apiErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
 }
 
 // noteTicket posts a system note to a ticket's thread via lifecycle (which

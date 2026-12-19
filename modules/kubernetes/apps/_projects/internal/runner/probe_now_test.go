@@ -233,7 +233,7 @@ func TestProbePRsOnlyRequestedProjects(t *testing.T) {
 	r := &Runner{
 		cfg: config.Config{PRProbeInterval: 10 * time.Minute},
 		ghFn: func(_ context.Context, args ...string) ([]byte, error) {
-			if args[0] == "pr" { // the PR list; the stack read is a second call
+			if args[0] == "pr" {
 				ghCalls++
 			}
 			return []byte("[]"), nil
@@ -251,8 +251,6 @@ func TestProbePRsOnlyRequestedProjects(t *testing.T) {
 			}}
 		case "/v1/runner/prs/arm-targets":
 			resp = map[string]any{"projects": []model.ArmTargetProject{}}
-		case "/v1/runner/stacks/link-targets":
-			resp = map[string]any{"projects": []model.StackLinkTargetProject{}}
 		case "/v1/runner/prs":
 			reported = append(reported, payload.(model.PRReport).Project)
 			resp = map[string]any{"recorded": 0}

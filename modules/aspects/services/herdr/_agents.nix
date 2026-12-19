@@ -313,7 +313,6 @@ let
     ## Rules
 
     - `git` and `gh` act as the `${cfg.githubApp.slug}[bot]` GitHub App, not as the operator: PRs only (`gh pr create` on a topic branch); never push to `main`, merge, enqueue, arm or approve—the Projects runner arms reviewed PRs, the operator approves, the merge queue merges.
-    - Stacked PRs: opt in via `stack_dependency` (chain ≤3); one PR/layer, operator approves each, `gh stack` linking is runner/operator-owned, conflicts manual; fail closed (see `access.md`).
     - Never paste secrets or decrypted `sops` output into a prompt for any hosted model.
     - The operator `sops` age key, `keys.shamrock` private SSH key, Tier 2 SSH CA key (`~/.shamrock/ssh-ca/agent-ca`), and operator-only secrets (`cloudflare.yaml`, `easysmart.yaml`) live exclusively on `hawthorn`, never in `herdr`.
     - `hc` is one-way (`hawthorn -> herdr`); agents inside `herdr` cannot initiate `hc` commands back to `hawthorn`.
@@ -322,7 +321,7 @@ let
 
     | Read when | File |
     |---|---|
-    | SSH `Permission denied`, Tier 2 certs, `agent-diag`, VMs, GitHub/stacks | `~/.config/herdr/docs/access.md` |
+    | SSH `Permission denied`, Tier 2 certs, `agent-diag`, VMs, GitHub | `~/.config/herdr/docs/access.md` |
     | kubectl `Unauthorized`/admin grant, API forward, node API | `~/.config/herdr/docs/kubernetes.md` |
     | NanoKVM proxy/targets, turning a server on or off | `~/.config/herdr/docs/nanokvm.md` |
     | Model pick, Strata queue, by-hand models, Go/Antigravity policy | `~/.config/herdr/docs/models.md` |
@@ -432,7 +431,7 @@ let
       "**Repository visibility**: public (ShamrockSystems/infrastructure) — keep secrets and decrypted output out of commits, docs, issues and PR bodies"
       "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary"
       "**Secrets management**: sops — operator age key and operator-only secrets (cloudflare.yaml, easysmart.yaml) live only on hawthorn and are never present in this environment"
-      "**Default / protected branches**: main (default) and manifests are protected by GitHub rulesets. Merges to main go only through the merge queue, with an approving review from the operator required before the queue and normal merge commits; no bypass actors on main. Agents never push to main, merge, enqueue, arm, approve, or bypass protections: they push topic branches and open PRs; the Projects runner arms reviewed PRs, the operator approves, the merge queue merges. Stacked PRs: one PR per layer, operator approves every layer, linking is runner/operator-owned via `gh stack`, stacked conflicts stay manual (server-side Rebase stack or `gh stack rebase`/`push`), fail closed when unsure. The agents app is not a ruleset bypass actor, cannot edit protections, and cannot approve"
+      "**Default / protected branches**: main (default) and manifests are protected by GitHub rulesets. Merges to main go only through the merge queue, with an approving review from the operator required before the queue and normal merge commits; no bypass actors on main. Agents never push to main, merge, enqueue, arm, approve, or bypass protections: they push topic branches and open PRs; the Projects runner arms reviewed PRs, the operator approves, the merge queue merges. The agents app is not a ruleset bypass actor, cannot edit protections, and cannot approve"
       "**Source control identity**: git and gh act as the `${cfg.githubApp.slug}[bot]` GitHub App (contents, pull requests, issues), not as the operator"
       "**CI/CD deploy targets**: nixbot (CI) builds `checks` automatically on same-repo PRs and pushes to main (PRs from forks are ignored), reports `nixbot/nix-eval`/`nixbot/nix-build`, and on main runs the flake's effects: the `manifests` render Argo CD deploys, host deploys and Cloudflare/switch effects that ask grants for approval where a change needs one. `just k8s render` pushes the protected `manifests` branch by hand and needs the operator's OK"
       "**Network posture**: ${cfg.isolation} Internal fleet access must ride the ${wg.interface} WireGuard tunnel to greennet (${wg.greennet}) via preconfigured SSH aliases or the NanoKVM MCP reverse proxy at http://${wg.greennet}:${toString wg.mcpProxyPort} — never connect to 10.* addresses directly"

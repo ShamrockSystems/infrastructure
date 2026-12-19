@@ -373,8 +373,7 @@ func TestOrchestratorPromptDependencyBlockedStep(t *testing.T) {
 	}
 	section := p[iC:iD]
 	for _, want := range []string{
-		"Hard depends_on stays blocking by default",
-		"leave these alone",
+		"Leave these alone",
 		"no dispatch_run or forward move (ready, in_progress, in_review, done)",
 		"do not remove dependencies",
 		"blocked_by",
@@ -382,20 +381,6 @@ func TestOrchestratorPromptDependencyBlockedStep(t *testing.T) {
 		"an in-flight blocker still blocks",
 		"done or wontfix blocker is resolved",
 		"blockers reach done or wontfix",
-		"stack_eligible",
-		"stack_dependency {ticket_key, blocker_key, stacked:true}",
-		"stacked_on metadata",
-		"Stack when the dependency is tight and linear",
-		"open non-draft stable agent PR on agent/<lower>",
-		"waiting for merge would stall throughput",
-		"Do not stack independent work",
-		"chain already at 3",
-		"subtasks (parent bundle or single PR)",
-		"Stacking does not reduce operator approvals",
-		"every layer still needs its own approval and full nixbot eval/build",
-		"invalidated stacked edge",
-		"stack_satisfied false",
-		"stack_dependency stacked:false",
 	} {
 		if !strings.Contains(section, want) {
 			t.Fatalf("dependency_blocked step lacks %q:\n%s", want, section)
@@ -603,117 +588,5 @@ func TestReviewPromptDelta(t *testing.T) {
 	}
 	if p2 := DeltaReviewPrompt(tk, "12", "prev", "oldhead"); !strings.Contains(p2, "git range-diff oldhead...HEAD") {
 		t.Fatalf("DeltaReviewPrompt: %s", p2)
-	}
-}
-
-// TestStackedPRRulesInPrompts covers INFRA-145 and INFRA-152: orchestrator,
-// worker, reviewer (base and delta) and conflict prompts state the stacked-PR
-// policy, including opt-in stacking, the chain cap and lower-PR changes.
-func TestStackedPRRulesInPrompts(t *testing.T) {
-	orch := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
-	for _, want := range []string{
-		"Stacked PRs (base other than the project's base branch) always land in conflicts_manual",
-		"server-side Rebase stack or gh stack rebase + gh stack push after dequeue",
-		"once INFRA-144 lands",
-		"opt in with stack_dependency",
-		"detach with stacked:false",
-		"Projects never calls gh stack unstack",
-		"REST fallback",
-		"one PR per layer in a linear chain, cap 3",
-		"the operator approves every layer",
-		"agents never merge, enqueue, arm or approve",
-		"stack linking is runner/operator-owned via gh stack on herdr",
-		"never gh stack sync after a server-side rebase",
-		"fail closed when unsure",
-		"stacked_on (key, pr_number, base_ref, link_status, needs_stack_rebase)",
-		"origin/<base_ref>",
-		"origin/agent/<lower>",
-		"--base <base_ref> (agent/<lower>)",
-		"must not run gh stack link/merge/submit/push/sync",
-		"needs_stack_rebase on the item, its PR or stack group",
-		"stack_conflict in stacks",
-		"do not stack another layer on top",
-		"Chains stay linear, cap 3",
-		"add stacked on KEY for stacked dispatches",
-		"note stack_eligible or invalidated stacked edge",
-	} {
-		if !strings.Contains(orch, want) {
-			t.Errorf("orchestrator prompt lacks stacked-PR rule %q", want)
-		}
-	}
-	if strings.Contains(orch, "INFRA-143, not implemented yet") {
-		t.Error("orchestrator prompt still says INFRA-143 is not implemented")
-	}
-
-	worker := WorkerPrompt(model.Ticket{Key: "INFRA-9", Title: "x"})
-	for _, want := range []string{
-		"Stacked PRs: ordinary PRs target the project's base branch",
-		"if the ticket is stacked on a lower one, the brief/workspace names your base and your PR targets that lower branch",
-		"Keep one PR per layer",
-		"stack linking is runner/operator-owned",
-		"stacked conflicts are manual via server-side Rebase stack or gh stack rebase + gh stack push after dequeue",
-		"The operator approves every layer",
-		"Fail closed when unsure",
-	} {
-		if !strings.Contains(worker, want) {
-			t.Errorf("worker prompt lacks stacked-PR rule %q", want)
-		}
-	}
-	if strings.Contains(worker, "opt-in stacked dispatch is not implemented yet") {
-		t.Error("worker prompt still says opt-in stacked dispatch is not implemented")
-	}
-
-	tk := model.Ticket{Key: "INFRA-9", Title: "x", PRURL: "https://github.com/o/r/pull/12"}
-	baseRev := ReviewPrompt(tk, "12")
-	for _, want := range []string{
-		"For a stacked PR (base other than main, named agent/<lower> in the ticket's stacked_on/base_ref), judge only this layer's diff against its base, not main",
-		"the operator still approves every layer",
-		"stack-aware arming is not implemented yet",
-		"fail closed with verdict comment",
-	} {
-		if !strings.Contains(baseRev, want) {
-			t.Errorf("base review prompt lacks stacked-PR rule %q", want)
-		}
-	}
-	stackedTk := model.Ticket{
-		Key: "INFRA-9", Title: "x", PRURL: "https://github.com/o/r/pull/12",
-		BlockedBy: []model.TicketDependency{{
-			Key: "INFRA-11", Status: model.StatusInReview, Stacked: true, StackSatisfied: true,
-			StackBaseRef: "agent/infra-11",
-		}},
-	}
-	stackedRev := ReviewPrompt(stackedTk, "12")
-	for _, want := range []string{
-		"For this stacked PR (target base agent/<lower> = agent/infra-11, not main), judge only this layer's diff against agent/infra-11",
-		"the operator still approves every layer",
-		"fail closed with verdict comment",
-	} {
-		if !strings.Contains(stackedRev, want) {
-			t.Errorf("stacked base review prompt lacks %q:\n%s", want, stackedRev)
-		}
-	}
-	deltaRev := ReviewPrompt(tk, "12", &DeltaReview{PreviousReview: "prev", ReviewedHead: "aaa", NewHead: "bbb"})
-	for _, want := range []string{
-		"on a stacked PR, judge only this layer's diff against its base",
-		"server-side Rebase stack can rewrite heads while review commits stay old SHAs",
-		"stack-aware arming is not implemented yet",
-		"fail closed with verdict comment",
-	} {
-		if !strings.Contains(deltaRev, want) {
-			t.Errorf("delta review prompt lacks stacked-PR rule %q", want)
-		}
-	}
-
-	tkC, prC := conflictFixture()
-	conflict := ConflictPrompt(tkC, *prC)
-	for _, want := range []string{
-		"Stacked PRs are refused by CheckConflictFix and handled manually",
-		"server-side Rebase stack or gh stack rebase + gh stack push after dequeue",
-		"never improvise a cascade rebase",
-		"Fail closed when unsure",
-	} {
-		if !strings.Contains(conflict, want) {
-			t.Errorf("conflict prompt lacks stacked-PR rule %q", want)
-		}
 	}
 }

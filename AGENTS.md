@@ -74,12 +74,6 @@ Root: `flake.nix`; shared data `ipam/default.nix` (address plan),
   Agents also push `manifests` via `just k8s render` with the operator's OK.
   **A push to main is a deploy:** CI renders `manifests`, Argo CD applies it,
   host deploys are coming—one more reason never to push `main`.
-- **Stacked PRs:** default is one PR against `main` and hard `depends_on`;
-  opt-in `stack_dependency` (chain ≤ 3) and the unstack/rollback runbook live
-  in `docs/workflows.md`. One PR per layer, operator approves every layer,
-  agents never merge/enqueue/arm/approve, linking is runner/operator-owned
-  via `gh stack`, stacked conflicts stay manual (`conflicts_manual`: Rebase
-  stack or `gh stack rebase`/`push`); fail closed when unsure.
 
 ## Safety rules for agents
 

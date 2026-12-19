@@ -111,11 +111,6 @@ const normDependency = (d: TicketDependency): TicketDependency => ({
   ...d,
   in_flight: Boolean(d.in_flight),
   resolved: Boolean(d.resolved),
-  stacked: Boolean(d.stacked),
-  stack_satisfied: Boolean(d.stack_satisfied),
-  stack_base_ref: d.stack_base_ref || '',
-  stack_base_pr_url: d.stack_base_pr_url || '',
-  stack_link_status: d.stack_link_status || '',
 });
 
 // The API omits empty lists and zero counts, so normalize every ticket

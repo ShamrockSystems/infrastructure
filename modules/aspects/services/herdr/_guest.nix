@@ -519,41 +519,6 @@ let
       printf 'username=x-access-token\npassword=%s\n' "$token"
     '';
   };
-  # `gh stack`, the official GitHub CLI extension for stacked PRs, pinned
-  # to github/gh-stack v0.3.0 instead of the imperative
-  # `gh extension install` from the INFRA-141 pilot (2026-12-17). gh looks
-  # for extensions under ~/.local/share/gh/extensions, so herdr-seed-config
-  # seeds this directory there for both interactive sessions and
-  # herdr-runner (both call gh through herdrGh).
-  ghStack = pkgs.buildGoModule (finalAttrs: {
-    pname = "gh-stack";
-    version = "0.3.0";
-    src = pkgs.fetchFromGitHub {
-      owner = "github";
-      repo = "gh-stack";
-      # The v0.3.0 tag's commit, pinned so a moved tag cannot change the source.
-      rev = "2a49e6751238633db504655d8a8eba3e433e827d";
-      hash = "sha256-dENuxVuz68Y7P8WW5C7pzVbfJRxGMGIKQ2AnWrTacOs=";
-    };
-    vendorHash = "sha256-y+eTfmZTdSkHh943o/XtFrrMWv/lxvWekKUp/JKb0h4=";
-    env.CGO_ENABLED = "0";
-    ldflags = [
-      "-s"
-      "-w"
-      "-X=github.com/github/gh-stack/cmd.Version=${finalAttrs.version}"
-    ];
-    # Upstream runs its tests through scripts/test (isolated processes and
-    # race), not plain `go test`, which fails in the sandbox.
-    doCheck = false;
-    meta.mainProgram = "gh-stack";
-  });
-  # What gh expects inside ~/.local/share/gh/extensions/gh-stack: a symlink
-  # keeps the seeded home copy a link to the store, not a 20 MB rewrite.
-  ghStackExtension = pkgs.runCommand "gh-stack-extension" { } ''
-    mkdir -p $out
-    ln -s ${ghStack}/bin/gh-stack $out/gh-stack
-  '';
-
   # gh with the app token in GH_TOKEN, which gh prefers over any
   # stored login. No fallback to a stored login: if the token
   # can't be minted, gh fails rather than quietly acting as
@@ -563,9 +528,6 @@ let
       GH_TOKEN="$(${herdrGhToken}/bin/herdr-gh-token)" || exit 1
       export GH_TOKEN
     fi
-    # Nix owns gh-stack's version; there is no `gh extension upgrade` for
-    # a store-managed extension, so silence its own release check.
-    export GH_STACK_NO_UPDATE_NOTIFIER=1
     exec ${pkgs.gh}/bin/gh "$@"
   '';
 
@@ -1068,13 +1030,11 @@ in
         source = herdrSshAgentsConf;
         mode = "0600";
       };
-      # Replaced whole at boot, so the imperative pilot install (and its
-      # manifest.yml) gives way to the pinned store binary.
-      files.".local/share/gh/extensions/gh-stack" = {
-        source = ghStackExtension;
-        mode = "0755";
-      };
       preScript = ''
+        # The gh-stack extension was seeded here until 2026-12-18; its link
+        # would dangle once the store path is collected. Drop this line once
+        # every boot has run it.
+        rm -rf "$home/.local/share/gh/extensions/gh-stack"
         # git and gh authenticate as the GitHub App. Strip what
         # `gh auth login` / `gh auth setup-git` left in ~/.gitconfig (the
         # operator's credential helper) and the old identity, both of which

@@ -113,7 +113,6 @@ func (s *UIServer) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/projects/{slug}/epics", s.requireSession(true, s.handleCreateEpic))
 	mux.HandleFunc("POST /api/v1/epics/{id}/close", s.requireSession(true, s.handleCloseEpic))
 	mux.HandleFunc("GET /api/v1/projects/{slug}/tickets", s.requireSession(false, s.handleListTickets))
-	mux.HandleFunc("GET /api/v1/projects/{slug}/stacks", s.requireSession(false, s.handleListStacks))
 	mux.HandleFunc("POST /api/v1/projects/{slug}/tickets", s.requireSession(true, s.handleCreateTicket))
 	mux.HandleFunc("POST /api/v1/projects/{slug}/orchestrate", s.requireSession(true, s.handleOrchestrate))
 
@@ -512,22 +511,6 @@ func (s *UIServer) handleListEpics(w http.ResponseWriter, r *http.Request, _ aut
 		epics = []model.Epic{}
 	}
 	writeJSON(w, http.StatusOK, epics)
-}
-
-// handleListStacks returns the project's native GitHub stacked-PR groups
-// from the stored PR rows (INFRA-142): read-only, no GitHub call.
-func (s *UIServer) handleListStacks(w http.ResponseWriter, r *http.Request, _ auth.Caller) {
-	proj, err := s.store.GetProjectBySlug(r.Context(), r.PathValue("slug"))
-	if err != nil {
-		apiErr(w, http.StatusNotFound, "project not found")
-		return
-	}
-	groups, err := s.store.ListStackGroups(r.Context(), proj.Slug)
-	if err != nil {
-		apiErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"stacks": groups})
 }
 
 func (s *UIServer) handleCreateEpic(w http.ResponseWriter, r *http.Request, c auth.Caller) {
