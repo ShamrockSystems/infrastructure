@@ -36,40 +36,10 @@
 | Off-site Home Assistant (not ours to run) | elsewhere | `ha.kerria.dev` via a tunnel, with mTLS | `modules/tofu/cloudflare/_terranix/records/home-assistant-kerria.nix` |
 | Email routing, GitHub Pages, SendGrid, site verification, Minecraft records | Cloudflare | DNS only | `modules/tofu/cloudflare/_terranix/records/*` |
 
-## nixbot PR builds and base refresh
+## nixbot PR builds
 
 nixbot builds a same-repository PR on `opened`, `synchronize`, `reopened`,
-or `edited` with a base-ref retarget, not when `main` advances (a `main`
-push builds only `main` and reuses the merged PR's tree by tree hash); fork
-PRs are ignored, and GitHub Re-run / `nbo build restart` re-runs the
-recorded commit/eval and is not a base refresh.
-
-The opt-in `[base_refresh]` config on the default branch's `nixbot.toml`
-(default off; `modules/hosts/nixbot/nixbot-base-refresh.patch`, upstream
-follow-up https://github.com/Mic92/nixbot/issues/328) adds coalesced PR
-refreshes through the normal pipeline with no new secret. After a green
-non-PR `main` build, a scan is debounced 90 s after the latest green build
-and capped at 600 s from the first pending request; it skips closed/
-merged/draft/fork/conflict PRs, reusable merge trees and failed
-head+base+tree fingerprints, persists one pending intent per PR (latest
-base fetched at start), and starts at most one active refresh per project,
-pausing for non-refresh main builds and deploy/render effects. Pending work
-runs near-merge first, oldest request first; PR pushes/retargets/closes
-supersede and a main move cancels an active refresh and leaves one
-follow-up. `mode` is `off` (on-demand only), `near` (default when enabled:
-PR label `ci:ready` or an approving trusted review), or `all` (all eligible
-open PRs after near-merge). On-demand `/refresh` PR comments (signed
-`issue_comment` webhook) or
-`POST /api/repos/github/ShamrockSystems/infrastructure/pulls/<n>/refresh`
-(shape `POST /api/repos/<forge>/<owner>/<name>/pulls/<n>/refresh`) from
-repo writers/owner/member/collaborator, the PR author or a nixbot admin
-coalesce into that queue in any mode, bypass automatic filters and the
-failed cache, and record skip reasons; unauthorized and fork PRs are
-rejected. `GET /api/repos/<forge>/<owner>/<name>/refreshes` and the
-repo/build UI show pending/active/skipped/failed state. Projects adds
-`ci:ready` on `review-approved` and removes it on `changes-requested` as
-`shamrock-agents`, relies on automatic near-merge refresh after main moves,
-and posts a targeted `/refresh` comment only for a PR that is not marked,
-whose last refresh failed, or when one was explicitly requested. Rollout:
-enable on `main` in `mode = "off"`, verify `/refresh` on one PR, then
-`mode = "near"`, optionally `mode = "all"`.
+or `edited` with a base-ref retarget, not when `main` advances; fork PRs are
+ignored. The merge queue builds the merged tree before anything lands, so a
+PR check that predates the latest `main` is not a gate. Details in
+`docs/workflows.md` and `modules/hosts/nixbot/nixbot.nix`.

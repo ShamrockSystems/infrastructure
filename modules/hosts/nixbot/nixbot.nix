@@ -29,45 +29,14 @@
 # on a failed evaluation or build and link the PR parsed from `pr-<N>` in
 # the branch, so green queue builds stay silent.
 #
-# PR builds and base refresh (./nixbot-base-refresh.patch, INFRA-129,
-# INFRA-130, INFRA-132; upstream follow-up
-# https://github.com/Mic92/nixbot/issues/328): nixbot builds a PR on
-# opened/synchronize/reopened and on edited when the base ref is retargeted,
-# not when main advances: a push to main builds only main (reusing the
-# merged PR's tree hash), and GitHub Re-run / `nbo build restart` re-runs the
-# recorded commit/eval rather than merging the new base. The opt-in
-# `[base_refresh]` config in the default branch's nixbot.toml (default off;
-# comments there and in docs/workflows.md) queues coalesced refreshes
-# through the normal pipeline with no new secret: after a green non-PR main
-# build (in mode near or all) one scan is debounced 90 s after the latest
-# green build and capped at 600 s from the first pending request, skipping
-# closed/merged/draft/fork/conflict PRs, reusable merge trees and failed
-# head+base+tree fingerprints; one persisted pending intent per PR (latest
-# base fetched at start); near-merge first then oldest request; at most one
-# active refresh per project, pausing while a non-refresh main build or a
-# deploy/render push effect runs; PR updates supersede and a main move
-# cancels/follows up once. Near-merge is the PR label ci:ready (configurable)
-# or an approving trusted review; mode near (default when enabled) refreshes
-# only near-merge PRs, mode all every eligible open PR, mode off on-demand
-# only. On-demand `/refresh` PR comments and
-# `POST /api/repos/<forge>/<owner>/<name>/pulls/<n>/refresh` from repo
-# writers/owner/member/collaborator, the PR author or a nixbot admin
-# coalesce into the same queue in any mode, bypass automatic filters and the
-# failed cache, and record skip reasons (unauthorized/fork PRs rejected);
-# GET .../refreshes and the repo/build UI show pending/active/skipped/failed
-# state. Projects adds ci:ready to the ticket's open non-draft PR as
-# shamrock-agents on review-approved, removes it on changes-requested, relies
-# on the automatic near-merge refresh after main moves, and posts a targeted
-# /refresh comment only when that PR is not marked, its last refresh failed,
-# or one was explicitly requested. Rollout: after deploy, enable on main's
-# nixbot.toml in mode off and verify /refresh on one PR, then mode near,
-# optionally mode all.
+# PR builds: nixbot builds a PR on opened/synchronize/reopened and when its
+# base is retargeted, not when main advances. A PR's green check can be
+# against an old main; the merge queue builds the merged tree before it
+# lands, so that is the gate that counts. (A base-refresh patch that rebuilt
+# open PRs after each main build was removed on 2026-12-18 unused; upstream
+# issue https://github.com/Mic92/nixbot/issues/328.)
 #
-# The five patches below each say why and when to drop them in their header.
-# Base refresh: issue https://github.com/Mic92/nixbot/issues/328; re-check
-# the patch when the nixbot input is bumped (or drop it once upstream
-# implements opt-in base refresh with equivalent coalescing/caps/priority)
-# and update this note and the patch header at that bump.
+# The four patches below each say why and when to drop them in their header.
 #
 #   GitHub --webhook--> Cloudflare (Access bypass, /webhooks/github only)
 #     -> hellebore tunnel -> Istio Gateway -> HTTPRoute nixbot.shamrock.systems
@@ -193,15 +162,12 @@ in
         patchedNixbot = pkgs.applyPatches {
           name = "nixbot-source-patched";
           src = inputs.nixbot;
-          # Each patch header says why and when to drop it; base-refresh's
-          # upstream follow-up is https://github.com/Mic92/nixbot/issues/328
-          # (re-check and update when the nixbot input is bumped).
+          # Each patch header says why and when to drop it.
           patches = [
             ./nixbot-eval-jobs.patch
             ./nixbot-effects-iets.patch
             ./nixbot-notify.patch
             ./nixbot-ignore-fork-prs.patch
-            ./nixbot-base-refresh.patch
           ];
         };
         iets = inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.default;
@@ -617,6 +583,41 @@ in
             unitConfig.RequiresMountsFor = [ kubernetesTokenDir ];
           }
         ];
+
+        # The removed base-refresh patch had added migrations 0039/0040 and
+        # their two tables. nixbot ignores applied versions it no longer
+        # ships, but an upstream 0039 would then hit the recorded row (a
+        # checksum mismatch aborts startup). Drop them before nixbot starts.
+        # It matches only the patch's names, so after the first run it is a
+        # no-op and never touches an upstream migration; it is wanted, not
+        # required, so a failure here never keeps CI down. Delete this unit
+        # once it has run.
+        systemd.services.nixbot-drop-base-refresh = {
+          description = "Drop the removed base-refresh patch's tables";
+          after = [ "postgresql-setup.service" ];
+          wants = [ "postgresql-setup.service" ];
+          before = [ "nixbot.service" ];
+          wantedBy = [ "nixbot.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            User = "postgres";
+          };
+          path = [ config.services.postgresql.package ];
+          script = ''
+            if [ "$(psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'nixbot'")" != 1 ]; then
+              exit 0
+            fi
+            psql -d nixbot -v ON_ERROR_STOP=1 -1 -c "
+              DROP TABLE IF EXISTS base_refreshes, base_refresh_scans;
+              DO \$\$ BEGIN
+                IF to_regclass('schema_migrations') IS NOT NULL THEN
+                  DELETE FROM schema_migrations
+                  WHERE (version, name) IN ((39, 'base_refresh'), (40, 'base_refresh_policy'));
+                END IF;
+              END \$\$;"
+          '';
+        };
 
         # Memory. On 2026-12-07 (16 GiB, no caps) the guest ran out: usable
         # memory 21 MB, ~2,100 major faults a second, and no OOM kill for
