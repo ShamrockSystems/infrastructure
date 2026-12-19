@@ -25,14 +25,14 @@ func (s *Server) registerWaitTools() {
 		Source   string   `json:"source,omitempty" jsonschema:"Optional event source filter: projects | github | timer | discord"`
 		MinTrust string   `json:"min_trust,omitempty" jsonschema:"Minimum event trust tier: operator | internal | foreign"`
 		Where    string   `json:"where,omitempty" jsonschema:"Optional CEL expression over the event envelope, e.g. event.data.conclusion in ['success','failure']"`
-		AfterSeq int64    `json:"after_seq,omitempty" jsonschema:"Only match events with seq greater than this cursor (from list_events); 0 searches the project log from the start"`
+		AfterSeq *int64   `json:"after_seq,omitempty" jsonschema:"Only match events with seq greater than this cursor (from list_events). Omitted: only events from now on. 0 searches the project log from the start"`
 		Timeout  string   `json:"timeout,omitempty" jsonschema:"Required deadline as a Go duration or days, e.g. 30m, 2h, 24h, 7d. Default 2h; max 24h for workers/reviewers, 7d for the orchestrator"`
 		Note     string   `json:"note,omitempty" jsonschema:"Short human/agent label for why you are waiting, shown as waiting_on"`
 		After    string   `json:"after,omitempty" jsonschema:"Sleep: a duration such as 90s, 10m or 2h, with no event filter. Starts a one-shot timer and parks until its timer.fired event; capped like timeout"`
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name: "wait_for_event",
-		Description: "Wait for an event without holding a model lane or being nudged. If an event matching the filter already exists after after_seq, returns it immediately. " +
+		Description: "Wait for an event without holding a model lane or being nudged. By default only events from now on match; with after_seq, an event matching the filter already past that cursor is returned immediately. " +
 			"Otherwise registers a durable wait and returns parked: true; when it returns parked you MUST end your turn now (do not call finish_run, do not reply with a message) " +
 			"and you will be woken in this session with the event, including a wait.timeout event at the deadline. Requires at least one of types, ticket, subject or source; " +
 			"timeout defaults to 2h and is capped at 24h for workers/reviewers and 7d for the orchestrator; at most 3 open waits per run. " +
@@ -84,9 +84,17 @@ func (s *Server) registerWaitTools() {
 				return errResult(err.Error() + " (or give only after, to sleep)")
 			}
 		}
-		after := args.AfterSeq
-		if after < 0 {
-			return errResult("after_seq must be >= 0")
+		// No cursor means "from now on". Defaulting to 0 searched the log
+		// from the start and returned the oldest match, an event long
+		// handled, instead of waiting.
+		var after int64
+		if args.AfterSeq != nil {
+			after = *args.AfterSeq
+			if after < 0 {
+				return errResult("after_seq must be >= 0")
+			}
+		} else if after, err = s.store.LatestEventSeq(ctx, run.ProjectID); err != nil {
+			return errResult(err.Error())
 		}
 		if n, err := s.store.CountOpenWaits(ctx, run.ID); err != nil {
 			return errResult(err.Error())
@@ -160,9 +168,19 @@ func (s *Server) registerWaitTools() {
 			if err != nil {
 				return errResult(err.Error())
 			}
-			// If the matcher already fired it for another event, report the
-			// event we found anyway; the run is not parked.
-			_ = claimed
+			if !claimed {
+				// The matcher fired this wait first, so a wake is already on
+				// its way with that event: park and take it, rather than
+				// handle this one now and be woken again for the same thing.
+				return jsonResult(map[string]any{
+					"matched":         false,
+					"parked":          true,
+					"subscription_id": sub.ID,
+					"waiting_on":      sub.Note,
+					"wait_until":      sub.ExpiresAt,
+					"next":            "Parked. END YOUR TURN now: do not call finish_run and do not answer with a message. A matching event already arrived and you will be woken with it in this session.",
+				})
+			}
 			return jsonResult(map[string]any{
 				"matched":         true,
 				"parked":          false,
