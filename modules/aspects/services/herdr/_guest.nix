@@ -1016,6 +1016,8 @@ in
       gnumake
       pkg-config
       nixfmt
+      # Go, pnpm and PostgreSQL for Projects work (`just projects test`)
+      (import ../../../kubernetes/apps/_projects/toolchain.nix pkgs)
       btop
       unzip
       gnutar

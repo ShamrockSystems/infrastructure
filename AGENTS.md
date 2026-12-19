@@ -110,9 +110,11 @@ These machines are live, and greennet is the router for the home network.
 
 ## Verification
 
-`just check` (`nix flake check`); `nix flake check --no-build` (git-tracked
-tree); one: `nix build .#checks.x86_64-linux.<name>`. `nixfmt` formats; its
-check covers all files.
+`just check` (`nix flake check`); on herdr (no aarch64 builder)
+`just check-agent [checks...]`; one: `nix build .#checks.x86_64-linux.<name>`.
+`nixfmt` formats; its check covers all files. Projects: `just projects test
+[packages]` (gofmt, vet, tests on a throwaway PostgreSQL) and
+`just projects web-check`.
 
 ## Docs index
 

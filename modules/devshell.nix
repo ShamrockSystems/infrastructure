@@ -19,4 +19,13 @@
       inputs.self.packages.x86_64-linux.virtctl
     ];
   };
+
+  # Projects work (Go, the web UI, PostgreSQL for its tests):
+  #   nix develop .#projects   (herdr has these on its PATH already)
+  flake.devShells.x86_64-linux.projects = inputs.nixpkgs.legacyPackages.x86_64-linux.mkShellNoCC {
+    packages = [
+      (import ./kubernetes/apps/_projects/toolchain.nix inputs.nixpkgs.legacyPackages.x86_64-linux)
+      inputs.nixpkgs.legacyPackages.x86_64-linux.just
+    ];
+  };
 }
