@@ -1000,6 +1000,17 @@ func (b *Bot) deliver(api discordAPI, boardID, threadID, authorDisplay, sessionI
 			id := msg.ID
 			discordMsgID = &id
 		}
+		if pingOperator && i == 0 {
+			// Ping diagnostics: what Discord says the post mentioned. A
+			// role mention a thread could not deliver shows as the
+			// FAILED_TO_MENTION_SOME_ROLES_IN_THREAD flag (1<<8).
+			if err != nil || msg == nil {
+				slog.Warn("discord: operator ping post failed", "channel", boardID, "thread", threadID, "err", err)
+			} else {
+				slog.Info("discord: operator ping", "channel", boardID, "thread", threadID, "message", msg.ID,
+					"mention_roles", msg.MentionRoles, "mentions", len(msg.Mentions), "flags", int(msg.Flags))
+			}
+		}
 	}
 	return discordMsgID
 }

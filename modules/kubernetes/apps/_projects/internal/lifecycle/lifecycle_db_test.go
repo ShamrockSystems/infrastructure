@@ -927,12 +927,28 @@ func TestConflictFixLifecycleAndDeltaReviewAgainstPostgres(t *testing.T) {
 		}
 		return r
 	}
+	// lastPost is the newest thread post, and whether the operator was
+	// paged for it: the thread post itself never pings, a board channel
+	// line after it does.
 	lastPost := func() (string, bool) {
 		t.Helper()
-		if len(dc.posts) == 0 {
-			t.Fatal("no Discord/system post recorded")
+		for i := len(dc.posts) - 1; i >= 0; i-- {
+			if dc.posts[i].OwnerType != model.OwnerTicket {
+				continue
+			}
+			if dc.pings[i] {
+				t.Fatalf("thread post pinged: %q", dc.texts[i])
+			}
+			paged := false
+			for j := i + 1; j < len(dc.posts); j++ {
+				if dc.posts[j].OwnerType == model.OwnerProject && dc.pings[j] {
+					paged = true
+				}
+			}
+			return dc.texts[i], paged
 		}
-		return dc.texts[len(dc.texts)-1], dc.pings[len(dc.pings)-1]
+		t.Fatal("no thread post recorded")
+		return "", false
 	}
 	truePings := func(from int) int {
 		n := 0
