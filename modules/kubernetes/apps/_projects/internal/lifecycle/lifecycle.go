@@ -61,6 +61,10 @@ var ciActor = Actor{Role: "system", Display: "Projects", Trust: model.TrustInter
 // second closer arrived.
 var ErrAlreadyClosed = errors.New("run already ended")
 
+// LabelAgentDone marks a ticket a worker finished done or no_change
+// without a PR, sent back to triage for the orchestrator to close or split.
+const LabelAgentDone = "agent-done"
+
 // ticketEffect is what an outcome does to a worker's ticket.
 type ticketEffect struct {
 	to    model.TicketStatus
@@ -316,13 +320,20 @@ func applyTicket(ctx context.Context, tx *store.Tx, run model.AgentRun, actor Ac
 		switch run.AssumedRole {
 		case "worker":
 			eff := effectFor(outcome)
+			if (outcome == model.OutcomeDone || outcome == model.OutcomeNoChange) && prURL == "" && t.PRURL == "" {
+				// Delivered without a PR (a plan, an investigation, nothing
+				// to change): review has nothing to look at, and these sat
+				// in in_review for good. Triage, labelled, puts them back
+				// in front of the orchestrator to close or split.
+				eff = ticketEffect{to: model.StatusTriage, label: LabelAgentDone}
+			}
 			if movableFrom(t.Status) {
 				to = eff.to
 			}
 			if eff.label != "" {
 				add = append(add, eff.label)
 			}
-			if eff.to == model.StatusInReview {
+			if eff.to == model.StatusInReview || eff.label == LabelAgentDone {
 				// Delivered: whatever stopped it before no longer applies
 				// (including an answered clarification), and the new work
 				// needs a new review.
