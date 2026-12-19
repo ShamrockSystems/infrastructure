@@ -342,8 +342,9 @@ type queueCollector struct {
 	pool   *pgxpool.Pool
 	errors prometheus.Counter
 
-	runs      *prometheus.Desc
-	openWaits *prometheus.Desc
+	runs       *prometheus.Desc
+	openWaits  *prometheus.Desc
+	matcherLag *prometheus.Desc
 }
 
 func newQueueCollector(pool *pgxpool.Pool, errs prometheus.Counter) *queueCollector {
@@ -360,12 +361,18 @@ func newQueueCollector(pool *pgxpool.Pool, errs prometheus.Counter) *queueCollec
 			"Current number of open run event subscriptions (wait_for_event).",
 			nil, nil,
 		),
+		matcherLag: prometheus.NewDesc(
+			"projects_matcher_lag_events",
+			"Events logged that the subscription matcher has not processed yet.",
+			nil, nil,
+		),
 	}
 }
 
 func (c *queueCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.runs
 	ch <- c.openWaits
+	ch <- c.matcherLag
 }
 
 func (c *queueCollector) Collect(ch chan<- prometheus.Metric) {
@@ -418,4 +425,28 @@ func (c *queueCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.runs, prometheus.GaugeValue, float64(counts[st]), st)
 	}
 	ch <- prometheus.MustNewConstMetric(c.openWaits, prometheus.GaugeValue, float64(openWaits))
+
+	// The matcher's cursor (consumer "subscriptions") behind the log's head.
+	var lag int64
+	if err := c.pool.QueryRow(ctx, `
+		SELECT GREATEST((SELECT COALESCE(max(seq), 0) FROM events) - COALESCE(
+		         (SELECT last_seq FROM event_cursors WHERE consumer = 'subscriptions'), 0), 0)
+	`).Scan(&lag); err != nil {
+		c.errors.Inc()
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(c.matcherLag, prometheus.GaugeValue, float64(lag))
+}
+
+// RegisterMatcherDeadLetters exports the matcher's dead-letter count.
+func (m *Metrics) RegisterMatcherDeadLetters(fn func() int64) {
+	if m == nil {
+		return
+	}
+	m.reg.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Namespace: "projects",
+		Subsystem: "matcher",
+		Name:      "dead_letters_total",
+		Help:      "Deliveries the subscription matcher skipped after repeated failures.",
+	}, func() float64 { return float64(fn()) }))
 }
