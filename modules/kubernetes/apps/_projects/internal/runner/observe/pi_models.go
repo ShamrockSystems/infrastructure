@@ -2,6 +2,8 @@ package observe
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
@@ -15,28 +17,44 @@ import (
 // The pi session transcript records the model that answered but not that
 // model's context window, which context_pct needs. pi's own model catalog
 // knows the windows (including the operator's models.json overrides), so the
-// default lookup asks `pi --list-models` once per runner process and caches
-// it. If pi can't be listed, context_pct stays 0 rather than blocking a run.
+// default lookup asks `pi --list-models` and caches a successful answer for
+// the runner process. A failure (pi missing during a herdr deploy, a timeout)
+// is logged and retried after piModelsRetry; until then context_pct stays 0
+// rather than blocking a run. It used to be a sync.Once, so one failure at
+// startup left context_pct at 0 until the runner restarted.
 var (
-	piModelsOnce sync.Once
-	piModels     map[string]int
-	piModelCols  = regexp.MustCompile(`\s{2,}`)
+	piModelsMu      sync.Mutex
+	piModels        map[string]int
+	piModelsTriedAt time.Time
+	piModelCols     = regexp.MustCompile(`\s{2,}`)
+	// loadPiModels is a test seam.
+	loadPiModels = loadPiContextWindows
 )
 
+const piModelsRetry = 5 * time.Minute
+
 func piContextWindow(provider, model string) int {
-	piModelsOnce.Do(func() {
-		piModels = loadPiContextWindows()
-	})
-	if piModels == nil {
+	piModelsMu.Lock()
+	if piModels == nil && (piModelsTriedAt.IsZero() || time.Since(piModelsTriedAt) >= piModelsRetry) {
+		piModelsTriedAt = time.Now()
+		if m, err := loadPiModels(); err != nil {
+			slog.Warn("observe: pi --list-models failed; context_pct stays 0 until a retry", "err", err, "retry_in", piModelsRetry)
+		} else {
+			piModels = m
+		}
+	}
+	models := piModels
+	piModelsMu.Unlock()
+	if models == nil {
 		return 0
 	}
-	if w := piModels[provider+"\x00"+model]; w > 0 {
+	if w := models[provider+"\x00"+model]; w > 0 {
 		return w
 	}
-	return piModels[model]
+	return models[model]
 }
 
-func loadPiContextWindows() map[string]int {
+func loadPiContextWindows() (map[string]int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "pi", "--list-models")
@@ -44,9 +62,13 @@ func loadPiContextWindows() map[string]int {
 	cmd.Env = append(os.Environ(), "PI_OFFLINE=1")
 	out, err := cmd.Output()
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return parsePiListModels(string(out))
+	m := parsePiListModels(string(out))
+	if len(m) == 0 {
+		return nil, errors.New("no models in the output")
+	}
+	return m, nil
 }
 
 // parsePiListModels reads the table `pi --list-models` prints (provider and

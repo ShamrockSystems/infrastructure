@@ -25,7 +25,6 @@ func TestPrepareActivity(t *testing.T) {
 		State:      model.ActivityWorking,
 		StatusMsg:  "token=ghp_abcdefghijklmnopqrstuvwxyz0123 " + strings.Repeat("s", 250),
 		Current:    model.ActivityCurrent{Kind: model.CurrentTool, Tool: "bash", Summary: "https://user:sup3rs3cret@db.example.com/x"},
-		Children:   nil,
 		Recent:     recent,
 		LastText:   "sk-abcdefghijklmnopqrstuvwx " + strings.Repeat("l", 450),
 	}
@@ -36,8 +35,8 @@ func TestPrepareActivity(t *testing.T) {
 	if len(a.Recent) != 20 || a.Recent[0].Summary != "n5" || a.Recent[19].Summary != "n24" {
 		t.Fatalf("recent ring buffer: len=%d first=%q last=%q", len(a.Recent), a.Recent[0].Summary, a.Recent[len(a.Recent)-1].Summary)
 	}
-	if a.Children == nil || a.Recent == nil {
-		t.Fatal("children/recent must be arrays, not null")
+	if a.Recent == nil {
+		t.Fatal("recent must be an array, not null")
 	}
 	flat := a.StatusMsg + a.Current.Summary + a.LastText
 	for _, leak := range []string{"ghp_abcdefghijklmnopqrstuvwxyz0123", "sup3rs3cret", "sk-abcdefghijklmnopqrstuvwx"} {

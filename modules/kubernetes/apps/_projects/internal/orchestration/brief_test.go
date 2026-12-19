@@ -1009,7 +1009,7 @@ func TestBuildBriefInFlightActivityProjection(t *testing.T) {
 		{
 			ID: "run-live", TicketKey: "INFRA-7", AssumedRole: "worker", Backend: "qwen4:high",
 			Status: model.RunWorking, CreatedAt: started, StartedAt: &started,
-			ActivityLine: "go test ./...", ChildrenActive: 2, ActivityAt: &actAt,
+			ActivityLine: "go test ./...", ActivityAt: &actAt,
 		},
 		{
 			ID: "run-old", TicketKey: "INFRA-8", AssumedRole: "reviewer", Backend: "qwen4:high",
@@ -1028,19 +1028,19 @@ func TestBuildBriefInFlightActivityProjection(t *testing.T) {
 		byID[r.RunID] = r
 	}
 	live := byID["run-live"]
-	if live.ActivityLine != "go test ./..." || live.ChildrenActive != 2 || live.ActivityAt == nil || !live.ActivityAt.Equal(actAt) {
+	if live.ActivityLine != "go test ./..." || live.ActivityAt == nil || !live.ActivityAt.Equal(actAt) {
 		t.Fatalf("live in_flight activity = %+v", live)
 	}
 	if live.Minutes != 12 {
 		t.Fatalf("live minutes = %d, want 12", live.Minutes)
 	}
 	old := byID["run-old"]
-	if old.ActivityLine != "" || old.ChildrenActive != 0 || old.ActivityAt != nil {
+	if old.ActivityLine != "" || old.ActivityAt != nil {
 		t.Fatalf("old in_flight activity = %+v", old)
 	}
 
-	// JSON keeps activity_line and children_active present on every entry,
-	// empty and 0 without activity, and omits activity_at when never stored.
+	// JSON keeps activity_line present on every entry, empty without
+	// activity, and omits activity_at when never stored.
 	raw, err := json.Marshal(b)
 	if err != nil {
 		t.Fatal(err)
@@ -1052,21 +1052,21 @@ func TestBuildBriefInFlightActivityProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range parsed.InFlight {
-		for _, k := range []string{"activity_line", "children_active"} {
+		for _, k := range []string{"activity_line"} {
 			if _, ok := entry[k]; !ok {
 				t.Fatalf("in_flight entry lacks %q: %s", k, raw)
 			}
 		}
 		switch entry["run_id"] {
 		case "run-live":
-			if entry["activity_line"] != "go test ./..." || entry["children_active"] != float64(2) {
+			if entry["activity_line"] != "go test ./..." {
 				t.Fatalf("live JSON activity = %v", entry)
 			}
 			if _, ok := entry["activity_at"]; !ok {
 				t.Fatalf("live in_flight entry lacks activity_at: %s", raw)
 			}
 		case "run-old":
-			if entry["activity_line"] != "" || entry["children_active"] != float64(0) {
+			if entry["activity_line"] != "" {
 				t.Fatalf("old JSON activity = %v", entry)
 			}
 			if _, ok := entry["activity_at"]; ok {

@@ -73,10 +73,6 @@ func testActivity() *model.RunActivity {
 			{At: since.Add(-time.Minute), Kind: model.RecentTool, Tool: "bash", Summary: "git push -u origin agent/infra-28", OK: true},
 		},
 		LastText: "Pushed the branch; opening the PR next…",
-		Children: []model.ActivityChild{
-			{Kind: model.ChildHC, ID: "t2c", Name: "qual", Agent: "pi", State: "working"},
-			{Kind: model.ChildBackground, ID: "bg1", Name: "tests", Agent: "bash", State: "finished"},
-		},
 	}
 }
 
@@ -86,14 +82,10 @@ func TestActivityBlock(t *testing.T) {
 		"State: idle since 01:42 (turn 12) · last tool: bash `git push -u origin agent/infra-28` ✓",
 		"Recent: edit runner.go ✓ · bash go test ./... ✗ · nudge 1/2: idle without finish_run · bash git push -u origin agent/infra-28 ✓",
 		`Last text: "Pushed the branch; opening the PR next…"`,
-		"Helpers still running: t2c (pi, qual) working",
 	} {
 		if !strings.Contains(block, want) {
 			t.Fatalf("block missing %q:\n%s", want, block)
 		}
-	}
-	if strings.Contains(block, "bg1") {
-		t.Fatalf("finished helper listed as running:\n%s", block)
 	}
 }
 
@@ -119,7 +111,7 @@ func TestActivityBlockCurrentToolAndCaps(t *testing.T) {
 		t.Fatalf("last text excerpt exceeds %d chars:\n%s", abandonTextMax, lastLine)
 	}
 
-	// Long recent entries, text and helpers are cut to the 1500-char cap.
+	// Long recent entries and text are cut to the 1500-char cap.
 	b := &model.RunActivity{V: 1, State: model.ActivityWorking, LastText: strings.Repeat("x", 5000)}
 	for i := 0; i < 20; i++ {
 		b.Recent = append(b.Recent, model.ActivityRecent{
@@ -167,9 +159,6 @@ func TestAbandonMessageLastActivityAndFallback(t *testing.T) {
 	// The rendered block stays within 1500 characters.
 	big := *act
 	big.LastText = strings.Repeat("z", 400)
-	for i := 0; i < 15; i++ {
-		big.Children = append(big.Children, model.ActivityChild{ID: strings.Repeat("c", 20), Name: strings.Repeat("n", 20), Agent: "pi", State: "working"})
-	}
 	msg = abandonMessage(run, model.RunAbandoned, "it went idle", "", "", &big)
 	if i := strings.Index(msg, "Last activity:\n```\n"); i >= 0 {
 		body := strings.TrimSuffix(strings.TrimPrefix(msg[i:], "Last activity:\n```\n"), "\n```")

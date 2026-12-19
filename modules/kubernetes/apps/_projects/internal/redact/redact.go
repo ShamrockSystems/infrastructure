@@ -71,11 +71,6 @@ func RedactActivity(a *model.RunActivity) {
 	a.LastText = Redact(a.LastText)
 	a.Current.Tool = Redact(a.Current.Tool)
 	a.Current.Summary = Redact(a.Current.Summary)
-	for i := range a.Children {
-		a.Children[i].Name = Redact(a.Children[i].Name)
-		a.Children[i].Agent = Redact(a.Children[i].Agent)
-		a.Children[i].Summary = Redact(a.Children[i].Summary)
-	}
 	for i := range a.Recent {
 		a.Recent[i].Tool = Redact(a.Recent[i].Tool)
 		a.Recent[i].Summary = Redact(a.Recent[i].Summary)

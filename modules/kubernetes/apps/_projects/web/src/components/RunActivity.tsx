@@ -1,25 +1,22 @@
 // Run activity (RunActivity v1): the one-liner in the runs list and the live
-// Now, Helpers, Recent activity and Counters sections in the run drawer.
+// Now, Recent activity and Counters sections in the run drawer.
 // Activity may be absent on runs from before the snapshot existed (or whose
 // agent never posted one), so every piece renders nothing without it.
 import { For, Show, createSignal } from 'solid-js';
 import {
   AgentRun,
   RunActivity,
-  RunActivityChild,
   RunActivityCounters,
   RunActivityRecent,
   isActiveRun,
 } from '../api';
 import { ActivityStateBadge, ConfidencePill } from './bits';
 import { ago, compactCount, duration, firstLine, fullDate, millis } from '../lib/format';
-import { Badge, Button, CopyButton, now } from '../lib/ui';
+import { Badge, Button, now } from '../lib/ui';
 
 // Activity older than this on an active run is shown as stale rather than
 // pretending it is current.
 const STALE_MS = 30_000;
-
-type Tone = 'ok' | 'warn' | 'bad' | 'info' | 'muted' | 'accent';
 
 // isActivityStale is true when an active run's last snapshot is over 30 s old.
 // A run that has never posted activity is not stale, just unknown.
@@ -31,8 +28,8 @@ export function isActivityStale(run: AgentRun, at?: string): boolean {
   return Date.now() - new Date(iso).getTime() > STALE_MS;
 }
 
-// The runs-list one-liner: activity_line, with a waiting fallback, an
-// explicit blocked prefix and the helpers chip; greyed with "stale" when
+// The runs-list one-liner: activity_line with an explicit blocked prefix;
+// greyed with "stale" when
 // activity_at is too old on an active run.
 export function RunActivitySummary(props: { run: AgentRun }) {
   const r = () => props.run;
@@ -40,25 +37,16 @@ export function RunActivitySummary(props: { run: AgentRun }) {
     const text = (r().activity_line || '').trim();
     if (r().status === 'blocked') return text ? `blocked: ${text}` : 'blocked: waiting on input';
     if (text) return firstLine(text, 100);
-    if (r().children_active) return `waiting on ${r().children_active} helper${r().children_active === 1 ? '' : 's'}`;
     return '';
   };
   const stale = () => isActivityStale(r());
   return (
-    <Show when={line() || r().children_active || stale()}>
+    <Show when={line() || stale()}>
       <div class="activity-line" classList={{ stale: stale() }}>
         <Show when={line()}>
           <span class="activity-text" title={r().activity_line || line()}>
             {line()}
           </span>
-        </Show>
-        <Show when={r().children_active}>
-          <Badge
-            tone="info"
-            title={`${r().children_active} helper${r().children_active === 1 ? '' : 's'} still running`}
-          >
-            {r().children_active} helper{r().children_active === 1 ? '' : 's'}
-          </Badge>
         </Show>
         <Show when={stale()}>
           <span class="stale-tag" title={`No activity update for over ${STALE_MS / 1000} s`}>
@@ -76,7 +64,6 @@ export function RunActivitySections(props: { run: AgentRun }) {
       {(activity) => (
         <>
           <NowSection run={props.run} activity={activity()} />
-          <HelpersSection run={props.run} activity={activity()} />
           <RecentActivitySection activity={activity()} />
           <CountersSection activity={activity()} />
         </>
@@ -88,7 +75,6 @@ export function RunActivitySections(props: { run: AgentRun }) {
 const CURRENT_LABELS: Record<string, string> = {
   responding: 'Responding',
   compacting: 'Compacting context',
-  waiting_children: 'Waiting on helpers',
   blocked: 'Blocked',
   idle: 'Idle',
 };
@@ -161,90 +147,6 @@ function NowSection(props: { run: AgentRun; activity: RunActivity }) {
         </div>
       </Show>
     </section>
-  );
-}
-
-const CHILD_TONE: Record<string, Tone> = {
-  working: 'accent',
-  running: 'accent',
-  live: 'accent',
-  idle: 'info',
-  blocked: 'warn',
-  error: 'bad',
-  failed: 'bad',
-  finished: 'ok',
-  done: 'ok',
-  exited: 'muted',
-  abandoned: 'warn',
-};
-
-function ChildRow(props: { child: RunActivityChild; end?: string }) {
-  const c = () => props.child;
-  const state = () => c().state || 'unknown';
-  return (
-    <li class="helper-item">
-      <div class="row">
-        <Show when={c().kind === 'hc' && c().id}>
-          <code>hc attach {c().id}</code>
-          <CopyButton text={`hc attach ${c().id}`} />
-        </Show>
-        <strong>{c().name || c().id || c().agent || 'helper'}</strong>
-        <Show when={c().agent}>
-          <span class="muted small">{c().agent}</span>
-        </Show>
-        <Badge tone={CHILD_TONE[state()] || 'muted'} title={`Helper state: ${state()}`}>
-          {state()}
-        </Badge>
-        <Show when={c().started_at}>
-          <span class="muted small" title={fullDate(c().started_at)}>
-            {(now(), duration(c().started_at, props.end))}
-          </span>
-        </Show>
-      </div>
-      <Show when={c().summary}>
-        <div class="muted small helper-summary">{c().summary}</div>
-      </Show>
-    </li>
-  );
-}
-
-function HelpersSection(props: { run: AgentRun; activity: RunActivity }) {
-  const end = () => (isActiveRun(props.run) ? undefined : props.activity.observed_at);
-  const children = () => props.activity.children || [];
-  const hc = () => children().filter((c) => c.kind === 'hc');
-  const subagents = () => children().filter((c) => c.kind === 'subagent');
-  const jobs = () => children().filter((c) => c.kind === 'background' || c.kind === 'job');
-
-  return (
-    <Show when={children().length}>
-      <section class="section">
-        <h3>Helpers</h3>
-        <Show when={hc().length}>
-          <div class="helper-group">
-            <div class="helper-group-title">hc terminals</div>
-            <ul class="helper-list">
-              <For each={hc()}>{(c) => <ChildRow child={c} end={end()} />}</For>
-            </ul>
-          </div>
-        </Show>
-        <Show when={subagents().length}>
-          <div class="helper-group">
-            <div class="helper-group-title">Subagents</div>
-            <ul class="helper-list">
-              <For each={subagents()}>{(c) => <ChildRow child={c} end={end()} />}</For>
-            </ul>
-          </div>
-        </Show>
-        <Show when={jobs().length}>
-          <div class="helper-group">
-            <div class="helper-group-title">Background jobs</div>
-            <ul class="helper-list">
-              <For each={jobs()}>{(c) => <ChildRow child={c} end={end()} />}</For>
-            </ul>
-          </div>
-        </Show>
-      </section>
-    </Show>
   );
 }
 

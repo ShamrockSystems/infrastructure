@@ -218,8 +218,7 @@ export interface Clarification {
 export type RunActivityConfidence = 'transcript' | 'status' | 'screen';
 export type RunActivityState = 'working' | 'idle' | 'done' | 'blocked' | 'error' | 'exited';
 export type RunActivityBlockedKind = 'permission' | 'question' | 'auth';
-export type RunActivityCurrentKind = 'tool' | 'responding' | 'compacting' | 'waiting_children' | 'idle' | 'blocked';
-export type RunActivityChildKind = 'hc' | 'subagent' | 'background' | 'job';
+export type RunActivityCurrentKind = 'tool' | 'responding' | 'compacting' | 'idle' | 'blocked';
 export type RunActivityRecentKind = 'tool' | 'text' | 'error' | 'compaction' | 'nudge' | 'steer';
 
 export interface RunActivitySource {
@@ -248,16 +247,6 @@ export interface RunActivityCounters {
   cost_usd: number;
 }
 
-export interface RunActivityChild {
-  kind: RunActivityChildKind;
-  id: string;
-  name?: string;
-  agent?: string;
-  state?: string;
-  summary?: string;
-  started_at?: string;
-}
-
 export interface RunActivityRecent {
   at: string;
   kind: RunActivityRecentKind;
@@ -281,7 +270,6 @@ export interface RunActivity {
   thinking?: string;
   current: RunActivityCurrent;
   counters: RunActivityCounters;
-  children: RunActivityChild[];
   recent: RunActivityRecent[];
   last_text?: string;
 }
@@ -316,7 +304,6 @@ export interface AgentRun {
   wake_count?: number;
   activity?: RunActivity;
   activity_line?: string;
-  children_active?: number;
   activity_at?: string;
   // Open event waits: what the run is parked on and the earliest deadline.
   waiting_on?: string;

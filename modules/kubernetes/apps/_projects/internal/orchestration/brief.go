@@ -113,14 +113,13 @@ type RunItem struct {
 	Minutes   int        `json:"minutes"`
 	WaitingOn string     `json:"waiting_on,omitempty"`
 	WaitUntil *time.Time `json:"wait_until,omitempty"`
-	// ActivityLine and ChildrenActive are the INFRA-23 list projection
-	// (roughly current.summary and the count of running children) so an
-	// orchestrator can spot a stuck run from the brief or get_ticket
-	// (INFRA-30). They are always present, empty and 0 for a run that has
-	// not posted a snapshot yet; ActivityAt stays omitted until it has.
-	ActivityLine   string     `json:"activity_line"`
-	ChildrenActive int        `json:"children_active"`
-	ActivityAt     *time.Time `json:"activity_at,omitempty"`
+	// ActivityLine is the INFRA-23 list projection (roughly
+	// current.summary) so an orchestrator can spot a stuck run from the
+	// brief or get_ticket (INFRA-30). It is always present, empty for a run
+	// that has not posted a snapshot yet; ActivityAt stays omitted until it
+	// has.
+	ActivityLine string     `json:"activity_line"`
+	ActivityAt   *time.Time `json:"activity_at,omitempty"`
 }
 
 // RunItemFromRun projects a run to the brief's in_flight entry and
@@ -136,7 +135,7 @@ func RunItemFromRun(r model.AgentRun, now time.Time) RunItem {
 		RunID: r.ID, Ticket: r.TicketKey, Role: r.AssumedRole, Backend: r.Backend,
 		Status: string(r.Status), Minutes: int(now.Sub(started).Minutes()),
 		WaitingOn: r.WaitingOn, WaitUntil: r.WaitUntil,
-		ActivityLine: r.ActivityLine, ChildrenActive: r.ChildrenActive, ActivityAt: r.ActivityAt,
+		ActivityLine: r.ActivityLine, ActivityAt: r.ActivityAt,
 	}
 }
 

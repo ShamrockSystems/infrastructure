@@ -1812,16 +1812,12 @@ func getRun(ctx context.Context, q querier, id string) (model.AgentRun, error) {
 }
 
 // runProjectionColumns is the small list projection of an activity snapshot:
-// a one-line summary, how many children are still active, and when a snapshot
-// was last stored. Keep it cheap: list endpoints never return the full JSON.
+// a one-line summary and when a snapshot was last stored. Keep it cheap: list endpoints never return the full JSON.
 const runProjectionColumns = `COALESCE(
 		NULLIF(r.activity->'current'->>'summary', ''),
 		NULLIF(r.activity->'current'->>'tool', ''),
 		NULLIF(r.activity->>'status_msg', ''),
 		'') AS activity_line,
-	COALESCE((SELECT count(*) FROM jsonb_array_elements(
-		CASE WHEN jsonb_typeof(r.activity->'children') = 'array' THEN r.activity->'children' ELSE '[]'::jsonb END
-	) c WHERE COALESCE(c->>'state', '') NOT IN ('done','finished','exited','error','failed','abandoned')), 0)::int AS children_active,
 	r.activity_at`
 
 func (s *Store) ListRuns(ctx context.Context, projectSlug string, activeOnly bool, limit int) ([]model.AgentRun, error) {
@@ -1877,7 +1873,7 @@ func (s *Store) ListRunsFiltered(ctx context.Context, f RunFilter) ([]model.Agen
 	var out []model.AgentRun
 	for rows.Next() {
 		var r model.AgentRun
-		if err := rows.Scan(append(runScanTargets(&r), &r.ActivityLine, &r.ChildrenActive, &r.ActivityAt)...); err != nil {
+		if err := rows.Scan(append(runScanTargets(&r), &r.ActivityLine, &r.ActivityAt)...); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -2427,7 +2423,13 @@ func (s *Store) closeRunInTx(ctx context.Context, tx pgx.Tx, runID string, statu
 		        THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - wait_started_at))::bigint) ELSE 0 END,
 		    wait_started_at = NULL,
 		    cold_parked_at = NULL,
-		    cold_compacted = false
+		    cold_compacted = false,
+		    -- The runner stops posting when a run ends, so its last snapshot
+		    -- would say working forever; a closed run's agent has exited.
+		    -- current is kept as the last thing it was doing. UpdateRunActivity
+		    -- only writes active runs, so this stays.
+		    activity = CASE WHEN activity IS NULL THEN NULL
+		        ELSE jsonb_set(activity, '{state}', '"exited"') END
 		WHERE id = $1 AND outcome = '' AND status IN `+activeRunStatusesSQL+`
 		RETURNING project_id, ticket_id
 	`, runID, string(status), string(outcome), summary, lastErr).Scan(&projectID, &ticketID)

@@ -38,7 +38,7 @@ func TestSyncRetriesStatusUntilAck(t *testing.T) {
 		hcName:   "proj-run-stat",
 		launched: true,
 		state:    model.RunBooting,
-		observer: observe.ForBackend(model.AgentRun{ID: "run-status1", Backend: "qwen:high"}, hc),
+		observer: observe.ForBackend(model.AgentRun{ID: "run-status1", Backend: "qwen:high"}),
 		activity: newRunActivity("qwen:high"),
 	}
 	r.active["run-status1"] = ar
@@ -128,7 +128,7 @@ func TestLaunchRunRetriesBootStatus(t *testing.T) {
 		lane:      ClassifyLane(run.Backend),
 		state:     model.RunBooting,
 		tokenFile: r.tokenPath(run.ID),
-		observer:  observe.ForBackend(run, hc),
+		observer:  observe.ForBackend(run),
 		activity:  newRunActivity(run.Backend),
 	}
 	r.active[run.ID] = ar
@@ -209,7 +209,7 @@ func TestKillSteeringAcksAfterAbandon(t *testing.T) {
 		launched: true,
 		state:    model.RunIdle,
 		app:      "pi",
-		observer: observe.ForBackend(model.AgentRun{ID: "run-kill-1", Backend: "qwen:high"}, hc),
+		observer: observe.ForBackend(model.AgentRun{ID: "run-kill-1", Backend: "qwen:high"}),
 		activity: newRunActivity("qwen:high"),
 	}
 	r.active["run-kill-1"] = ar

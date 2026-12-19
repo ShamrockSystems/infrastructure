@@ -2,7 +2,7 @@ package mcp
 
 // get_ticket's active-run projection (INFRA-30) unit tests: the same RunItem
 // shape as get_orchestration_brief's in_flight entries, carrying the INFRA-23
-// activity_line / children_active / activity_at projection, with empty/zero
+// activity_line / activity_at projection, with empty
 // defaults for a run that has not posted activity yet.
 
 import (
@@ -35,7 +35,7 @@ func TestTicketActiveRunsActivityProjection(t *testing.T) {
 		{
 			ID: "run-live", TicketKey: "INFRA-30", AssumedRole: "worker", Backend: "qwen4:high",
 			Status: model.RunWorking, CreatedAt: started, StartedAt: &started,
-			ActivityLine: "go test ./...", ChildrenActive: 2, ActivityAt: &actAt,
+			ActivityLine: "go test ./...", ActivityAt: &actAt,
 			// The full activity snapshot and prompt are not part of the entry.
 			Activity: &model.RunActivity{LastText: "secret file contents"},
 			Prompt:   "secret prompt",
@@ -58,16 +58,15 @@ func TestTicketActiveRunsActivityProjection(t *testing.T) {
 		t.Fatalf("items = %+v", items)
 	}
 	live, old := items[0], items[1]
-	if live.RunID != "run-live" || live.ActivityLine != "go test ./..." || live.ChildrenActive != 2 ||
+	if live.RunID != "run-live" || live.ActivityLine != "go test ./..." ||
 		live.ActivityAt == nil || !live.ActivityAt.Equal(actAt) || live.Minutes != 9 {
 		t.Fatalf("live run = %+v", live)
 	}
-	if old.ActivityLine != "" || old.ChildrenActive != 0 || old.ActivityAt != nil {
+	if old.ActivityLine != "" || old.ActivityAt != nil {
 		t.Fatalf("old run = %+v", old)
 	}
 
-	// The JSON entry keeps activity_line and children_active present even
-	// when empty/zero, omits activity_at without a snapshot, and carries
+	// The JSON entry keeps activity_line present even when empty, omits activity_at without a snapshot, and carries
 	// nothing from the full activity or the prompt.
 	raw, err := json.Marshal(items)
 	if err != nil {
@@ -78,7 +77,7 @@ func TestTicketActiveRunsActivityProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range parsed {
-		for _, k := range []string{"activity_line", "children_active"} {
+		for _, k := range []string{"activity_line"} {
 			if _, ok := entry[k]; !ok {
 				t.Fatalf("run entry lacks %q: %s", k, raw)
 			}
@@ -89,13 +88,13 @@ func TestTicketActiveRunsActivityProjection(t *testing.T) {
 			}
 		}
 	}
-	if parsed[0]["activity_line"] != "go test ./..." || parsed[0]["children_active"] != float64(2) {
+	if parsed[0]["activity_line"] != "go test ./..." {
 		t.Fatalf("live JSON = %v", parsed[0])
 	}
 	if _, ok := parsed[0]["activity_at"]; !ok {
 		t.Fatalf("live JSON lacks activity_at: %s", raw)
 	}
-	if parsed[1]["activity_line"] != "" || parsed[1]["children_active"] != float64(0) {
+	if parsed[1]["activity_line"] != "" {
 		t.Fatalf("old JSON = %v", parsed[1])
 	}
 	if _, ok := parsed[1]["activity_at"]; ok {
