@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
+
 	"shamrock.systems/projects/internal/model"
 )
 
@@ -39,6 +41,26 @@ type ConflictFixExpect struct {
 // the reason) when the ticket has an active run or the PR row no longer
 // matches want; nothing is written then.
 func (s *Store) CreateConflictFixRun(ctx context.Context, r model.AgentRun, want ConflictFixExpect) (model.AgentRun, model.PullRequest, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.AgentRun{}, model.PullRequest{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	run, pr, err := s.CreateConflictFixRunTx(ctx, tx, r, want)
+	if err != nil {
+		return model.AgentRun{}, model.PullRequest{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.AgentRun{}, model.PullRequest{}, err
+	}
+	s.notifyRunsChanged()
+	return run, pr, nil
+}
+
+// CreateConflictFixRunTx is CreateConflictFixRun inside the caller's
+// transaction (the conflict-fix event rule runs in the matcher's). The
+// caller commits and notifies the runner.
+func (s *Store) CreateConflictFixRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun, want ConflictFixExpect) (model.AgentRun, model.PullRequest, error) {
 	if r.TicketID == nil || *r.TicketID == "" {
 		return model.AgentRun{}, model.PullRequest{}, errors.New("a conflict fix needs a ticket")
 	}
@@ -46,12 +68,6 @@ func (s *Store) CreateConflictFixRun(ctx context.Context, r model.AgentRun, want
 	if url == "" {
 		return model.AgentRun{}, model.PullRequest{}, fmt.Errorf("not a pull request URL: %q", want.PRURL)
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return model.AgentRun{}, model.PullRequest{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
 	t, err := lockTicket(ctx, tx, "id = $1", *r.TicketID)
 	if err != nil {
 		return model.AgentRun{}, model.PullRequest{}, err
@@ -94,10 +110,6 @@ func (s *Store) CreateConflictFixRun(ctx context.Context, r model.AgentRun, want
 	`, url, run.ID); err != nil {
 		return model.AgentRun{}, model.PullRequest{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return model.AgentRun{}, model.PullRequest{}, err
-	}
-	s.notifyRunsChanged()
 	pr.Attempts++
 	pr.LastAttemptHead, pr.LastAttemptBase, pr.LastAttemptRunID = pr.HeadSHA, pr.BaseSHA, run.ID
 	return run, pr, nil

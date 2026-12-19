@@ -11,6 +11,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -103,6 +104,67 @@ func (s *Store) LockRuleReviewCandidateTx(ctx context.Context, tx pgx.Tx, projec
 	}
 	if ok && pr.TicketID == t.ID {
 		cand.PR = &pr
+	}
+	return cand, true, "", nil
+}
+
+// RuleConflictCandidate is what the conflict-fix rule checks a ticket's PR
+// against: the ticket (status, labels, trust, lease, active runs and
+// unresolved blockers filled in), its project's base branch and its PR row.
+type RuleConflictCandidate struct {
+	Ticket     model.Ticket
+	BaseBranch string
+	PR         *model.PullRequest
+}
+
+// RuleConflictCandidateTx reads ticketID for the conflict-fix rule inside
+// the matcher transaction, with the ticket row locked. ok is false (with a
+// reason) when the ticket is gone or in another project; every other rule
+// is orchestration.CheckConflictFix's, and CreateConflictFixRunTx re-checks
+// what can race.
+func (s *Store) RuleConflictCandidateTx(ctx context.Context, tx pgx.Tx, projectID, ticketID string) (RuleConflictCandidate, bool, string, error) {
+	var (
+		t      model.Ticket
+		labels []byte
+		base   string
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT t.id, t.project_id, t.key, t.title, t.body_md, t.status, t.pr_url, t.labels, t.source_trust, p.base_branch
+		FROM tickets t JOIN projects p ON p.id = t.project_id
+		WHERE t.id = $1 FOR UPDATE OF t
+	`, ticketID).Scan(&t.ID, &t.ProjectID, &t.Key, &t.Title, &t.BodyMD, &t.Status, &t.PRURL, &labels, &t.SourceTrust, &base)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RuleConflictCandidate{}, false, "ticket not found", nil
+	}
+	if err != nil {
+		return RuleConflictCandidate{}, false, "", err
+	}
+	if t.ProjectID != projectID {
+		return RuleConflictCandidate{}, false, "ticket is in another project", nil
+	}
+	_ = json.Unmarshal(labels, &t.Labels)
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM agent_runs WHERE ticket_id = $1 AND status IN `+activeRunStatusesSQL,
+		t.ID).Scan(&t.ActiveRunCount); err != nil {
+		return RuleConflictCandidate{}, false, "", err
+	}
+	if l, err := getActiveLease(ctx, tx, t.ID); err == nil {
+		t.Lease = &l
+	} else if !errors.Is(err, ErrNotFound) {
+		return RuleConflictCandidate{}, false, "", err
+	}
+	if t.BlockedBy, err = unresolvedBlockers(ctx, tx, t.ID); err != nil {
+		return RuleConflictCandidate{}, false, "", err
+	}
+	cand := RuleConflictCandidate{Ticket: t, BaseBranch: base}
+	if t.PRURL != "" {
+		pr, ok, err := getPullRequestTx(ctx, tx, model.CanonicalPRURL(t.PRURL))
+		if err != nil {
+			return RuleConflictCandidate{}, false, "", err
+		}
+		if ok && pr.TicketID == t.ID {
+			cand.PR = &pr
+		}
 	}
 	return cand, true, "", nil
 }
