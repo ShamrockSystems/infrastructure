@@ -156,6 +156,7 @@ let
   publicName = "project.shamrock.systems";
   wi = import ./_workload-identity.nix;
   monitoring = import ./_monitoring.nix;
+  cnpgBackup = import ./_cnpg-backup.nix;
 
   uiPort = 8080;
   apiPort = 8081;
@@ -547,6 +548,8 @@ in
                 size = "10Gi";
                 storageClass = "ceph-block";
               };
+              # Nightly cold volume-snapshot backups (./_cnpg-backup.nix).
+              backup = cnpgBackup.spec;
               resources = {
                 requests = {
                   cpu = "50m";
@@ -599,6 +602,11 @@ in
           (monitoring.cnpgPodMonitor {
             name = "projects-db";
             inherit namespace;
+          })
+          (cnpgBackup.scheduledBackup {
+            name = "projects-db";
+            inherit namespace;
+            minute = 30;
           })
           # Scoped RBAC for Kyverno background-controller to clone only this
           # Keycloak web client's generated secret into `projects`.

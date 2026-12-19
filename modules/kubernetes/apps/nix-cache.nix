@@ -109,6 +109,7 @@ let
   cacheAddressOf = c: c.loadBalancers.addresses.cache;
   client = import ./_nix-cache-client.nix { inherit keys; };
   monitoring = import ./_monitoring.nix;
+  cnpgBackup = import ./_cnpg-backup.nix;
   apiPort = client.ports.attic;
 in
 {
@@ -371,6 +372,8 @@ in
                 size = "5Gi";
                 storageClass = "ceph-block";
               };
+              # Nightly cold volume-snapshot backups (./_cnpg-backup.nix).
+              backup = cnpgBackup.spec;
               resources = {
                 requests = {
                   cpu = "100m";
@@ -432,6 +435,11 @@ in
           (monitoring.cnpgPodMonitor {
             name = "attic-db";
             inherit namespace;
+          })
+          (cnpgBackup.scheduledBackup {
+            name = "attic-db";
+            inherit namespace;
+            minute = 20;
           })
         ];
       };

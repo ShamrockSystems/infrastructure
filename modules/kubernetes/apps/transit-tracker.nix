@@ -55,6 +55,7 @@ let
   publicName = "transit-tracker.greencappuccino.net";
   port = 3000;
   monitoring = import ./_monitoring.nix;
+  cnpgBackup = import ./_cnpg-backup.nix;
 
   # Same PostgreSQL image as keycloak-db and attic-db.
   postgresImage = "ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f";
@@ -563,6 +564,8 @@ in
                 size = "10Gi";
                 storageClass = "ceph-block";
               };
+              # Nightly cold volume-snapshot backups (./_cnpg-backup.nix).
+              backup = cnpgBackup.spec;
               resources = {
                 requests = {
                   cpu = "100m";
@@ -615,6 +618,11 @@ in
           (monitoring.cnpgPodMonitor {
             name = "transit-tracker-db";
             inherit namespace;
+          })
+          (cnpgBackup.scheduledBackup {
+            name = "transit-tracker-db";
+            inherit namespace;
+            minute = 40;
           })
           {
             apiVersion = "security.istio.io/v1";

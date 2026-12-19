@@ -166,6 +166,7 @@
 let
   wi = import ./_workload-identity.nix;
   monitoring = import ./_monitoring.nix;
+  cnpgBackup = import ./_cnpg-backup.nix;
   inherit (wi) namespace realm publicName;
 
   keycloakVersion = "26.8.2";
@@ -550,6 +551,8 @@ in
                     size = "5Gi";
                     storageClass = "ceph-block";
                   };
+                  # Nightly cold volume-snapshot backups (./_cnpg-backup.nix).
+                  backup = cnpgBackup.spec;
                   resources = {
                     requests = {
                       cpu = "100m";
@@ -603,6 +606,11 @@ in
               (monitoring.cnpgPodMonitor {
                 name = "keycloak-db";
                 inherit namespace;
+              })
+              (cnpgBackup.scheduledBackup {
+                name = "keycloak-db";
+                inherit namespace;
+                minute = 0;
               })
               {
                 apiVersion = "k8s.keycloak.org/v2beta1";
