@@ -101,7 +101,7 @@ func redactHighEntropy(s string) string {
 // skipHighEntropy reports whether a long base64-ish run should be kept: a
 // nix store hash (the part right after /nix/store/), plain hex of 40 or 64
 // chars (git and nix hashes), or something that doesn't look random enough
-// (ordinary paths and identifiers lack one of upper/lower/digit).
+// (identifiers, and each part of a path, lack one of upper/lower/digit).
 func skipHighEntropy(s string, start int, tok string) bool {
 	// The regexp includes '/', so it swallows the whole store path (or the
 	// hash after a quote-broken /nix/store/). Neither is a secret.
@@ -111,9 +111,28 @@ func skipHighEntropy(s string, start int, tok string) bool {
 	if (len(tok) == 40 || len(tok) == 64) && isPlainHex(tok) {
 		return true
 	}
+	// A path (projects/infrastructure/wt/INFRA-87) is a run of words, each
+	// missing a character class; judged whole it has all three and was
+	// redacted, which hid the most common command in every activity
+	// summary. Judge each '/'-separated part instead: a random token's
+	// parts of 8 or more characters almost always mix all three.
+	if strings.Contains(tok, "/") {
+		for _, part := range strings.Split(tok, "/") {
+			if len(part) >= 8 && mixedClasses(part) {
+				return false
+			}
+		}
+		return true
+	}
+	return !mixedClasses(tok)
+}
+
+// mixedClasses reports whether s has a lower-case letter, an upper-case
+// letter and a digit.
+func mixedClasses(s string) bool {
 	var lower, upper, digit bool
-	for i := 0; i < len(tok); i++ {
-		c := tok[i]
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		switch {
 		case c >= 'a' && c <= 'z':
 			lower = true
@@ -123,7 +142,7 @@ func skipHighEntropy(s string, start int, tok string) bool {
 			digit = true
 		}
 	}
-	return !(lower && upper && digit)
+	return lower && upper && digit
 }
 
 func isPlainHex(s string) bool {
