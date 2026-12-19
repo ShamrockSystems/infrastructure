@@ -73,7 +73,6 @@ type Config struct {
 	KeycloakTokenURL     string
 	KeycloakTokenPath    string
 	WorkspaceRoot        string
-	HerdrSpawnScript     string
 	StrataMaxConcurrent  int
 	P4000MaxConcurrent   int
 	CloudMaxConcurrent   int
@@ -92,6 +91,7 @@ type Config struct {
 	BlockedTimeout         time.Duration
 	WorkerMaxRuntime       time.Duration
 	OrchestratorMaxRuntime time.Duration
+	StallAfter             time.Duration
 	StaleAdoptIdle         time.Duration
 
 	// Compaction on wake (INFRA-37-D). A parked pi run woken after a wait
@@ -262,20 +262,22 @@ func LoadRunner() Config {
 		KeycloakTokenURL:     envOr("PROJECTS_KEYCLOAK_TOKEN_URL", "http://keycloak-service.keycloak.svc.cluster.local:8080/realms/shamrock/protocol/openid-connect/token"),
 		KeycloakTokenPath:    envOr("PROJECTS_KEYCLOAK_TOKEN_PATH", "/var/run/secrets/keycloak/token"),
 		WorkspaceRoot:        envOr("PROJECTS_WORKSPACE_ROOT", filepath.Join(os.Getenv("HOME"), "work", ".projects")),
-		HerdrSpawnScript:     envOr("PROJECTS_HERDR_SPAWN_SCRIPT", "/home/shamrock/.pi/agent/skills/herdr-subagents/scripts/spawn.sh"),
 		StrataMaxConcurrent:  envIntOr("PROJECTS_LANE_STRATA_MAX", 1),
 		P4000MaxConcurrent:   envIntOr("PROJECTS_LANE_P4000_MAX", 1),
 		CloudMaxConcurrent:   envIntOr("PROJECTS_LANE_CLOUD_MAX", 3),
 		RunnerPollIntervalMs: envIntOr("PROJECTS_RUNNER_POLL_MS", 2000),
 
-		// Workers may legitimately run a full day (long builds, waiting out
-		// CI or review); parked time is already excluded from the cap. The
-		// orchestrator pass stays short at 30m.
+		// Parked time is excluded from the caps. 3h covers the longest
+		// worker runs that did real work; the 24h it replaced only let a
+		// stalled session hold a lane for most of a day. The orchestrator
+		// pass stays short at 30m. A working session with no progress for
+		// StallAfter is closed sooner (runner.decide).
 		IdleNudgeAfter:         envDurationOr("PROJECTS_RUN_IDLE_NUDGE_AFTER", 90*time.Second),
 		NudgeInterval:          envDurationOr("PROJECTS_RUN_NUDGE_INTERVAL", 4*time.Minute),
 		MaxNudges:              envIntOr("PROJECTS_RUN_MAX_NUDGES", 2),
 		BlockedTimeout:         envDurationOr("PROJECTS_RUN_BLOCKED_TIMEOUT", 15*time.Minute),
-		WorkerMaxRuntime:       envDurationOr("PROJECTS_RUN_WORKER_MAX", 24*time.Hour),
+		WorkerMaxRuntime:       envDurationOr("PROJECTS_RUN_WORKER_MAX", 3*time.Hour),
+		StallAfter:             envDurationOr("PROJECTS_RUN_STALL_AFTER", 15*time.Minute),
 		OrchestratorMaxRuntime: envDurationOr("PROJECTS_RUN_ORCHESTRATOR_MAX", 30*time.Minute),
 		StaleAdoptIdle:         envDurationOr("PROJECTS_RUN_STALE_ADOPT_IDLE", 30*time.Minute),
 
