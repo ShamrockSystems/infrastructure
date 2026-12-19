@@ -89,6 +89,23 @@ spec:
           for: 5m
           labels:
             severity: critical
+    - name: cnpg-backups
+      rules:
+        - alert: CNPGBackupStale
+          annotations:
+            description: 'The newest completed backup of this database is over 36 hours old, or it never had one. Every database should get a nightly volume-snapshot backup from a ScheduledBackup (modules/kubernetes/apps/_cnpg-backup.nix). Check first: `kubectl -n {{ $labels.namespace }} get scheduledbackups,backups` and `describe` the newest failed Backup, then the operator''s logs (Grafana > Explore > VictoriaLogs, {kubernetes.pod_namespace="cnpg-system"}).'
+            summary: No backup of {{ $labels.job }} in 36 hours
+          expr: time() - max by (namespace, job) (cnpg_collector_last_available_backup_timestamp) > 36 * 3600
+          for: 1h
+          labels:
+            severity: warning
+        - alert: CNPGBackupFailed
+          annotations:
+            description: 'The database''s most recent backup failed after its last good one. The older snapshots are kept: pruning counts only completed backups. Check first: `kubectl -n {{ $labels.namespace }} describe backups` for the failed one''s status.error, and the operator''s logs.'
+            summary: The last backup of {{ $labels.job }} failed
+          expr: max by (namespace, job) (cnpg_collector_last_failed_backup_timestamp) > max by (namespace, job) (cnpg_collector_last_available_backup_timestamp)
+          labels:
+            severity: warning
     - interval: 1m
       name: cnpg-failover
       rules:

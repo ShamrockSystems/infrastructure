@@ -1,0 +1,12 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: keycloak-db
+  namespace: keycloak
+spec:
+  backupOwnerReference: none
+  cluster:
+    name: keycloak-db
+  immediate: true
+  method: volumeSnapshot
+  schedule: 0 0 2 * * *

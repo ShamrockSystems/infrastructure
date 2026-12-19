@@ -1,0 +1,12 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: transit-tracker-db
+  namespace: transit-tracker
+spec:
+  backupOwnerReference: none
+  cluster:
+    name: transit-tracker-db
+  immediate: true
+  method: volumeSnapshot
+  schedule: 0 40 2 * * *

@@ -1,0 +1,26 @@
+apiVersion: policies.kyverno.io/v1
+kind: DeletingPolicy
+metadata:
+  name: cnpg-prune-scheduled-backups
+spec:
+  conditions:
+    - expression: variables.newerCompleted >= 7
+      name: seven-newer-completed
+  matchConstraints:
+    objectSelector:
+      matchExpressions:
+        - key: cnpg.io/scheduled-backup
+          operator: Exists
+    resourceRules:
+      - apiGroups:
+          - postgresql.cnpg.io
+        apiVersions:
+          - v1
+        resources:
+          - backups
+  schedule: 15 * * * *
+  variables:
+    - expression: 'resource.List("postgresql.cnpg.io/v1", "backups", object.metadata.namespace, {"cnpg.io/scheduled-backup": string(object.metadata.labels["cnpg.io/scheduled-backup"])}).items'
+      name: siblings
+    - expression: dyn(variables.siblings).filter(b, has(b.status) && has(b.status.phase) && b.status.phase == "completed" && timestamp(b.metadata.creationTimestamp) > timestamp(object.metadata.creationTimestamp)).size()
+      name: newerCompleted

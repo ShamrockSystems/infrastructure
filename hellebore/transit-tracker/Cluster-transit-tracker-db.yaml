@@ -4,6 +4,11 @@ metadata:
   name: transit-tracker-db
   namespace: transit-tracker
 spec:
+  backup:
+    volumeSnapshot:
+      className: ceph-rbd
+      online: false
+      snapshotOwnerReference: backup
   bootstrap:
     initdb:
       database: transit-tracker

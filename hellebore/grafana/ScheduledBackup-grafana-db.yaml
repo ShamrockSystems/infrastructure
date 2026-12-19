@@ -1,0 +1,12 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: grafana-db
+  namespace: monitoring
+spec:
+  backupOwnerReference: none
+  cluster:
+    name: grafana-db
+  immediate: true
+  method: volumeSnapshot
+  schedule: 0 10 2 * * *

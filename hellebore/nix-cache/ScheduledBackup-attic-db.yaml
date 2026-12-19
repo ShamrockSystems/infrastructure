@@ -1,0 +1,12 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: attic-db
+  namespace: nix-cache
+spec:
+  backupOwnerReference: none
+  cluster:
+    name: attic-db
+  immediate: true
+  method: volumeSnapshot
+  schedule: 0 20 2 * * *
