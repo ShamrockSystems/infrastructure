@@ -175,7 +175,7 @@ func TestTriggerSpecsCoverPlanEventSet(t *testing.T) {
 	ciChanged := byNote[TriggerCIChanged]
 	if len(ciChanged.Filter.Types) != 1 || ciChanged.Filter.Types[0] != events.TypeCIMainChanged ||
 		ciChanged.Filter.Source != events.SourceProjects ||
-		!strings.Contains(ciChanged.Where, "event.data.to == 'green' && event.data.from != 'green'") {
+		!strings.Contains(ciChanged.Where, "event.data.to == 'green' && has(event.data.red_ended) && event.data.red_ended == true") {
 		t.Fatalf("ci changed trigger: %+v", ciChanged)
 	}
 	if byNote[TriggerCapacityChanged].Filter.Types[0] != events.TypeCapacityChanged {

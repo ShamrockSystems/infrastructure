@@ -910,6 +910,18 @@ func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
 			t.Fatal("ci running transition queued a pass")
 		}
 
+		// A healthy push settling (running -> green, no red episode) does
+		// not queue a pass; every merge to main does this.
+		h.emit(events.Event{
+			Type: events.TypeCIMainChanged, Source: events.SourceProjects, ProjectID: proj.ID,
+			Subject: "ShamrockSystems/infrastructure", TrustTier: model.TrustInternal,
+			Data: events.CIMainChangedData{Branch: "main", From: "running", To: "green", State: "green"},
+		})
+		h.process()
+		if _, _, _, ok := h.pending(proj.ID); ok {
+			t.Fatal("running -> green without a red episode queued a pass")
+		}
+
 		// The orchestrator's own echo is ignored by the loop guard.
 		orch, err := h.st.CreateRun(ctx, model.AgentRun{
 			ProjectID: proj.ID, AssumedRole: "orchestrator", Backend: "test:orchestrator",
@@ -928,6 +940,18 @@ func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
 		h.process()
 		if _, _, _, ok := h.pending(proj.ID); ok {
 			t.Fatal("orchestrator-caused ci.main.changed queued a pass")
+		}
+
+		// Green that ends a red episode queues a pass (the first pass is
+		// still in flight, so it stays pending).
+		h.emit(events.Event{
+			Type: events.TypeCIMainChanged, Source: events.SourceProjects, ProjectID: proj.ID,
+			Subject: "ShamrockSystems/infrastructure", TrustTier: model.TrustInternal,
+			Data: events.CIMainChangedData{Branch: "main", From: "running", To: "green", State: "green", RedEnded: true},
+		})
+		h.process()
+		if count, _, _, ok := h.pending(proj.ID); !ok || count != 1 {
+			t.Fatalf("red-ending green pending count=%d ok=%v, want 1", count, ok)
 		}
 	})
 
