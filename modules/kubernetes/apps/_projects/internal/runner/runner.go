@@ -598,7 +598,12 @@ func (r *Runner) step(ctx context.Context) {
 	if code == http.StatusNoContent || run.ID == "" {
 		return
 	}
-	if existing := r.active[run.ID]; existing != nil {
+	// launchRun's failure path and cleanup delete from r.active in their
+	// own goroutines; an unlocked read beside them is a fatal map race.
+	r.mu.Lock()
+	existing := r.active[run.ID]
+	r.mu.Unlock()
+	if existing != nil {
 		// A waking run already tracked here was served by the claim loop:
 		// it got its lane slot back, so deliver its pending wake steering
 		// row instead of launching a second terminal. A cold-parked run has
@@ -689,12 +694,23 @@ func (r *Runner) assumeRunToken(ctx context.Context, ar *activeRun) error {
 	if err := os.MkdirAll(r.runtimeDir(), 0o700); err != nil {
 		return err
 	}
-	tmp := ar.tokenFile + ".tmp"
-	if err := os.WriteFile(tmp, []byte(out.Token+"\n"), 0o600); err != nil {
+	// A temp file of its own: renewTokens (in step) and resumeCold (in its
+	// goroutine) can both renew one run's token, and a shared ".tmp" path
+	// let one rename the other's half-written file into place.
+	f, err := os.CreateTemp(filepath.Dir(ar.tokenFile), filepath.Base(ar.tokenFile)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, ar.tokenFile); err != nil {
-		return err
+	_, werr := f.WriteString(out.Token + "\n")
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Rename(f.Name(), ar.tokenFile)
+	}
+	if werr != nil {
+		_ = os.Remove(f.Name())
+		return werr
 	}
 	exp, err := time.Parse(time.RFC3339, out.ExpiresAt)
 	if err != nil {
