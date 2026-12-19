@@ -202,6 +202,9 @@ func TestProbePRsPostsPerProjectReports(t *testing.T) {
 		cfg: config.Config{PRProbeInterval: 10 * time.Minute},
 		ghFn: func(_ context.Context, args ...string) ([]byte, error) {
 			ghCalls = append(ghCalls, append([]string(nil), args...))
+			if args[1] == "view" {
+				return []byte("MERGED\n"), nil
+			}
 			return fixture, nil
 		},
 	}
@@ -255,19 +258,25 @@ func TestProbePRsPostsPerProjectReports(t *testing.T) {
 		"--limit", "100",
 		"--json", prListFields,
 	}
-	// The project without targets makes no call.
-	if len(ghCalls) != 1 {
-		t.Fatalf("gh called %d times, want 1 (project without targets must not call it): %v", len(ghCalls), ghCalls)
+	// One list for the project with targets, then one view of the target
+	// that left it (#999); the project without targets makes no call.
+	if len(ghCalls) != 2 {
+		t.Fatalf("gh called %d times, want 2 (project without targets must not call it): %v", len(ghCalls), ghCalls)
 	}
 	if !slices.Equal(ghCalls[0], wantArgs) {
 		t.Fatalf("gh args = %v, want %v", ghCalls[0], wantArgs)
+	}
+	if ghCalls[1][1] != "view" || ghCalls[1][2] != "https://github.com/shamrocksystems/infrastructure/pull/999" {
+		t.Fatalf("closed PR lookup = %v", ghCalls[1])
 	}
 	if len(reports) != 2 {
 		t.Fatalf("posted %d reports, want 2: %+v", len(reports), reports)
 	}
 	first := reports[0]
 	if first.Project != "infrastructure" || len(first.PRs) != 2 ||
-		!slices.Equal(first.Closed, []string{"https://github.com/shamrocksystems/infrastructure/pull/999"}) {
+		!slices.Equal(first.Closed, []string{"https://github.com/shamrocksystems/infrastructure/pull/999"}) ||
+		len(first.Merged) != 1 || first.Merged[0].TicketKey != "INFRA-999" ||
+		first.Merged[0].PRURL != "https://github.com/ShamrockSystems/infrastructure/pull/999" {
 		t.Fatalf("first report: %+v", first)
 	}
 	if first.PRs[0].Number != 160 || first.PRs[0].Mergeable != model.MergeableMergeable ||
@@ -295,5 +304,29 @@ func TestGHRepoArg(t *testing.T) {
 		if got, err := ghRepoArg(in); err == nil {
 			t.Fatalf("ghRepoArg(%q) = %q, want error", in, got)
 		}
+	}
+}
+
+func TestMergedTargets(t *testing.T) {
+	targets := []model.PRProbeTarget{
+		{Key: "X-1", PRURL: "https://github.com/O/R/pull/1"},
+		{Key: "X-2", PRURL: "https://github.com/O/R/pull/2"},
+		{Key: "X-3", PRURL: "https://github.com/O/R/pull/3"},
+	}
+	closed := []string{model.CanonicalPRURL(targets[0].PRURL), model.CanonicalPRURL(targets[1].PRURL)}
+	var asked []string
+	state := map[string]string{closed[0]: "MERGED", closed[1]: "CLOSED"}
+	got := mergedTargets(targets, closed, func(u string) string {
+		asked = append(asked, u)
+		return state[u]
+	})
+	if len(got) != 1 || got[0].TicketKey != "X-1" || got[0].PRURL != targets[0].PRURL {
+		t.Fatalf("merged = %+v", got)
+	}
+	if len(asked) != 2 {
+		t.Fatalf("asked GitHub about %v, want only the two closed PRs", asked)
+	}
+	if mergedTargets(targets, nil, nil) != nil {
+		t.Fatal("no closed PRs should ask nothing")
 	}
 }

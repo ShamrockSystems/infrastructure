@@ -509,8 +509,9 @@ func repoFromPRURL(raw string) string {
 }
 
 // MarkMerged closes a ticket in review whose PR merged. It is driven by a
-// signed github.pull_request.closed {merged:true} webhook event. It does
-// nothing if the ticket moved on or carries another PR.
+// signed github.pull_request.closed {merged:true} webhook event, or by the
+// runner's PR probe finding the PR merged when that webhook was lost. It
+// does nothing if the ticket moved on or carries another PR.
 func (s *Service) MarkMerged(ctx context.Context, key, prURL string) (bool, error) {
 	t, err := s.store.GetTicketByKey(ctx, key)
 	if err != nil {

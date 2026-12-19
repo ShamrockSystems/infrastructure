@@ -189,9 +189,19 @@ type PRObservation struct {
 
 // PRReport is one project's probe result (POST /v1/runner/prs). Closed lists
 // target PRs that are no longer open (merged or closed); the runner only
-// fills it when its PR list was complete.
+// fills it when its PR list was complete. Merged are the closed ones GitHub
+// says merged, with their ticket, so a ticket whose merge webhook was lost
+// still leaves review.
 type PRReport struct {
 	Project string          `json:"project"`
 	PRs     []PRObservation `json:"prs"`
 	Closed  []string        `json:"closed,omitempty"`
+	Merged  []PRMerged      `json:"merged,omitempty"`
+}
+
+// PRMerged is a probe target whose PR merged: the ticket key and the PR URL
+// as the ticket stores it.
+type PRMerged struct {
+	TicketKey string `json:"ticket_key"`
+	PRURL     string `json:"pr_url"`
 }
