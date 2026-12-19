@@ -97,6 +97,7 @@ func TestSyncRetriesStatusUntilAck(t *testing.T) {
 // hc_name on every attempt, and only then advances its state.
 func TestLaunchRunRetriesBootStatus(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	writeTestPiAgentDir(t) // not the real ~/.pi/agent: CI has none
 	binDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)

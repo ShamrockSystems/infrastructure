@@ -1,8 +1,7 @@
 package ci
 
 // The CI reducer against a real PostgreSQL when PROJECTS_TEST_DATABASE_URL is
-// set (INFRA-134). Each test builds its own throwaway database when it may
-// (CREATE DATABASE), like the other *_db_test.go suites. The fixtures are
+// set (INFRA-134), each test in a database of its own (testdb). The fixtures are
 // the event shapes recorded from the live webhook (2026-12-18): nixbot's
 // check runs, merge-queue head branches and main pushes. Nothing here, or
 // in the package, calls GitHub: the reducer has no HTTP client at all.
@@ -11,11 +10,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"shamrock.systems/projects/internal/testdb"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -37,37 +37,8 @@ const (
 
 func ownCITestDatabase(t *testing.T) (*pgxpool.Pool, context.Context) {
 	t.Helper()
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	shared, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("projects_test_ci_%d", time.Now().UnixNano())
-	var pool *pgxpool.Pool
-	if _, err := shared.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Logf("sharing the test database (CREATE DATABASE: %v)", err)
-		t.Cleanup(shared.Close)
-		pool = shared
-	} else {
-		cfg, err := pgxpool.ParseConfig(url)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cfg.ConnConfig.Database = name
-		pool, err = pgxpool.NewWithConfig(ctx, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			pool.Close()
-			_, _ = shared.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name)
-			shared.Close()
-		})
-	}
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

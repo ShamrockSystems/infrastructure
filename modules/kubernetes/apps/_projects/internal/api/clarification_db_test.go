@@ -12,12 +12,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"shamrock.systems/projects/internal/testdb"
 
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/db"
@@ -27,18 +26,9 @@ import (
 	"shamrock.systems/projects/internal/subscriptions"
 )
 
-func openClarificationAPIDatabase(t *testing.T, ctx context.Context, url string) *pgxpool.Pool {
-	t.Helper()
-	return ownSpecialRolesTestDatabase(t, ctx, url)
-}
-
 func TestClarificationAnswerAPIAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := openClarificationAPIDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

@@ -1,35 +1,29 @@
 package db
 
 // Migration 008 (INFRA-39) against a real PostgreSQL when
-// PROJECTS_TEST_DATABASE_URL is set. It builds a throwaway database beside
-// that URL, applies 001..007, seeds the pre-008 shape (active project, epic
+// PROJECTS_TEST_DATABASE_URL is set. In a database of its own (testdb) it
+// applies 001..007, seeds the pre-008 shape (active project, epic
 // and ticket channel bindings, messages, a run with binding_id), applies
 // 008 and checks the migrated schema, data and the new store methods.
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
-	"os"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"shamrock.systems/projects/internal/testdb"
+
 	"shamrock.systems/projects/internal/model"
 	"shamrock.systems/projects/internal/store"
 )
 
 func TestMigration008BoardThreads(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownMigrationDatabase(t, ctx, url)
+	pool := testdb.New(t)
 
 	// Apply only the migrations before 008, recording them as applied.
 	if _, err := pool.Exec(ctx, `
@@ -356,38 +350,4 @@ func TestMigration008BoardThreads(t *testing.T) {
 	if !slices.Equal(ids, wantIDs) {
 		t.Fatalf("project runs = %v, want %v", ids, wantIDs)
 	}
-}
-
-// ownMigrationDatabase connects to a fresh throwaway database made beside
-// url's. If the role may not create databases the test is skipped: it needs
-// a schema_migrations table it can control to stop before migration 008.
-func ownMigrationDatabase(t *testing.T, ctx context.Context, url string) *pgxpool.Pool {
-	t.Helper()
-	shared, err := Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("projects_test_mig008_%d", time.Now().UnixNano())
-	if _, err := shared.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		shared.Close()
-		t.Skipf("cannot create a throwaway database for migration 008: %v", err)
-	}
-	cfg, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		shared.Close()
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.Database = name
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		_, _ = shared.Exec(ctx, "DROP DATABASE IF EXISTS "+name)
-		shared.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-		_, _ = shared.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name)
-		shared.Close()
-	})
-	return pool
 }

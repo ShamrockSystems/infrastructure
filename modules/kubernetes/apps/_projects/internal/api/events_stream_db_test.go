@@ -12,10 +12,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"shamrock.systems/projects/internal/testdb"
 
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/db"
@@ -27,12 +28,8 @@ import (
 )
 
 func TestEventsUIAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownGitHubWebhookTestDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

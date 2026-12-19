@@ -1,0 +1,35 @@
+# PROJECTS_* variables the server or runner reads but Nix leaves unset, so
+# they run on the default in internal/config/config.go. They are tuning or
+# test knobs kept for an operator's one-off override.
+#
+# Checked by projects-knobs (modules/ci/ci.nix): every PROJECTS_* name in the
+# Go code is set in Nix or listed here, every name Nix mentions is read by the
+# code (no dead knobs), and every name here is read and not set in Nix. Add
+# a knob here only if its default is the setting you want.
+
+# Server
+PROJECTS_CONFLICT_SETTLE_AFTER
+PROJECTS_EVENT_RETENTION
+PROJECTS_ORCHESTRATOR_MAX_CONFLICT_FIXES
+PROJECTS_ORCHESTRATOR_MAX_DISPATCHES
+PROJECTS_REVIEW_STALE_AFTER
+
+# Runner
+PROJECTS_COLD_PARK_AFTER
+PROJECTS_HERDR_SPAWN_SCRIPT
+PROJECTS_LANE_P4000_MAX
+PROJECTS_LANE_STRATA_MAX
+PROJECTS_PR_PROBE_INTERVAL
+PROJECTS_PR_PROBES
+PROJECTS_RUN_BLOCKED_TIMEOUT
+PROJECTS_RUN_IDLE_NUDGE_AFTER
+PROJECTS_RUN_MAX_NUDGES
+PROJECTS_RUN_NUDGE_INTERVAL
+PROJECTS_RUN_ORCHESTRATOR_MAX
+PROJECTS_RUN_STALE_ADOPT_IDLE
+PROJECTS_RUN_WORKER_MAX
+PROJECTS_RUNNER_POLL_MS
+PROJECTS_USAGE_PROBE_INTERVAL
+PROJECTS_USAGE_PROBES
+PROJECTS_WAKE_COMPACT_MIN_TOKENS
+PROJECTS_WAKE_COMPACT_TIMEOUT

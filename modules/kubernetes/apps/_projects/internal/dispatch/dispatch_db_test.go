@@ -1,27 +1,16 @@
 package dispatch_test
 
-// Runs against a real PostgreSQL when PROJECTS_TEST_DATABASE_URL is set
-// (a throwaway database: it migrates it and writes to it).
-//
-// go test ./... runs packages in parallel, and the lifecycle test
-// migrates the same database: two migrations of an empty database at once
-// collide. So this test makes its own database beside it when it may
-// (CREATE DATABASE), and drops it after. Where it may not, it shares the
-// database, and then uses model ids and backends the lifecycle test's
-// catalog doesn't, and a reserve override (88%) that leaves its claude
-// checks (90% and 10% used) as they are, and resets the overrides when
-// done.
+// Runs against a real PostgreSQL when PROJECTS_TEST_DATABASE_URL is set, in a
+// database of its own (testdb).
 
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"shamrock.systems/projects/internal/testdb"
 
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/db"
@@ -32,12 +21,8 @@ import (
 func ptr[T any](v T) *T { return &v }
 
 func TestCatalogOverridesAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -221,35 +206,4 @@ func TestCatalogOverridesAgainstPostgres(t *testing.T) {
 	if err != nil || rep.Policy != cat.Policy || len(rep.Warnings) != 0 || rep.Overrides.Policy.IsSet() {
 		t.Fatalf("report after reset: %+v %v", rep, err)
 	}
-}
-
-// ownDatabase connects to a fresh database made beside url's, or to url's
-// own when that can't be done.
-func ownDatabase(t *testing.T, ctx context.Context, url string) *pgxpool.Pool {
-	t.Helper()
-	shared, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("projects_test_overrides_%d", time.Now().UnixNano())
-	if _, err := shared.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Logf("sharing the test database (CREATE DATABASE: %v)", err)
-		t.Cleanup(shared.Close)
-		return shared
-	}
-	cfg, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.Database = name
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-		_, _ = shared.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name)
-		shared.Close()
-	})
-	return pool
 }

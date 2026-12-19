@@ -1,9 +1,7 @@
 package api
 
-// Runs against a real PostgreSQL when PROJECTS_TEST_DATABASE_URL is set
-// (an empty, throwaway database like the other *_db_test.go suites). It
-// makes its own database beside it when it may (CREATE DATABASE) so it can
-// run beside the other packages' DB tests.
+// Runs against a real PostgreSQL when PROJECTS_TEST_DATABASE_URL is set, in a
+// database of its own (testdb).
 
 import (
 	"bytes"
@@ -12,13 +10,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"shamrock.systems/projects/internal/testdb"
 
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/db"
@@ -32,42 +28,9 @@ func (fakeWorkloadVerifier) VerifyWorkload(context.Context, string) (string, str
 	return "https://id.example/realms/x", "workload:herdr", "herdr", nil
 }
 
-func ownSpecialRolesTestDatabase(t *testing.T, ctx context.Context, url string) *pgxpool.Pool {
-	t.Helper()
-	shared, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("projects_test_special_roles_%d", time.Now().UnixNano())
-	if _, err := shared.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Logf("sharing the test database (CREATE DATABASE: %v)", err)
-		t.Cleanup(shared.Close)
-		return shared
-	}
-	cfg, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.Database = name
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-		_, _ = shared.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name)
-		shared.Close()
-	})
-	return pool
-}
-
 func TestSpecialRolesAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownSpecialRolesTestDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

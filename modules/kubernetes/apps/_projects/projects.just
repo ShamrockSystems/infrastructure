@@ -5,8 +5,9 @@
 set working-directory := "."
 
 # gofmt, go vet and go test against a throwaway PostgreSQL (the *_db_test
-# suites skip without PROJECTS_TEST_DATABASE_URL). Packages default to all.
-# -p 1: the suites share one database and race on migrations otherwise.
+# suites skip without PROJECTS_TEST_DATABASE_URL; internal/testdb gives each
+# test its own database on it). Packages default to all. CI runs the same,
+# plus -race, as checks.x86_64-linux.projects-go (./checks.nix).
 test *packages="./...":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -16,14 +17,18 @@ test *packages="./...":
     unformatted="$(gofmt -l ./cmd ./internal)"
     if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
     go vet ./...
+    # PostgreSQL finds its share/ and lib/ beside the binary it was started
+    # as; herdr's system profile links bin/ but not share/postgresql, so run
+    # the tools from their store path.
+    pgbin="$(dirname "$(readlink -f "$(command -v pg_ctl)")")"
     tmp="$(mktemp -d)"
-    trap 'pg_ctl -D "$tmp/data" stop -m immediate >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
-    initdb -D "$tmp/data" -U postgres --auth=trust -E UTF8 >/dev/null
+    trap '"$pgbin/pg_ctl" -D "$tmp/data" stop -m immediate >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+    "$pgbin/initdb" -D "$tmp/data" -U postgres --auth=trust -E UTF8 >/dev/null
     # Unix socket only, in its own directory: parallel runs never collide.
-    pg_ctl -D "$tmp/data" -o "-k $tmp -c listen_addresses= -p 5432" -l "$tmp/log" -w start >/dev/null
-    createdb -h "$tmp" -U postgres projects_test
+    "$pgbin/pg_ctl" -D "$tmp/data" -o "-k $tmp -c listen_addresses= -p 5432" -l "$tmp/log" -w start >/dev/null
+    "$pgbin/createdb" -h "$tmp" -U postgres projects_test
     export PROJECTS_TEST_DATABASE_URL="postgres://postgres@/projects_test?host=$tmp&sslmode=disable"
-    go test -count=1 -p 1 {{packages}}
+    go test -count=1 {{packages}}
 
 # Type-check the web UI (what the package build runs before vite).
 web-check:
