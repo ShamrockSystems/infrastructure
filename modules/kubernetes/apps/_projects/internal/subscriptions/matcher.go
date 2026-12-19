@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -65,6 +66,46 @@ type Matcher struct {
 	PollInterval time.Duration
 	// BatchSize is the maximum number of events read per query.
 	BatchSize int
+
+	// failures counts failed deliveries per subscription and event, so one
+	// that keeps failing is dead-lettered instead of holding the cursor.
+	failMu      sync.Mutex
+	failures    map[deliveryKey]int
+	deadLetters atomic.Int64
+}
+
+type deliveryKey struct {
+	sub string
+	seq int64
+}
+
+// MaxDeliveryAttempts is how often one subscription's delivery of one event
+// may fail before the matcher skips it. The cursor is global: before, a
+// single Action that always failed (a bad rule, a row it could not lock)
+// stopped every wake, trigger and rule of every project behind it. Retries
+// still cover a transient error such as a deadlock with a closing run.
+const MaxDeliveryAttempts = 3
+
+// noteFailure counts a failed delivery and reports whether it has now
+// failed MaxDeliveryAttempts times.
+func (m *Matcher) noteFailure(k deliveryKey) bool {
+	m.failMu.Lock()
+	defer m.failMu.Unlock()
+	if m.failures == nil {
+		m.failures = map[deliveryKey]int{}
+	}
+	m.failures[k]++
+	return m.failures[k] >= MaxDeliveryAttempts
+}
+
+func (m *Matcher) forgetFailures(seq int64) {
+	m.failMu.Lock()
+	defer m.failMu.Unlock()
+	for k := range m.failures {
+		if k.seq <= seq {
+			delete(m.failures, k)
+		}
+	}
 }
 
 // NewMatcher builds a matcher. A nil action only records deliveries.
@@ -342,8 +383,26 @@ func (m *Matcher) processEvent(ctx context.Context, ev events.Event, now time.Ti
 			if !ok {
 				continue
 			}
+			// A savepoint per delivery, so a dead-lettered one rolls back
+			// alone and the event's other subscriptions still deliver.
+			if _, err := tx.Exec(ctx, `SAVEPOINT delivery`); err != nil {
+				return 0, err
+			}
 			inserted, err := m.deliverInTx(ctx, tx, sub, ev, false)
 			if err != nil {
+				if !m.noteFailure(deliveryKey{sub.ID, ev.Seq}) {
+					return 0, err
+				}
+				if _, rerr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT delivery`); rerr != nil {
+					return 0, rerr
+				}
+				slog.Error("subscriptions: delivery dead-lettered after repeated failures",
+					"subscription_id", sub.ID, "owner_kind", sub.OwnerKind, "note", sub.Note,
+					"event_seq", ev.Seq, "event_type", ev.Type, "attempts", MaxDeliveryAttempts, "err", err)
+				m.deadLetters.Add(1)
+				continue
+			}
+			if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT delivery`); err != nil {
 				return 0, err
 			}
 			if inserted {
@@ -360,8 +419,13 @@ func (m *Matcher) processEvent(ctx context.Context, ev events.Event, now time.Ti
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
+	m.forgetFailures(ev.Seq)
 	return delivered, nil
 }
+
+// DeadLetters is how many deliveries this matcher has skipped after
+// MaxDeliveryAttempts failures since it started.
+func (m *Matcher) DeadLetters() int64 { return m.deadLetters.Load() }
 
 func (m *Matcher) openSubscriptionsFor(ctx context.Context, tx pgx.Tx, ev events.Event, now time.Time) ([]Subscription, error) {
 	rows, err := tx.Query(ctx, `
