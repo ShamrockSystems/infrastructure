@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -267,5 +268,50 @@ func TestKillSteeringAcksAfterAbandon(t *testing.T) {
 	}
 	if len(events) != 3 || events[0] != "abandon-failed" || events[1] != "abandon-acked" || events[2] != "steering-ack" {
 		t.Fatalf("ack was not after successful abandon: %v", events)
+	}
+}
+
+// A run that can't be launched (here: its CLI isn't installed) is closed
+// through /abandon as failed, retried until acked, never with a bare
+// failed status that leaves its ticket leased.
+func TestLaunchFailureAbandons(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	r := &Runner{
+		cfg:              testActivityConfig(),
+		hc:               &fakeRunnerHC{},
+		ws:               workspace.NewManager(t.TempDir()),
+		now:              time.Now,
+		active:           map[string]*activeRun{},
+		statusRetryEvery: time.Millisecond,
+	}
+	run := model.AgentRun{ID: "run-nolaunch-1234", ProjectSlug: "p", Backend: "qwen:high", AssumedRole: "worker", Prompt: "x"}
+	ar := &activeRun{run: run, lane: ClassifyLane(run.Backend), state: model.RunBooting, tokenFile: r.tokenPath(run.ID)}
+	r.active[run.ID] = ar
+
+	var paths []string
+	var abandon map[string]any
+	r.apiPostFn = func(_ context.Context, path string, payload any, _ any) (int, error) {
+		paths = append(paths, path)
+		if path == "/v1/runner/runs/"+run.ID+"/abandon" {
+			abandon, _ = payload.(map[string]any)
+			if len(paths) == 1 {
+				return 503, errors.New("server restarting")
+			}
+		}
+		return 200, nil
+	}
+	r.launchRun(context.Background(), ar)
+
+	for _, p := range paths {
+		if strings.HasSuffix(p, "/status") {
+			t.Fatalf("launch failure posted a status: %v", paths)
+		}
+	}
+	if len(paths) != 2 || abandon["status"] != model.RunFailed || !strings.Contains(abandon["reason"].(string), "could not be launched") {
+		t.Fatalf("abandon calls %v, payload %+v", paths, abandon)
+	}
+	if _, ok := r.active[run.ID]; ok {
+		t.Fatal("failed run still tracked")
 	}
 }

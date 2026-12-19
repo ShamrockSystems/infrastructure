@@ -543,6 +543,23 @@ func (r *Runner) postStatusUntilAcked(ctx context.Context, a *activeRun, status 
 	}
 }
 
+// abandonUntilAcked closes a run through /abandon, retrying until the
+// server acknowledges it or ctx ends. A run already closed counts as acked.
+func (r *Runner) abandonUntilAcked(ctx context.Context, runID string, status model.RunStatus, reason string) bool {
+	for {
+		code, err := r.apiPost(ctx, "/v1/runner/runs/"+runID+"/abandon", map[string]any{"status": status, "reason": reason}, nil)
+		if code == http.StatusNotFound || (err == nil && (code == 0 || (code >= 200 && code < 300))) {
+			return true
+		}
+		slog.Warn("runner: abandon post failed", "run_id", runID, "http", code, "err", err)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(r.statusRetryInterval()):
+		}
+	}
+}
+
 func (r *Runner) laneLimits() map[Lane]int {
 	return map[Lane]int{
 		LaneStrata: r.cfg.StrataMaxConcurrent,
@@ -776,7 +793,11 @@ func (r *Runner) launchRun(ctx context.Context, ar *activeRun) {
 	run := ar.run
 	fail := func(msg string) {
 		slog.Error("runner: launch failed", "run_id", run.ID, "err", msg)
-		_ = r.postStatusUntilAcked(ctx, ar, model.RunFailed, 0, 0, msg)
+		// Close it the way the watchdog closes any run that won't report:
+		// the server records an outcome, emits the run's end, releases the
+		// lease and moves the ticket on. A bare failed status did none of
+		// that, which left the ticket leased and in progress.
+		r.abandonUntilAcked(ctx, run.ID, model.RunFailed, "it could not be launched: "+msg)
 		_ = os.Remove(ar.tokenFile)
 		_ = os.RemoveAll(r.piAgentDir(run.ID))
 		_ = r.ws.Release(ctx, ar.ws)
