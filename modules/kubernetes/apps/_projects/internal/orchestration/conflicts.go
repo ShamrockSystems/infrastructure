@@ -15,15 +15,9 @@ package orchestration
 // suggestions"):
 //   - Only PRs the agents own: branch agent/<key> (the worker workspace's
 //     branch, so the resolver gets the right worktree back), same
-//     repository, against the project's base branch (no stacked PRs; since
-//     INFRA-142 that includes a native stack's bottom layer, which targets
-//     the base branch), opened by the shamrock-agents app. Foreign tickets need
-//     swarm-eligible, as for any run.
-//   - Stacked PRs are always manual initially (INFRA-145): rebasing one
-//     layer ripples through the rest of the stack, and CheckConflictFix has
-//     no stack-wide lease or cascade rollback. They go to conflicts_manual
-//     for server-side Rebase stack or `gh stack rebase` + `gh stack push`;
-//     a cascade-aware follow-up design is recorded in docs/workflows.md.
+//     repository, against the project's base branch, opened by the
+//     shamrock-agents app. Foreign tickets need swarm-eligible, as for any
+//     run.
 //   - sops files are always manual: they are encrypted, can't be merged as
 //     text, and the age key isn't on herdr. More than 8 conflicting files is
 //     past what a mid-tier model should untangle unsupervised. flake.lock is
@@ -121,14 +115,7 @@ func CheckConflictFix(t model.Ticket, baseBranch string, pr *model.PullRequest) 
 		return ConflictFixPlan{}, refuse(true, "%s's PR comes from another repository", t.Key)
 	}
 	if pr.BaseRef != baseBranch {
-		return ConflictFixPlan{}, refuse(true, "%s's PR targets %q, not the project's base branch %q (stacked PRs are resolved manually; use GitHub's Rebase stack or gh stack rebase/push after dequeue)", t.Key, pr.BaseRef, baseBranch)
-	}
-	// The bottom layer of a native stack targets the base branch, but
-	// rebasing it alone breaks the linear history of every layer above
-	// (INFRA-141 pilot): stacked conflicts are resolved by hand with Rebase
-	// stack or gh stack rebase (INFRA-142; automation is INFRA-145's).
-	if pr.IsStacked() {
-		return ConflictFixPlan{}, refuse(true, "%s's PR is layer %d of stack #%d: stacked PR conflicts are resolved by hand (Rebase stack or gh stack rebase)", t.Key, pr.Stack.Position, pr.Stack.Number)
+		return ConflictFixPlan{}, refuse(true, "%s's PR targets %q, not the project's base branch %q", t.Key, pr.BaseRef, baseBranch)
 	}
 	if !strings.EqualFold(pr.Author, AgentPRAuthor) {
 		return ConflictFixPlan{}, refuse(true, "%s's PR was opened by %q, not %s", t.Key, pr.Author, AgentPRAuthor)

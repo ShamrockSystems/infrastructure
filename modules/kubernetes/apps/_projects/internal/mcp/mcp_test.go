@@ -69,25 +69,6 @@ func TestDependencyBlockedMessage(t *testing.T) {
 	if got := dependencyBlockedMessage(resolved); got != "" {
 		t.Fatalf("resolved blockers still refused: %q", got)
 	}
-	stacked := model.Ticket{
-		Key: "INFRA-12",
-		BlockedBy: []model.TicketDependency{
-			{Key: "INFRA-10", Status: model.StatusInReview, Stacked: true, StackSatisfied: true},
-			{Key: "INFRA-11", Status: model.StatusReady, Stacked: true, StackSatisfied: false},
-		},
-		DependencyBlocked: true,
-	}
-	if got, want := dependencyBlockedMessage(stacked), "INFRA-12 is blocked by INFRA-11 (ready, stacked dependency invalidated: re-stack with stack_dependency or unstack)"; got != want {
-		t.Fatalf("dependencyBlockedMessage(stacked) = %q, want %q", got, want)
-	}
-	if got, want := dependencyBlockedMessageStrict(model.Ticket{
-		Key: "INFRA-12",
-		BlockedBy: []model.TicketDependency{
-			{Key: "INFRA-10", Status: model.StatusInReview, Stacked: true, StackSatisfied: true},
-		},
-	}), "INFRA-12 is blocked by INFRA-10 (in_review, stacked dependency satisfied; done still requires the blocker to be done or wontfix)"; got != want {
-		t.Fatalf("dependencyBlockedMessageStrict = %q, want %q", got, want)
-	}
 }
 
 func TestFinishRunNeedsRunSession(t *testing.T) {

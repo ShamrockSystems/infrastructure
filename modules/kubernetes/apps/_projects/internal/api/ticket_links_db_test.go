@@ -292,8 +292,8 @@ func TestTicketLinksAPIHandlersAgainstPostgres(t *testing.T) {
 	if rec := transitionTicket(admin, doneSub.Key, map[string]any{"to_status": "done"}); rec.Code != http.StatusOK {
 		t.Fatalf("transition subtask to done = %d %s", rec.Code, rec.Body.String())
 	}
-	// List/search returns light summaries (blocked_by summaries with stack
-	// metadata, no parent/subtasks/blocks arrays) without N+1 per ticket; the
+	// List/search returns light summaries (blocked_by summaries, no
+	// parent/subtasks/blocks arrays) without N+1 per ticket; the
 	// list query filters by q like search.
 	foundParent, foundChild := false, false
 	for _, tk := range listTickets("q=parent") {

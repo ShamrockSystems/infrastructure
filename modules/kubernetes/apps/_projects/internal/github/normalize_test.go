@@ -288,9 +288,7 @@ func TestMarkReconciledFixtures(t *testing.T) {
 		{"pull_request_dequeued.json", EventPullRequest},
 		{"pull_request_auto_merge_enabled.json", EventPullRequest},
 		{"pull_request_auto_merge_disabled.json", EventPullRequest},
-		{"pull_request_stacked.json", EventPullRequest},
 		{"pull_request_edited_base.json", EventPullRequest},
-		{"pull_request_dequeued_stacked.json", EventPullRequest},
 		{"pull_request_review_submitted.json", EventPullRequestReview},
 		{"check_run_created.json", EventCheckRun},
 		{"check_run_main_completed.json", EventCheckRun},
@@ -477,9 +475,7 @@ func TestNormalizedDataHasNoRawPayload(t *testing.T) {
 		"pull_request_opened.json":           EventPullRequest,
 		"pull_request_closed_merged.json":    EventPullRequest,
 		"pull_request_dequeued.json":         EventPullRequest,
-		"pull_request_stacked.json":          EventPullRequest,
 		"pull_request_edited_base.json":      EventPullRequest,
-		"pull_request_dequeued_stacked.json": EventPullRequest,
 		"pull_request_review_submitted.json": EventPullRequestReview,
 		"check_run_created.json":             EventCheckRun,
 		"check_run_main_completed.json":      EventCheckRun,
@@ -548,95 +544,28 @@ func TestCheckRunHeadBranchFromSuite(t *testing.T) {
 	}
 }
 
-// TestNormalizeStackedPullRequests covers INFRA-142: the stacked action,
-// pull_request.stack on lifecycle events and edited base retargets decode
-// to normalized stack/base fields only, with GitHub's stack shape as the
-// INFRA-141 pilot read it (GET /pulls/222 on stack #223:
-// {"base":{"ref":"main","sha":null},"id":...,"number":223,"position":3,"size":3}).
-func TestNormalizeStackedPullRequests(t *testing.T) {
-	const base = "https://github.com/ShamrockSystems/infrastructure/pull/"
-	cases := []struct {
-		fixture   string
-		wantType  string
-		wantTrust model.TrustTier
-		wantData  events.PullRequestData
-		wantURL   string
-	}{
-		{
-			fixture: "pull_request_stacked.json", wantType: events.TypeGithubPullRequestStacked, wantTrust: model.TrustInternal,
-			wantData: events.PullRequestData{
-				Number: 222, HeadSHA: "83c19fb0000000000000000000000000000000aa", Actor: "shamrock-agents[bot]", Branch: "agent/infra-202",
-				BaseRef: "agent/infra-201", BaseSHA: "a3fd33d0000000000000000000000000000000bb",
-				Stack: &model.PRStack{Number: 223, Position: 3, Size: 3, BaseRef: "main"},
-			},
-			wantURL: base + "222",
-		},
-		{
-			// A retarget after the layer below merged (stack #229 in the
-			// pilot): previous base is the merged lower branch.
-			fixture: "pull_request_edited_base.json", wantType: events.TypeGithubPullRequestEdited, wantTrust: model.TrustOperator,
-			wantData: events.PullRequestData{
-				Number: 227, HeadSHA: "7fce2c40000000000000000000000000000000dd", Actor: "GreenCappuccino", Branch: "agent/infra-201",
-				BaseRef: "main", BaseSHA: "2cbf7af0000000000000000000000000000000ee",
-				PreviousBaseRef: "agent/infra-200", PreviousBaseSHA: "2cbf7af0000000000000000000000000000000cc",
-				Stack: &model.PRStack{Number: 229, Position: 2, Size: 3, BaseRef: "main"},
-			},
-			wantURL: base + "227",
-		},
-		{
-			// The merge queue bot is not one of our apps: trust stays foreign
-			// (trust rules are unchanged by stacks).
-			fixture: "pull_request_dequeued_stacked.json", wantType: events.TypeGithubPullRequestDequeued, wantTrust: model.TrustForeign,
-			wantData: events.PullRequestData{
-				Number: 221, HeadSHA: "a3fd33d0000000000000000000000000000000bb", Actor: "github-merge-queue[bot]", Branch: "agent/infra-201",
-				Reason: "CI_FAILURE", BaseRef: "agent/infra-200", BaseSHA: "1db33da0000000000000000000000000000000ff",
-				Stack: &model.PRStack{Number: 223, Position: 2, Size: 3, BaseRef: "main"},
-			},
-			wantURL: base + "221",
-		},
+// TestNormalizePullRequestBaseRetarget: an edited event is recorded only as
+// a base retarget, with the previous base and no other payload text.
+func TestNormalizePullRequestBaseRetarget(t *testing.T) {
+	n, handled, err := Normalize(EventPullRequest, readFixture(t, "pull_request_edited_base.json"), testOperatorLogin)
+	if err != nil || !handled {
+		t.Fatalf("Normalize: handled=%v err=%v", handled, err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.fixture, func(t *testing.T) {
-			n, handled, err := Normalize(EventPullRequest, readFixture(t, tc.fixture), testOperatorLogin)
-			if err != nil || !handled {
-				t.Fatalf("Normalize: handled=%v err=%v", handled, err)
-			}
-			if n.Type != tc.wantType || n.TrustTier != tc.wantTrust || n.PRURL != tc.wantURL {
-				t.Fatalf("type/trust/url = %q/%q/%q", n.Type, n.TrustTier, n.PRURL)
-			}
-			if !reflect.DeepEqual(n.Data, tc.wantData) {
-				t.Fatalf("data = %#v\nwant  %#v", n.Data, tc.wantData)
-			}
-			encoded, _ := json.Marshal(n.Data)
-			if strings.Contains(string(encoded), "SECRET_") || strings.Contains(string(encoded), `"id"`) {
-				t.Fatalf("raw payload leaked: %s", encoded)
-			}
-		})
+	want := events.PullRequestData{
+		Number: 227, HeadSHA: "7fce2c40000000000000000000000000000000dd", Actor: "GreenCappuccino", Branch: "agent/infra-201",
+		BaseRef: "main", BaseSHA: "2cbf7af0000000000000000000000000000000ee",
+		PreviousBaseRef: "agent/infra-200", PreviousBaseSHA: "2cbf7af0000000000000000000000000000000cc",
 	}
-
-	// A malformed or partial stack object is dropped, not stored.
-	for name, stack := range map[string]string{
-		"no number":         `{"number":0,"position":1,"size":2}`,
-		"no position":       `{"number":5,"position":0,"size":2}`,
-		"position > size":   `{"number":5,"position":3,"size":2}`,
-		"control char base": `{"number":5,"position":1,"size":2,"base":{"ref":"ma\u0001in"}}`,
-	} {
-		body := `{"action":"stacked","pull_request":{"number":9,"head":{"ref":"agent/x-1","sha":"abc"},"base":{"ref":"main","sha":"zz-not-hex"},"stack":` + stack + `},"repository":{"full_name":"ShamrockSystems/infrastructure"},"sender":{"login":"shamrock-agents[bot]"}}`
-		n, handled, err := Normalize(EventPullRequest, []byte(body), testOperatorLogin)
-		if err != nil || !handled {
-			t.Fatalf("%s: handled=%v err=%v", name, handled, err)
-		}
-		d := n.Data.(events.PullRequestData)
-		if name == "control char base" {
-			if d.Stack == nil || d.Stack.BaseRef != "" {
-				t.Fatalf("%s: stack = %+v, want kept with the bad ref dropped", name, d.Stack)
-			}
-		} else if d.Stack != nil {
-			t.Fatalf("%s: stack = %+v, want nil", name, d.Stack)
-		}
-		if d.BaseSHA != "" {
-			t.Fatalf("%s: non-hex base sha kept: %q", name, d.BaseSHA)
-		}
+	if n.Type != events.TypeGithubPullRequestEdited || n.TrustTier != model.TrustOperator ||
+		n.PRURL != "https://github.com/ShamrockSystems/infrastructure/pull/227" {
+		t.Fatalf("type/trust/url = %q/%q/%q", n.Type, n.TrustTier, n.PRURL)
+	}
+	if !reflect.DeepEqual(n.Data, want) {
+		t.Fatalf("data = %#v\nwant  %#v", n.Data, want)
+	}
+	encoded, _ := json.Marshal(n.Data)
+	if strings.Contains(string(encoded), "SECRET_") || strings.Contains(string(encoded), `"id"`) {
+		t.Fatalf("raw payload leaked: %s", encoded)
 	}
 }
 

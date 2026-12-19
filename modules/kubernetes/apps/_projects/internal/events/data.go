@@ -35,9 +35,6 @@ const (
 	TypeGithubPullRequestDequeued          = "github.pull_request.dequeued"
 	TypeGithubPullRequestAutoMergeEnabled  = "github.pull_request.auto_merge_enabled"
 	TypeGithubPullRequestAutoMergeDisabled = "github.pull_request.auto_merge_disabled"
-	// TypeGithubPullRequestStacked: the PR joined a native GitHub stack
-	// (the webhook's "stacked" action, INFRA-142).
-	TypeGithubPullRequestStacked = "github.pull_request.stacked"
 	// TypeGithubPullRequestEdited is recorded only for a base retarget (the
 	// "edited" action with changes.base); title/body edits are ignored and
 	// never carried (INFRA-142).
@@ -170,12 +167,9 @@ type ClarificationAnsweredData struct {
 // (bounded by normalize, INFRA-124). Reconciled marks an event the server
 // derived from GitHub state rather than received as a webhook.
 //
-// BaseRef/BaseSHA are the PR's direct base (a lower layer's branch for a
-// stacked PR); PreviousBaseRef/PreviousBaseSHA are set on an edited base
-// retarget. Stack is the native GitHub stack membership from
-// pull_request.stack (or the stacked action's top-level stack), nil for a
-// standalone PR (INFRA-142). They are normalized fields only: no title,
-// body or other payload text.
+// BaseRef/BaseSHA are the PR's base; PreviousBaseRef/PreviousBaseSHA are
+// set on an edited base retarget. They are normalized fields only: no
+// title, body or other payload text.
 type PullRequestData struct {
 	Number         int    `json:"number,omitempty"`
 	Merged         bool   `json:"merged,omitempty"`
@@ -188,11 +182,10 @@ type PullRequestData struct {
 	Reason         string `json:"reason,omitempty"`
 	Reconciled     bool   `json:"reconciled,omitempty"`
 
-	BaseRef         string         `json:"base_ref,omitempty"`
-	BaseSHA         string         `json:"base_sha,omitempty"`
-	PreviousBaseRef string         `json:"previous_base_ref,omitempty"`
-	PreviousBaseSHA string         `json:"previous_base_sha,omitempty"`
-	Stack           *model.PRStack `json:"stack,omitempty"`
+	BaseRef         string `json:"base_ref,omitempty"`
+	BaseSHA         string `json:"base_sha,omitempty"`
+	PreviousBaseRef string `json:"previous_base_ref,omitempty"`
+	PreviousBaseSHA string `json:"previous_base_sha,omitempty"`
 }
 
 // PullRequestMergeabilityData is the payload of

@@ -11,10 +11,8 @@ package store
 //   - the ticket is in_review, has a pr_url and review-approved, and carries
 //     none of merge-conflict, merge-conflict-manual or queue-failed;
 //   - its PR is open (a pull_requests row exists only while it is open), not
-//     a draft, not cross-repo, authored by shamrock-agents, based on the
-//     project's base branch, and not a layer of a native GitHub stack (no
-//     stacked PRs, as in orchestration/conflicts.go; INFRA-142 refuses the
-//     bottom layer too, whose base is the base branch);
+//     a draft, not cross-repo, authored by shamrock-agents, and based on
+//     the project's base branch;
 //   - its head is the head the latest approving reviewer run saw
 //     (agent_runs.review_head_sha, which lifecycle fills at finish if the run
 //     was queued without one); and
@@ -93,12 +91,6 @@ func CheckArmTarget(t model.Ticket, baseBranch string, pr *model.PullRequest, re
 	}
 	if pr.BaseRef != baseBranch {
 		return fmt.Errorf("%s's PR targets %q, not the project's base branch %q", t.Key, pr.BaseRef, baseBranch)
-	}
-	// A native stack's bottom layer targets the base branch too, but
-	// arming it alone merges only that layer (INFRA-141 pilot); stack
-	// arming is INFRA-144's, so every stacked PR is refused here (INFRA-142).
-	if pr.IsStacked() {
-		return fmt.Errorf("%s's PR is layer %d of stack #%d: stacked PRs are not armed", t.Key, pr.Stack.Position, pr.Stack.Number)
 	}
 	if pr.QueueState == queueStateEjected {
 		return fmt.Errorf("%s's PR head %s was ejected from the merge queue", t.Key, shortSHA(pr.HeadSHA))

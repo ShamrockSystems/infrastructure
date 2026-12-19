@@ -83,27 +83,6 @@ func TestLoadServerArmAutoMerge(t *testing.T) {
 	}
 }
 
-func TestLoadServerStackedDispatch(t *testing.T) {
-	cases := []struct {
-		env  string
-		want bool
-	}{
-		{"", false},
-		{"off", false},
-		{"false", false},
-		{"on", true},
-		{"true", true},
-		{"1", true},
-		{"nonsense", false},
-	}
-	for _, tc := range cases {
-		t.Setenv("PROJECTS_STACKED_DISPATCH", tc.env)
-		if got := LoadServer().StackedDispatch; got != tc.want {
-			t.Errorf("PROJECTS_STACKED_DISPATCH=%q: StackedDispatch = %v, want %v", tc.env, got, tc.want)
-		}
-	}
-}
-
 func TestLoadRunnerMaxRuntime(t *testing.T) {
 	t.Setenv("PROJECTS_RUN_WORKER_MAX", "")
 	t.Setenv("PROJECTS_RUN_ORCHESTRATOR_MAX", "")

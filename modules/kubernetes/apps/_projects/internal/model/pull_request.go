@@ -88,59 +88,7 @@ type PullRequest struct {
 	ArmedAt      *time.Time `json:"armed_at,omitempty"`
 	QueueState   string     `json:"queue_state,omitempty"`
 
-	// Stack is the PR's native GitHub stack membership (INFRA-142,
-	// migration 033), nil when it is not in a stack.
-	Stack *PRStack `json:"stack,omitempty"`
-
 	UpdatedAt time.Time `json:"updated_at"`
-}
-
-// PRStack is a PR's membership of a native GitHub stacked-PR chain
-// (INFRA-142): GitHub's per-repository stack Number, the PR's 1-based
-// Position (1 = bottom), the stack's Size (merged layers stay counted), and
-// the trunk the stack targets (BaseRef, normally main) with the base commit
-// of its lowest open layer when known (BaseSHA). It is read-only awareness:
-// Projects never creates, links or merges stacks from this.
-type PRStack struct {
-	Number   int    `json:"number"`
-	Position int    `json:"position"`
-	Size     int    `json:"size"`
-	BaseRef  string `json:"base_ref,omitempty"`
-	BaseSHA  string `json:"base_sha,omitempty"`
-}
-
-// Valid reports whether s names a stack and a position in it. A size of 0
-// (not reported) is allowed; a reported size must cover the position.
-func (s *PRStack) Valid() bool {
-	if s == nil || s.Number <= 0 || s.Position <= 0 || s.Size < 0 {
-		return false
-	}
-	return s.Size == 0 || s.Position <= s.Size
-}
-
-// Clean returns a trimmed copy of s, or nil when it is not Valid.
-func (s *PRStack) Clean() *PRStack {
-	if !s.Valid() {
-		return nil
-	}
-	c := *s
-	c.BaseRef = strings.TrimSpace(c.BaseRef)
-	c.BaseSHA = strings.TrimSpace(c.BaseSHA)
-	return &c
-}
-
-// Equal reports whether a and b describe the same membership (both nil is
-// equal).
-func (s *PRStack) Equal(o *PRStack) bool {
-	if s == nil || o == nil {
-		return s == nil && o == nil
-	}
-	return *s == *o
-}
-
-// IsStacked reports whether the PR is a layer of a native GitHub stack.
-func (pr PullRequest) IsStacked() bool {
-	return pr.Stack != nil && pr.Stack.Number > 0
 }
 
 // PRSummary is the compact stored view of a ticket's open PR the orchestrator
@@ -160,19 +108,6 @@ type PRSummary struct {
 	Mergeable    Mergeable  `json:"mergeable"`
 	GitHubLabels []string   `json:"github_labels"`
 	CheckedAt    *time.Time `json:"checked_at,omitempty"`
-	// Stack is the PR's stack layer (INFRA-142), nil when not stacked.
-	// The brief and get_board fill its derived flags from the whole group.
-	Stack *PRStackSummary `json:"stack,omitempty"`
-}
-
-// PRStackSummary is a PR's stack membership plus the group-derived flags
-// (see StackGroups): NeedsStackRebase when a lower layer moved since this
-// layer was built on it, StackConflict when this layer or one below it
-// conflicts (GitHub blocks every layer above a conflicting one).
-type PRStackSummary struct {
-	PRStack
-	NeedsStackRebase bool `json:"needs_stack_rebase,omitempty"`
-	StackConflict    bool `json:"stack_conflict,omitempty"`
 }
 
 // HasGitHubLabel reports whether the PR currently carries l on GitHub
@@ -191,9 +126,6 @@ func (pr PullRequest) Summary() *PRSummary {
 		URL: pr.PRURL, Number: pr.Number, HeadRef: pr.HeadRef, HeadSHA: pr.HeadSHA,
 		BaseRef: pr.BaseRef, BaseSHA: pr.BaseSHA, Draft: pr.Draft, Author: pr.Author,
 		Mergeable: pr.Mergeable, GitHubLabels: labels, CheckedAt: pr.CheckedAt,
-	}
-	if pr.IsStacked() {
-		s.Stack = &PRStackSummary{PRStack: *pr.Stack}
 	}
 	return s
 }
@@ -276,16 +208,6 @@ type PRObservation struct {
 	// has no autoMergeRequest for it (INFRA-126, backstop for a missed
 	// dequeue webhook). Empty otherwise.
 	QueueState string `json:"queue_state,omitempty"`
-	// StackKnown says the probe read stack membership for this PR (its
-	// GraphQL stack read succeeded): Stack is then the membership, nil for
-	// a standalone PR. When false (an older runner, or the read failed) the
-	// server keeps the stored membership (INFRA-142).
-	StackKnown bool     `json:"stack_known,omitempty"`
-	Stack      *PRStack `json:"stack,omitempty"`
-	// InMergeQueue is GitHub's isInMergeQueue from the same stack read. The
-	// ejection backstop uses it so it never labels a stack layer that is
-	// still queued.
-	InMergeQueue bool `json:"in_merge_queue,omitempty"`
 }
 
 // PRReport is one project's probe result (POST /v1/runner/prs). Closed lists

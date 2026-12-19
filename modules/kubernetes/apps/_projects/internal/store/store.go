@@ -36,14 +36,6 @@ type Store struct {
 	projectsChangedMu sync.RWMutex
 	projectsChanged   func(projectID string)
 
-	ticketNoteMu sync.RWMutex
-	ticketNote   func(ctx context.Context, ticketID, ticketKey, content string)
-
-	// StackedDispatch enables opting ticket_dependencies edges into stacked
-	// dispatch (PROJECTS_STACKED_DISPATCH, default false). Unstacking stays
-	// allowed when false for clean rollback.
-	StackedDispatch bool
-
 	// CI-main ticket caps (INFRA-71-C); zero uses the defaults in
 	// ci_tickets.go (3 per rolling 24h, 7-day wontfix coverage, 1 per
 	// orchestrator pass).
@@ -122,15 +114,6 @@ func (s *Store) notifyProjectsChanged(projectID string) {
 	if fn != nil {
 		fn(projectID)
 	}
-}
-
-// SetTicketNoteHook installs a callback used to post server-generated thread
-// notes (such as stacked-dependency lifecycle notices) after transaction
-// commit. When nil, notices are appended directly to channel_messages.
-func (s *Store) SetTicketNoteHook(fn func(ctx context.Context, ticketID, ticketKey, content string)) {
-	s.ticketNoteMu.Lock()
-	s.ticketNote = fn
-	s.ticketNoteMu.Unlock()
 }
 
 // ── Principals & Roles ───────────────────────────────────────────────────────
@@ -943,7 +926,7 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 		return model.Ticket{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	cur, notices, touched, err := updateTicketEffects(ctx, tx, ticketID, p, actorID, assumedRole, s.ciSettings())
+	cur, err := updateTicket(ctx, tx, ticketID, p, actorID, assumedRole, s.ciSettings())
 	if err != nil {
 		return model.Ticket{}, err
 	}
@@ -951,19 +934,10 @@ func (s *Store) UpdateTicket(ctx context.Context, ticketID string, p UpdateTicke
 		return model.Ticket{}, err
 	}
 	s.notifyTicketsChanged(cur.ID)
-	for _, id := range touched {
-		s.notifyTicketsChanged(id)
-	}
-	s.postStackedDepNotices(ctx, notices)
 	return cur, nil
 }
 
 func updateTicket(ctx context.Context, tx pgx.Tx, ticketID string, p UpdateTicketParams, actorID *string, assumedRole string, cis ...CISettings) (model.Ticket, error) {
-	cur, _, _, err := updateTicketEffects(ctx, tx, ticketID, p, actorID, assumedRole, cis...)
-	return cur, err
-}
-
-func updateTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, p UpdateTicketParams, actorID *string, assumedRole string, cis ...CISettings) (model.Ticket, []StackedDepNotice, []string, error) {
 	settings := defaultCISettings()
 	if len(cis) > 0 {
 		settings = cis[0]
@@ -981,10 +955,10 @@ func updateTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, p Upda
 		&cur.AssigneePrincipalID, &cur.AssigneeRole, &cur.PRURL, &cur.CommitSHA, &cur.SourceTrust, &cur.CreatedBy, &cur.CreatedAt, &cur.UpdatedAt, &cur.ClosedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return model.Ticket{}, nil, nil, ErrNotFound
+		return model.Ticket{}, ErrNotFound
 	}
 	if err != nil {
-		return model.Ticket{}, nil, nil, err
+		return model.Ticket{}, err
 	}
 	_ = json.Unmarshal(curLabels, &cur.Labels)
 	before := cur
@@ -1029,11 +1003,11 @@ func updateTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, p Upda
 	nowCIMain := containsLabel(cur.Labels, model.LabelCIMain)
 	if wasCIMain || nowCIMain {
 		if wasCIMain && !nowCIMain {
-			return model.Ticket{}, nil, nil, fmt.Errorf("label %q is reserved: update_ticket cannot remove it from %s", model.LabelCIMain, cur.Key)
+			return model.Ticket{}, fmt.Errorf("label %q is reserved: update_ticket cannot remove it from %s", model.LabelCIMain, cur.Key)
 		}
 		fps, err := ciTicketFingerprints(cur.Labels, cur.BodyMD)
 		if err != nil {
-			return model.Ticket{}, nil, nil, err
+			return model.Ticket{}, err
 		}
 		if wasCIMain {
 			nowSet := make(map[string]bool, len(fps))
@@ -1042,15 +1016,15 @@ func updateTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, p Upda
 			}
 			for _, old := range model.ExtractCIFingerprints(before.BodyMD) {
 				if !nowSet[old.Raw] {
-					return model.Ticket{}, nil, nil, fmt.Errorf("update cannot remove CI fingerprint %s from ci-main ticket %s; close the ticket instead", old.Raw, cur.Key)
+					return model.Ticket{}, fmt.Errorf("update cannot remove CI fingerprint %s from ci-main ticket %s; close the ticket instead", old.Raw, cur.Key)
 				}
 			}
 		}
 		if err := lockProjectForCITicket(ctx, tx, cur.ProjectID); err != nil {
-			return model.Ticket{}, nil, nil, err
+			return model.Ticket{}, err
 		}
 		if err := checkCITicketRules(ctx, tx, settings, cur.ProjectID, cur.ProjectSlug, fps, cur.ID, time.Now().UTC(), !wasCIMain); err != nil {
-			return model.Ticket{}, nil, nil, err
+			return model.Ticket{}, err
 		}
 	}
 
@@ -1062,7 +1036,7 @@ func updateTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, p Upda
 		RETURNING updated_at
 	`, cur.ID, cur.Title, cur.BodyMD, cur.Priority, string(lblBytes), cur.EpicID, cur.PRURL, cur.CommitSHA, cur.AssigneeRole).Scan(&cur.UpdatedAt)
 	if err != nil {
-		return model.Ticket{}, nil, nil, err
+		return model.Ticket{}, err
 	}
 
 	ev, _ := json.Marshal(map[string]any{"title": cur.Title, "priority": cur.Priority, "pr_url": cur.PRURL, "changes": ticketChanges(before, cur)})
@@ -1070,13 +1044,13 @@ func updateTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, p Upda
 		INSERT INTO ticket_events (ticket_id, actor_principal_id, assumed_role, kind, payload)
 		VALUES ($1, $2, $3, 'updated', $4::jsonb)
 	`, cur.ID, actorID, assumedRole, string(ev)); err != nil {
-		return model.Ticket{}, nil, nil, err
+		return model.Ticket{}, err
 	}
 	// Removing merge-conflict-manual lets a later automatic attempt run; clear
 	// the stored reason with it, or the PR would still be refused as manual.
 	if slices.Contains(before.Labels, model.LabelMergeConflictManual) && !slices.Contains(cur.Labels, model.LabelMergeConflictManual) {
 		if _, err := tx.Exec(ctx, `UPDATE pull_requests SET manual_reason = '', updated_at = now() WHERE ticket_id = $1`, cur.ID); err != nil {
-			return model.Ticket{}, nil, nil, err
+			return model.Ticket{}, err
 		}
 	}
 
@@ -1091,13 +1065,9 @@ func updateTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, p Upda
 		CausedByRunID:    eventCausedByRunID(ctx),
 		Data:             ticketUpdatedEventData(before, cur),
 	}); err != nil {
-		return model.Ticket{}, nil, nil, err
+		return model.Ticket{}, err
 	}
-	notices, touched, err := handleStackedBlockerUpdateTx(ctx, tx, before, cur)
-	if err != nil {
-		return model.Ticket{}, nil, nil, err
-	}
-	return cur, notices, touched, nil
+	return cur, nil
 }
 
 // keepServerLabels returns requested with the server-managed labels as they
@@ -1176,7 +1146,7 @@ func (s *Store) transitionTicket(ctx context.Context, ticketID string, from, to 
 		return model.Ticket{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	cur, notices, touched, err := transitionTicketEffects(ctx, tx, ticketID, from, to, prURL, actorID, assumedRole, allowBlocked)
+	cur, err := transitionTicketTx(ctx, tx, ticketID, from, to, prURL, actorID, assumedRole, allowBlocked)
 	if err != nil {
 		return model.Ticket{}, err
 	}
@@ -1184,39 +1154,33 @@ func (s *Store) transitionTicket(ctx context.Context, ticketID string, from, to 
 		return model.Ticket{}, err
 	}
 	s.notifyTicketsChanged(cur.ID)
-	for _, id := range touched {
-		s.notifyTicketsChanged(id)
-	}
-	s.postStackedDepNotices(ctx, notices)
 	return cur, nil
 }
 
-func transitionTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string, allowBlocked bool) (model.Ticket, []StackedDepNotice, []string, error) {
+func transitionTicketTx(ctx context.Context, tx pgx.Tx, ticketID string, from, to model.TicketStatus, prURL string, actorID *string, assumedRole string, allowBlocked bool) (model.Ticket, error) {
 	// Lock the ticket row first so a concurrent dependency link edit either
 	// commits before this check (and blocks the transition) or waits behind
 	// the transition and sees its result. Read the current status to keep the
 	// existing compare-and-swap behavior for a stale "from".
-	var lockKey, oldPRURL string
+	var lockKey string
 	var lockStatus model.TicketStatus
-	err := tx.QueryRow(ctx, `SELECT key, status, pr_url FROM tickets WHERE id = $1 FOR UPDATE`, ticketID).Scan(&lockKey, &lockStatus, &oldPRURL)
+	err := tx.QueryRow(ctx, `SELECT key, status FROM tickets WHERE id = $1 FOR UPDATE`, ticketID).Scan(&lockKey, &lockStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return model.Ticket{}, nil, nil, ErrConflict
+		return model.Ticket{}, ErrConflict
 	}
 	if err != nil {
-		return model.Ticket{}, nil, nil, err
+		return model.Ticket{}, err
 	}
 	if lockStatus != from {
-		return model.Ticket{}, nil, nil, ErrConflict
+		return model.Ticket{}, ErrConflict
 	}
 	if !allowBlocked && to != lockStatus && to.RequiresDependenciesResolved() {
-		// Moving into done requires every blocker to be done/wontfix even if
-		// stacked; ready/in_progress/in_review relax satisfied stacked edges.
-		blockers, err := unresolvedBlockersFor(ctx, tx, ticketID, to != model.StatusDone)
+		blockers, err := unresolvedBlockers(ctx, tx, ticketID)
 		if err != nil {
-			return model.Ticket{}, nil, nil, err
+			return model.Ticket{}, err
 		}
 		if len(blockers) > 0 {
-			return model.Ticket{}, nil, nil, &DependencyBlockedError{TicketKey: lockKey, Blockers: blockers}
+			return model.Ticket{}, &DependencyBlockedError{TicketKey: lockKey, Blockers: blockers}
 		}
 	}
 
@@ -1243,10 +1207,10 @@ func transitionTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, fr
 		&cur.AssigneePrincipalID, &cur.AssigneeRole, &cur.PRURL, &cur.CommitSHA, &cur.SourceTrust, &cur.CreatedBy, &cur.CreatedAt, &cur.UpdatedAt, &cur.ClosedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return model.Ticket{}, nil, nil, ErrConflict
+		return model.Ticket{}, ErrConflict
 	}
 	if err != nil {
-		return model.Ticket{}, nil, nil, err
+		return model.Ticket{}, err
 	}
 	_ = json.Unmarshal(labels, &cur.Labels)
 
@@ -1255,7 +1219,7 @@ func transitionTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, fr
 		INSERT INTO ticket_events (ticket_id, actor_principal_id, assumed_role, kind, payload)
 		VALUES ($1, $2, $3, 'transition', $4::jsonb)
 	`, cur.ID, actorID, assumedRole, string(ev)); err != nil {
-		return model.Ticket{}, nil, nil, err
+		return model.Ticket{}, err
 	}
 
 	if _, err := events.Emit(ctx, tx, events.Event{
@@ -1269,13 +1233,9 @@ func transitionTicketEffects(ctx context.Context, tx pgx.Tx, ticketID string, fr
 		CausedByRunID:    eventCausedByRunID(ctx),
 		Data:             events.TicketTransitionedData{From: from, To: to, PRURL: cur.PRURL},
 	}); err != nil {
-		return model.Ticket{}, nil, nil, err
+		return model.Ticket{}, err
 	}
-	notices, touched, err := handleStackedBlockerTransitionTx(ctx, tx, cur, from, to, oldPRURL, actorID, assumedRole)
-	if err != nil {
-		return model.Ticket{}, nil, nil, err
-	}
-	return cur, notices, touched, nil
+	return cur, nil
 }
 
 func (s *Store) GetActiveLease(ctx context.Context, ticketID string) (model.TicketLease, error) {
@@ -1698,9 +1658,9 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.requested_by_principal_id, r.assumed_role, r.backend, r.prompt, r.hc_addr, r.hc_name,
 		       r.status, r.turn_count, r.last_error, r.outcome, r.outcome_summary, r.nudge_count,
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
-		       p.repo_url, COALESCE(NULLIF(r.base_branch, ''), p.base_branch), r.model_note, r.parent_run_id, COALESCE(t.pr_url, ''),
+		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, ''),
 		       r.review_head_sha, r.purpose, r.agenda, r.waited_seconds, r.wait_started_at,
-		       r.resident, r.wake_count, r.resident_seq, r.stack_blocker_key, r.stack_blocker_pr_url,
+		       r.resident, r.wake_count, r.resident_seq,
 		       r.cold_parked_at, r.cold_compacted`
 
 func runScanTargets(r *model.AgentRun) []any {
@@ -1710,7 +1670,7 @@ func runScanTargets(r *model.AgentRun) []any {
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
 		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL,
 		&r.ReviewHeadSHA, &r.Purpose, &r.Agenda, &r.WaitedSeconds, &r.WaitStartedAt,
-		&r.Resident, &r.WakeCount, &r.ResidentSeq, &r.StackBlockerKey, &r.StackBlockerPRURL,
+		&r.Resident, &r.WakeCount, &r.ResidentSeq,
 		&r.ColdParkedAt, &r.ColdCompacted}
 }
 
@@ -1783,15 +1743,12 @@ func createRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun) (model.AgentR
 		if len(blockers) > 0 {
 			return model.AgentRun{}, &DependencyBlockedError{TicketKey: subject, Blockers: blockers}
 		}
-		if err := snapshotStackedRunTx(ctx, tx, &r); err != nil {
-			return model.AgentRun{}, err
-		}
 	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, agenda, status, model_note, parent_run_id, review_head_sha, purpose, resident, wake_count, resident_seq, base_branch, stack_blocker_key, stack_blocker_pr_url)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, agenda, status, model_note, parent_run_id, review_head_sha, purpose, resident, wake_count, resident_seq)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, r.Agenda, string(r.Status), r.ModelNote, r.ParentRunID, r.ReviewHeadSHA, string(r.Purpose), r.Resident, r.WakeCount, r.ResidentSeq, r.BaseBranch, r.StackBlockerKey, r.StackBlockerPRURL).Scan(&r.ID, &r.CreatedAt); err != nil {
+	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, r.Agenda, string(r.Status), r.ModelNote, r.ParentRunID, r.ReviewHeadSHA, string(r.Purpose), r.Resident, r.WakeCount, r.ResidentSeq).Scan(&r.ID, &r.CreatedAt); err != nil {
 		return model.AgentRun{}, err
 	}
 
@@ -2447,7 +2404,6 @@ func (s *Store) CloseRunWithEffects(ctx context.Context, runID string, status mo
 	for _, id := range effectsTx.touched {
 		s.notifyTicketsChanged(id)
 	}
-	s.postStackedDepNotices(ctx, effectsTx.stackedNotices)
 	s.notifyRunsChanged()
 	return closed, nil
 }
