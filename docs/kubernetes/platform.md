@@ -14,6 +14,29 @@
   GrafanaDashboard `cnpg` in the Apps folder, pinned from CloudNativePG's
   `cloudnative-pg/grafana-dashboards` cluster-v0.0.6 JSON via `fetchurl`.
 
+- **PostgreSQL backups** (`modules/kubernetes/apps/_cnpg-backup.nix`,
+  since 2026-12-19): every database Cluster takes a nightly cold
+  volume-snapshot backup on a standby (`ScheduledBackup` named after the
+  Cluster, 02:00–02:40 UTC, one slot per database, snapshot class
+  `ceph-rbd`). There is no WAL archive, so these are the only recovery
+  points: no point-in-time recovery, and the snapshots sit in the same Ceph
+  pool as the data (they cover a bad migration or a mistaken delete, not
+  losing Ceph). A Kyverno `DeletingPolicy` in `cnpg.nix` keeps the newest
+  seven completed Backups per ScheduledBackup; failed ones never count.
+  Alerts `CNPGBackupStale` (none completed in 36 h) and `CNPGBackupFailed`.
+  - *Before a risky migration*, take one by hand and wait for `completed`:
+    `kubectl -n <ns> create -f -` with a `Backup` (`spec.cluster.name:
+    <cluster>`, `spec.method: volumeSnapshot`). It has no
+    `cnpg.io/scheduled-backup` label, so pruning never deletes it; delete
+    it yourself when done.
+  - *Restore* into a new Cluster (CNPG never restores in place): find the
+    Backup's snapshot (`kubectl -n <ns> get backup <name> -o
+    jsonpath='{.status.snapshotBackupStatus.elements}'`), then create a
+    Cluster with `bootstrap.recovery.volumeSnapshots.storage = { name =
+    "<snapshot>"; kind = "VolumeSnapshot"; apiGroup =
+    "snapshot.storage.k8s.io"; }` and the same storage size, and point the
+    app at it (or dump from it with `pg_dump` and load into the original).
+
 - **Nix binary cache** (`modules/kubernetes/apps/nix-cache.nix`): attic in
   namespace `nix-cache`, so nodes can start day-2 Nix images (bootstrap
   images are in the node closure; day-2 ones are not). Metadata in a CNPG

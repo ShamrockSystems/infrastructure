@@ -148,6 +148,7 @@ let
   publicName = "grafana.shamrock.systems";
   wi = import ./_workload-identity.nix;
   monitoring = import ./_monitoring.nix;
+  cnpgBackup = import ./_cnpg-backup.nix;
 
   # The Grafana CR's name; the operator derives grafana-sa, grafana-service,
   # grafana-deployment, grafana-admin-credentials and the pod label
@@ -599,6 +600,8 @@ in
               size = "5Gi";
               storageClass = "ceph-block";
             };
+            # Nightly cold volume-snapshot backups (./_cnpg-backup.nix).
+            backup = cnpgBackup.spec;
             resources = {
               requests = {
                 cpu = "50m";
@@ -651,6 +654,11 @@ in
         (monitoring.cnpgPodMonitor {
           name = "grafana-db";
           inherit namespace;
+        })
+        (cnpgBackup.scheduledBackup {
+          name = "grafana-db";
+          inherit namespace;
+          minute = 10;
         })
       ];
 
