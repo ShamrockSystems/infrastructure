@@ -716,7 +716,37 @@ func (s *InternalServer) handleRunnerPRs(w http.ResponseWriter, r *http.Request)
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.closeMergedFromProbe(r.Context(), req)
 	writeJSON(w, http.StatusOK, res)
+}
+
+// closeMergedFromProbe closes the tickets whose PR the probe found merged,
+// as the pull_request.closed webhook would have. MarkMerged does nothing
+// unless the ticket is still in review with that PR, so a webhook that
+// already closed it makes this a no-op. A ticket of another project is
+// ignored.
+func (s *InternalServer) closeMergedFromProbe(ctx context.Context, req model.PRReport) {
+	if s.lifecycle == nil || len(req.Merged) == 0 {
+		return
+	}
+	project, err := s.store.GetProjectBySlug(ctx, req.Project)
+	if err != nil {
+		return
+	}
+	for _, m := range req.Merged {
+		t, err := s.store.GetTicketByKey(ctx, m.TicketKey)
+		if err != nil || t.ProjectID != project.ID {
+			continue
+		}
+		closed, err := s.lifecycle.MarkMerged(ctx, m.TicketKey, m.PRURL)
+		if err != nil {
+			slog.Warn("runner: pr probe: closing merged ticket failed", "ticket", m.TicketKey, "pr", m.PRURL, "err", err)
+			continue
+		}
+		if closed {
+			slog.Info("runner: pr probe closed a merged ticket its webhook missed", "ticket", m.TicketKey, "pr", m.PRURL)
+		}
+	}
 }
 
 // noteTicket posts a system note to a ticket's thread via lifecycle (which

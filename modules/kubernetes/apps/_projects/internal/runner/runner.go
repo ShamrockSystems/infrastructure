@@ -1626,7 +1626,7 @@ type sweepTicket struct {
 // it. st is its ticket's state, known false if the server doesn't know the
 // ticket. prState looks up an in_review ticket's PR (OPEN, MERGED, CLOSED);
 // only CLOSED (closed without merging) removes the worktree: a MERGED PR's
-// ticket is left to the signed/recovered webhook's MarkMerged path, and its
+// ticket is closed by MarkMerged (from the webhook or the PR probe), and its
 // worktree goes once the ticket is done.
 func sweepReason(wt workspace.Worktree, st sweepTicket, known bool, now time.Time, prState func(prURL string) string) string {
 	stale := now.Sub(wt.Touched) > workspace.StaleAfter
