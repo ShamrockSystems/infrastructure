@@ -60,6 +60,14 @@
 # (./kyverno.nix); like the PodMonitor, a first sync before it exists
 # lands on a retry.
 #
+# The operator looks for the VolumeSnapshot CRDs (./snapshot-controller.nix)
+# only when it starts: started without them, its webhook rejects every
+# snapshot Backup and ScheduledBackup ("missing VolumeSnapshot CRD ...
+# please restart it"). On hellebore it had run since 12-03 and the CRDs came
+# on 12-04, so the ScheduledBackups failed to sync until a `kubectl -n
+# cnpg-system rollout restart deploy/cnpg` on 2026-12-19. On a fresh
+# cluster, restart it once the snapshot controller's CRDs exist.
+#
 # Version: chart 0.29.2, operator 1.30.2 (2026-11-17).
 {
   den.aspects.cnpg.k8s =
