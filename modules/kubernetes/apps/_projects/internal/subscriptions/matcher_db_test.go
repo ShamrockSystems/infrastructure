@@ -899,3 +899,102 @@ func TestSubscriptionsAgainstPostgres(t *testing.T) {
 		t.Fatalf("LISTEN delivery calls = %+v, want 1 test.listen (poll interval was an hour)", calls)
 	}
 }
+
+// TestMatcherDeadLettersAgainstPostgres: a delivery whose Action keeps
+// failing holds the global cursor for MaxDeliveryAttempts scans, then is
+// skipped alone; the event's other subscriptions still deliver.
+func TestMatcherDeadLettersAgainstPostgres(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.New(t)
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SeedDefaults(ctx, pool, db.SeedConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	principal, err := st.CreatePrincipal(ctx, model.Principal{
+		Kind: model.PrincipalWorkload, Issuer: "https://id.example/realms/test", Subject: "workload:dead",
+		Azp: "dead", DisplayName: "Dead letters", TrustTier: model.TrustInternal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := st.CreateProject(ctx, "dead", "DEAD", "Dead letters", "", &principal.ID, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTicket(ctx, store.CreateTicketParams{ProjectID: proj.ID, Title: "t", Status: model.StatusReady, SourceTrust: model.TrustInternal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newSub := func(note string) subscriptions.Subscription {
+		t.Helper()
+		run, err := st.CreateRun(ctx, model.AgentRun{ProjectID: proj.ID, TicketID: &tk.ID, AssumedRole: "worker", Backend: "qwen:high", Prompt: "w", Status: model.RunWorking})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := st.CreateSubscription(ctx, store.CreateSubscriptionParams{
+			ProjectID: proj.ID, Filter: subscriptions.Filter{Types: []string{"test.dead"}, Project: proj.Slug},
+			OwnerKind: subscriptions.OwnerRun, RunID: run.ID, CreatedBy: principal.ID,
+			ExpiresAt: time.Now().Add(time.Hour), Note: note,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sub
+	}
+	bad, good := newSub("bad"), newSub("good")
+	var mu sync.Mutex
+	delivered := map[string]int{}
+	matcher := subscriptions.NewMatcher(pool, subscriptions.ActionFunc(func(ctx context.Context, tx pgx.Tx, sub subscriptions.Subscription, ev events.Event) error {
+		if ev.Type != "test.dead" {
+			return nil
+		}
+		if sub.ID == bad.ID {
+			// A failed statement aborts the transaction: the savepoint
+			// must bring it back for the other delivery.
+			_, err := tx.Exec(ctx, `SELECT 1/0`)
+			return err
+		}
+		mu.Lock()
+		delivered[sub.ID]++
+		mu.Unlock()
+		return nil
+	}))
+	if _, err := matcher.ProcessPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := events.Emit(ctx, tx, events.Event{Type: "test.dead", Source: events.SourceProjects, ProjectID: proj.ID, TrustTier: model.TrustInternal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < subscriptions.MaxDeliveryAttempts; i++ {
+		if _, err := matcher.ProcessPending(ctx); err == nil {
+			t.Fatalf("scan %d passed a failing delivery", i)
+		}
+	}
+	if _, err := matcher.ProcessPending(ctx); err != nil {
+		t.Fatalf("scan after %d attempts: %v", subscriptions.MaxDeliveryAttempts, err)
+	}
+	var cur int64
+	if err := pool.QueryRow(ctx, `SELECT last_seq FROM event_cursors WHERE consumer = $1`, subscriptions.MatcherConsumer).Scan(&cur); err != nil || cur < ev.Seq {
+		t.Fatalf("cursor %d not past event %d: %v", cur, ev.Seq, err)
+	}
+	if delivered[good.ID] == 0 || delivered[bad.ID] != 0 || matcher.DeadLetters() != 1 {
+		t.Fatalf("delivered=%v dead=%d", delivered, matcher.DeadLetters())
+	}
+	if g, _ := st.GetSubscription(ctx, good.ID); g.Status != subscriptions.StatusFired {
+		t.Fatalf("good subscription: %+v", g)
+	}
+	if b, _ := st.GetSubscription(ctx, bad.ID); b.Status != subscriptions.StatusOpen {
+		t.Fatalf("dead-lettered subscription changed: %+v", b)
+	}
+}
