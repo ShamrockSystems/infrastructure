@@ -81,9 +81,10 @@ type mcpHTTPResult struct {
 }
 
 // retryDisposition is why an attempt failed. Only retryPreSend and retryStatus
-// are retried for every tool: the former never sent the tool request, and the
-// latter are the transient gateway statuses the ticket asks to retry. An
-// ambiguous post-send failure is retried only for tools whose repeat is safe.
+// are retried for every tool: both mean the tool request was never sent
+// (retryStatus is a gateway status while fetching the run's token). An
+// ambiguous failure after the tool request went out, a gateway status
+// included, is retried only for tools whose repeat is safe.
 type retryDisposition int
 
 const (
@@ -109,10 +110,13 @@ var readOnlyMCPTools = map[string]bool{
 	"get_capacity":            true,
 	"get_run":                 true,
 	"get_orchestration_brief": true,
+	"list_events":             true,
+	"list_subscriptions":      true,
 }
 
 // idempotentMCPTools are the mutating tools whose repeat is safe after an
-// ambiguous post-send failure. finish_run becomes idempotent in INFRA-18-A;
+// ambiguous post-send failure (a dropped connection or a gateway 502/503/504
+// after the request went out). finish_run becomes idempotent in INFRA-18-A;
 // a server response saying the run is already closed is still final and must
 // not be retried or allowed to overwrite the watchdog's outcome.
 var idempotentMCPTools = map[string]bool{
@@ -120,6 +124,8 @@ var idempotentMCPTools = map[string]bool{
 	"claim_ticket":   true,
 	"release_ticket": true,
 	"cancel_wait":    true,
+	"add_dependency": true,
+	"set_parent":     true,
 }
 
 func toolAllowsAmbiguousRetry(name string) bool {
@@ -364,9 +370,14 @@ func (b *StdioBridge) postMCP(ctx context.Context, endpoint string, payload []by
 			if msg == "" && readErr != nil {
 				msg = readErr.Error()
 			}
+			// A gateway status does not say whether the server ran the
+			// call: a proxy answers 502/504 (or 503 while the pod goes
+			// away) after the handler may have committed. So it is
+			// ambiguous, retried only for read-only and idempotent tools;
+			// retrying create_ticket or dispatch_run made duplicates.
 			return attemptOutcome{
 				err:  &httpStatusError{Code: resp.StatusCode, Body: msg},
-				kind: retryStatus,
+				kind: retryAmbiguous,
 			}
 		}
 		if readErr != nil {
@@ -611,8 +622,8 @@ func (b *StdioBridge) writeJSONRPCError(mu *sync.Mutex, out io.Writer, rawReq []
 // agent whose harness can't reach the MCP tools (`project-mcp call ...`).
 // It prints the tool's text output and fails if the tool reported an error.
 // Transient failures are retried within the bridge's budget; an ambiguous
-// post-send failure is retried only for read-only tools and the idempotent
-// finish_run, claim_ticket and release_ticket.
+// post-send failure or gateway status is retried only for read-only tools
+// and the idempotent ones (idempotentMCPTools).
 func (b *StdioBridge) CallTool(ctx context.Context, name string, args json.RawMessage, out io.Writer) error {
 	if len(bytes.TrimSpace(args)) == 0 {
 		args = json.RawMessage(`{}`)

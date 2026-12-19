@@ -325,25 +325,42 @@ func TestCallToolRetriesAmbiguousErrorOnlyForSafeTools(t *testing.T) {
 
 func TestCallToolRetriesGatewayStatuses(t *testing.T) {
 	setTestToken(t)
+	// A gateway status can come after the server ran the call, so only a
+	// read-only or idempotent tool is sent again; a second create_ticket
+	// would make a duplicate ticket.
 	for _, code := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
-		t.Run(fmt.Sprint(code), func(t *testing.T) {
-			var hits atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if hits.Add(1) == 1 {
-					http.Error(w, "restarting", code)
+		for _, tc := range []struct {
+			tool  string
+			retry bool
+		}{
+			{"get_ticket", true},
+			{"finish_run", true},
+			{"create_ticket", false},
+			{"dispatch_run", false},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", code, tc.tool), func(t *testing.T) {
+				var hits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if hits.Add(1) == 1 {
+						http.Error(w, "restarting", code)
+						return
+					}
+					mcpOKHandler("ok")(w, r)
+				}))
+				defer srv.Close()
+				bridge := newRetryTestBridge(srv.URL, nil)
+				err := bridge.CallTool(context.Background(), tc.tool, json.RawMessage(`{}`), io.Discard)
+				if tc.retry {
+					if err != nil || hits.Load() != 2 {
+						t.Fatalf("HTTP %d %s: err=%v attempts=%d, want a retry that succeeds", code, tc.tool, err, hits.Load())
+					}
 					return
 				}
-				mcpOKHandler("ok")(w, r)
-			}))
-			defer srv.Close()
-			bridge := newRetryTestBridge(srv.URL, nil)
-			if err := bridge.CallTool(context.Background(), "create_ticket", json.RawMessage(`{}`), io.Discard); err != nil {
-				t.Fatalf("expected retry on HTTP %d to succeed: %v", code, err)
-			}
-			if hits.Load() != 2 {
-				t.Fatalf("HTTP %d: expected 2 attempts, got %d", code, hits.Load())
-			}
-		})
+				if err == nil || hits.Load() != 1 {
+					t.Fatalf("HTTP %d %s: err=%v attempts=%d, want one attempt and an error", code, tc.tool, err, hits.Load())
+				}
+			})
+		}
 	}
 }
 
