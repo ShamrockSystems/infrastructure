@@ -113,6 +113,9 @@ type Workspace struct {
 	Scratch bool
 	Review  bool   // a detached checkout of a PR head
 	PR      string // its number
+	// Main is a detached checkout of origin/<Base> for an orchestrator
+	// pass, to read the repository, removed when the run ends.
+	Main bool
 }
 
 var (
@@ -167,7 +170,7 @@ func (m *Manager) Prepare(ctx context.Context, s Spec) (Workspace, error) {
 	if s.TicketKey != "" && !keyRe.MatchString(s.TicketKey) {
 		return Workspace{}, fmt.Errorf("invalid ticket key %q", s.TicketKey)
 	}
-	if s.RepoURL == "" || s.Role == "orchestrator" {
+	if s.RepoURL == "" {
 		dir := filepath.Join(m.projectDir(s.Project), "scratch", short(s.RunID))
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return Workspace{}, err
@@ -191,6 +194,29 @@ func (m *Manager) Prepare(ctx context.Context, s Spec) (Workspace, error) {
 		return Workspace{}, err
 	}
 	repo := m.repoDir(s.Project)
+
+	if s.Role == "orchestrator" {
+		// A pass reads the repository to triage and write briefs. With
+		// only a scratch directory it fetched tarballs and decoded files
+		// through gh api, into GitHub's rate limits.
+		dir := filepath.Join(m.projectDir(s.Project), "main", short(s.RunID))
+		ws := Workspace{Dir: dir, Repo: s.RepoURL, Base: base, Main: true}
+		if _, err := os.Stat(dir); err == nil {
+			if _, err := m.Git(ctx, dir, "rev-parse", "--git-dir"); err == nil {
+				return ws, nil
+			}
+		}
+		if !m.refExists(ctx, repo, "refs/remotes/origin/"+base) {
+			return Workspace{}, fmt.Errorf("base branch origin/%s not found in %s", base, s.RepoURL)
+		}
+		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+			return Workspace{}, err
+		}
+		if _, err := m.Git(ctx, repo, "worktree", "add", "--detach", dir, "origin/"+base); err != nil {
+			return Workspace{}, err
+		}
+		return ws, nil
+	}
 
 	if s.Role == "reviewer" {
 		n := PRNumber(s.PRURL)
@@ -299,11 +325,11 @@ func (m *Manager) ensureClone(ctx context.Context, project, repoURL string) erro
 // Release deletes what lives only as long as its run: a scratch directory
 // or a review checkout. Worker worktrees stay for the sweep.
 func (m *Manager) Release(ctx context.Context, ws Workspace) error {
-	if (!ws.Scratch && !ws.Review) || !strings.HasPrefix(ws.Dir, m.Root+string(os.PathSeparator)) {
+	if (!ws.Scratch && !ws.Review && !ws.Main) || !strings.HasPrefix(ws.Dir, m.Root+string(os.PathSeparator)) {
 		return nil
 	}
 	err := os.RemoveAll(ws.Dir)
-	if ws.Review {
+	if ws.Review || ws.Main {
 		m.Prune(ctx)
 	}
 	return err
@@ -321,10 +347,17 @@ func (m *Manager) Locate(s Spec) (Workspace, bool) {
 	if base == "" {
 		base = "main"
 	}
-	if s.RepoURL == "" || s.Role == "orchestrator" {
+	if s.RepoURL == "" {
 		dir := filepath.Join(m.projectDir(s.Project), "scratch", short(s.RunID))
 		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
 			return Workspace{Dir: dir, Scratch: true, Repo: s.RepoURL, Base: s.BaseBranch}, true
+		}
+		return Workspace{}, false
+	}
+	if s.Role == "orchestrator" {
+		dir := filepath.Join(m.projectDir(s.Project), "main", short(s.RunID))
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return Workspace{Dir: dir, Repo: s.RepoURL, Base: base, Main: true}, true
 		}
 		return Workspace{}, false
 	}
@@ -413,7 +446,7 @@ func (m *Manager) List() (worktrees []Worktree, scratch []string) {
 			}
 			worktrees = append(worktrees, wt)
 		}
-		for _, kind := range []string{"scratch", "review"} {
+		for _, kind := range []string{"scratch", "review", "main"} {
 			scr, _ := os.ReadDir(filepath.Join(m.Root, p.Name(), kind))
 			for _, d := range scr {
 				if d.IsDir() {
