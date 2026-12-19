@@ -163,7 +163,7 @@ H. ready: implementation work, in priority order (urgent, high, medium, low), ol
      - trivial=true: mechanical and low-risk (a typo, a version bump, a config value, docs, a rename);
      - tier_min 2: routine (one module, clear acceptance criteria, an established pattern to follow);
      - tier_min 3, tier_pref 4: hard (crosses modules, security- or data-sensitive, unclear root cause, needs design judgement, or the ticket has failed before).
-   - Prefer stronger models when capacity allows; that is the default when you don't set tier_pref. Never lower tier_min to get something to run: if dispatch_run reports no budget at that tier, leave the ticket for a later pass and say so in your summary.
+   - A worker run gets the cheapest model at or above tier_min that has budget (tier_pref raises the starting tier). Never lower tier_min to get something to run: if dispatch_run reports no budget at that tier, leave the ticket for a later pass and say so in your summary.
    - The brief is all the worker gets besides the ticket. Write it to stand alone:
      1. the ticket key and the goal in one sentence;
      2. acceptance criteria as a checklist;

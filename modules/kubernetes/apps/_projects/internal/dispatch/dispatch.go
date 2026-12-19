@@ -227,7 +227,7 @@ type WindowReport struct {
 	ElapsedPct float64 `json:"elapsed_pct,omitempty"`
 }
 
-const guidance = "Choose by tier, not by model: dispatch_run with tier_min (the least strength the task needs) and, optionally, tier_pref; set trivial for mechanical work so it stays on the cheap tiers. Selection prefers the strongest model with budget. A model is unavailable when its provider's 5h window is past the reserve, a longer window is ahead of pace, or it is at its concurrency limit. If nothing at the tier you need is available, defer the ticket to a later pass instead of lowering the tier."
+const guidance = "Choose by tier, not by model: dispatch_run with tier_min (the least strength the task needs) and, optionally, tier_pref; set trivial for mechanical work so it stays on the cheap tiers. Worker runs start at tier_pref (default tier_min) and look up; reviews and passes take the strongest model with budget. A model is unavailable when its provider's 5h window is past the reserve (unless it resets within 30m), a longer window is ahead of pace (unless it resets within 24h), or it is at its concurrency limit. If nothing at the tier you need is available, defer the ticket to a later pass instead of lowering the tier."
 
 func (d *Dispatcher) Capacity(ctx context.Context) (Report, error) {
 	e, err := d.effective(ctx)
