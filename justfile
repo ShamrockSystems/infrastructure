@@ -12,6 +12,7 @@ aarch64-builder := "helianthus-oci-a1flex4-24-000"
 #   just tofu <plan|apply|show> <stack>         OpenTofu stacks (cloudflare)
 #   just mtls <key|p12|list>                    Home Assistant client certs
 #   just bao <init|rekey|unseal|root|bootstrap> OpenBao's unseal shares and login
+#   just projects <test|web-check>             Shamrock Projects (Go, web UI)
 # `just --list <module>` lists one; `just --list --list-submodules` all.
 mod arista "modules/network/arista/arista.just"
 mod easysmart "modules/network/easysmart/easysmart.just"
@@ -19,12 +20,35 @@ mod k8s "modules/kubernetes/k8s.just"
 mod tofu "modules/tofu/tofu.just"
 mod mtls "modules/tofu/cloudflare/mtls/mtls.just"
 mod bao "modules/kubernetes/apps/openbao.just"
+mod projects "modules/kubernetes/apps/_projects/projects.just"
 
 default:
     @just --list --list-submodules
 
 check:
     nix flake check
+
+# `check` where there is no aarch64 builder (herdr): evaluate everything,
+# then build every x86_64 check except the deploy effects of aarch64 hosts,
+# whose closures hold aarch64 builds; nixbot builds those. Name checks to
+# build only them: `just check-agent nixfmt host-greennet`.
+check-agent *checks:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    nix flake check --no-build
+    if [ -z "{{checks}}" ]; then
+      mapfile -t names < <(nix eval --impure --raw --expr '
+        let
+          f = builtins.getFlake "git+file://'"$PWD"'";
+          lib = f.inputs.nixpkgs.lib;
+          arm = lib.filterAttrs (_: c: c.pkgs.stdenv.hostPlatform.isAarch64) f.nixosConfigurations;
+          skip = map (h: "effect-deploy-${h}") (lib.attrNames arm);
+        in
+        lib.concatStringsSep "\n" (lib.subtractLists skip (lib.attrNames f.checks.x86_64-linux))')
+    else
+      names=({{checks}})
+    fi
+    nix build --no-link --keep-going "${names[@]/#/.#checks.x86_64-linux.}"
 
 # Build on the target without activating anything.
 build host:
