@@ -67,18 +67,18 @@ func TestLoadRunnerMaxRuntime(t *testing.T) {
 	t.Setenv("PROJECTS_RUN_WORKER_MAX", "")
 	t.Setenv("PROJECTS_RUN_ORCHESTRATOR_MAX", "")
 	cfg := LoadRunner()
-	if cfg.WorkerMaxRuntime != 24*time.Hour {
-		t.Errorf("WorkerMaxRuntime default = %v, want 24h", cfg.WorkerMaxRuntime)
+	if cfg.WorkerMaxRuntime != 3*time.Hour {
+		t.Errorf("WorkerMaxRuntime default = %v, want 3h", cfg.WorkerMaxRuntime)
 	}
 	if cfg.OrchestratorMaxRuntime != 30*time.Minute {
 		t.Errorf("OrchestratorMaxRuntime default = %v, want 30m", cfg.OrchestratorMaxRuntime)
 	}
 
-	t.Setenv("PROJECTS_RUN_WORKER_MAX", "3h")
+	t.Setenv("PROJECTS_RUN_WORKER_MAX", "5h")
 	t.Setenv("PROJECTS_RUN_ORCHESTRATOR_MAX", "45m")
 	cfg = LoadRunner()
-	if cfg.WorkerMaxRuntime != 3*time.Hour {
-		t.Errorf("WorkerMaxRuntime override = %v, want 3h", cfg.WorkerMaxRuntime)
+	if cfg.WorkerMaxRuntime != 5*time.Hour {
+		t.Errorf("WorkerMaxRuntime override = %v, want 5h", cfg.WorkerMaxRuntime)
 	}
 	if cfg.OrchestratorMaxRuntime != 45*time.Minute {
 		t.Errorf("OrchestratorMaxRuntime override = %v, want 45m", cfg.OrchestratorMaxRuntime)
@@ -86,8 +86,8 @@ func TestLoadRunnerMaxRuntime(t *testing.T) {
 
 	for _, invalid := range []string{"0", "-1h", "nonsense"} {
 		t.Setenv("PROJECTS_RUN_WORKER_MAX", invalid)
-		if got := LoadRunner().WorkerMaxRuntime; got != 24*time.Hour {
-			t.Errorf("PROJECTS_RUN_WORKER_MAX=%q: got %v, want 24h", invalid, got)
+		if got := LoadRunner().WorkerMaxRuntime; got != 3*time.Hour {
+			t.Errorf("PROJECTS_RUN_WORKER_MAX=%q: got %v, want 3h", invalid, got)
 		}
 	}
 }

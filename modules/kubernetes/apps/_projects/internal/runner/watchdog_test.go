@@ -19,6 +19,7 @@ func testRunner() *Runner {
 		WorkerMaxRuntime:       2 * time.Hour,
 		OrchestratorMaxRuntime: 30 * time.Minute,
 		StaleAdoptIdle:         30 * time.Minute,
+		StallAfter:             15 * time.Minute,
 	}}
 }
 
@@ -252,5 +253,70 @@ func TestTaskPromptExplainsWaiting(t *testing.T) {
 		if !strings.Contains(p, want) {
 			t.Fatalf("prompt lacks waiting contract %q:\n%s", want, p)
 		}
+	}
+}
+
+func TestWatchdogStalledWorkingRun(t *testing.T) {
+	r := testRunner()
+	t0 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	started := t0.Add(-30 * time.Minute)
+	ar := &activeRun{run: model.AgentRun{AssumedRole: "worker", Backend: "pi:opencode-go/deepseek-v4", StartedAt: &started}}
+	ar.activity.Counters.ToolCalls = 4
+	ar.noteProgress(t0)
+
+	if d := r.decide(ar, model.RunWorking, "", t0.Add(14*time.Minute)); d.act != actNone {
+		t.Fatalf("14m without progress: got %+v, want none", d)
+	}
+	// A tool still running (a long build) is not a stall.
+	ar.activity.Current.Kind = model.CurrentTool
+	if d := r.decide(ar, model.RunWorking, "", t0.Add(40*time.Minute)); d.act != actNone {
+		t.Fatalf("long tool call: got %+v, want none", d)
+	}
+	ar.activity.Current.Kind = model.CurrentResponding
+	d := r.decide(ar, model.RunWorking, "", t0.Add(16*time.Minute))
+	if d.act != actAbandon || !strings.Contains(d.reason, "no progress") {
+		t.Fatalf("16m without progress: got %+v, want abandon", d)
+	}
+	// A CLI without a transcript observer has no progress counters.
+	other := *ar
+	other.run.Backend = "claude"
+	if d := r.decide(&other, model.RunWorking, "", t0.Add(16*time.Minute)); d.act != actNone {
+		t.Fatalf("claude run: got %+v, want none", d)
+	}
+	// Progress restarts the clock.
+	ar.activity.Counters.ToolCalls++
+	ar.noteProgress(t0.Add(16 * time.Minute))
+	if d := r.decide(ar, model.RunWorking, "", t0.Add(20*time.Minute)); d.act != actNone {
+		t.Fatalf("after progress: got %+v, want none", d)
+	}
+}
+
+func TestWatchdogProviderErrorStreak(t *testing.T) {
+	r := testRunner()
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-10 * time.Minute)
+	quota := model.ActivityRecent{Kind: model.RecentError, Summary: "assistant error: 429 Too Many Requests: weekly usage limit reached"}
+	ar := &activeRun{run: model.AgentRun{AssumedRole: "worker", StartedAt: &started}}
+	ar.activity.Recent = []model.ActivityRecent{
+		{Kind: model.RecentTool, Tool: "bash", Summary: "ls", OK: true},
+		quota, quota,
+	}
+	ar.noteProgress(now)
+	if d := r.decide(ar, model.RunWorking, "", now); d.act != actNone {
+		t.Fatalf("two provider errors: got %+v, want none", d)
+	}
+	ar.activity.Recent = append(ar.activity.Recent, model.ActivityRecent{Kind: model.RecentNudge}, quota)
+	d := r.decide(ar, model.RunWorking, "", now)
+	if d.act != actAbandon || !strings.Contains(d.reason, "provider failed 3 times") || !strings.Contains(d.reason, "429") {
+		t.Fatalf("three provider errors: got %+v, want abandon", d)
+	}
+	// A failing tool call is the agent's business, not the provider's.
+	ar.activity.Recent = []model.ActivityRecent{
+		{Kind: model.RecentError, Tool: "bash", Summary: "curl: 403 Forbidden"},
+		{Kind: model.RecentError, Tool: "bash", Summary: "curl: 403 Forbidden"},
+		{Kind: model.RecentError, Tool: "bash", Summary: "curl: 403 Forbidden"},
+	}
+	if d := r.decide(ar, model.RunWorking, "", now); d.act != actNone {
+		t.Fatalf("tool errors: got %+v, want none", d)
 	}
 }
