@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -297,6 +298,55 @@ type activeRun struct {
 	activity     model.RunActivity
 	activityGate activityGate
 	app          string // last hc status.app, selects the screen-chrome filter
+
+	// progressKey summarises the activity counters that move only when the
+	// agent gets somewhere (a reply, a tool call, output tokens);
+	// progressAt is when it last changed. Provider errors and retries do
+	// not move it.
+	progressKey string
+	progressAt  time.Time
+}
+
+// noteProgress records the time the run's progress counters last moved.
+func (a *activeRun) noteProgress(now time.Time) {
+	c := a.activity.Counters
+	key := fmt.Sprintf("%d/%d/%d/%d", a.activity.Turn, c.AssistantMessages, c.ToolCalls, c.OutputTokens)
+	if key != a.progressKey || a.progressAt.IsZero() {
+		a.progressKey, a.progressAt = key, now
+	}
+}
+
+// providerErrorRe matches the provider failures that retrying in the same
+// session does not fix: quota and rate limits, and auth.
+var providerErrorRe = regexp.MustCompile(`(?i)\b(429|quota|rate.?limit|too many requests|insufficient|credit|billing|usage limit|401|403|unauthori[sz]ed|forbidden|invalid api key|authentication)`)
+
+// providerErrorStreak is how many provider errors in a row, as the newest
+// activity entries, close a run.
+const providerErrorStreak = 3
+
+// providerFailure returns the newest error's summary when the run's last
+// providerErrorStreak activity entries (nudges aside) are all assistant
+// errors from the provider, or "".
+func providerFailure(recent []model.ActivityRecent) string {
+	n := 0
+	newest := ""
+	for i := len(recent) - 1; i >= 0 && n < providerErrorStreak; i-- {
+		e := recent[i]
+		if e.Kind == model.RecentNudge {
+			continue
+		}
+		if e.Kind != model.RecentError || e.Tool != "" || !providerErrorRe.MatchString(e.Summary) {
+			return ""
+		}
+		if newest == "" {
+			newest = e.Summary
+		}
+		n++
+	}
+	if n < providerErrorStreak {
+		return ""
+	}
+	return newest
 }
 
 type Runner struct {
@@ -1025,6 +1075,25 @@ func (r *Runner) decide(ar *activeRun, st model.RunStatus, errMsg string, now ti
 	}
 
 	switch st {
+	case model.RunWorking:
+		// A session the provider keeps refusing, or one that shows working
+		// but gets nowhere, held its lane until the time limit (up to 1 h
+		// 51 m before). A tool still running (a long build) is progress
+		// enough; the time limit bounds it.
+		if msg := providerFailure(ar.activity.Recent); msg != "" {
+			return abandon(model.RunAbandoned, fmt.Sprintf("its model provider failed %d times in a row (%s)", providerErrorStreak, msg))
+		}
+		// Only pi's transcript observer counts progress; another CLI's
+		// counters never move, so it would always look stalled.
+		if r.cfg.StallAfter > 0 && observe.CLIForBackend(ar.run.Backend) == "pi" &&
+			!ar.progressAt.IsZero() && now.Sub(ar.progressAt) >= r.cfg.StallAfter &&
+			ar.activity.Current.Kind != model.CurrentTool && ar.activity.Current.Kind != model.CurrentCompacting {
+			reason := fmt.Sprintf("it showed as working but made no progress (no reply, tool call or output) for %s", now.Sub(ar.progressAt).Round(time.Minute))
+			if n := len(ar.activity.Recent); n > 0 && ar.activity.Recent[n-1].Kind == model.RecentError {
+				reason += "; its last event was an error: " + ar.activity.Recent[n-1].Summary
+			}
+			return abandon(model.RunAbandoned, reason)
+		}
 	case model.RunIdle:
 		if ar.idleSince.IsZero() {
 			return decision{}
@@ -1081,6 +1150,7 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 				a.app = hs.Status.App
 			}
 			r.pollActivity(ctx, a, hs)
+			a.noteProgress(now)
 		}
 
 		switch st {
@@ -1090,6 +1160,11 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 			}
 		case model.RunWorking:
 			a.idleSince = time.Time{}
+		}
+		// The stall clock counts only continuous working time: idle,
+		// blocked and parked spells (each handled on its own) restart it.
+		if st != model.RunWorking || a.waiting || a.waking {
+			a.progressAt = now
 		}
 
 		if a.ended {
@@ -1164,6 +1239,9 @@ func (r *Runner) syncActiveRuns(ctx context.Context) {
 // and removes the terminal.
 func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStatus, reason string) error {
 	slog.Info("runner: closing unreported run", "run_id", a.run.ID, "status", status, "reason", reason)
+	if state := r.worktreeState(ctx, a.ws); state != "" {
+		reason += ". " + state
+	}
 	// Post the final snapshot before closing the run: the activity endpoint
 	// ignores snapshots for ended runs.
 	if a.activity.V == 0 {
@@ -1202,6 +1280,33 @@ func (r *Runner) abandon(ctx context.Context, a *activeRun, status model.RunStat
 	r.probeAfterRun(a.run)
 	r.cleanup(ctx, a, status != model.RunLost)
 	return nil
+}
+
+// worktreeState says what an abandoned run left in its worktree, so the
+// next run (and the operator) know whether work is waiting there: the
+// branch, uncommitted files (pi's .pi/ aside) and commits on no remote
+// branch. "" for review checkouts, scratch directories and git failures.
+func (r *Runner) worktreeState(ctx context.Context, ws workspace.Workspace) string {
+	if r.ws == nil || ws.Dir == "" || ws.Review || ws.Scratch {
+		return ""
+	}
+	git := func(args ...string) (string, bool) {
+		out, err := r.ws.Git(ctx, ws.Dir, args...)
+		return strings.TrimSpace(out), err == nil
+	}
+	status, ok1 := git("status", "--porcelain", "--", ".", ":(exclude).pi")
+	unpushed, ok2 := git("rev-list", "--count", "HEAD", "--not", "--remotes=origin")
+	if !ok1 || !ok2 {
+		return ""
+	}
+	dirty := 0
+	if status != "" {
+		dirty = len(strings.Split(status, "\n"))
+	}
+	if dirty == 0 && (unpushed == "0" || unpushed == "") {
+		return fmt.Sprintf("Its worktree (branch `%s`) is clean and fully pushed.", ws.Branch)
+	}
+	return fmt.Sprintf("Its worktree %s (branch `%s`) has %d uncommitted file(s) and %s commit(s) not on any remote branch; the next run on this ticket continues there.", ws.Dir, ws.Branch, dirty, unpushed)
 }
 
 // cleanup kills and removes a run's terminal and forgets the run.
