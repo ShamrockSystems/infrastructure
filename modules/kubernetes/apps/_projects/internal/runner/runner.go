@@ -1597,11 +1597,11 @@ func (r *Runner) sweepWorkspaces(ctx context.Context) {
 		if reason == "" {
 			continue
 		}
-		// merged is always false here: the sweep no longer learns that a PR
-		// merged, so Remove salvages any commits no remote branch holds, as it
-		// always did for done, closed and stale worktrees. Remove keeps the
-		// parameter for a caller that does know (its test covers both).
-		salvage, err := r.ws.Remove(ctx, wt, false)
+		// A done ticket whose PR merged has its commits in the base branch
+		// (the remote branch may be gone), so only uncommitted changes are
+		// salvaged; otherwise any commit no remote branch holds is too.
+		merged := st.Status == model.StatusDone && st.PRURL != "" && r.prState(ctx, st.PRURL) == "MERGED"
+		salvage, err := r.ws.Remove(ctx, wt, merged)
 		if err != nil {
 			slog.Warn("runner: removing worktree failed", "dir", wt.Dir, "err", err)
 			continue

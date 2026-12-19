@@ -162,10 +162,16 @@ func TestWorktreeLifecycle(t *testing.T) {
 		t.Fatal("salvaged work not on the branch")
 	}
 
-	// A clean, fully pushed worktree leaves nothing behind.
+	// A clean, fully pushed worktree leaves nothing behind, even though the
+	// agent harness left its untracked .pi/ state in it.
 	for _, w := range wts {
 		if w.TicketKey == "INFRA-3" {
-			if salvage, err := m.Remove(ctx, w, true); err != nil || salvage != "" {
+			if err := os.MkdirAll(filepath.Join(w.Dir, ".pi"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(filepath.Join(w.Dir, ".pi", ".gitignore"), []byte("session.json\n"), 0o644)
+			os.WriteFile(filepath.Join(w.Dir, ".pi", "session.json"), []byte("{}\n"), 0o644)
+			if salvage, err := m.Remove(ctx, w, false); err != nil || salvage != "" {
 				t.Fatalf("clean remove: %q %v", salvage, err)
 			}
 		}
