@@ -240,3 +240,54 @@ func TestTakeWaited(t *testing.T) {
 		t.Fatalf("from waited_seconds: %v", b.wakeWaited)
 	}
 }
+
+// TestSteeringAckRetriedNotResent: a message delivered whose ack failed
+// comes back pending on the next poll. The runner acks it again instead
+// of sending it a second time (each resend was a full model turn), and
+// forgets it once the server stops returning it.
+func TestSteeringAckRetriedNotResent(t *testing.T) {
+	hc := &recordingHC{}
+	r := &Runner{cfg: testActivityConfig(), hc: hc, now: time.Now, active: map[string]*activeRun{}}
+	r.active["run-s"] = &activeRun{
+		run:    model.AgentRun{ID: "run-s", Backend: "qwen:high", AssumedRole: "worker", Status: model.RunWorking},
+		hcAddr: "t1", launched: true, state: model.RunIdle,
+	}
+	pending := true
+	acks, ackFails := 0, 1
+	r.apiPostFn = func(_ context.Context, path string, _ any, dst any) (int, error) {
+		switch path {
+		case "/v1/runner/steering/poll":
+			msgs := []model.SteeringMessage{}
+			if pending {
+				msgs = append(msgs, model.SteeringMessage{ID: "s-1", RunID: "run-s", Mode: model.SteerQueue, Message: "look at the thread"})
+			}
+			b, _ := json.Marshal(msgs)
+			return 200, json.Unmarshal(b, dst)
+		case "/v1/runner/steering/s-1/ack":
+			acks++
+			if ackFails > 0 {
+				ackFails--
+				return 502, nil
+			}
+			pending = false
+			return 200, nil
+		}
+		return 200, nil
+	}
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		r.processSteering(ctx)
+	}
+	sends := 0
+	for _, c := range hc.calls {
+		if strings.HasPrefix(c, "send ") {
+			sends++
+		}
+	}
+	if sends != 1 || acks != 2 {
+		t.Fatalf("sends=%d acks=%d, want 1 send and 2 acks (calls %v)", sends, acks, hc.calls)
+	}
+	if len(r.unacked) != 0 {
+		t.Fatalf("unacked not forgotten: %v", r.unacked)
+	}
+}
