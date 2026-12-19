@@ -240,7 +240,7 @@ func TestBuildBriefCIFreshness(t *testing.T) {
 		LastEventAt: &recent,
 		Status: store.CIStatus{
 			Branch: "main", State: ci.StateGreen,
-			UnknownReason: model.WebhookMissingEventsReason([]string{"check_suite"}),
+			UnknownReason: "no push to main seen",
 			UpdatedAt:     &recent,
 		},
 	}
@@ -248,8 +248,8 @@ func TestBuildBriefCIFreshness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.CI == nil || !b.CI.Stale || !strings.Contains(b.CI.UnknownReason, "check_suite") {
-		t.Fatalf("custom stale threshold / hook health CI = %+v", b.CI)
+	if b.CI == nil || !b.CI.Stale || !strings.Contains(b.CI.UnknownReason, "no push") {
+		t.Fatalf("custom stale threshold CI = %+v", b.CI)
 	}
 
 	// No event in the log at all: no baseline, no warning.

@@ -215,37 +215,3 @@ func TestPackageMakesNoGitHubCalls(t *testing.T) {
 		}
 	}
 }
-
-func TestDecideWebhookHealthReason(t *testing.T) {
-	t0 := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
-	th := Config{}.withDefaults().thresholds()
-	missing := []string{"check_run", "check_suite"}
-
-	prev := Status{Branch: "main", State: StateUnknown, WebhookMissingEvents: missing}
-	d := Decide(prev, Evaluation{}, nil, t0, th)
-	if got, want := d.Status.UnknownReason, model.WebhookMissingEventsReason(missing); got != want {
-		t.Fatalf("unknown health reason = %q, want %q", got, want)
-	}
-
-	head := Status{
-		Repo: "o/r", Branch: "main", HeadSHA: "abcdef0123", HeadAt: &t0,
-		State: StateRunning, Fingerprints: []string{}, WebhookMissingEvents: missing,
-	}
-	d = Decide(head, Evaluation{}, nil, t0, th)
-	if !strings.Contains(d.Status.UnknownReason, "check_run, check_suite") {
-		t.Fatalf("head health reason was cleared: %q", d.Status.UnknownReason)
-	}
-	// Once the hook health is healthy the reason clears on the head.
-	head.WebhookMissingEvents = []string{}
-	d = Decide(head, Evaluation{}, nil, t0, th)
-	if d.Status.UnknownReason != "" {
-		t.Fatalf("healthy unknown_reason = %q, want empty", d.Status.UnknownReason)
-	}
-	// And an unknown row with a stale health reason falls back to no-push.
-	prev.UnknownReason = model.WebhookMissingEventsReason(missing)
-	prev.WebhookMissingEvents = []string{}
-	d = Decide(prev, Evaluation{}, nil, t0, th)
-	if !strings.Contains(d.Status.UnknownReason, "no push to main") {
-		t.Fatalf("recovered unknown reason = %q, want no-push", d.Status.UnknownReason)
-	}
-}

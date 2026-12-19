@@ -316,32 +316,7 @@ func TestMarkReconciledFixtures(t *testing.T) {
 			if strings.Contains(string(normal), `"reconciled"`) {
 				t.Fatalf("normal delivery data has reconciled flag: %s", normal)
 			}
-			if !MarkReconciled(&n) {
-				t.Fatal("MarkReconciled returned false")
-			}
-			reconciled, err := json.Marshal(n.Data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var fields map[string]any
-			if err := json.Unmarshal(reconciled, &fields); err != nil {
-				t.Fatal(err)
-			}
-			if got, ok := fields["reconciled"]; !ok || got != true {
-				t.Fatalf("reconciled data = %s, want reconciled=true", reconciled)
-			}
 		})
-	}
-
-	ping, handled, err := Normalize(EventPing, readFixture(t, "ping.json"), testOperatorLogin)
-	if err != nil || !handled {
-		t.Fatalf("ping: handled=%v err=%v", handled, err)
-	}
-	if MarkReconciled(&ping) {
-		t.Fatal("MarkReconciled marked ping data")
-	}
-	if MarkReconciled(nil) {
-		t.Fatal("MarkReconciled(nil) = true")
 	}
 }
 

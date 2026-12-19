@@ -167,12 +167,8 @@ type ClarificationAnsweredData struct {
 // name (INFRA-133) for best-effort culprit mapping on merged closes. MergedAt
 // is pull_request.merged_at on merged PRs. Actor is the webhook sender login
 // (falling back to the PR author). Reason is the merge-queue removal reason
-// (bounded by normalize, INFRA-124). Reconciled marks a recovered event
-// recorded from a reconciler-requested redelivery (INFRA-93/98): merged
-// pull_request.closed is recovered by redelivering the original signed
-// payload, so merge_sha and actor are preserved and data.reconciled=true.
-// Legacy runner-reconciled:<prURL> synthetic events are historical only; no
-// producer remains.
+// (bounded by normalize, INFRA-124). Reconciled marks an event the server
+// derived from GitHub state rather than received as a webhook.
 //
 // BaseRef/BaseSHA are the PR's direct base (a lower layer's branch for a
 // stacked PR); PreviousBaseRef/PreviousBaseSHA are set on an edited base
@@ -213,8 +209,6 @@ type PullRequestMergeabilityData struct {
 }
 
 // PullRequestReviewData is the payload of github.pull_request_review.submitted.
-// Reconciled is true when the event came from a reconciler-requested webhook
-// redelivery (INFRA-93-B).
 type PullRequestReviewData struct {
 	State      string `json:"state"`
 	Reconciled bool   `json:"reconciled,omitempty"`
@@ -227,8 +221,7 @@ type PullRequestReviewData struct {
 // GitHub timestamps and details_url. QueueBranch is set when the check ran on
 // a gh-readonly-queue/<base>/pr-<N>-<sha> merge-group branch (INFRA-124), so
 // queue failures can be tied to the PR and its ticket. Build output
-// (output.text/summary/title) is never decoded into this data. Reconciled is
-// true when the event came from a reconciler-requested webhook redelivery.
+// (output.text/summary/title) is never decoded into this data.
 type CheckData struct {
 	Name        string `json:"name,omitempty"`
 	Conclusion  string `json:"conclusion,omitempty"`
@@ -243,16 +236,14 @@ type CheckData struct {
 	Reconciled  bool   `json:"reconciled,omitempty"`
 }
 
-// IssueCommentData is the payload of github.issue_comment.created. Reconciled
-// is true when the event came from a reconciler-requested webhook redelivery.
+// IssueCommentData is the payload of github.issue_comment.created.
 type IssueCommentData struct {
 	Author            string `json:"author,omitempty"`
 	AuthorAssociation string `json:"author_association,omitempty"`
 	Reconciled        bool   `json:"reconciled,omitempty"`
 }
 
-// PushData is the payload of github.push. Reconciled is true when the event
-// came from a reconciler-requested webhook redelivery.
+// PushData is the payload of github.push.
 type PushData struct {
 	Ref        string `json:"ref,omitempty"`
 	After      string `json:"after,omitempty"`
@@ -271,8 +262,8 @@ type PushData struct {
 // head where the red episode began; CulpritPR/CulpritTicket are its merged PR
 // and that PR's ticket when the merge_commit_sha is known (best effort, else
 // empty). Trigger is what caused the change: push, check_run, check_suite or
-// tick (the 60s reconciler). Reconciled is true when the triggering webhook
-// was a reconciler-requested redelivery (INFRA-93).
+// tick (the 60s reconciler). Reconciled is true when the triggering event
+// was marked reconciled.
 type CIMainChangedData struct {
 	Repo            string     `json:"repo"`
 	Branch          string     `json:"branch"`
