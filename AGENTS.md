@@ -66,8 +66,7 @@ Root: `flake.nix`; shared data `ipam/default.nix` (address plan),
   why; match `git log`.
 - **PRs:** open one for finished work without asking, with the commit's why;
   never push to `main`, merge, enqueue, arm, approve, or bypass protections:
-  the Projects runner arms reviewed PRs, the operator approves, the merge
-  queue merges; changes deploy once merged—say so while a deploy waits.
+  the operator approves and enqueues PRs, the merge queue merges; changes deploy once merged—say so while a deploy waits.
   Rebase onto `origin/main` before pushing; force-push only your own unmerged
   topic branch (`--force-with-lease`), never `main` or others'. Push after
   `nix eval` or `just build` succeeds, never secrets or decrypted output.

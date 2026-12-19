@@ -32,10 +32,6 @@ const (
 	// push events never trigger passes; only the derived ci.main.changed
 	// event does.
 	TriggerCIChanged = TriggerNotePrefix + "ci_changed"
-	// TriggerReviewLabel wakes a pass when the ticket's review-approved or
-	// changes-requested label is added (INFRA-131): the orchestrator marks the
-	// PR near-merge (ci:ready) on approval and removes the mark on changes.
-	TriggerReviewLabel = TriggerNotePrefix + "review_label"
 	// TriggerPRMergeability (INFRA-77, part E of INFRA-70): the runner's PR
 	// probe found a ticket's PR became (or stopped being) CONFLICTING, or its
 	// conflicting files changed. The store only emits the event on such a
@@ -57,7 +53,7 @@ type TriggerSpec struct {
 }
 
 // TriggerSpecs returns the orchestration event set for a project: the
-// INFRA-37 part 2 set plus the INFRA-131 near-merge/refresh wakes:
+// INFRA-37 part 2 set plus the main-CI wake:
 //   - ticket.created in triage;
 //   - run.finished (any outcome) and run.abandoned;
 //   - an operator message.posted on a needs-info/blocked ticket or the
@@ -70,8 +66,6 @@ type TriggerSpec struct {
 //     and a pass was capacity-deferred);
 //   - ci.main.changed into an actionable state (failing, effects_failing,
 //     stuck, or green from a non-green state), never raw check/push events;
-//   - ticket.updated adding review-approved or changes-requested, so the
-//     orchestrator marks the PR ci:ready or removes the mark promptly;
 //   - github.pull_request.mergeability, the probe's synthetic event
 //     (INFRA-77), so a conflict found after a merge starts a pass.
 func TriggerSpecs(projectSlug string) []TriggerSpec {
@@ -136,16 +130,6 @@ func TriggerSpecs(projectSlug string) []TriggerSpec {
 				Source:  events.SourceProjects,
 			},
 			Where: "(event.data.to in ['failing', 'effects_failing', 'stuck']) || (event.data.to == 'green' && event.data.from != 'green')",
-		},
-		{
-			Note: TriggerReviewLabel,
-			Filter: subscriptions.Filter{
-				Types:    []string{events.TypeTicketUpdated},
-				Project:  projectSlug,
-				Source:   events.SourceProjects,
-				MinTrust: model.TrustInternal,
-			},
-			Where: "has(event.data.labels_added) && ('review-approved' in event.data.labels_added || 'changes-requested' in event.data.labels_added)",
 		},
 		{
 			Note: TriggerPRMergeability,

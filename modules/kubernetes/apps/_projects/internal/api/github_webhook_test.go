@@ -647,7 +647,7 @@ func TestGitHubWebhookQueueDequeueFailureAndReplay(t *testing.T) {
 }
 
 func TestGitHubWebhookQueueDequeueMergedReasonsIgnored(t *testing.T) {
-	for _, reason := range []string{"MERGED", "ALREADY_MERGED", "already_merged"} {
+	for _, reason := range []string{"MERGE", "MERGED", "ALREADY_MERGED", "already_merged", "MANUAL", "QUEUE_CLEARED"} {
 		t.Run(reason, func(t *testing.T) {
 			st := &fakeGitHubStore{
 				project:    model.Project{ID: "proj-1", Slug: "infrastructure"},
@@ -692,6 +692,7 @@ func TestGitHubWebhookQueueClearEvents(t *testing.T) {
 		{"pull_request_synchronize.json", "d-clear-sync"},
 		{"pull_request_enqueued.json", "d-clear-enqueued"},
 		{"pull_request_closed_merged.json", "d-clear-merged"},
+		{"pull_request_closed_unmerged.json", "d-clear-closed"},
 	}
 	for _, tc := range cases {
 		body := webhookFixture(t, tc.fixture)
@@ -703,7 +704,7 @@ func TestGitHubWebhookQueueClearEvents(t *testing.T) {
 			}
 		}
 	}
-	if len(qh.clearCalls) != 3 {
+	if len(qh.clearCalls) != 4 {
 		t.Fatalf("clear calls = %v, want one per clear event and none on replays", qh.clearCalls)
 	}
 	for _, key := range qh.clearCalls {
@@ -740,15 +741,15 @@ func TestGitHubWebhookQueueFailureCheckLookupErrorStillMarks(t *testing.T) {
 	}
 }
 
-func TestQueueDequeueMergedReasons(t *testing.T) {
-	for _, reason := range []string{"MERGED", "merged", "ALREADY_MERGED", " already_merged "} {
-		if !queueDequeueMerged(reason) {
-			t.Errorf("queueDequeueMerged(%q) = false, want true", reason)
+func TestQueueDequeueFailedReasons(t *testing.T) {
+	for _, reason := range []string{"MERGE", "MERGED", "merged", "ALREADY_MERGED", " already_merged ", "MANUAL", "queue_cleared"} {
+		if queueDequeueFailed(reason) {
+			t.Errorf("queueDequeueFailed(%q) = true, want false", reason)
 		}
 	}
-	for _, reason := range []string{"", "CI_FAILURE", "CI_TIMEOUT", "MERGE_CONFLICT", "MANUAL", "QUEUE_CLEARED"} {
-		if queueDequeueMerged(reason) {
-			t.Errorf("queueDequeueMerged(%q) = true, want false", reason)
+	for _, reason := range []string{"", "CI_FAILURE", "CI_TIMEOUT", "MERGE_CONFLICT", "BRANCH_PROTECTIONS", "UNKNOWN_REMOVAL_REASON"} {
+		if !queueDequeueFailed(reason) {
+			t.Errorf("queueDequeueFailed(%q) = false, want true", reason)
 		}
 	}
 }

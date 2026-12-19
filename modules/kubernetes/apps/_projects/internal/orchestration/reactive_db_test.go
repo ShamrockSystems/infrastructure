@@ -634,13 +634,6 @@ func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		tk, err := h.st.CreateTicket(ctx, store.CreateTicketParams{
-			ProjectID: proj.ID, Title: "Near merge", Status: model.StatusReady, SourceTrust: model.TrustInternal,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		h.process()
 		for i := 1; i <= 3; i++ {
 			h.emit(events.Event{
 				Type: events.TypeGithubPullRequestClosed, Source: events.SourceGitHub,
@@ -657,12 +650,9 @@ func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
 				Data:      events.PullRequestReviewData{State: "APPROVED"},
 			})
 		}
-		if _, err := h.st.UpdateTicket(ctx, tk.ID, store.UpdateTicketParams{Labels: []string{"review-approved"}, HasLabels: true}, nil, "system"); err != nil {
-			t.Fatal(err)
-		}
 		h.process()
-		if count, due, _, ok := h.pending(proj.ID); !ok || count != 6 || !due.Equal(h.now.Add(CoalesceQuiet)) {
-			t.Fatalf("after merge/review burst: count=%d due=%v ok=%v, want 6 due %v", count, due, ok, h.now.Add(CoalesceQuiet))
+		if count, due, _, ok := h.pending(proj.ID); !ok || count != 5 || !due.Equal(h.now.Add(CoalesceQuiet)) {
+			t.Fatalf("after merge/review burst: count=%d due=%v ok=%v, want 5 due %v", count, due, ok, h.now.Add(CoalesceQuiet))
 		}
 		if n := h.reactorOnce(); n != 0 {
 			t.Fatalf("queued %d passes before quiet elapsed", n)
@@ -684,7 +674,7 @@ func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
 		if pass.ID == "" {
 			t.Fatalf("no queued pass among %+v", runs)
 		}
-		for _, want := range []string{events.TypeGithubPullRequestClosed, events.TypeGithubPullRequestReviewSubmitted, events.TypeTicketUpdated, tk.Key} {
+		for _, want := range []string{events.TypeGithubPullRequestClosed, events.TypeGithubPullRequestReviewSubmitted} {
 			if !strings.Contains(pass.Agenda, want) {
 				t.Fatalf("coalesced agenda lacks %q:\n%s", want, pass.Agenda)
 			}
@@ -789,9 +779,6 @@ func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
 		}
 		if _, ok := byNote[TriggerCIChanged]; ok && byNote[TriggerCIChanged].AfterSeq != latest {
 			t.Fatalf("ci trigger starts at %d, want latest %d", byNote[TriggerCIChanged].AfterSeq, latest)
-		}
-		if _, ok := byNote[TriggerReviewLabel]; !ok {
-			t.Fatal("review-label ticket.updated trigger missing after sync")
 		}
 		if kept, ok := byNote[TriggerPRClosed]; !ok || kept.ID != keepPR.ID || kept.AfterSeq != keepPR.AfterSeq {
 			t.Fatalf("unchanged trigger recreated: %+v, want id %s after %d", kept, keepPR.ID, keepPR.AfterSeq)

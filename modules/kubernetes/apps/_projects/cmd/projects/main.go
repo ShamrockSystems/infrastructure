@@ -246,10 +246,6 @@ func runServe(ctx context.Context) {
 	} else {
 		slog.Warn("main CI state disabled: PROJECTS_CI_APP_ID not set")
 	}
-	internalSrv.ConfigureAutoMergeArming(cfg.ArmAutoMerge)
-	if cfg.ArmAutoMerge {
-		slog.Info("merge-queue auto-merge arming enabled")
-	}
 
 	errs := make(chan error, 2)
 	uiHTTP := &http.Server{Addr: cfg.UIListen, Handler: uiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}

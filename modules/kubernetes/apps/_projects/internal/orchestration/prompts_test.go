@@ -143,63 +143,6 @@ func TestOrchestratorPromptReportsOnce(t *testing.T) {
 	}
 }
 
-// TestOrchestratorPromptNearMergeRefresh covers INFRA-131: the prompt's
-// near-merge / refresh step sits after the brief steps (before Finish),
-// reads stored PR fields, marks approved PRs ci:ready as shamrock-agents,
-// removes the mark on changes-requested, relies on nixbot's automatic
-// near-merge refresh after a main move and posts /refresh only for a
-// specific PR when needed, without approving, merging, force-pushing or
-// fanning out over all open PRs.
-func TestOrchestratorPromptNearMergeRefresh(t *testing.T) {
-	p := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
-	iBacklog := strings.Index(p, "J. backlog (whenever the pass has spare capacity)")
-	iK := strings.Index(p, "K. near_merge_refresh:")
-	iFinish := strings.Index(p, "## 3. Finish")
-	if iBacklog < 0 || iK < 0 || iFinish < 0 || !(iBacklog < iK && iK < iFinish) {
-		t.Fatalf("near-merge step must sit between backlog and Finish: J=%d K=%d Finish=%d", iBacklog, iK, iFinish)
-	}
-	section := p[iK:iFinish]
-	for _, want := range []string{
-		"github_labels",
-		"pr.number",
-		"head_sha", "base_sha", "mergeable", "draft",
-		"ticket.updated adding review-approved",
-		"github.pull_request_review.submitted with state APPROVED",
-		"review-approved",
-		"non-draft",
-		"gh pr edit <n> --repo ShamrockSystems/infrastructure --add-label ci:ready",
-		"shamrock-agents",
-		"changes-requested",
-		"gh pr edit <n> --repo ShamrockSystems/infrastructure --remove-label ci:ready",
-		"ci.main.changed reaching green on the default branch",
-		"automatic near-merge refresh",
-		`mode "near"`,
-		"Never fan out /refresh over all open PRs",
-		"gh pr comment <n> --repo ShamrockSystems/infrastructure --body /refresh",
-		"not marked ci:ready",
-		"last refresh failed",
-		"explicitly requested",
-		"POST /api/repos/github/ShamrockSystems/infrastructure/pulls/<n>/refresh",
-		"Never approve, merge, enqueue, arm, force-push, or edit protections",
-		"another ticket's PR",
-		"Report every label added/removed and every /refresh comment",
-	} {
-		if !strings.Contains(section, want) {
-			t.Fatalf("near-merge/refresh step lacks %q:\n%s", want, section)
-		}
-	}
-	// The stored PR fields are described in the read-state and finish summary.
-	for _, want := range []string{
-		"near_merge (review-approved in-review PRs)",
-		"stored pr summary (number, head/base SHA, draft, mergeable, github_labels)",
-		"PR near-merge/refresh:",
-	} {
-		if !strings.Contains(p, want) {
-			t.Fatalf("orchestrator prompt lacks %q", want)
-		}
-	}
-}
-
 // TestOrchestratorPromptCIMainStep covers INFRA-138 (INFRA-71-E): the CI on
 // main step comes first in section 2, acts only on brief.ci, files at most
 // one urgent triage ci-main ticket per pass with fingerprint lines and
@@ -278,8 +221,8 @@ func TestReviewPrompt(t *testing.T) {
 
 // TestPromptsMergeQueuePolicy covers INFRA-127: the orchestrator, worker and
 // review prompts share the merge-queue sentence (agents never merge, enqueue,
-// arm or approve; the Projects runner arms reviewed PRs, the operator
-// approves, the merge queue merges).
+// arm or approve; the operator approves and enqueues, the merge queue
+// merges).
 func TestPromptsMergeQueuePolicy(t *testing.T) {
 	orch := RenderOrchestratorPrompt(DefaultOrchestratorPrompt, "infrastructure", 6, 2)
 	worker := WorkerPrompt(model.Ticket{Key: "INFRA-9", Title: "x"})
@@ -291,8 +234,7 @@ func TestPromptsMergeQueuePolicy(t *testing.T) {
 	})
 	for name, p := range map[string]string{"orchestrator": orch, "worker": worker, "review": review, "delta review": delta} {
 		for _, want := range []string{
-			"the Projects runner arms reviewed PRs",
-			"operator approves",
+			"operator approves and enqueues",
 			"merge queue merges",
 		} {
 			if !strings.Contains(p, want) {

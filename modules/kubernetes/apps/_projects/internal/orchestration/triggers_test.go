@@ -95,36 +95,6 @@ func TestTriggerSpecFilters(t *testing.T) {
 		t.Fatal("raw github.push matched the CI trigger")
 	}
 
-	label := triggerSpecByNote(t, TriggerReviewLabel)
-	for _, tc := range []struct {
-		name string
-		data events.TicketUpdatedData
-		want bool
-	}{
-		{"review-approved", events.TicketUpdatedData{Fields: []string{"labels"}, LabelsAdded: []string{"review-approved"}}, true},
-		{"changes-requested", events.TicketUpdatedData{Fields: []string{"labels"}, LabelsAdded: []string{"changes-requested"}}, true},
-		{"other label", events.TicketUpdatedData{Fields: []string{"labels"}, LabelsAdded: []string{"needs-info"}}, false},
-		{"removed only", events.TicketUpdatedData{Fields: []string{"labels"}, LabelsRemoved: []string{"review-approved"}}, false},
-		{"no labels field", events.TicketUpdatedData{Fields: []string{"priority"}}, false},
-	} {
-		t.Run("ticket.updated/"+tc.name, func(t *testing.T) {
-			ev := events.Event{
-				Type: events.TypeTicketUpdated, Source: events.SourceProjects, TrustTier: model.TrustInternal,
-				Subject: "INFRA-1", Data: tc.data,
-			}
-			if got := eval(t, label, ev); got != tc.want {
-				t.Fatalf("ticket.updated %s matched = %v, want %v", tc.name, got, tc.want)
-			}
-		})
-	}
-	foreignUpdated := events.Event{
-		Type: events.TypeTicketUpdated, Source: events.SourceProjects, TrustTier: model.TrustForeign,
-		Subject: "INFRA-1", Data: events.TicketUpdatedData{Fields: []string{"labels"}, LabelsAdded: []string{"review-approved"}},
-	}
-	if eval(t, label, foreignUpdated) {
-		t.Fatal("a foreign ticket.updated review-approved matched")
-	}
-
 	review := triggerSpecByNote(t, TriggerReviewVerdict)
 	for _, tc := range []struct {
 		name  string

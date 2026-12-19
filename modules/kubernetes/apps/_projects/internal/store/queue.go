@@ -4,7 +4,7 @@ package store
 // records the github.pull_request.dequeued event in the shared event log and
 // then, for a failure removal on a mapped ticket, sets the server-managed
 // queue-failed label and posts the reason to the ticket thread. Clearing the
-// label on a new head, an enqueue or a merged close goes through the same
+// label on a new head, an enqueue or any close goes through the same
 // helper as setting it, so an operator/agent edit can't leave it stuck and a
 // replay of the dequeue delivery is a no-op for the label.
 //
@@ -118,4 +118,31 @@ func (s *Store) QueueCheckFailures(ctx context.Context, ticketID string, limit i
 		}
 	}
 	return out, rows.Err()
+}
+
+// setQueueFailedLabelTx adds or removes queue-failed on the locked ticket t,
+// keeping t.Labels in step so a later reconcileLabelTx in the same
+// transaction doesn't drop the change. ServerLabels is set because the label
+// is server-managed; returns whether the labels changed.
+func setQueueFailedLabelTx(ctx context.Context, tx pgx.Tx, t *lockedTicket, want bool) (bool, error) {
+	has := slices.Contains(t.Labels, model.LabelQueueFailed)
+	if has == want {
+		return false, nil
+	}
+	labels := make([]string, 0, len(t.Labels)+1)
+	for _, l := range t.Labels {
+		if l == model.LabelQueueFailed {
+			continue
+		}
+		labels = append(labels, l)
+	}
+	if want {
+		labels = append(labels, model.LabelQueueFailed)
+	}
+	updated, err := updateTicket(ctx, tx, t.ID, UpdateTicketParams{Labels: labels, HasLabels: true, ServerLabels: true}, nil, "system")
+	if err != nil {
+		return false, err
+	}
+	t.Labels = updated.Labels
+	return true, nil
 }

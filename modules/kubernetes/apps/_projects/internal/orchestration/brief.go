@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -29,11 +28,6 @@ const (
 	LabelChangesRequested = "changes-requested"
 	LabelReviewApproved   = "review-approved"
 	LabelSwarmEligible    = "swarm-eligible"
-	// LabelNearMerge is nixbot's near-merge GitHub PR label (INFRA-130/131):
-	// the orchestrator adds it to an approved ticket's open non-draft PR so
-	// nixbot's automatic refresh picks the PR up after a green main build, and
-	// removes it on changes-requested. It is a PR label, not a ticket label.
-	LabelNearMerge = "ci:ready"
 	// LabelQueueFailed marks a ticket whose PR was removed from the merge
 	// queue for a failure (INFRA-124). The store constant is the one home;
 	// the orchestrator brief and prompt use this name.
@@ -214,7 +208,6 @@ type Brief struct {
 	Conflicted        []Item    `json:"conflicted"`
 	ConflictsManual   []Item    `json:"conflicts_manual"`
 	QueueFailed       []Item    `json:"queue_failed"`
-	NearMerge         []Item    `json:"near_merge,omitempty"`
 	StaleReviews      []Item    `json:"stale_reviews"`
 	ChangesRequested  []Item    `json:"changes_requested"`
 	Ready             []Item    `json:"ready"`
@@ -655,8 +648,8 @@ func BuildBriefWithCIStaleAfter(ctx context.Context, st BriefSource, projectSlug
 			}
 		case model.StatusInReview:
 			// A queue-failed ticket is listed for the orchestrator's queue
-			// step even when review-approved: the approval/auto-merge no
-			// longer stands after an ejection. Its thread's latest message
+			// step even when review-approved: the approval no longer stands
+			// after an ejection. Its thread's latest message
 			// carries the reason and failing queue checks.
 			if has(t.Labels, LabelQueueFailed) {
 				it.Why = "removed from the merge queue"
@@ -684,19 +677,7 @@ func BuildBriefWithCIStaleAfter(ctx context.Context, st BriefSource, projectSlug
 				continue
 			}
 			if has(t.Labels, LabelReviewApproved) {
-				it.Why = "near-merge: approved; PR not probed yet"
-				if pr != nil {
-					switch {
-					case pr.Draft:
-						it.Why = "near-merge: approved; PR is a draft"
-					case slices.Contains(pr.GitHubLabels, LabelNearMerge):
-						it.Why = "near-merge: PR labelled " + LabelNearMerge
-					default:
-						it.Why = "near-merge: PR missing " + LabelNearMerge
-					}
-				}
-				b.NearMerge = append(b.NearMerge, it)
-				continue
+				continue // waiting on the operator's approval
 			}
 			since := t.UpdatedAt
 			if at, err := st.LastTransitionTo(ctx, t.ID, model.StatusInReview); err == nil && at != nil {

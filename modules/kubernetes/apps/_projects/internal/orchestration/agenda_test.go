@@ -143,7 +143,7 @@ func TestTriggerSpecsCoverPlanEventSet(t *testing.T) {
 	for _, note := range []string{
 		TriggerTicketCreated, TriggerRunEnded, TriggerOperatorMessage,
 		TriggerReviewVerdict, TriggerPRClosed, TriggerCapacityChanged,
-		TriggerCIChanged, TriggerReviewLabel,
+		TriggerCIChanged,
 		TriggerPRMergeability,
 	} {
 		if _, ok := byNote[note]; !ok {
@@ -172,19 +172,11 @@ func TestTriggerSpecsCoverPlanEventSet(t *testing.T) {
 	if byNote[TriggerReviewVerdict].Filter.MinTrust != model.TrustInternal {
 		t.Fatalf("review verdict min trust = %q, want internal", byNote[TriggerReviewVerdict].Filter.MinTrust)
 	}
-	if byNote[TriggerReviewLabel].Filter.MinTrust != model.TrustInternal {
-		t.Fatalf("review label min trust = %q, want internal", byNote[TriggerReviewLabel].Filter.MinTrust)
-	}
 	ciChanged := byNote[TriggerCIChanged]
 	if len(ciChanged.Filter.Types) != 1 || ciChanged.Filter.Types[0] != events.TypeCIMainChanged ||
 		ciChanged.Filter.Source != events.SourceProjects ||
 		!strings.Contains(ciChanged.Where, "event.data.to == 'green' && event.data.from != 'green'") {
 		t.Fatalf("ci changed trigger: %+v", ciChanged)
-	}
-	reviewLabel := byNote[TriggerReviewLabel]
-	if reviewLabel.Filter.Types[0] != events.TypeTicketUpdated || reviewLabel.Filter.Source != events.SourceProjects ||
-		!strings.Contains(reviewLabel.Where, "'review-approved'") || !strings.Contains(reviewLabel.Where, "'changes-requested'") {
-		t.Fatalf("review label trigger: %+v", reviewLabel)
 	}
 	if byNote[TriggerCapacityChanged].Filter.Types[0] != events.TypeCapacityChanged {
 		t.Fatalf("capacity trigger: %+v", byNote[TriggerCapacityChanged])
