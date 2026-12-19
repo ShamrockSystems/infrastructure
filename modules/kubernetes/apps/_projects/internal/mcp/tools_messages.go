@@ -5,7 +5,6 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"shamrock.systems/projects/internal/discord"
@@ -94,7 +93,7 @@ func (s *Server) registerMessageTools() {
 	}
 	sdkmcp.AddTool(s.sdk, &sdkmcp.Tool{
 		Name:        "page_operator",
-		Description: "Ping the operator in the ticket's Discord thread (e.g. with a grants.shamrock.systems link), subject to role cooldown.",
+		Description: "Page the operator when they need to know or act (a grant to approve, a broken main, a run that can't continue): posts to the ticket's thread and pings them from the board channel. No cooldown; an identical page on the same ticket within 24h is not re-sent. For a decision, use request_clarification.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args pageArgs) (*sdkmcp.CallToolResult, any, error) {
 		c, err := requireCaller(ctx)
 		if err != nil {
@@ -107,16 +106,12 @@ func (s *Server) registerMessageTools() {
 		if err := c.RequireCap(model.CapDiscordPing, t.ProjectSlug); err != nil {
 			return errResult(err.Error())
 		}
-		ok, err := s.store.CheckAndTouchPingCooldown(ctx, t.ID, c.Role.Name, time.Duration(c.Role.PingCooldownSeconds)*time.Second)
-		if err != nil {
-			return errResult(err.Error())
-		}
-		if !ok {
-			return errResult(fmt.Sprintf("ping cooldown active (%ds) for %s on %s", c.Role.PingCooldownSeconds, c.Role.Name, t.Key))
-		}
 		pid := c.Principal.ID
 		display := fmt.Sprintf("%s [%s]", c.Principal.DisplayName, c.Role.Name)
 		body := fmt.Sprintf("[%s · %s] %s", t.Key, args.Kind, args.Summary)
+		if s.pagedRecently(ctx, t, body) {
+			return jsonResult(map[string]any{"paged": false, "why": "the same page is already on this ticket from the last 24h"})
+		}
 		var emb *discord.MessageEmbed
 		if args.URL != "" {
 			emb = &discord.MessageEmbed{
@@ -127,10 +122,11 @@ func (s *Server) registerMessageTools() {
 			}
 		}
 		if s.discord != nil {
-			msg, err := s.discord.Post(ctx, discord.PostTarget{OwnerType: model.OwnerTicket, OwnerID: t.ID}, &pid, c.Role.Name, "", display, c.Principal.TrustTier, body, true, emb)
+			msg, err := s.discord.Post(ctx, discord.PostTarget{OwnerType: model.OwnerTicket, OwnerID: t.ID}, &pid, c.Role.Name, "", display, c.Principal.TrustTier, body, false, emb)
 			if err != nil {
 				return errResult(err.Error())
 			}
+			s.pageBoard(ctx, t, "📣", fmt.Sprintf("(%s): %s", args.Kind, args.Summary))
 			return jsonResult(msg)
 		}
 		msg, err := s.store.AppendMessage(ctx, model.ChannelMessage{

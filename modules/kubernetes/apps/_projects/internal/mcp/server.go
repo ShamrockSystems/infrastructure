@@ -258,11 +258,6 @@ func (s *Server) registerOrchestrationTools() {
 			} else if n >= model.MaxOpenWaitsPerRun {
 				return errResult(fmt.Sprintf("run already has %d open waits (limit %d); cancel_wait one before asking the operator", n, model.MaxOpenWaitsPerRun))
 			}
-			if n, err := s.store.CountParkedRuns(ctx, r.ID); err != nil {
-				return errResult(err.Error())
-			} else if n >= model.MaxWarmParkedRuns {
-				return errResult(fmt.Sprintf("warm parking is full: %d runs are already parked (limit %d); finish_run or retry after one wakes", n, model.MaxWarmParkedRuns))
-			}
 			timeout = model.WaitTimeoutLimit(r.AssumedRole)
 			run = &r
 		}
@@ -285,7 +280,9 @@ func (s *Server) registerOrchestrationTools() {
 			cleanup()
 			return errResult(err.Error())
 		}
-		ping, _ := s.store.CheckAndTouchPingCooldown(ctx, t.ID, c.Role.Name, time.Duration(c.Role.PingCooldownSeconds)*time.Second)
+		// The thread gets the questions; the ping comes from the board
+		// channel's pointer line once they are posted (page.go).
+		ping := false
 		display := fmt.Sprintf("%s [%s]", c.Principal.DisplayName, c.Role.Name)
 		var posted model.ChannelMessage
 		if s.discord != nil {
@@ -309,6 +306,8 @@ func (s *Server) registerOrchestrationTools() {
 			cleanup()
 			return errResult(err.Error())
 		}
+		s.pageBoard(ctx, t, "❓", fmt.Sprintf("needs your answer to %d question(s)", len(cl.Questions)))
+		ping = s.discord != nil && s.lifecycle != nil
 
 		var sub subscriptions.Subscription
 		if run != nil {
