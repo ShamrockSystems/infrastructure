@@ -301,12 +301,16 @@ func defaultVirtualRoles() []model.VirtualRole {
 				model.CapRunStop,
 				model.CapDiscordPost,
 				model.CapDiscordPing,
+				model.CapTicketCloseDone,
 			},
 			AllowedCreateStatuses: []model.TicketStatus{model.StatusTriage, model.StatusBacklog, model.StatusReady},
 			AllowedTransitions: []model.TransitionRule{
 				{From: model.StatusTriage, To: model.StatusBacklog},
 				{From: model.StatusTriage, To: model.StatusReady},
 				{From: model.StatusTriage, To: model.StatusWontFix},
+				// A worker's agent-done ticket whose result needs nothing
+				// more (an answered investigation, nothing to change).
+				{From: model.StatusTriage, To: model.StatusDone},
 				{From: model.StatusBacklog, To: model.StatusReady},
 				{From: model.StatusReady, To: model.StatusBacklog},
 				{From: model.StatusBlocked, To: model.StatusReady},
