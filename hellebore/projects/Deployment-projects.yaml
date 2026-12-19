@@ -79,9 +79,7 @@ spec:
               value: https://project.shamrock.systems
             - name: PROJECTS_UI_LISTEN
               value: :8080
-            - name: PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS
-              value: "5"
-          image: nix:0/nix/store/6kwzjgz4d95jngdrkdn4lz5wwyj53cba-nix-image-projects.tar
+          image: nix:0/nix/store/n7jbw7xgnly3irc4y4vm91r52bppzkfr-nix-image-projects.tar
           imagePullPolicy: IfNotPresent
           livenessProbe:
             httpGet:
