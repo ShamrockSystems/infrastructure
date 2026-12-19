@@ -9,10 +9,11 @@ package orchestration
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"shamrock.systems/projects/internal/testdb"
 
 	"shamrock.systems/projects/internal/catalog"
 	"shamrock.systems/projects/internal/db"
@@ -43,12 +44,8 @@ func (r *ruleTestResolver) Resolve(ctx context.Context, req catalog.Request) (ca
 }
 
 func TestEventRulesAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownReactiveDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

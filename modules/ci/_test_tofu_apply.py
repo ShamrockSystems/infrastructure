@@ -273,7 +273,7 @@ class FakeControlPlane:
 def _write_fake_tofu(tmp: Path, record_file: Path, scenario: str) -> Path:
     script = tmp / "fake-tofu"
     script.write_text(
-        f"""#!/usr/bin/env python3
+        f"""#!{sys.executable}
 import json, os, sys
 from pathlib import Path
 

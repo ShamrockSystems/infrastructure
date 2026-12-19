@@ -1,17 +1,17 @@
 package orchestration
 
 // Reactive orchestration passes (INFRA-37-G) against a real PostgreSQL when
-// PROJECTS_TEST_DATABASE_URL is set. It builds its own throwaway database
-// when it may (CREATE DATABASE), like the other *_db_test.go suites.
+// PROJECTS_TEST_DATABASE_URL is set, in a database of its own (testdb).
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"shamrock.systems/projects/internal/testdb"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -172,12 +172,8 @@ func (h *reactiveHarness) emit(ev events.Event) {
 }
 
 func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownReactiveDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -1017,33 +1013,4 @@ func TestReactiveOrchestrationAgainstPostgres(t *testing.T) {
 			t.Fatal("switching to scheduled left a pending agenda")
 		}
 	})
-}
-
-func ownReactiveDatabase(t *testing.T, ctx context.Context, url string) *pgxpool.Pool {
-	t.Helper()
-	shared, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("projects_test_reactive_%d", time.Now().UnixNano())
-	if _, err := shared.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Logf("sharing the test database (CREATE DATABASE: %v)", err)
-		t.Cleanup(shared.Close)
-		return shared
-	}
-	cfg, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.Database = name
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-		_, _ = shared.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name)
-		shared.Close()
-	})
-	return pool
 }

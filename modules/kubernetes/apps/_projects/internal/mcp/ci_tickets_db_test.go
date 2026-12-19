@@ -11,10 +11,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"shamrock.systems/projects/internal/testdb"
 
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/db"
@@ -23,12 +24,8 @@ import (
 )
 
 func TestCITicketsToolsAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownConflictFixTestDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -281,12 +278,8 @@ func TestCITicketsToolsAgainstPostgres(t *testing.T) {
 }
 
 func TestGetTicketCISummaryAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownConflictFixTestDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

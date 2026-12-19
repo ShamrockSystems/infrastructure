@@ -11,10 +11,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"shamrock.systems/projects/internal/testdb"
 
 	"shamrock.systems/projects/internal/auth"
 	"shamrock.systems/projects/internal/catalog"
@@ -64,12 +65,8 @@ func decodeLinkTool[T any](t *testing.T, name, text string, isErr bool) T {
 }
 
 func TestTicketLinksToolsAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownConflictFixTestDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

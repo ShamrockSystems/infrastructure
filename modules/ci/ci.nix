@@ -30,6 +30,14 @@
 #                       the pi continuity extension's own node:test suite
 #                       (unit + AgentSession e2e), against nixpkgs-unstable's
 #                       pi-coding-agent, the package herdr runs.
+#   projects-go, projects-knobs
+#                       Projects' Go tests against a throwaway PostgreSQL,
+#                       with vet, gofmt and -race, and its PROJECTS_*
+#                       knob allowlist (../kubernetes/apps/_projects/
+#                       checks.nix).
+#   ci-python-tests     the unit tests of this directory's Python drivers
+#                       (_test_switch_ci.py, _test_tofu_apply.py), which
+#                       nothing ran before 2026-12-18.
 #   agent-context-budget
 #                       the herdr global agent guide (seeded as every CLI's
 #                       rules file) is <= 3 KB, and every
@@ -80,6 +88,8 @@ let
   packages = config.flake.packages.x86_64-linux;
   # herdr's flake-managed home files, for agent-context-budget.
   herdrHomeFiles = config.flake.nixosConfigurations.herdr.config.shamrock.herdr.home.files;
+
+  projectsChecks = import ../kubernetes/apps/_projects/checks.nix { inherit pkgs; };
 
   # The effects as nixbot sees them after a push to main, and the
   # derivation nixbot's effect checks built for each
@@ -157,6 +167,25 @@ in
     // {
       inherit (packages) arista-startup-config easysmart-config;
       heartbeat = (import ../aspects/services/heartbeat/_package.nix { inherit pkgs; }).test;
+      projects-go = projectsChecks.go;
+      projects-knobs = projectsChecks.knobs;
+
+      ci-python-tests =
+        pkgs.runCommand "ci-python-tests"
+          {
+            nativeBuildInputs = [ pkgs.python3 ];
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.fileFilter (f: f.hasExt "py") ./.;
+            };
+          }
+          ''
+            cp -r "$src" ci
+            chmod -R u+w ci
+            cd ci
+            python3 -m unittest discover -s . -p '_test_*.py'
+            touch "$out"
+          '';
       tofu-cloudflare = packages.tofu-cloudflare.config;
       tofu-openbao = packages.tofu-openbao.config;
 

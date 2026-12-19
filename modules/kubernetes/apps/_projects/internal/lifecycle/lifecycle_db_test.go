@@ -10,10 +10,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"shamrock.systems/projects/internal/testdb"
 
 	"shamrock.systems/projects/internal/api"
 	"shamrock.systems/projects/internal/auth"
@@ -30,16 +31,8 @@ import (
 )
 
 func TestRunLifecycleAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -481,16 +474,8 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 // recovered) github.pull_request.closed event is enough to move it to done
 // and post the system note once.
 func TestMarkMergedWithoutWorktreeAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -548,16 +533,8 @@ func TestMarkMergedWithoutWorktreeAgainstPostgres(t *testing.T) {
 // with no hc terminal, never seen by the runner, still unclaimed after two
 // minutes goes back to queued (not blocked); tracked or fresh claims stay.
 func TestSweepRequeuesOrphanedClaims(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -635,16 +612,8 @@ func TestSweepRequeuesOrphanedClaims(t *testing.T) {
 // and a retried runner abandon returns the final closed status, not the
 // pre-close active status.
 func TestCloseAtomicAndRetryIdempotentAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -890,16 +859,8 @@ func TestCloseAtomicAndRetryIdempotentAgainstPostgres(t *testing.T) {
 // PR a delta stale_review at once; and a fix-up worker on an in_review ticket
 // does the same.
 func TestConflictFixLifecycleAndDeltaReviewAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -1218,16 +1179,8 @@ func (r *recordingChannels) Post(ctx context.Context, target discord.PostTarget,
 // recorded on the board; its other post_message calls during the pass still
 // go out, and a retried finish_run adds nothing.
 func TestOrchestratorPassNotifiesOnceAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}

@@ -1,8 +1,7 @@
 package subscriptions_test
 
 // Event subscriptions and the matcher (INFRA-37-B) against a real PostgreSQL
-// when PROJECTS_TEST_DATABASE_URL is set. It builds its own throwaway database
-// when it may (CREATE DATABASE), like events_db_test.go.
+// when PROJECTS_TEST_DATABASE_URL is set, in a database of its own (testdb).
 
 import (
 	"bytes"
@@ -12,14 +11,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"shamrock.systems/projects/internal/testdb"
+
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"shamrock.systems/projects/internal/api"
 	"shamrock.systems/projects/internal/auth"
@@ -101,12 +100,8 @@ func (a *testAction) callsFor(subID string) []actionCall {
 }
 
 func TestSubscriptionsAgainstPostgres(t *testing.T) {
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool := ownDatabase(t, ctx, url)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -903,33 +898,4 @@ func TestSubscriptionsAgainstPostgres(t *testing.T) {
 	if calls := actListen.callsFor(subListen.ID); len(calls) != 1 || calls[0].eventType != "test.listen" {
 		t.Fatalf("LISTEN delivery calls = %+v, want 1 test.listen (poll interval was an hour)", calls)
 	}
-}
-
-func ownDatabase(t *testing.T, ctx context.Context, url string) *pgxpool.Pool {
-	t.Helper()
-	shared, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("projects_test_subs_%d", time.Now().UnixNano())
-	if _, err := shared.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Logf("sharing the test database (CREATE DATABASE: %v)", err)
-		t.Cleanup(shared.Close)
-		return shared
-	}
-	cfg, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.Database = name
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-		_, _ = shared.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name)
-		shared.Close()
-	})
-	return pool
 }

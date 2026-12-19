@@ -10,9 +10,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"testing"
 	"time"
+
+	"shamrock.systems/projects/internal/testdb"
 
 	"github.com/bwmarrin/discordgo"
 	"shamrock.systems/projects/internal/config"
@@ -24,16 +25,8 @@ import (
 
 func openInboundTestStore(t *testing.T) *store.Store {
 	t.Helper()
-	url := os.Getenv("PROJECTS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PROJECTS_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	pool, err := db.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	pool := testdb.New(t)
 	if err := db.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
