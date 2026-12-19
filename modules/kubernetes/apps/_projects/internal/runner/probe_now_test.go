@@ -249,8 +249,6 @@ func TestProbePRsOnlyRequestedProjects(t *testing.T) {
 				{Slug: "other", RepoURL: "https://github.com/Example/Other.git", BaseBranch: "main",
 					Targets: []model.PRProbeTarget{{Key: "OTH-1", PRURL: "https://github.com/Example/Other/pull/1"}}},
 			}}
-		case "/v1/runner/prs/arm-targets":
-			resp = map[string]any{"projects": []model.ArmTargetProject{}}
 		case "/v1/runner/prs":
 			reported = append(reported, payload.(model.PRReport).Project)
 			resp = map[string]any{"recorded": 0}

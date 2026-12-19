@@ -32,11 +32,6 @@ type Config struct {
 	// login from keys/default.nix for operator trust.
 	GitHubWebhookSecretFile string
 	GitHubOperatorLogin     string
-	// ArmAutoMerge lets the runner enable merge-queue auto-merge on
-	// reviewed agent PRs (INFRA-126), from PROJECTS_ARM_AUTO_MERGE, default
-	// false. Dormant until the operator turns it on after INFRA-121's merge
-	// queue and ruleset are live.
-	ArmAutoMerge bool
 
 	// Main-branch CI state from webhooks (INFRA-134). CIAppID is the
 	// Shamrock CI GitHub App id (keys/default.nix via PROJECTS_CI_APP_ID);
@@ -215,7 +210,6 @@ func LoadServer() Config {
 		DiscordOperatorIDs:      envList("PROJECTS_DISCORD_OPERATOR_IDS"),
 		GitHubWebhookSecretFile: os.Getenv("PROJECTS_GITHUB_WEBHOOK_SECRET_FILE"),
 		GitHubOperatorLogin:     envOr("PROJECTS_GITHUB_OPERATOR_LOGIN", ""),
-		ArmAutoMerge:            envBoolOr("PROJECTS_ARM_AUTO_MERGE", false),
 		ModelCatalog:            os.Getenv("PROJECTS_MODEL_CATALOG"),
 
 		CIAppID:             envInt64Or("PROJECTS_CI_APP_ID", 0),

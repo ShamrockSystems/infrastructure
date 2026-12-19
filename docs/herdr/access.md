@@ -71,7 +71,5 @@ statuses, settings or branch protections, and `gh` commands that need a user
 bypass actor on `main` or `manifests` and cannot approve a PR: `main` takes
 merges only through the merge queue, with the operator's approving review
 required before a PR can enter it (normal merge commits, no bypass actors on
-`main`). The Projects runner, not interactive agents, holds the merge-queue
-arming duty with the same app token: after the agent reviewer approves a PR,
-the runner enables auto-merge pinned to the reviewed head, so the operator's
-approval queues it; agents never merge, enqueue, arm or approve.
+`main`). The operator approves and enqueues PRs; agents never merge,
+enqueue, arm or approve.

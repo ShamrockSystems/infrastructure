@@ -310,7 +310,7 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 // applyGitHubQueueEffects applies what a newly recorded merge-queue PR event
 // means for its ticket: a failed dequeue adds queue-failed and posts the
 // reason (with failing queue check names and a nixbot link); a synchronize,
-// enqueue or merged close clears the label. Failures are logged and leave
+// enqueue or any close clears the label. Failures are logged and leave
 // the accepted webhook response alone because the event is already in the
 // log; the orchestrator brief and ticket label/message are the observable
 // surface.
@@ -320,20 +320,16 @@ func (s *UIServer) applyGitHubQueueEffects(ctx context.Context, st githubEventSt
 		return
 	}
 	switch n.Type {
-	case events.TypeGithubPullRequestSynchronize, events.TypeGithubPullRequestEnqueued:
+	case events.TypeGithubPullRequestSynchronize, events.TypeGithubPullRequestEnqueued,
+		events.TypeGithubPullRequestClosed:
+		// A closed PR, merged or not, is out of the queue for good.
 		if _, err := qh.ClearQueueFailed(ctx, ticket.Key); err != nil {
 			slog.Warn("github webhook: clear queue-failed failed", "ticket", ticket.Key, "err", err)
-		}
-	case events.TypeGithubPullRequestClosed:
-		if n.Merged {
-			if _, err := qh.ClearQueueFailed(ctx, ticket.Key); err != nil {
-				slog.Warn("github webhook: clear queue-failed on merge failed", "ticket", ticket.Key, "err", err)
-			}
 		}
 	case events.TypeGithubPullRequestDequeued:
 		data, _ := n.Data.(events.PullRequestData)
 		reason := data.Reason
-		if queueDequeueMerged(reason) {
+		if !queueDequeueFailed(reason) {
 			return
 		}
 		checks, err := st.QueueCheckFailures(ctx, ticket.ID, 10)
@@ -347,15 +343,17 @@ func (s *UIServer) applyGitHubQueueEffects(ctx context.Context, st githubEventSt
 	}
 }
 
-// queueDequeueMerged reports whether a pull_request.dequeued reason means the
-// PR left the queue because it merged, not because it failed. Those values
-// must not add queue-failed.
-func queueDequeueMerged(reason string) bool {
+// queueDequeueFailed reports whether a pull_request.dequeued reason means the
+// PR failed in the queue. GitHub sends MERGE (not MERGED) when the queue
+// merged it; MANUAL is the operator removing it and QUEUE_CLEARED is the
+// queue being emptied, neither of which the PR caused. Only failures add
+// queue-failed.
+func queueDequeueFailed(reason string) bool {
 	switch strings.ToUpper(strings.TrimSpace(reason)) {
-	case "MERGED", "ALREADY_MERGED":
-		return true
+	case "MERGE", "MERGED", "ALREADY_MERGED", "MANUAL", "QUEUE_CLEARED":
+		return false
 	}
-	return false
+	return true
 }
 
 func verifyGitHubSignature(header string, body, secret []byte) bool {

@@ -533,12 +533,11 @@ func TestBuildBriefQueueFailedList(t *testing.T) {
 	}
 }
 
-// TestBuildBriefNearMergeAndPRSummary covers INFRA-131: the brief exposes the
-// stored PR summary (number, head/base SHA, draft, mergeable, GitHub labels)
-// on items and lists review-approved in-review tickets under near_merge so
-// the orchestrator can mark ci:ready and decide targeted refreshes without
-// per-PR GitHub calls.
-func TestBuildBriefNearMergeAndPRSummary(t *testing.T) {
+// TestBuildBriefPRSummary: brief items carry the stored PR summary (number,
+// head/base SHA, mergeable, GitHub labels) so the orchestrator needs no
+// per-PR GitHub call, and a review-approved ticket, waiting on the operator,
+// is in no list.
+func TestBuildBriefPRSummary(t *testing.T) {
 	fs := newFakeBriefStore()
 	old := briefNow.Add(-2 * time.Hour)
 	prURL := func(n string) string { return "https://github.com/Example/Repo/pull/" + n }
@@ -552,90 +551,56 @@ func TestBuildBriefNearMergeAndPRSummary(t *testing.T) {
 		fs.transitions[tk.ID] = old
 		return tk
 	}
-	prFor := func(tk model.Ticket, number int, mergeable model.Mergeable, draft bool, labels ...string) {
-		if labels == nil {
-			labels = []string{}
-		}
+	prFor := func(tk model.Ticket, number int, labels ...string) {
 		fs.prs[tk.ID] = model.PullRequest{
 			PRURL: tk.PRURL, TicketID: tk.ID, Number: number,
 			HeadRef: "agent/" + strings.ToLower(tk.Key),
 			HeadSHA: "head-" + fmt.Sprint(number), BaseRef: "main", BaseSHA: "base-" + fmt.Sprint(number),
-			Author: AgentPRAuthor, Draft: draft, Mergeable: mergeable, GitHubLabels: labels,
+			Author: AgentPRAuthor, Mergeable: model.MergeableMergeable, GitHubLabels: labels,
 			CheckedAt: ptrTime(briefNow.Add(-time.Minute)),
 		}
 	}
 
-	marked := mk("nm-marked", "NM-1", "71", LabelReviewApproved)
-	prFor(marked, 71, model.MergeableMergeable, false, "ci:ready", "other")
-	missing := mk("nm-missing", "NM-2", "72", LabelReviewApproved)
-	prFor(missing, 72, model.MergeableMergeable, false, "needs-rebase")
-	draft := mk("nm-draft", "NM-3", "73", LabelReviewApproved)
-	prFor(draft, 73, model.MergeableMergeable, true)
-	unprobed := mk("nm-unprobed", "NM-4", "74", LabelReviewApproved)
-	stale := mk("nm-stale", "NM-5", "75")
-	prFor(stale, 75, model.MergeableMergeable, false, "ci:ready")
+	approved := mk("pr-approved", "PR-1", "71", LabelReviewApproved)
+	prFor(approved, 71, "other")
+	stale := mk("pr-stale", "PR-2", "75")
+	prFor(stale, 75, "other")
 
 	b, err := BuildBrief(context.Background(), fs, fs.project.Slug, time.Hour, DefaultConflictSettleAfter, briefNow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		key  string
-		why  string
-		want bool
-	}{
-		{marked.Key, "PR labelled ci:ready", true},
-		{missing.Key, "PR missing ci:ready", true},
-		{draft.Key, "PR is a draft", true},
-		{unprobed.Key, "PR not probed yet", false},
-	} {
-		it := findItem(b.NearMerge, tc.key)
-		if it == nil {
-			t.Fatalf("%s missing from near_merge: %+v", tc.key, b.NearMerge)
-		}
-		if !strings.Contains(it.Why, tc.why) {
-			t.Fatalf("%s why = %q, want %q", tc.key, it.Why, tc.why)
-		}
-		if (it.PR != nil) != tc.want {
-			t.Fatalf("%s pr = %+v, want populated=%v", tc.key, it.PR, tc.want)
-		}
-	}
-	it := findItem(b.NearMerge, marked.Key)
-	if it.PR.Number != 71 || it.PR.HeadSHA != "head-71" || it.PR.BaseSHA != "base-71" ||
-		it.PR.Draft || it.PR.Mergeable != model.MergeableMergeable ||
-		!slices.Equal(it.PR.GitHubLabels, []string{"ci:ready", "other"}) ||
-		!it.PR.HasGitHubLabel("ci:ready") {
-		t.Fatalf("near-merge PR summary = %+v", it.PR)
-	}
-	// Non-approved in-review items carry the stored PR summary too.
-	staleItem := findItem(b.StaleReviews, stale.Key)
-	if staleItem == nil || staleItem.PR == nil || staleItem.PR.Number != 75 ||
-		!slices.Equal(staleItem.PR.GitHubLabels, []string{"ci:ready"}) {
-		t.Fatalf("stale_reviews PR summary = %+v", staleItem)
-	}
-	// The fields survive JSON for the orchestrator's MCP response.
+	// An approved ticket waits on the operator and is in no list.
 	raw, err := json.Marshal(b)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strings.Contains(string(raw), approved.Key) {
+		t.Fatalf("approved ticket listed in the brief: %s", raw)
+	}
+	staleItem := findItem(b.StaleReviews, stale.Key)
+	if staleItem == nil || staleItem.PR == nil || staleItem.PR.Number != 75 ||
+		staleItem.PR.HeadSHA != "head-75" || staleItem.PR.BaseSHA != "base-75" ||
+		staleItem.PR.Mergeable != model.MergeableMergeable ||
+		!slices.Equal(staleItem.PR.GitHubLabels, []string{"other"}) {
+		t.Fatalf("stale_reviews PR summary = %+v", staleItem)
+	}
+	// The fields survive JSON for the orchestrator's MCP response.
 	var got struct {
-		NearMerge []struct {
+		StaleReviews []struct {
 			PR struct {
 				Number       int      `json:"number"`
 				HeadSHA      string   `json:"head_sha"`
-				BaseSHA      string   `json:"base_sha"`
-				Mergeable    string   `json:"mergeable"`
 				GitHubLabels []string `json:"github_labels"`
 			} `json:"pr"`
-		} `json:"near_merge"`
+		} `json:"stale_reviews"`
 	}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got.NearMerge) == 0 || got.NearMerge[0].PR.Number != 71 || got.NearMerge[0].PR.HeadSHA != "head-71" ||
-		got.NearMerge[0].PR.BaseSHA != "base-71" || got.NearMerge[0].PR.Mergeable != "MERGEABLE" ||
-		len(got.NearMerge[0].PR.GitHubLabels) != 2 || got.NearMerge[0].PR.GitHubLabels[0] != "ci:ready" {
-		t.Fatalf("brief JSON near_merge: %s", raw)
+	if len(got.StaleReviews) != 1 || got.StaleReviews[0].PR.Number != 75 || got.StaleReviews[0].PR.HeadSHA != "head-75" ||
+		len(got.StaleReviews[0].PR.GitHubLabels) != 1 {
+		t.Fatalf("brief JSON stale_reviews: %s", raw)
 	}
 }
 

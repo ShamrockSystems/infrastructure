@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"slices"
 	"strings"
 	"time"
 
@@ -200,14 +199,6 @@ func (a *TriggerAction) Deliver(ctx context.Context, tx pgx.Tx, sub subscription
 		// running/unknown transitions or a green->green echo.
 		var d events.CIMainChangedData
 		if !decodeEventData(ev, &d) || !ciTransitionActionable(d) {
-			return nil
-		}
-	case TriggerReviewLabel:
-		// Only the review-approved / changes-requested label additions are
-		// near-merge signals; other ticket edits stay out of the agenda.
-		var d events.TicketUpdatedData
-		if !decodeEventData(ev, &d) ||
-			(!slices.Contains(d.LabelsAdded, LabelReviewApproved) && !slices.Contains(d.LabelsAdded, LabelChangesRequested)) {
 			return nil
 		}
 	}

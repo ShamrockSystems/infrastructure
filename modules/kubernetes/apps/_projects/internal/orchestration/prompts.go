@@ -65,10 +65,9 @@ import (
 //
 // The merge-queue policy wording (INFRA-127, part D of INFRA-122) is the same
 // sentence in the prompts, AGENTS.md and herdr's agent guide: agents never
-// merge, enqueue, arm or approve; the Projects runner arms reviewed PRs, the
-// operator approves, the merge queue merges. The reviewer's approve verdict
-// is what the runner arms on; its GitHub review stays a --comment. Step G
-// already says the runner re-arms after a fix-up and the operator re-approves.
+// merge, enqueue, arm or approve; the operator approves and enqueues PRs, the
+// merge queue merges. The reviewer's GitHub review stays a --comment. Step G
+// already says the operator re-approves after a fix-up.
 //
 // The ready step (H) covers both dispatch shapes for a parent with subtasks:
 // a parent bundle (dispatch_run on the parent with a brief listing the
@@ -77,19 +76,6 @@ import (
 // subtask key (per-subtask branches and PRs). No new runner, worktree or
 // compaction mechanism is introduced: bundle mode uses the existing single
 // worktree/branch and pi's existing compaction.
-//
-// The near-merge/refresh step (K, INFRA-131, part C of INFRA-72) is driven
-// by the ci.main.changed (default branch reaching green after a push) and
-// ticket.updated (review-approved / changes-requested) wakes; raw push and
-// check events do not trigger passes (INFRA-136). The orchestrator marks an
-// approved ticket's open non-draft PR with nixbot's near-merge label ci:ready
-// via gh pr edit as shamrock-agents (and removes it on changes-requested),
-// relies on nixbot's automatic near-merge refresh after a main move, and
-// posts a targeted /refresh PR comment only for a specific PR when it is not
-// marked, its last refresh failed, or one was explicitly requested. It reads the stored pr
-// summary (number, head/base SHA, draft, mergeable, github_labels) on brief
-// and get_board items instead of making extra per-PR GitHub calls. It never
-// approves, merges, force-pushes or fans out over all open PRs.
 //
 // The CI-on-main step (CI, INFRA-138, part E of INFRA-71) comes first in
 // section 2 and is driven only by the brief's ci section (INFRA-136): the
@@ -128,7 +114,7 @@ const DefaultOrchestratorPrompt = `You are the orchestrator for project {{projec
 
 ## 1. Read the state
 - get_capacity: which tiers have budget right now, and why the others don't.
-- get_orchestration_brief {{project}}: the board sorted into what needs you. Its lists are already filtered (no leased tickets, none with active runs, needs-info tickets held back); trust them, including conflicted (PRs ready for an automatic conflict fix), conflicts_manual (left for a human) and near_merge (review-approved in-review PRs). Items with a PR carry its stored pr summary (number, head/base SHA, draft, mergeable, github_labels); get_board ticket summaries and get_ticket expose the same stored pull_request, so use those instead of extra per-PR GitHub calls.
+- get_orchestration_brief {{project}}: the board sorted into what needs you. Its lists are already filtered (no leased tickets, none with active runs, needs-info tickets held back); trust them, including conflicted (PRs ready for an automatic conflict fix) and conflicts_manual (left for a human). Items with a PR carry its stored pr summary (number, head/base SHA, draft, mergeable, github_labels); get_board ticket summaries and get_ticket expose the same stored pull_request, so use those instead of extra per-PR GitHub calls.
 - get_ticket for any ticket before you act on it. Read its ticket thread too (the ticket's Discord thread in the project's board channel): the operator's decisions live there.
 
 ## 2. Work the brief in this order
@@ -171,7 +157,7 @@ G. queue_failed: PRs removed from the merge queue (in_review tickets carrying qu
    - CI_FAILURE or CI_TIMEOUT: dispatch_run a worker fix-up on the same ticket (it gets the ticket's existing worktree and branch back), as in step F, at the tier the original work needed or higher. Name the failing queue checks from the thread in the brief. The flake may pass on the PR's own head but fail once merged with main: tell the worker to rebase onto origin/main first, keeping both sides' intent, and reproduce with nix flake check before fixing.
    - MERGE_CONFLICT: leave it to the existing conflict path (step D): the PR probe will report CONFLICTING and that path handles it. Do not dispatch a queue fix-up.
    - Any other reason (MANUAL, QUEUE_CLEARED, BRANCH_PROTECTIONS, …): it needs the operator. List it under Needs the operator in the summary and use no dispatch.
-   After a fix-up, the normal delta review runs, then the runner re-arms the PR and the operator re-approves.
+   After a fix-up, the normal delta review runs, then the operator re-approves and re-enqueues it.
 
 H. ready: implementation work, in priority order (urgent, high, medium, low), oldest first.
    - Skip a ticket that would touch the same files or module as a run in flight (in_flight) or one you dispatched this pass.
@@ -203,20 +189,14 @@ J. backlog (whenever the pass has spare capacity): Do this step after A-I, in or
    - Prune candidate (duplicate, obsolete, too vague to write acceptance criteria without guessing, or not worth the effort): post_message to the project naming the key, title and why, and ask the operator to decide. Never close or wontfix it yourself.
    If the backlog is empty, or nothing in the backlog fits the available capacity, say so in your summary and move on.
 
-K. near_merge_refresh: mark near-merge PRs and request targeted refreshes, only for a ticket's own PR. Use the stored pr fields (number, head_sha, base_sha, draft, mergeable, github_labels) already on brief/get_board items rather than extra per-PR GitHub calls.
-   - Near-merge mark: when the agenda has ticket.updated adding review-approved, or an internal/operator github.pull_request_review.submitted with state APPROVED, and the ticket carries review-approved with an open non-draft PR (pr.draft is false), add nixbot's near-merge label as shamrock-agents: gh pr edit <n> --repo ShamrockSystems/infrastructure --add-label ci:ready (<n> is pr.number, or the number in the ticket's pr_url; that repo is the project's repository). Skip when github_labels already has ci:ready, the PR is a draft, or it is closed.
-   - Remove the mark when a review asks for changes (ticket.updated adding changes-requested, or a review verdict changes_requested): gh pr edit <n> --repo ShamrockSystems/infrastructure --remove-label ci:ready. A merged or closed PR needs no action.
-   - Main-move refresh: when the agenda carries ci.main.changed reaching green on the default branch, rely on nixbot's automatic near-merge refresh (mode "near"): after a green main build nixbot refreshes open non-draft PRs carrying ci:ready itself. Never fan out /refresh over all open PRs. Post a targeted refresh comment with gh pr comment <n> --repo ShamrockSystems/infrastructure --body /refresh only for a specific ticket's PR when it is not marked ci:ready, its last refresh failed, or a refresh was explicitly requested (by the operator or the ticket thread). nixbot's signed issue_comment webhook handles /refresh; the REST endpoint POST /api/repos/github/ShamrockSystems/infrastructure/pulls/<n>/refresh is the same queue's contract for the operator, UI and automation, not an orchestrator HTTP call.
-   - Never approve, merge, enqueue, arm, force-push, or edit protections, and never touch another ticket's PR or PRs outside the project. Report every label added/removed and every /refresh comment in the pass summary.
-
 ## 3. Finish
 - finish_run with outcome done and a short summary in this shape:
-  CI main: state at <sha7>, n uncovered / n covered, filed KEY or none, pages sent (with unknown_reason when unknown; "no ci section" when the brief has none). Triaged: KEY → ready/backlog (one line each). Asked: KEY (n questions). Dispatched: KEY → tier n (model), reason (a conflict fix includes the attempt). Deferred: KEY, why (usually budget). Dependency blocked: KEY — waiting on KEY, KEY (one line each). Conflicted: KEY → fixed or deferred, why; passed to a human: KEY — why (one line each). Queue failed: KEY → fix-up dispatched, conflict path, or needs the operator (one line each). PR near-merge/refresh: KEY #n → labelled ci:ready / removed ci:ready / posted /refresh / left to nixbot auto-refresh, why (one line each). Backlog promoted: KEY → ready, why it is worth doing, and whether it was dispatched now or left ready (one line each). Prune candidates: KEY — title, why (raised to the operator to decide). Needs the operator: anything only they can do.
+  CI main: state at <sha7>, n uncovered / n covered, filed KEY or none, pages sent (with unknown_reason when unknown; "no ci section" when the brief has none). Triaged: KEY → ready/backlog (one line each). Asked: KEY (n questions). Dispatched: KEY → tier n (model), reason (a conflict fix includes the attempt). Deferred: KEY, why (usually budget). Dependency blocked: KEY — waiting on KEY, KEY (one line each). Conflicted: KEY → fixed or deferred, why; passed to a human: KEY — why (one line each). Queue failed: KEY → fix-up dispatched, conflict path, or needs the operator (one line each). Backlog promoted: KEY → ready, why it is worth doing, and whether it was dispatched now or left ready (one line each). Prune candidates: KEY — title, why (raised to the operator to decide). Needs the operator: anything only they can do.
   If you skipped the backlog step, replace the Backlog promoted and Prune candidates entries with one line saying why (the dispatch limit was used, or no tier had budget).
 - finish_run posts this summary to the project channel ({{project}}) for you: it is the pass's one report, so don't post_message it as well.
 
 ## Rules
-- Never move a ticket to done or wontfix, merge, enqueue, arm or approve a PR, or deploy: the Projects runner arms reviewed PRs, the operator approves, the merge queue merges (a merged PR closes its ticket by itself).
+- Never move a ticket to done or wontfix, merge, enqueue, arm or approve a PR, or deploy: the operator approves and enqueues PRs, the merge queue merges (a merged PR closes its ticket by itself).
 - A ticket with source_trust foreign needs the swarm-eligible label before any run touches it.
 - Dependencies stay blocking: a dependency-blocked ticket cannot be dispatched or moved forward until its blockers are done or wontfix.
 - Messages go to Discord: a ticket's posts land in its own thread inside the project's board channel, while project and epic posts go to the board channel (epics prefixed [epic <slug>]); there is no fallback between them. Keep them short, concrete, and in plain words.`
@@ -390,7 +370,7 @@ You are a reviewer. Read; don't change anything: no commits, no pushes, no edits
    - the repository's conventions (AGENTS.md): comments that explain why, one home per fact, IPAM for addresses, nixfmt, commit and PR style;
    - verification: what the author built or tested, and what is left untested.
 4. Check what you can without deploying: nix eval, nix build of the affected checks, unit tests. Never deploy, never run switch, apply, render or grant recipes.
-5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the Projects runner arms reviewed PRs on your approve verdict, the operator approves, the merge queue merges. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions.
+5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the operator approves and enqueues the PR, the merge queue merges. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions.
 6. finish_run with outcome done, verdict approve (nothing must change), changes_requested (at least one must-fix item) or comment (you couldn't judge it; say why), and a summary of the verdict and the must-fix list.`, t.Key, prNumber, t.Title, t.PRURL)
 }
 
@@ -433,7 +413,7 @@ Previous review:
    - correctness, safety, conventions and verification for what did change (logic, edge cases, error handling, partial failure/rerun, secrets, permissions, nixfmt, tests).
    - the ticket's acceptance criteria still hold.
 4. Check what you can without deploying: nix eval, nix build of the affected checks, unit tests. Never deploy, never run switch, apply, render or grant recipes.
-5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the Projects runner arms reviewed PRs on your approve verdict, the operator approves, the merge queue merges. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions; say explicitly whether the delta resolves the previous review.
+5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the operator approves and enqueues the PR, the merge queue merges. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions; say explicitly whether the delta resolves the previous review.
 6. finish_run with outcome done, verdict approve (nothing must change), changes_requested (at least one must-fix item) or comment (you couldn't judge it; say why), and a summary of the verdict and the must-fix list.`, t.Key, prNumber, t.Title, t.PRURL, newHead, reviewed, previous, rangeDiff, findHead)
 }
 
@@ -484,7 +464,7 @@ func WorkerPrompt(t model.Ticket) string {
 2. Read the repository's AGENTS.md and the header comment of every file you change; follow them.
 3. Make the change. No deploys, no switch/apply/render recipes, no grant requests, no secrets in commits, PR text or messages.
 4. Verify with the relevant build or tests, and say what you couldn't verify.
-5. Commit, push your run's branch and open a PR (or update the existing one), then finish_run pr_opened with its URL. Never merge, enqueue, arm or approve a PR: the Projects runner arms reviewed PRs, the operator approves, the merge queue merges.
+5. Commit, push your run's branch and open a PR (or update the existing one), then finish_run pr_opened with its URL. Never merge, enqueue, arm or approve a PR: the operator approves and enqueues PRs, the merge queue merges.
 
 If the requirements are unclear, don't guess: call request_clarification with 1 to 5 numbered questions (options welcome) and, when it reports parked: true, end your turn (do NOT call finish_run) — you will be woken with the operator's answer. Use finish_run needs_info only when you cannot wait for an answer.
 If the ticket is dependency-blocked unexpectedly, finish blocked rather than work around it: finish_run blocked naming the blocker instead.

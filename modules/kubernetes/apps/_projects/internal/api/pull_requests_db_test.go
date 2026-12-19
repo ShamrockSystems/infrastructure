@@ -304,7 +304,8 @@ func TestPullRequestsAgainstPostgres(t *testing.T) {
 		t.Fatalf("skipped PR stored: %v", err)
 	}
 
-	// 9. A closed PR is forgotten and its label removed.
+	// 9. A closed PR is forgotten and its labels removed, queue-failed
+	// included: a closed PR is out of the queue, merged or not.
 	pr2 := "https://github.com/example/repo/pull/2"
 	report(model.PRReport{Project: "prs", PRs: []model.PRObservation{{
 		TicketKey: sentBack.Key, URL: pr2, Number: 2, Mergeable: model.MergeableConflicting, ConflictFiles: []string{"x"},
@@ -312,8 +313,12 @@ func TestPullRequestsAgainstPostgres(t *testing.T) {
 	if !slices.Contains(labels(sentBack.ID), model.LabelMergeConflict) {
 		t.Fatalf("sent-back ticket not labelled")
 	}
+	if _, _, err := st.SetQueueFailedLabel(ctx, sentBack.ID, true); err != nil {
+		t.Fatal(err)
+	}
 	res = report(model.PRReport{Project: "prs", PRs: []model.PRObservation{}, Closed: []string{pr2 + "/"}})
-	if len(res.Changes) != 1 || !res.Changes[0].LabelRemoved || slices.Contains(labels(sentBack.ID), model.LabelMergeConflict) {
+	if len(res.Changes) != 1 || !res.Changes[0].LabelRemoved || !res.Changes[0].QueueLabelRemoved ||
+		slices.Contains(labels(sentBack.ID), model.LabelMergeConflict) || slices.Contains(labels(sentBack.ID), model.LabelQueueFailed) {
 		t.Fatalf("closed: %+v %v", res, labels(sentBack.ID))
 	}
 	if _, err := st.GetPullRequest(ctx, pr2); err != store.ErrNotFound {

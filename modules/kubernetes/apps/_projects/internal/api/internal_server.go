@@ -37,12 +37,6 @@ type InternalServer struct {
 	dispatch   *dispatch.Dispatcher
 	steerAcker SteeringAcker
 	metrics    *metrics.Metrics
-
-	// armAutoMerge gates returning arm targets for merge-queue auto-merge
-	// (INFRA-126). Off (PROJECTS_ARM_AUTO_MERGE unset/false) until the
-	// operator enables it after INFRA-121's merge queue and ruleset are live;
-	// no targets means the runner makes no GitHub mutation.
-	armAutoMerge bool
 }
 
 func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *auth.TokenSigner, mcpSrv *mcp.Server, lc *lifecycle.Service, dp *dispatch.Dispatcher, ackers ...SteeringAcker) *InternalServer {
@@ -58,12 +52,6 @@ func NewInternalServer(st *store.Store, verifier auth.WorkloadVerifier, signer *
 		s.steerAcker = ackers[0]
 	}
 	return s
-}
-
-// ConfigureAutoMergeArming turns arm targets on or off (INFRA-122-C,
-// PROJECTS_ARM_AUTO_MERGE, default false). Off is the dormant default.
-func (s *InternalServer) ConfigureAutoMergeArming(enabled bool) {
-	s.armAutoMerge = enabled
 }
 
 // SetMetrics exposes GET /metrics on the cluster-internal API listener and
@@ -102,8 +90,6 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runner/tickets/state", s.withRunnerAuth(s.handleRunnerTicketState))
 	mux.HandleFunc("POST /v1/runner/tickets/{key}/note", s.withRunnerAuth(s.handleRunnerTicketNote))
 	mux.HandleFunc("POST /v1/runner/prs/targets", s.withRunnerAuth(s.handleRunnerPRTargets))
-	mux.HandleFunc("POST /v1/runner/prs/arm-targets", s.withRunnerAuth(s.handleRunnerPRArmTargets))
-	mux.HandleFunc("POST /v1/runner/prs/armed", s.withRunnerAuth(s.handleRunnerPRArmed))
 	mux.HandleFunc("POST /v1/runner/prs", s.withRunnerAuth(s.handleRunnerPRs))
 	mux.HandleFunc("POST /v1/runner/steering/poll", s.withRunnerAuth(s.handleRunnerSteerPoll))
 	mux.HandleFunc("POST /v1/runner/steering/{id}/ack", s.withRunnerAuth(s.handleRunnerSteerAck))
@@ -733,81 +719,7 @@ func (s *InternalServer) handleRunnerPRs(w http.ResponseWriter, r *http.Request)
 		apiErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// Probe-detected ejections (missed dequeue webhook backstop): the store
-	// has labelled the ticket queue-failed and marked the head ejected; post
-	// the same kind of thread note once per ejected head.
-	for _, ej := range res.QueueEjections {
-		reason := ej.Reason
-		if reason == "" {
-			reason = store.QueueMissedWebhookReason
-		}
-		if s.lifecycle != nil {
-			if _, err := s.lifecycle.MarkQueueFailed(r.Context(), ej.TicketKey, ej.PRURL, "", ej.Number,
-				reason, nil); err != nil {
-				slog.Warn("runner: queue ejection label/note failed", "ticket", ej.TicketKey, "err", err)
-			}
-			continue
-		}
-		t, err := s.store.GetTicketByKey(r.Context(), ej.TicketKey)
-		if err != nil {
-			slog.Warn("runner: queue ejection note: ticket lookup failed", "ticket", ej.TicketKey, "err", err)
-			continue
-		}
-		s.noteTicket(r.Context(), t, lifecycle.QueueFailedMessage(ej.Number, reason, nil, ""))
-	}
 	writeJSON(w, http.StatusOK, res)
-}
-
-// handleRunnerPRArmTargets lists the reviewed agent PRs the runner may
-// enable merge-queue auto-merge for (INFRA-126). With the feature off the
-// list is empty, so the runner calls no GitHub mutation.
-func (s *InternalServer) handleRunnerPRArmTargets(w http.ResponseWriter, r *http.Request) {
-	projects := []model.ArmTargetProject{}
-	if s.armAutoMerge {
-		got, err := s.store.ListArmTargets(r.Context())
-		if err != nil {
-			apiErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		projects = got
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
-}
-
-// handleRunnerPRArmed records that the runner enabled merge-queue
-// auto-merge for a reviewed PR head and posts the one-line ticket thread
-// note. The store re-checks the arm rules against the locked ticket and PR,
-// stores armed_head_sha and emits the arm event; a repeated report for the
-// same head is idempotent and posts no second note.
-func (s *InternalServer) handleRunnerPRArmed(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Project   string `json:"project"`
-		TicketKey string `json:"ticket_key"`
-		PRURL     string `json:"pr_url"`
-		HeadSHA   string `json:"head_sha"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
-		apiErr(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	if strings.TrimSpace(req.Project) == "" || strings.TrimSpace(req.TicketKey) == "" ||
-		strings.TrimSpace(req.PRURL) == "" || strings.TrimSpace(req.HeadSHA) == "" {
-		apiErr(w, http.StatusBadRequest, "project, ticket_key, pr_url and head_sha required")
-		return
-	}
-	t, pr, changed, err := s.store.RecordPullRequestArmed(r.Context(), req.Project, req.TicketKey, req.PRURL, req.HeadSHA)
-	if errors.Is(err, store.ErrNotFound) {
-		apiErr(w, http.StatusNotFound, err.Error())
-		return
-	}
-	if err != nil {
-		apiErr(w, http.StatusConflict, err.Error())
-		return
-	}
-	if changed {
-		s.noteTicket(r.Context(), t, fmt.Sprintf("armed #%d at %s; your approval queues it", pr.Number, req.HeadSHA))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"armed": true, "changed": changed, "number": pr.Number})
 }
 
 // noteTicket posts a system note to a ticket's thread via lifecycle (which

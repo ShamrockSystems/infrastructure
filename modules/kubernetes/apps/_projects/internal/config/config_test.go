@@ -63,26 +63,6 @@ func TestLoadServerConflictDefaults(t *testing.T) {
 	}
 }
 
-func TestLoadServerArmAutoMerge(t *testing.T) {
-	cases := []struct {
-		env  string
-		want bool
-	}{
-		{"", false},
-		{"off", false},
-		{"on", true},
-		{"true", true},
-		{"1", true},
-		{"nonsense", false},
-	}
-	for _, tc := range cases {
-		t.Setenv("PROJECTS_ARM_AUTO_MERGE", tc.env)
-		if got := LoadServer().ArmAutoMerge; got != tc.want {
-			t.Errorf("PROJECTS_ARM_AUTO_MERGE=%q: ArmAutoMerge = %v, want %v", tc.env, got, tc.want)
-		}
-	}
-}
-
 func TestLoadRunnerMaxRuntime(t *testing.T) {
 	t.Setenv("PROJECTS_RUN_WORKER_MAX", "")
 	t.Setenv("PROJECTS_RUN_ORCHESTRATOR_MAX", "")
