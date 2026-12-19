@@ -88,10 +88,37 @@ func TestWorktreeLifecycle(t *testing.T) {
 		t.Fatal("remote agent branch not checked out")
 	}
 
-	// Orchestrators and repo-less projects get scratch.
+	// Orchestrators get a detached checkout of origin/main, gone with the
+	// run; Locate finds it for a cold resume.
 	orch := spec
 	orch.Role, orch.TicketKey = "orchestrator", ""
-	scr, err := m.Prepare(ctx, orch)
+	ows, err := m.Prepare(ctx, orch)
+	if err != nil || !ows.Main || ows.Scratch || ows.Branch != "" {
+		t.Fatalf("orchestrator checkout: %+v %v", ows, err)
+	}
+	if got := git(t, ows.Dir, "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+		t.Fatalf("orchestrator checkout not detached: %q", got)
+	}
+	if got, want := git(t, ows.Dir, "rev-parse", "HEAD"), git(t, ows.Dir, "rev-parse", "origin/main"); got != want {
+		t.Fatalf("orchestrator checkout at %s, want origin/main %s", got, want)
+	}
+	if loc, ok := m.Locate(orch); !ok || loc.Dir != ows.Dir || !loc.Main {
+		t.Fatalf("locate orchestrator checkout: %+v %v", loc, ok)
+	}
+	if again, err := m.Prepare(ctx, orch); err != nil || again.Dir != ows.Dir {
+		t.Fatalf("prepare again: %+v %v", again, err)
+	}
+	if err := m.Release(ctx, ows); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(ows.Dir); !os.IsNotExist(err) {
+		t.Fatal("orchestrator checkout not removed")
+	}
+
+	// Repo-less projects get scratch.
+	noRepo := orch
+	noRepo.RepoURL = ""
+	scr, err := m.Prepare(ctx, noRepo)
 	if err != nil || !scr.Scratch {
 		t.Fatalf("scratch: %+v %v", scr, err)
 	}

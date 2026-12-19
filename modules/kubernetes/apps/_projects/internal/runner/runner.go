@@ -887,6 +887,8 @@ func workspaceSection(ws workspace.Workspace) string {
 	switch {
 	case ws.Review:
 		fmt.Fprintf(&b, "- Your working directory, %s, is a detached checkout of pull request #%s's head in %s, removed when the run ends. Read it, build it, test it; don't commit, push or edit files there.", ws.Dir, ws.PR, ws.Repo)
+	case ws.Main:
+		fmt.Fprintf(&b, "- Your working directory, %s, is a detached checkout of origin/%s of %s, fetched just now and removed when the run ends. Read the repository here (rg, read, git log) rather than through gh api; don't commit, push or edit files, and don't touch other checkouts under ~/work.", ws.Dir, ws.Base, ws.Repo)
 	case ws.Scratch && ws.Repo != "":
 		fmt.Fprintf(&b, "- Your working directory, %s, is an empty scratch directory, removed when the run ends. You don't get a checkout: read the repository through the board, the tickets and `gh`, and don't edit any checkout under ~/work.", ws.Dir)
 	case ws.Scratch:
