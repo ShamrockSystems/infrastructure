@@ -390,7 +390,7 @@ func (r *Runner) resumeCold(ctx context.Context, a *activeRun) {
 		r.failColdResume(ctx, a, err.Error())
 		return
 	}
-	observer := observe.ForBackend(run, r.hc)
+	observer := observe.ForBackend(run)
 	r.mu.Lock()
 	a.observer = observer
 	r.mu.Unlock()

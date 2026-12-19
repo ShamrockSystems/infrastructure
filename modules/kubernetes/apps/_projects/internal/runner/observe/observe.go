@@ -12,20 +12,17 @@
 // rebuild the snapshot from its tail (last 256 KiB), then tail only appended
 // bytes (stat + offset, capped at 1 MiB per tick).
 //
-// HCLayer is the shared layer every backend gets from day one: the 7501 root
-// status (state, msg, blocked kind), extra records, turn, hc children by
-// parent, and the foreground process's newest leaf as the current command.
-// Per-CLI adapters run after it (see Compose) and add transcript detail; they
-// leave the hc layer in place as the fallback. opencode is not a runner
-// backend and is not special-cased here.
+// HCLayer is the shared layer every backend gets: the 7501 root status
+// (state, msg, blocked kind) and turn. Only pi has a transcript adapter on top
+// (see Compose); claude and agy runs get the hc layer alone. Their adapters,
+// the children[] list of helper terminals and the /proc scan for the current
+// command were removed 2026-12-18: no run had used them.
 package observe
 
 import (
 	"context"
 	"errors"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"shamrock.systems/projects/internal/model"
@@ -59,12 +56,6 @@ func PrepareArgs(obs Observer, run model.AgentRun, ws workspace.Workspace, resum
 	return obs.Prepare(run, ws)
 }
 
-// HCClient is the slice of the runner's hc client the hc layer needs to list
-// terminals (for children by parent). The runner's full client satisfies it.
-type HCClient interface {
-	List(ctx context.Context) ([]Terminal, error)
-}
-
 // CLIForBackend maps a runner backend spec to the top-level CLI ResolveBackend
 // knows how to launch. Empty means unknown, in which case the hc layer falls
 // back to the CLI's own 7501 status.app.
@@ -83,26 +74,15 @@ func CLIForBackend(backend string) string {
 }
 
 // ForBackend returns the observer chain for a run's backend spec: the shared
-// hc layer underneath and the top-level CLI's adapter on top. claude-bridge
-// runs map to pi, so only the pi transcript is followed; the bridge's claude
-// process and its ~/.claude files are ignored. Plain claude runs get the
-// Claude Code adapter (transcript, subagent metadata and the live session
-// file), which leaves the hc layer in place as its status fallback. agy runs
-// get the statusLine JSON adapter, which never reads agy's conversation
-// databases and leaves the hc layer in place as fallback.
-func ForBackend(run model.AgentRun, hc HCClient) Observer {
+// hc layer, with the pi transcript adapter on top for pi runs. claude-bridge
+// runs map to pi, so only the pi transcript is followed.
+func ForBackend(run model.AgentRun) Observer {
 	cli := CLIForBackend(run.Backend)
-	base := NewHCLayer(cli, hc)
-	switch cli {
-	case "pi":
+	base := NewHCLayer(cli)
+	if cli == "pi" {
 		return Compose(base, NewPiLayer(run))
-	case "claude":
-		return Compose(base, NewClaudeLayer(run))
-	case "agy":
-		return Compose(base, NewAgyLayer(run))
-	default:
-		return base
 	}
+	return base
 }
 
 // Compose runs several Observer layers in order: Prepare combines their argv
@@ -170,25 +150,14 @@ func (c chain) Poll(ctx context.Context, t Terminal, snap *model.RunActivity) er
 	return errors.Join(errs...)
 }
 
-// finishedChildTTL is how long a finished helper stays in children[] after it
-// is first seen finished (hc's compact ls has no finished_ms, so the layer
-// remembers the first observation).
-const finishedChildTTL = 10 * time.Minute
-
-// HCLayer is the shared hc/OSC-7501 observer. It is safe for one run's
-// sequential Poll calls; the runner polls a run from its single step loop.
+// HCLayer is the shared hc/OSC-7501 observer.
 type HCLayer struct {
-	CLI  string
-	HC   HCClient
-	Proc ProcTree
-	Now  func() time.Time
-
-	mu       sync.Mutex
-	finished map[string]time.Time
+	CLI string
+	Now func() time.Time
 }
 
-func NewHCLayer(cli string, hc HCClient) *HCLayer {
-	return &HCLayer{CLI: cli, HC: hc, Proc: ProcFS{}}
+func NewHCLayer(cli string) *HCLayer {
+	return &HCLayer{CLI: cli}
 }
 
 // Prepare adds nothing: the hc layer works for every CLI from launch.
@@ -196,11 +165,11 @@ func (l *HCLayer) Prepare(model.AgentRun, workspace.Workspace) ([]string, map[st
 	return nil, nil
 }
 
-// Poll folds the hc terminal's 7501 status, records, turn, children and
-// current foreground leaf command into snap. It updates only the fields it
-// owns, leaving transcript-derived fields (counters, recent, last_text, and
-// an adapter's higher-confidence source) alone.
-func (l *HCLayer) Poll(ctx context.Context, t Terminal, snap *model.RunActivity) error {
+// Poll folds the hc terminal's 7501 status and turn into snap. It updates
+// only the fields it owns, leaving transcript-derived fields (current tool,
+// counters, recent, last_text, and an adapter's higher-confidence source)
+// to the adapter that runs after it.
+func (l *HCLayer) Poll(_ context.Context, t Terminal, snap *model.RunActivity) error {
 	now := l.now()
 	if snap.V == 0 {
 		snap.V = model.RunActivityVersion
@@ -241,38 +210,8 @@ func (l *HCLayer) Poll(ctx context.Context, t Terminal, snap *model.RunActivity)
 	if snap.Source.Confidence == "" {
 		snap.Source.Confidence = model.ConfidenceStatus
 	}
-
-	// Children: hc terminals parented to this one plus 7501 extra records
-	// (Claude Code reports background commands/monitors/MCP tasks there).
-	children := make([]model.ActivityChild, 0)
-	activeChildren := 0
-	var listErr error
-	if l.HC != nil {
-		terms, err := l.HC.List(ctx)
-		if err != nil {
-			listErr = err
-		} else {
-			hcKids, active := l.hcChildren(t, terms, now)
-			children = append(children, hcKids...)
-			activeChildren += active
-		}
-	}
-	recKids, active := recordChildren(t)
-	children = append(children, recKids...)
-	activeChildren += active
-	sort.SliceStable(children, func(i, j int) bool {
-		if children[i].ID != children[j].ID {
-			return children[i].ID < children[j].ID
-		}
-		if children[i].Kind != children[j].Kind {
-			return children[i].Kind < children[j].Kind
-		}
-		return children[i].Name < children[j].Name
-	})
-	snap.Children = children
-
-	l.applyCurrent(snap, t, activeChildren)
-	return listErr
+	applyCurrent(snap)
+	return nil
 }
 
 func (l *HCLayer) now() time.Time {
@@ -301,190 +240,19 @@ func activityState(t Terminal) model.ActivityState {
 	return model.ActivityIdle
 }
 
-func (l *HCLayer) hcChildren(t Terminal, terms []Terminal, now time.Time) ([]model.ActivityChild, int) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.finished == nil {
-		l.finished = map[string]time.Time{}
-	}
-	seenFinished := map[string]bool{}
-	out := make([]model.ActivityChild, 0)
-	active := 0
-	for _, c := range terms {
-		if c.Address == "" || c.Address == t.Address || c.Parent != t.Address {
-			continue
-		}
-		st := childState(c)
-		if c.State == "finished" {
-			doneAt := l.finished[c.Address]
-			if c.FinishedMS > 0 {
-				doneAt = time.UnixMilli(c.FinishedMS).UTC()
-			} else if doneAt.IsZero() {
-				doneAt = now
-				l.finished[c.Address] = now
-			}
-			seenFinished[c.Address] = true
-			if now.Sub(doneAt) > finishedChildTTL {
-				continue
-			}
-		} else {
-			delete(l.finished, c.Address)
-		}
-		agent := c.Agent
-		if agent == "" {
-			agent = c.Status.App
-		}
-		ch := model.ActivityChild{
-			Kind:    model.ChildHC,
-			ID:      c.Address,
-			Name:    c.Name,
-			Agent:   agent,
-			State:   st,
-			Summary: c.Status.Msg,
-		}
-		if c.CreatedMS > 0 {
-			ts := time.UnixMilli(c.CreatedMS).UTC()
-			ch.StartedAt = &ts
-		}
-		out = append(out, ch)
-		if childActive(st) {
-			active++
-		}
-	}
-	// Drop remembered entries for terminals no longer listed.
-	for id := range l.finished {
-		if !seenFinished[id] {
-			delete(l.finished, id)
-		}
-	}
-	return out, active
-}
-
-func childState(c Terminal) string {
-	if c.State == "finished" {
-		if c.Status.State != "" {
-			return c.Status.State
-		}
-		return "finished"
-	}
-	if c.Status.State != "" {
-		return c.Status.State
-	}
-	if c.State != "" {
-		return c.State
-	}
-	return "live"
-}
-
-func childActive(state string) bool {
-	switch state {
-	case "", "done", "finished", "exited", "error", "failed", "abandoned":
-		return false
-	default:
-		return true
-	}
-}
-
-func recordChildren(t Terminal) ([]model.ActivityChild, int) {
-	if len(t.Records) == 0 {
-		return nil, 0
-	}
-	ids := make([]string, 0, len(t.Records))
-	for id := range t.Records {
-		if id != "" {
-			ids = append(ids, id)
-		}
-	}
-	sort.Strings(ids)
-	out := make([]model.ActivityChild, 0, len(ids))
-	active := 0
-	for _, id := range ids {
-		rec := t.Records[id]
-		name := rec.Title
-		if name == "" {
-			name = id
-		}
-		ch := model.ActivityChild{
-			Kind:    model.ChildBackground,
-			ID:      id,
-			Name:    name,
-			Agent:   rec.App,
-			State:   rec.State,
-			Summary: rec.Msg,
-		}
-		out = append(out, ch)
-		if childActive(ch.State) {
-			active++
-		}
-	}
-	return out, active
-}
-
-func (l *HCLayer) applyCurrent(snap *model.RunActivity, t Terminal, activeChildren int) {
+// applyCurrent sets the coarse current activity from the state; a
+// transcript adapter running after the hc layer refines it (the tool in
+// flight, compaction).
+func applyCurrent(snap *model.RunActivity) {
 	snap.Current = model.ActivityCurrent{}
 	switch snap.State {
 	case model.ActivityWorking:
-		if t.Foreground != nil && t.Foreground.PID > 0 {
-			proc, ok := l.newestLeaf(t.Foreground.PID)
-			// The foreground process itself is the agent CLI; a child is the
-			// command it is running (a shell tool call, nix build, ...).
-			if ok && proc.PID != t.Foreground.PID {
-				snap.Current.Kind = model.CurrentTool
-				snap.Current.Tool = proc.Name
-				snap.Current.Summary = processSummary(proc)
-				if !proc.StartedAt.IsZero() {
-					ts := proc.StartedAt.UTC()
-					snap.Current.StartedAt = &ts
-				}
-				return
-			}
-		}
-		if activeChildren > 0 {
-			snap.Current.Kind = model.CurrentWaitingChildren
-			return
-		}
 		snap.Current.Kind = model.CurrentResponding
 	case model.ActivityBlocked:
 		snap.Current.Kind = model.CurrentBlocked
 	default:
 		snap.Current.Kind = model.CurrentIdle
 	}
-}
-
-func (l *HCLayer) newestLeaf(pid int) (Process, bool) {
-	proc := l.Proc
-	if proc == nil {
-		proc = ProcFS{}
-	}
-	return proc.NewestLeaf(pid)
-}
-
-// processSummary turns a leaf's argv into a short derived command summary.
-// A shell's -c script is unwrapped to its first line; anything else drops the
-// executable name (the Current.Tool field carries that). Never call this on
-// a transcript: argv only, capped at 160 runes.
-func processSummary(p Process) string {
-	var s string
-	if len(p.Argv) > 0 {
-		args := p.Argv
-		first := args[0]
-		if i := strings.LastIndexByte(first, '/'); i >= 0 {
-			first = first[i+1:]
-		}
-		if (first == "bash" || first == "sh" || first == "zsh" || first == "dash") && len(args) >= 3 && args[1] == "-c" {
-			s = args[2]
-		} else if len(args) > 1 {
-			s = strings.Join(args[1:], " ")
-		}
-	}
-	if s == "" {
-		s = p.Name
-	}
-	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
-		s = s[:i]
-	}
-	s = strings.TrimSpace(s)
-	return truncateRunes(s, 160)
 }
 
 func truncateRunes(s string, max int) string {

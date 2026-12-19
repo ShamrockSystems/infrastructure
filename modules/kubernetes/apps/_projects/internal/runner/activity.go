@@ -51,25 +51,14 @@ func (g *activityGate) postedActivity(a model.RunActivity, now time.Time) {
 
 func newRunActivity(backend string) model.RunActivity {
 	return model.RunActivity{
-		V:        model.RunActivityVersion,
-		Source:   model.ActivitySource{CLI: observe.CLIForBackend(backend), Confidence: model.ConfidenceStatus},
-		Children: []model.ActivityChild{},
-		Recent:   []model.ActivityRecent{},
+		V:      model.RunActivityVersion,
+		Source: model.ActivitySource{CLI: observe.CLIForBackend(backend), Confidence: model.ConfidenceStatus},
+		Recent: []model.ActivityRecent{},
 	}
 }
 
 func cloneActivity(a model.RunActivity) model.RunActivity {
 	b := a
-	if a.Children != nil {
-		b.Children = make([]model.ActivityChild, len(a.Children))
-		copy(b.Children, a.Children)
-		for i := range b.Children {
-			if b.Children[i].StartedAt != nil {
-				t := *b.Children[i].StartedAt
-				b.Children[i].StartedAt = &t
-			}
-		}
-	}
 	if a.Recent != nil {
 		b.Recent = make([]model.ActivityRecent, len(a.Recent))
 		copy(b.Recent, a.Recent)
@@ -86,27 +75,15 @@ func cloneActivity(a model.RunActivity) model.RunActivity {
 }
 
 // normalizeActivity prepares a snapshot for comparison and posting: schema
-// version, deterministic child order, non-null arrays, then the same caps the
+// version, non-null arrays, then the same caps the
 // server's prepareActivity applies (redaction runs first so a capped string
 // can't leave half a token). The runner redacts here and the server redacts
 // again on ingest.
 func normalizeActivity(a *model.RunActivity) {
 	a.V = model.RunActivityVersion
-	if a.Children == nil {
-		a.Children = []model.ActivityChild{}
-	}
 	if a.Recent == nil {
 		a.Recent = []model.ActivityRecent{}
 	}
-	sort.SliceStable(a.Children, func(i, j int) bool {
-		if a.Children[i].ID != a.Children[j].ID {
-			return a.Children[i].ID < a.Children[j].ID
-		}
-		if a.Children[i].Kind != a.Children[j].Kind {
-			return a.Children[i].Kind < a.Children[j].Kind
-		}
-		return a.Children[i].Name < a.Children[j].Name
-	})
 	redact.RedactActivity(a)
 	a.StatusMsg = truncateRunes(a.StatusMsg, 200)
 	a.LastText = truncateRunes(a.LastText, 400)
@@ -169,7 +146,7 @@ func validEnvKey(k string) bool {
 // still updates the fields it could read before returning an error.
 func (r *Runner) pollActivity(ctx context.Context, a *activeRun, t observe.Terminal) {
 	if a.observer == nil {
-		a.observer = observe.ForBackend(a.run, r.hc)
+		a.observer = observe.ForBackend(a.run)
 	}
 	snap := a.activity
 	if snap.V == 0 {

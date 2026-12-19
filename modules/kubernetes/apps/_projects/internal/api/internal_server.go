@@ -446,9 +446,6 @@ func prepareActivity(a *model.RunActivity) {
 	if len(a.Recent) > 20 {
 		a.Recent = a.Recent[len(a.Recent)-20:]
 	}
-	if a.Children == nil {
-		a.Children = []model.ActivityChild{}
-	}
 	if a.Recent == nil {
 		a.Recent = []model.ActivityRecent{}
 	}

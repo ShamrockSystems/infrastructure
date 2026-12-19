@@ -392,11 +392,6 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 		Thinking:   "high",
 		Current:    model.ActivityCurrent{Kind: model.CurrentTool, Tool: "bash", Summary: "go test ./...", StartedAt: &at},
 		Counters:   model.ActivityCounters{ToolCalls: 12, ToolErrors: 1, AssistantMessages: 5, InputTokens: 1000, OutputTokens: 200, CacheReadTokens: 50, ContextPct: 31.5, CostUSD: 0.02},
-		Children: []model.ActivityChild{{
-			Kind: model.ChildHC, ID: "t2c", Name: "qual", Agent: "pi", State: "working", Summary: "waiting", StartedAt: &at,
-		}, {
-			Kind: model.ChildSubagent, ID: "sub-1", Agent: "claude", State: "finished", StartedAt: &since,
-		}},
 		Recent: []model.ActivityRecent{
 			{At: at, Kind: model.RecentTool, Tool: "edit", Summary: "runner.go", OK: true, MS: 41},
 			{At: at, Kind: model.RecentError, Tool: "bash", Summary: "go test", OK: false, MS: 1200},
@@ -415,7 +410,7 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	ga := gotAct.Activity
 	if ga.V != act.V || !ga.ObservedAt.Equal(at) || ga.State != act.State || ga.StatusMsg != act.StatusMsg ||
 		ga.Current.Summary != "go test ./..." || ga.Counters.ToolCalls != 12 || ga.Counters.ContextPct != 31.5 ||
-		len(ga.Children) != 2 || len(ga.Recent) != 2 || ga.LastText != act.LastText ||
+		len(ga.Recent) != 2 || ga.LastText != act.LastText ||
 		ga.Source.Confidence != model.ConfidenceTranscript {
 		t.Fatalf("activity round trip mismatch: %+v", ga)
 	}
@@ -428,7 +423,7 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 		t.Fatalf("list activity run: %+v err=%v", list, err)
 	}
 	lr := list[0]
-	if lr.Activity != nil || lr.ActivityLine != "go test ./..." || lr.ChildrenActive != 1 || lr.ActivityAt == nil {
+	if lr.Activity != nil || lr.ActivityLine != "go test ./..." || lr.ActivityAt == nil {
 		t.Fatalf("list activity projection: %+v", lr)
 	}
 	// Oversized snapshots are refused, and leave the stored one alone.
@@ -449,8 +444,11 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	if stored, err := st.UpdateRunActivity(ctx, rAct.ID, late); err != nil || stored {
 		t.Fatalf("activity on ended run: stored=%v err=%v", stored, err)
 	}
-	if got, _ := st.GetRun(ctx, rAct.ID); got.Activity == nil || got.Activity.Current.Summary != "go test ./..." {
-		t.Fatalf("ended run activity changed: %+v", got.Activity)
+	// Closing the run marked its snapshot exited (the runner posts no
+	// final one) and kept the last current activity.
+	if got, _ := st.GetRun(ctx, rAct.ID); got.Activity == nil || got.Activity.Current.Summary != "go test ./..." ||
+		got.Activity.State != model.ActivityExited {
+		t.Fatalf("ended run activity: %+v", got.Activity)
 	}
 	if stored, err := st.UpdateRunActivity(ctx, "missing-run", act); err != nil || stored {
 		t.Fatalf("activity on missing run: stored=%v err=%v", stored, err)

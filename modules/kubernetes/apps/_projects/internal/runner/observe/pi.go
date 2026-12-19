@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -229,6 +230,8 @@ func (l *PiLayer) Poll(_ context.Context, t Terminal, snap *model.RunActivity) e
 			return nil
 		case piHeaderDegraded:
 			l.degraded = true
+			slog.Warn("observe: pi transcript unreadable; activity falls back to hc status",
+				"session", l.SessionID, "path", l.path)
 			l.degrade(snap)
 			return nil
 		}
@@ -239,7 +242,7 @@ func (l *PiLayer) Poll(_ context.Context, t Terminal, snap *model.RunActivity) e
 }
 
 func (l *PiLayer) degrade(snap *model.RunActivity) {
-	// Leave the hc layer's state, current, children and turn in place; only
+	// Leave the hc layer's state, current and turn in place; only
 	// transcript-derived fields are withdrawn.
 	snap.Source.Confidence = model.ConfidenceStatus
 	snap.Counters = model.ActivityCounters{}
@@ -655,11 +658,16 @@ func (l *PiLayer) parseMessage(e *piEntry, ts time.Time) {
 	}
 	switch m.Role {
 	case "assistant":
+		l.expirePending()
 		l.parseAssistant(m, ts)
 	case "toolResult":
 		l.parseToolResult(m, ts)
+	case "user":
+		// A user message (a steer, a nudge, the next prompt) after an
+		// aborted turn: nothing still pending will get its result.
+		l.expirePending()
 	default:
-		// User, system, custom and other roles carry prompts or extension
+		// System, custom and other roles carry prompts or extension
 		// context and are never read into the snapshot.
 	}
 }
@@ -750,6 +758,14 @@ func (l *PiLayer) resolvePending(id string) *piToolCall {
 		}
 	}
 	return nil
+}
+
+// expirePending drops tool calls still waiting for a result. pi writes every
+// result of an assistant message before the next assistant or user message,
+// so a call still pending then lost its result (an aborted turn, a crash
+// mid-tool); left in place it would show as the current tool forever.
+func (l *PiLayer) expirePending() {
+	l.pending = l.pending[:0]
 }
 
 func (l *PiLayer) currentPending() *piToolCall {
@@ -1017,9 +1033,6 @@ func (l *PiLayer) applyCurrent(snap *model.RunActivity) {
 			cur.StartedAt = &ts
 		}
 		snap.Current = cur
-		return
-	}
-	if snap.Current.Kind == model.CurrentWaitingChildren {
 		return
 	}
 	// No unmatched toolCall: pi is thinking or streaming text that has not

@@ -106,14 +106,6 @@ func TestRedactActivity(t *testing.T) {
 			Summary: "export GH_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123",
 		},
 		Counters: model.ActivityCounters{ToolCalls: 7, ToolErrors: 1},
-		Children: []model.ActivityChild{{
-			Kind:    model.ChildHC,
-			ID:      "t2c",
-			Name:    "helper Zx9Qm2Lp7Rt4Vw8Yb3Nc6Kd1Hf5Jg0Ss+",
-			Agent:   "pi",
-			State:   "working",
-			Summary: "password=hunter2hunter2",
-		}},
 		Recent: []model.ActivityRecent{{
 			At:      at,
 			Kind:    model.RecentTool,
@@ -126,13 +118,10 @@ func TestRedactActivity(t *testing.T) {
 	}
 	RedactActivity(in)
 	flat := strings.Join([]string{
-		in.StatusMsg, in.Current.Summary, in.Children[0].Name,
-		in.Children[0].Summary, in.Recent[0].Summary, in.LastText,
+		in.StatusMsg, in.Current.Summary, in.Recent[0].Summary, in.LastText,
 	}, "\n")
 	for _, leak := range []string{
 		"ghp_abcdefghijklmnopqrstuvwxyz0123",
-		"Zx9Qm2Lp7Rt4Vw8Yb3Nc6Kd1Hf5Jg0Ss",
-		"hunter2hunter2",
 		"sup3rs3cret",
 		"CAESIJ8y0Qx7uZ",
 	} {
@@ -140,7 +129,7 @@ func TestRedactActivity(t *testing.T) {
 			t.Fatalf("RedactActivity leaked %q:\n%s", leak, flat)
 		}
 	}
-	if in.Counters.ToolCalls != 7 || in.Counters.ToolErrors != 1 || in.Turn != 0 || in.Children[0].ID != "t2c" {
+	if in.Counters.ToolCalls != 7 || in.Counters.ToolErrors != 1 || in.Turn != 0 {
 		t.Fatalf("RedactActivity changed structured fields: %+v", in)
 	}
 }

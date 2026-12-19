@@ -50,9 +50,6 @@ func activityBlock(a *model.RunActivity) string {
 		text = truncateRunes(text, abandonTextMax)
 		b.WriteString("\nLast text: \"" + strings.ReplaceAll(text, "\"", "'") + "\"")
 	}
-	if helpers := helpersSummary(a.Children); helpers != "" {
-		b.WriteString("\nHelpers still running: " + helpers)
-	}
 	return truncateRunes(b.String(), abandonBlockMax)
 }
 
@@ -182,50 +179,6 @@ func displayTool(tool string) string {
 		}
 	}
 	return tool
-}
-
-// helpersSummary lists the helpers (child terminals, subagents, background
-// tasks) that were still running when the run was closed.
-func helpersSummary(children []model.ActivityChild) string {
-	var parts []string
-	for _, c := range children {
-		if !helperRunning(c.State) {
-			continue
-		}
-		label := inlineText(c.ID)
-		if label == "" {
-			label = inlineText(c.Name)
-		}
-		if label == "" {
-			label = "helper"
-		}
-		var meta []string
-		if a := inlineText(c.Agent); a != "" {
-			meta = append(meta, a)
-		}
-		if n := inlineText(c.Name); n != "" && n != label {
-			meta = append(meta, n)
-		}
-		s := label
-		if len(meta) > 0 {
-			s += " (" + strings.Join(meta, ", ") + ")"
-		}
-		if st := inlineText(c.State); st != "" {
-			s += " " + st
-		}
-		parts = append(parts, s)
-	}
-	return strings.Join(parts, " · ")
-}
-
-// helperRunning matches the observers' childActive rule: done, finished,
-// exited, error, failed, abandoned and unknown children are not running.
-func helperRunning(state string) bool {
-	switch strings.ToLower(strings.TrimSpace(state)) {
-	case "", "done", "finished", "exited", "error", "failed", "abandoned":
-		return false
-	}
-	return true
 }
 
 // inlineText collapses a free-text value to one whitespace-normalised line,

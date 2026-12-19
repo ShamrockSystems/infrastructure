@@ -88,12 +88,12 @@ func TestGetTicketActiveRunsAgainstPostgres(t *testing.T) {
 	}
 
 	// Before the observer posts a snapshot, the active run reports an empty
-	// activity_line and children_active 0 (not an error, not omitted).
+	// activity_line (not an error, not omitted).
 	runs := getRuns()
 	if len(runs) != 1 || runs[0]["run_id"] != run.ID {
 		t.Fatalf("active runs before activity = %v", runs)
 	}
-	if runs[0]["activity_line"] != "" || runs[0]["children_active"] != float64(0) {
+	if runs[0]["activity_line"] != "" {
 		t.Fatalf("inactive activity projection = %v", runs[0])
 	}
 	if _, ok := runs[0]["activity_at"]; ok {
@@ -114,14 +114,13 @@ func TestGetTicketActiveRunsAgainstPostgres(t *testing.T) {
 		Source: model.ActivitySource{CLI: "pi", Version: "1.6.0", Confidence: model.ConfidenceTranscript},
 		State:  model.ActivityWorking, StateSince: &since, Turn: 3,
 		Current:  model.ActivityCurrent{Kind: model.CurrentTool, Tool: "bash", Summary: "go test ./...", StartedAt: &at},
-		Children: []model.ActivityChild{{Kind: model.ChildHC, ID: "c1", State: "working"}, {Kind: model.ChildSubagent, ID: "c2", State: "finished"}},
 		LastText: "secret last text",
 	}
 	if stored, err := st.UpdateRunActivity(ctx, run.ID, act); err != nil || !stored {
 		t.Fatalf("store activity: stored=%v err=%v", stored, err)
 	}
 	runs = getRuns()
-	if len(runs) != 1 || runs[0]["activity_line"] != "go test ./..." || runs[0]["children_active"] != float64(1) {
+	if len(runs) != 1 || runs[0]["activity_line"] != "go test ./..." {
 		t.Fatalf("active runs after activity = %v", runs)
 	}
 	if _, ok := runs[0]["activity_at"]; !ok {

@@ -1,1 +1,0 @@
-{"agentType":"web-fetch","isBuiltIn":true,"description":"Fetch docs","toolUseId":"toolu_agent_1","spawnDepth":1,"requestShape":"foreground","requestNonInteractive":false,"model":"claude-haiku-5-5","pickedEffortModel":"claude-opus-5-5","finished":false}

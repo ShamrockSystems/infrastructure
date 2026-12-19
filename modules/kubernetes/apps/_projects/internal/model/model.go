@@ -625,22 +625,11 @@ const (
 type CurrentKind string
 
 const (
-	CurrentTool            CurrentKind = "tool"
-	CurrentResponding      CurrentKind = "responding"
-	CurrentCompacting      CurrentKind = "compacting"
-	CurrentWaitingChildren CurrentKind = "waiting_children"
-	CurrentIdle            CurrentKind = "idle"
-	CurrentBlocked         CurrentKind = "blocked"
-)
-
-// ChildKind is the kind of helper a run has running.
-type ChildKind string
-
-const (
-	ChildHC         ChildKind = "hc"
-	ChildSubagent   ChildKind = "subagent"
-	ChildBackground ChildKind = "background"
-	ChildJob        ChildKind = "job"
+	CurrentTool       CurrentKind = "tool"
+	CurrentResponding CurrentKind = "responding"
+	CurrentCompacting CurrentKind = "compacting"
+	CurrentIdle       CurrentKind = "idle"
+	CurrentBlocked    CurrentKind = "blocked"
 )
 
 // RecentKind is the kind of an entry in the recent-activity ring buffer.
@@ -684,16 +673,6 @@ type ActivityCounters struct {
 	CostUSD       float64 `json:"cost_usd"`
 }
 
-type ActivityChild struct {
-	Kind      ChildKind  `json:"kind,omitempty"`
-	ID        string     `json:"id,omitempty"`
-	Name      string     `json:"name,omitempty"`
-	Agent     string     `json:"agent,omitempty"`
-	State     string     `json:"state,omitempty"`
-	Summary   string     `json:"summary,omitempty"`
-	StartedAt *time.Time `json:"started_at,omitempty"`
-}
-
 type ActivityRecent struct {
 	At      time.Time  `json:"at"`
 	Kind    RecentKind `json:"kind,omitempty"`
@@ -719,7 +698,6 @@ type RunActivity struct {
 	Thinking    string           `json:"thinking,omitempty"`
 	Current     ActivityCurrent  `json:"current"`
 	Counters    ActivityCounters `json:"counters"`
-	Children    []ActivityChild  `json:"children"`
 	Recent      []ActivityRecent `json:"recent"`
 	LastText    string           `json:"last_text,omitempty"`
 }
@@ -770,12 +748,10 @@ type AgentRun struct {
 	// Activity is the run's latest activity snapshot (GET /api/v1/runs/{id}
 	// and MCP get_run); the list endpoints return only the projection below.
 	Activity *RunActivity `json:"activity,omitempty"`
-	// ActivityLine, ChildrenActive and ActivityAt are the small list
-	// projection: roughly current.summary, the count of active children, and
-	// when the server last stored a snapshot.
-	ActivityLine   string     `json:"activity_line,omitempty"`
-	ChildrenActive int        `json:"children_active,omitempty"`
-	ActivityAt     *time.Time `json:"activity_at,omitempty"`
+	// ActivityLine and ActivityAt are the small list projection: roughly
+	// current.summary, and when the server last stored a snapshot.
+	ActivityLine string     `json:"activity_line,omitempty"`
+	ActivityAt   *time.Time `json:"activity_at,omitempty"`
 	// Resident marks a long-lived resident orchestrator run (INFRA-37-H).
 	// WakeCount counts the wake/agenda batches delivered to it; ResidentSeq is
 	// the event cursor of its last wake, so the next wait/wake carries every

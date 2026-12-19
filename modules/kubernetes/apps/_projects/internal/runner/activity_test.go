@@ -17,7 +17,7 @@ func TestActivityGate(t *testing.T) {
 	now := time.Date(2026, 12, 17, 1, 20, 0, 0, time.UTC)
 	a := model.RunActivity{
 		V: 1, State: model.ActivityWorking, StatusMsg: "one",
-		Children: []model.ActivityChild{}, Recent: []model.ActivityRecent{},
+		Recent: []model.ActivityRecent{},
 	}
 	var g activityGate
 	if !g.shouldPost(a, now, false) {
@@ -62,19 +62,12 @@ func TestNormalizeActivity(t *testing.T) {
 		State:     model.ActivityWorking,
 		StatusMsg: "token=ghp_abcdefghijklmnopqrstuvwxyz0123 " + strings.Repeat("s", 250),
 		Current:   model.ActivityCurrent{Kind: model.CurrentTool, Tool: "bash", Summary: "https://user:sup3rs3cret@db.example.com/x"},
-		Children: []model.ActivityChild{
-			{Kind: model.ChildHC, ID: "t2c", Name: "qual"},
-			{Kind: model.ChildBackground, ID: "bg1", Name: "tests"},
-		},
-		Recent:   recent,
-		LastText: "sk-abcdefghijklmnopqrstuvwx " + strings.Repeat("l", 450),
+		Recent:    recent,
+		LastText:  "sk-abcdefghijklmnopqrstuvwx " + strings.Repeat("l", 450),
 	}
 	normalizeActivity(&a)
 	if a.V != model.RunActivityVersion || len(a.Recent) != 20 || len([]rune(a.StatusMsg)) > 200 || len([]rune(a.LastText)) > 400 {
 		t.Fatalf("normalize failed: v=%d recent=%d status=%d last=%d", a.V, len(a.Recent), len([]rune(a.StatusMsg)), len([]rune(a.LastText)))
-	}
-	if a.Children[0].ID != "bg1" || a.Children[1].ID != "t2c" {
-		t.Fatalf("children not sorted: %+v", a.Children)
 	}
 	flat := a.StatusMsg + a.Current.Summary + a.LastText
 	for _, leak := range []string{"ghp_abcdefghijklmnopqrstuvwxyz0123", "sup3rs3cret", "sk-abcdefghijklmnopqrstuvwx"} {
@@ -85,7 +78,7 @@ func TestNormalizeActivity(t *testing.T) {
 	// A snapshot with nil slices becomes arrays.
 	empty := model.RunActivity{}
 	normalizeActivity(&empty)
-	if empty.Children == nil || empty.Recent == nil {
+	if empty.Recent == nil {
 		t.Fatalf("nil slices not normalized: %+v", empty)
 	}
 }
@@ -173,7 +166,7 @@ func TestSyncPostsActivityOnChange(t *testing.T) {
 		hcAddr:       "t1",
 		launched:     true,
 		state:        model.RunWorking,
-		observer:     observe.ForBackend(model.AgentRun{ID: "run1", Backend: "qwen:high"}, hc),
+		observer:     observe.ForBackend(model.AgentRun{ID: "run1", Backend: "qwen:high"}),
 		activity:     newRunActivity("qwen:high"),
 		activityGate: activityGate{},
 	}
@@ -200,7 +193,7 @@ func TestSyncPostsActivityOnChange(t *testing.T) {
 	}
 	if p := posts[0]; p.V != model.RunActivityVersion || p.State != model.ActivityWorking ||
 		p.StatusMsg != "first" || p.Turn != 1 || p.Source.CLI != "pi" ||
-		p.Source.Confidence != model.ConfidenceStatus || p.Children == nil || p.Recent == nil {
+		p.Source.Confidence != model.ConfidenceStatus || p.Recent == nil {
 		t.Fatalf("first activity snapshot: %+v", p)
 	}
 
@@ -326,7 +319,7 @@ func TestWatchdogRecordsNudgeAndOvertimeInRecent(t *testing.T) {
 		launched:     true,
 		state:        model.RunIdle,
 		app:          "pi",
-		observer:     observe.ForBackend(model.AgentRun{ID: "run1", Backend: "qwen:high"}, hc),
+		observer:     observe.ForBackend(model.AgentRun{ID: "run1", Backend: "qwen:high"}),
 		activity:     newRunActivity("qwen:high"),
 		activityGate: activityGate{},
 	}

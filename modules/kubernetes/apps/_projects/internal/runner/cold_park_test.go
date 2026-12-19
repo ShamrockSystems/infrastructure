@@ -176,7 +176,7 @@ func TestColdParkAfterLongWait(t *testing.T) {
 	ar := &activeRun{
 		run: run, lane: LaneCloud, hcAddr: "t1", hcName: "proj-run-cold",
 		launched: true, waiting: true, parkedAt: waitStart, state: model.RunWaiting,
-		observer: observe.ForBackend(run, hc), activity: newRunActivity(run.Backend),
+		observer: observe.ForBackend(run), activity: newRunActivity(run.Backend),
 		ws:      workspace.Workspace{Dir: worktree, Repo: "https://example/r.git", Branch: "agent/infra-1", Base: "main"},
 		workDir: worktree, tokenFile: filepath.Join(t.TempDir(), id+".token"),
 	}
@@ -326,7 +326,7 @@ func TestResumeColdRelaunchesSessionAndDeliversWake(t *testing.T) {
 		coldResuming: true, launched: true, state: model.RunWorking,
 		ws:      workspace.Workspace{Dir: worktree, Repo: "https://example/r.git", Branch: "agent/infra-60", Base: "main"},
 		workDir: worktree, tokenFile: r.tokenPath(id),
-		observer: observe.ForBackend(run, hc), activity: newRunActivity(run.Backend),
+		observer: observe.ForBackend(run), activity: newRunActivity(run.Backend),
 	}
 	r.active[id] = ar
 
@@ -506,7 +506,7 @@ func TestStepClaimsColdWakeAndResumes(t *testing.T) {
 		waking: true, launched: true, state: model.RunWaking,
 		ws:      workspace.Workspace{Dir: worktree, Repo: "https://example/r.git", Branch: "agent/infra-60", Base: "main"},
 		workDir: worktree, tokenFile: r.tokenPath(id),
-		observer: observe.ForBackend(run, hc), activity: newRunActivity(run.Backend),
+		observer: observe.ForBackend(run), activity: newRunActivity(run.Backend),
 	}
 	r.active[id] = ar
 	r.reconciled = true

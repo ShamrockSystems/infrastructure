@@ -3,6 +3,7 @@ package observe
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -76,13 +77,12 @@ func newPiTestLayer(id, sessionDir, cwd string) *PiLayer {
 
 func piTerminal(state string) Terminal {
 	return Terminal{
-		Address:    "t-pi",
-		Name:       "proj-pi",
-		State:      "live",
-		Cwd:        piGoldenCwd,
-		Turn:       3,
-		Status:     Status{App: "pi", State: state, Msg: "INFRA-25"},
-		Foreground: &Foreground{PID: 100, Name: "pi"},
+		Address: "t-pi",
+		Name:    "proj-pi",
+		State:   "live",
+		Cwd:     piGoldenCwd,
+		Turn:    3,
+		Status:  Status{App: "pi", State: state, Msg: "INFRA-25"},
 	}
 }
 
@@ -103,12 +103,12 @@ func TestPiGoldenFixture(t *testing.T) {
 		}
 		return piGoldenWindow
 	}
-	base := NewHCLayer("pi", &fakeHC{})
+	base := NewHCLayer("pi")
 	now := time.Date(2026, 12, 17, 3, 10, 0, 0, time.UTC)
 	base.Now = func() time.Time { return now }
 	obs := Compose(base, layer)
 
-	snap := &model.RunActivity{Children: []model.ActivityChild{}, Recent: []model.ActivityRecent{}}
+	snap := &model.RunActivity{Recent: []model.ActivityRecent{}}
 	if err := obs.Poll(context.Background(), piWorking(), snap); err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestPiPrepareResumeUsesSession(t *testing.T) {
 	}
 	// The full observer chain (hc layer + pi adapter) keeps resume mode through
 	// ForBackend, which is what the runner uses when relaunching.
-	obs := ForBackend(run, &fakeHC{})
+	obs := ForBackend(run)
 	argv2, _ := PrepareArgs(obs, run, workspace.Workspace{Dir: "/work/wt/INFRA-60"}, true)
 	if len(argv2) < 2 || argv2[0] != "--session" || argv2[1] != run.ID {
 		t.Fatalf("ForBackend resume argv = %v, want --session %s", argv2, run.ID)
@@ -270,7 +270,7 @@ func TestPiCurrentToolIsUnmatchedToolCall(t *testing.T) {
 	dir := t.TempDir()
 	path := writePiSession(t, dir, piGoldenID, lines[:6]...)
 	layer := newPiTestLayer(piGoldenID, dir, piGoldenCwd)
-	base := NewHCLayer("pi", &fakeHC{})
+	base := NewHCLayer("pi")
 	base.Now = func() time.Time { return time.Date(2026, 12, 17, 3, 10, 0, 0, time.UTC) }
 	obs := Compose(base, layer)
 
@@ -417,14 +417,12 @@ func TestPiUnknownHeaderVersionDegrades(t *testing.T) {
 		`{"type":"message","id":"a1","parentId":null,"timestamp":"2026-12-17T03:04:03Z","message":{"role":"assistant","content":[{"type":"text","text":"future format text"}],"usage":{"input":1,"output":1,"totalTokens":2},"stopReason":"stop"}}`,
 	)
 	layer := newPiTestLayer(piGoldenID, dir, piGoldenCwd)
-	base := NewHCLayer("pi", &fakeHC{})
+	base := NewHCLayer("pi")
 	now := time.Date(2026, 12, 17, 3, 10, 0, 0, time.UTC)
 	base.Now = func() time.Time { return now }
-	base.Proc = fakeProc{100: {PID: 101, Name: "bash", Argv: []string{"bash", "-c", "go test ./..."}, Cwd: "/w", StartedAt: now.Add(-5 * time.Second)}}
 	obs := Compose(base, layer)
 
 	term := piWorking()
-	term.Foreground = &Foreground{PID: 100, Name: "pi"}
 	snap := &model.RunActivity{}
 	if err := obs.Poll(context.Background(), term, snap); err != nil {
 		t.Fatalf("unknown header version must not fail Poll: %v", err)
@@ -437,7 +435,7 @@ func TestPiUnknownHeaderVersionDegrades(t *testing.T) {
 	}
 	// The hc layer's fields remain intact.
 	if snap.State != model.ActivityWorking || snap.StatusMsg != "INFRA-25" ||
-		snap.Current.Kind != model.CurrentTool || snap.Current.Tool != "bash" {
+		snap.Current.Kind != model.CurrentResponding {
 		t.Fatalf("hc layer lost on degrade: %+v current=%+v", snap, snap.Current)
 	}
 }
@@ -588,7 +586,7 @@ func TestPiClaudeBridgeFollowsTopLevelCLI(t *testing.T) {
 	}
 
 	run := model.AgentRun{ID: piGoldenID, Backend: "pi:claude-bridge/claude-opus-5-5:high"}
-	obs := ForBackend(run, &fakeHC{})
+	obs := ForBackend(run)
 	snap := &model.RunActivity{}
 	if err := obs.Poll(context.Background(), piWorking(), snap); err != nil {
 		t.Fatal(err)
@@ -601,7 +599,7 @@ func TestPiClaudeBridgeFollowsTopLevelCLI(t *testing.T) {
 	}
 	// A plain claude backend does not get the pi adapter.
 	claudeRun := model.AgentRun{ID: piGoldenID, Backend: "claude"}
-	claudeObs := ForBackend(claudeRun, &fakeHC{})
+	claudeObs := ForBackend(claudeRun)
 	claudeSnap := &model.RunActivity{}
 	if err := claudeObs.Poll(context.Background(), piWorking(), claudeSnap); err != nil {
 		t.Fatal(err)
@@ -611,31 +609,9 @@ func TestPiClaudeBridgeFollowsTopLevelCLI(t *testing.T) {
 	}
 }
 
-func TestPiBridgeProcessIsNotACurrentTool(t *testing.T) {
-	layer := newPiTestLayer(piGoldenID, "testdata", piGoldenCwd)
-	base := NewHCLayer("pi", &fakeHC{})
-	now := time.Date(2026, 12, 17, 3, 10, 0, 0, time.UTC)
-	base.Now = func() time.Time { return now }
-	base.Proc = fakeProc{100: {
-		PID: 101, Name: "claude", Argv: []string{"/usr/bin/claude"}, Cwd: piGoldenCwd,
-		StartedAt: now.Add(-20 * time.Second),
-	}}
-	obs := Compose(base, layer)
-	term := piWorking()
-	snap := &model.RunActivity{}
-	if err := obs.Poll(context.Background(), term, snap); err != nil {
-		t.Fatal(err)
-	}
-	// The golden fixture is finished with tools; the claude bridge process
-	// must not be reported as the current tool.
-	if snap.Current.Kind != model.CurrentResponding || snap.Current.Tool != "" {
-		t.Fatalf("bridge process reported as current tool: %+v", snap.Current)
-	}
-}
-
 func TestPiRecentPreservesNudgeAndSteer(t *testing.T) {
 	layer := newPiTestLayer(piGoldenID, "testdata", piGoldenCwd)
-	base := NewHCLayer("pi", &fakeHC{})
+	base := NewHCLayer("pi")
 	base.Now = func() time.Time { return time.Date(2026, 12, 17, 3, 10, 0, 0, time.UTC) }
 	obs := Compose(base, layer)
 	at := time.Date(2026, 12, 17, 3, 7, 0, 0, time.UTC)
@@ -667,5 +643,75 @@ commandcode    deepseek/deepseek-v4.1-flash  1M       65.5K    yes       yes
 	}
 	if got := parsePiTokenCount("nope"); got != 0 {
 		t.Fatalf("parsePiTokenCount(nope) = %d", got)
+	}
+}
+
+// TestPiOrphanToolCallExpires: a toolCall whose result never arrives (an
+// aborted turn) stops being the current tool once a user message follows,
+// instead of showing as running forever.
+func TestPiOrphanToolCallExpires(t *testing.T) {
+	lines := piFixtureLines(t)
+	dir := t.TempDir()
+	path := writePiSession(t, dir, piGoldenID, lines[:6]...)
+	layer := newPiTestLayer(piGoldenID, dir, piGoldenCwd)
+	base := NewHCLayer("pi")
+	base.Now = func() time.Time { return time.Date(2026, 12, 17, 3, 10, 0, 0, time.UTC) }
+	obs := Compose(base, layer)
+
+	snap := &model.RunActivity{}
+	if err := obs.Poll(context.Background(), piWorking(), snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Current.Kind != model.CurrentTool {
+		t.Fatalf("current before the abort: %+v", snap.Current)
+	}
+	appendFile(t, path, `{"type":"message","id":"u9","parentId":null,"timestamp":"2026-12-17T03:05:00Z","message":{"role":"user","content":[{"type":"text","text":"placeholder"}]}}`+"\n")
+	if err := obs.Poll(context.Background(), piWorking(), snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Current.Kind != model.CurrentResponding || snap.Current.Tool != "" {
+		t.Fatalf("orphan tool call still current: %+v", snap.Current)
+	}
+}
+
+// TestPiContextWindowRetriesAfterFailure: a failed `pi --list-models` is
+// retried after piModelsRetry instead of leaving context_pct at 0 for the
+// runner's lifetime.
+func TestPiContextWindowRetriesAfterFailure(t *testing.T) {
+	piModelsMu.Lock()
+	oldLoad, oldModels, oldTried := loadPiModels, piModels, piModelsTriedAt
+	piModels, piModelsTriedAt = nil, time.Time{}
+	piModelsMu.Unlock()
+	t.Cleanup(func() {
+		piModelsMu.Lock()
+		loadPiModels, piModels, piModelsTriedAt = oldLoad, oldModels, oldTried
+		piModelsMu.Unlock()
+	})
+	calls := 0
+	fail := true
+	loadPiModels = func() (map[string]int, error) {
+		calls++
+		if fail {
+			return nil, errors.New("pi: not found")
+		}
+		return map[string]int{"m": 1000}, nil
+	}
+	if w := piContextWindow("p", "m"); w != 0 || calls != 1 {
+		t.Fatalf("after failure: window=%d calls=%d", w, calls)
+	}
+	// Within the retry window: no new attempt.
+	fail = false
+	if w := piContextWindow("p", "m"); w != 0 || calls != 1 {
+		t.Fatalf("retried too soon: window=%d calls=%d", w, calls)
+	}
+	piModelsMu.Lock()
+	piModelsTriedAt = time.Now().Add(-piModelsRetry)
+	piModelsMu.Unlock()
+	if w := piContextWindow("p", "m"); w != 1000 || calls != 2 {
+		t.Fatalf("after retry: window=%d calls=%d", w, calls)
+	}
+	// A success is cached.
+	if w := piContextWindow("p", "m"); w != 1000 || calls != 2 {
+		t.Fatalf("success not cached: window=%d calls=%d", w, calls)
 	}
 }
