@@ -36,8 +36,9 @@
 #                       knob allowlist (../kubernetes/apps/_projects/
 #                       checks.nix).
 #   ci-python-tests     the unit tests of this directory's Python drivers
-#                       (_test_switch_ci.py, _test_tofu_apply.py), which
-#                       nothing ran before 2026-12-18.
+#                       (_test_switch_ci.py, _test_tofu_apply.py,
+#                       _test_pr_metrics.py), which nothing ran before
+#                       2026-12-18.
 #   agent-context-budget
 #                       the herdr global agent guide (seeded as every CLI's
 #                       rules file) is <= 3 KB, and every
@@ -173,7 +174,11 @@ in
       ci-python-tests =
         pkgs.runCommand "ci-python-tests"
           {
-            nativeBuildInputs = [ pkgs.python3 ];
+            # git: _test_pr_metrics.py measures a throwaway repository.
+            nativeBuildInputs = [
+              pkgs.python3
+              pkgs.git
+            ];
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.fileFilter (f: f.hasExt "py") ./.;
