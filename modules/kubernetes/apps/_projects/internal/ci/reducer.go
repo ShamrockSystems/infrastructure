@@ -321,6 +321,7 @@ func changedData(prev, next Status, uncovered int, reconciled bool, trigger stri
 		Removed:         removed,
 		Trigger:         trigger,
 		Reconciled:      reconciled,
+		RedEnded:        next.State == StateGreen && prev.RedSince != nil,
 	}
 }
 

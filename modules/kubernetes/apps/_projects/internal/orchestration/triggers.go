@@ -28,7 +28,7 @@ const (
 	TriggerCapacityChanged = TriggerNotePrefix + "capacity_changed"
 	// TriggerCIChanged wakes a pass on canonical main-CI state transitions
 	// (INFRA-136): into failing, effects_failing or stuck, and into green
-	// only when from was non-green. Raw github.check_run.*/check_suite.* and
+	// only when that ends a red episode (red_ended), not after every push. Raw github.check_run.*/check_suite.* and
 	// push events never trigger passes; only the derived ci.main.changed
 	// event does.
 	TriggerCIChanged = TriggerNotePrefix + "ci_changed"
@@ -65,7 +65,7 @@ type TriggerSpec struct {
 //   - capacity.changed (the action only keeps it when a tier gained budget
 //     and a pass was capacity-deferred);
 //   - ci.main.changed into an actionable state (failing, effects_failing,
-//     stuck, or green from a non-green state), never raw check/push events;
+//     stuck, or green ending a red episode), never raw check/push events;
 //   - github.pull_request.mergeability, the probe's synthetic event
 //     (INFRA-77), so a conflict found after a merge starts a pass.
 func TriggerSpecs(projectSlug string) []TriggerSpec {
@@ -129,7 +129,7 @@ func TriggerSpecs(projectSlug string) []TriggerSpec {
 				Project: projectSlug,
 				Source:  events.SourceProjects,
 			},
-			Where: "(event.data.to in ['failing', 'effects_failing', 'stuck']) || (event.data.to == 'green' && event.data.from != 'green')",
+			Where: "(event.data.to in ['failing', 'effects_failing', 'stuck']) || (event.data.to == 'green' && has(event.data.red_ended) && event.data.red_ended == true)",
 		},
 		{
 			Note: TriggerPRMergeability,

@@ -59,7 +59,8 @@ fingerprints; the thresholds and their rationale are in the header of
 `modules/kubernetes/apps/projects.nix`.
 
 An actionable canonical transition (into `failing`, `effects_failing`, `stuck`,
-or into `green` from a non-green state) wakes a reactive orchestrator pass
+or into `green` ending a red episode, `red_ended` on the event; a healthy
+push settling `running -> green` does not) wakes a reactive orchestrator pass
 through a `ci.main.changed` trigger; raw check and push events never trigger
 passes. The trigger starts at the current event tail when installed, and the
 agenda renders a compact line (`main: green -> failing at <sha7>, 3 uncovered`)

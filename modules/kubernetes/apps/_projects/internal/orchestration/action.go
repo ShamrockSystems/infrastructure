@@ -151,7 +151,7 @@ func (a *TriggerAction) Deliver(ctx context.Context, tx pgx.Tx, sub subscription
 		}
 	case TriggerCIChanged:
 		// Only canonical actionable transitions wake a pass: into failing,
-		// effects_failing or stuck, or into green from a non-green state.
+		// effects_failing or stuck, or into green ending a red episode.
 		// Keep a Go check so an outdated stored filter cannot wake for
 		// running/unknown transitions or a green->green echo.
 		var d events.CIMainChangedData
@@ -202,7 +202,9 @@ func ciTransitionActionable(d events.CIMainChangedData) bool {
 	case "failing", "effects_failing", "stuck":
 		return true
 	case "green":
-		return d.From != "green"
+		// Not From != "green": every push goes green -> running -> green,
+		// so that woke a pass on every merge to main.
+		return d.RedEnded
 	}
 	return false
 }
