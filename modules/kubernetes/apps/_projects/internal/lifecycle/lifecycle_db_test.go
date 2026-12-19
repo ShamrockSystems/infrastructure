@@ -435,9 +435,17 @@ func TestRunLifecycleAgainstPostgres(t *testing.T) {
 	if got, _ := st.GetRun(ctx, rAct.ID); got.Activity == nil || got.Activity.LastText != act.LastText {
 		t.Fatalf("oversize activity overwrote the stored snapshot: %+v", got.Activity)
 	}
-	// A snapshot for an ended run is ignored and keeps what it had.
+	// A snapshot for an ended run is ignored and keeps what it had, and
+	// steering still pending when it ended is failed, not left pending.
+	if _, err := st.EnqueueSteering(ctx, rAct.ID, "", model.SteerQueue, "never delivered"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := lc.Abandon(ctx, rAct, model.RunAbandoned, "went idle", "", &act); err != nil {
 		t.Fatal(err)
+	}
+	if ms, err := st.ListRunSteering(ctx, rAct.ID); err != nil || len(ms) != 1 ||
+		ms[0].Status != "failed" || ms[0].Error != "run ended before delivery" {
+		t.Fatalf("steering after close: %+v %v", ms, err)
 	}
 	late := act
 	late.Current.Summary = "late snapshot"

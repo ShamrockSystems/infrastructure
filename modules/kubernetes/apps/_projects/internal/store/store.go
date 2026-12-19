@@ -488,7 +488,7 @@ func (s *Store) UpdateProject(ctx context.Context, slug string, p UpdateProjectP
 	if p.OrchestrationMode != nil {
 		mode := strings.TrimSpace(*p.OrchestrationMode)
 		if !model.ValidOrchestrationMode(mode) {
-			return model.Project{}, fmt.Errorf("invalid orchestration_mode %q: want %s, %s or %s", mode, model.OrchestrationModeScheduled, model.OrchestrationModeReactive, model.OrchestrationModeResident)
+			return model.Project{}, fmt.Errorf("invalid orchestration_mode %q: want %s or %s", mode, model.OrchestrationModeScheduled, model.OrchestrationModeReactive)
 		}
 		p.OrchestrationMode = &mode
 	}
@@ -1660,7 +1660,6 @@ const runColumns = `r.id, r.project_id, p.slug, r.ticket_id, COALESCE(t.key, '')
 		       r.created_at, r.started_at, r.finished_at, r.reported_at, r.runner_seen_at, r.last_mcp_at,
 		       p.repo_url, p.base_branch, r.model_note, r.parent_run_id, COALESCE(t.pr_url, ''),
 		       r.review_head_sha, r.purpose, r.agenda, r.waited_seconds, r.wait_started_at,
-		       r.resident, r.wake_count, r.resident_seq,
 		       r.cold_parked_at, r.cold_compacted`
 
 func runScanTargets(r *model.AgentRun) []any {
@@ -1670,7 +1669,6 @@ func runScanTargets(r *model.AgentRun) []any {
 		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.ReportedAt, &r.RunnerSeenAt, &r.LastMCPAt,
 		&r.RepoURL, &r.BaseBranch, &r.ModelNote, &r.ParentRunID, &r.TicketPRURL,
 		&r.ReviewHeadSHA, &r.Purpose, &r.Agenda, &r.WaitedSeconds, &r.WaitStartedAt,
-		&r.Resident, &r.WakeCount, &r.ResidentSeq,
 		&r.ColdParkedAt, &r.ColdCompacted}
 }
 
@@ -1745,10 +1743,10 @@ func createRunTx(ctx context.Context, tx pgx.Tx, r model.AgentRun) (model.AgentR
 		}
 	}
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, agenda, status, model_note, parent_run_id, review_head_sha, purpose, resident, wake_count, resident_seq)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		INSERT INTO agent_runs (project_id, ticket_id, schedule_id, requested_by_principal_id, assumed_role, backend, prompt, agenda, status, model_note, parent_run_id, review_head_sha, purpose)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id, created_at
-	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, r.Agenda, string(r.Status), r.ModelNote, r.ParentRunID, r.ReviewHeadSHA, string(r.Purpose), r.Resident, r.WakeCount, r.ResidentSeq).Scan(&r.ID, &r.CreatedAt); err != nil {
+	`, r.ProjectID, r.TicketID, r.ScheduleID, r.RequestedByPrincipalID, r.AssumedRole, r.Backend, r.Prompt, r.Agenda, string(r.Status), r.ModelNote, r.ParentRunID, r.ReviewHeadSHA, string(r.Purpose)).Scan(&r.ID, &r.CreatedAt); err != nil {
 		return model.AgentRun{}, err
 	}
 
@@ -2406,8 +2404,7 @@ func (s *Store) CloseRunWithEffects(ctx context.Context, runID string, status mo
 
 // closeRunInTx is CloseRunWithEffects' body inside the caller's transaction.
 // It returns the closed run and the Tx handle carrying the ticket ids whose
-// post-commit hooks must fire. Resident rotation uses it to close the old
-// resident run and queue its replacement in one transaction.
+// post-commit hooks must fire.
 func (s *Store) closeRunInTx(ctx context.Context, tx pgx.Tx, runID string, status model.RunStatus, outcome model.RunOutcome, summary, lastErr string, effects func(ctx context.Context, tx *Tx, closed model.AgentRun) error, verdict ...model.ReviewVerdict) (model.AgentRun, *Tx, error) {
 	var projectID string
 	var ticketID *string
@@ -2437,6 +2434,14 @@ func (s *Store) closeRunInTx(ctx context.Context, tx pgx.Tx, runID string, statu
 		return model.AgentRun{}, nil, ErrConflict
 	}
 	if err != nil {
+		return model.AgentRun{}, nil, err
+	}
+	// Steering queued for the run can no longer be delivered; say so instead
+	// of leaving it pending forever.
+	if _, err := tx.Exec(ctx, `
+		UPDATE steering_queue SET status = 'failed', error = 'run ended before delivery'
+		WHERE run_id = $1 AND status = 'pending'
+	`, runID); err != nil {
 		return model.AgentRun{}, nil, err
 	}
 

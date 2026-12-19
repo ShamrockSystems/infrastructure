@@ -254,16 +254,3 @@ func TestTaskPromptExplainsWaiting(t *testing.T) {
 		}
 	}
 }
-
-// A resident orchestrator session is long-lived: the server rotates it after
-// 12h (INFRA-37-H), so the one-shot orchestrator 30m runtime cap must not
-// abandon it between passes.
-func TestWatchdogResidentOrchestratorSkipsPassRuntimeCap(t *testing.T) {
-	r := testRunner()
-	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
-	started := now.Add(-2 * time.Hour)
-	ar := &activeRun{run: model.AgentRun{AssumedRole: "orchestrator", Resident: true, StartedAt: &started}}
-	if d := r.decide(ar, model.RunWorking, "", now); d.act != actNone {
-		t.Fatalf("resident orchestrator past 30m: got %+v, want none", d)
-	}
-}

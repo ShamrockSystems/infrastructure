@@ -19,12 +19,6 @@ import (
 // pass renders the empty-agenda line. The agenda is structured event data
 // only (internal/orchestration/agenda.go), never raw message text.
 //
-// Resident mode (INFRA-37-H) uses the same prompt with section "4. Wait"
-// appended by RenderResidentOrchestratorPrompt (internal/orchestration/
-// resident.go): instead of finish_run at the end of a pass, the run calls
-// wait_for_event on the orchestration filter and is woken with a batched
-// agenda.
-//
 // Written for a mid-tier model (DeepSeek V4.1 Flash, the catalog's
 // orchestrator on 2026-12-16): explicit order, explicit stop conditions,
 // and the judgement calls spelled out, since the brief already does the
