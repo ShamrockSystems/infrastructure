@@ -315,7 +315,7 @@ func (s *UIServer) handleCreateProject(w http.ResponseWriter, r *http.Request, c
 		mode = model.OrchestrationModeScheduled
 	}
 	if !model.ValidOrchestrationMode(mode) {
-		apiErr(w, http.StatusBadRequest, "invalid orchestration_mode: want scheduled, reactive or resident")
+		apiErr(w, http.StatusBadRequest, "invalid orchestration_mode: want scheduled or reactive")
 		return
 	}
 	if req.EventRules != nil {
@@ -392,7 +392,7 @@ func (s *UIServer) handleUpdateProject(w http.ResponseWriter, r *http.Request, c
 	if req.OrchestrationMode != nil {
 		mode := strings.TrimSpace(*req.OrchestrationMode)
 		if !model.ValidOrchestrationMode(mode) {
-			apiErr(w, http.StatusBadRequest, "invalid orchestration_mode: want scheduled, reactive or resident")
+			apiErr(w, http.StatusBadRequest, "invalid orchestration_mode: want scheduled or reactive")
 			return
 		}
 		req.OrchestrationMode = &mode

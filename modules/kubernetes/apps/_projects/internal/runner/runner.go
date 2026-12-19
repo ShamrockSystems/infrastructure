@@ -961,12 +961,6 @@ type decision struct {
 }
 
 func (r *Runner) maxRuntime(run model.AgentRun) time.Duration {
-	// A resident orchestrator is a long-lived session: the server rotates it
-	// after 12h (INFRA-37-H), and waiting time is excluded anyway, so the
-	// 30m one-shot pass cap must not abandon it between passes.
-	if run.Resident {
-		return 0
-	}
 	if run.AssumedRole == "orchestrator" {
 		return r.cfg.OrchestratorMaxRuntime
 	}

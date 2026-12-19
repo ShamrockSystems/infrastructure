@@ -167,10 +167,8 @@ func triggerSpecMatches(sub subscriptions.Subscription, spec TriggerSpec) bool {
 }
 
 // SyncProjectTriggers reconciles a project's open orchestration trigger
-// subscriptions with its mode: reactive and resident projects get the full
-// recurring set, scheduled or archived projects lose them and their pending
-// agenda. Resident keeps the triggers as the fallback path if its long-lived
-// run dies.
+// subscriptions with its mode: reactive projects get the full recurring set,
+// scheduled or archived projects lose them and their pending agenda.
 //
 // Reconciliation replaces an open trigger whose filter or where expression
 // changed (INFRA-131): an old review_verdict subscription without the
@@ -199,7 +197,7 @@ func SyncProjectTriggers(ctx context.Context, st *store.Store, proj model.Projec
 		open[sub.Note] = append(open[sub.Note], sub)
 	}
 
-	reactive := (proj.OrchestrationMode == model.OrchestrationModeReactive || proj.OrchestrationMode == model.OrchestrationModeResident) && proj.ArchivedAt == nil
+	reactive := proj.OrchestrationMode == model.OrchestrationModeReactive && proj.ArchivedAt == nil
 	wanted := map[string]bool{}
 	if reactive {
 		latest, err := st.LatestEventSeq(ctx, proj.ID)

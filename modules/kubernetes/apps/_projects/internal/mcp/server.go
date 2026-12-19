@@ -41,9 +41,6 @@ type Server struct {
 	ConflictSettleAfter time.Duration
 	// MaxDispatchesPerPass caps the runs one orchestrator pass may queue.
 	MaxDispatchesPerPass int
-	// MaxConflictFixesPerPass fills {{max_conflict_fixes}} in a resident
-	// replacement run's prompt (INFRA-37-H).
-	MaxConflictFixesPerPass int
 	// CIEventStaleAfter overrides the brief.ci stale threshold (INFRA-137);
 	// 0 uses orchestration.DefaultCIEventStaleAfter.
 	CIEventStaleAfter time.Duration

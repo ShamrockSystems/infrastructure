@@ -75,7 +75,7 @@ export interface Project {
   description: string;
   orchestrator_backend: string;
   orchestrator_prompt: string;
-  orchestration_mode: 'scheduled' | 'reactive' | 'resident';
+  orchestration_mode: 'scheduled' | 'reactive';
   event_rules?: string[];
   repo_url: string;
   base_branch: string;
@@ -300,8 +300,6 @@ export interface AgentRun {
   schedule_id?: string;
   ticket_pr_url?: string;
   agenda?: string;
-  resident?: boolean;
-  wake_count?: number;
   activity?: RunActivity;
   activity_line?: string;
   activity_at?: string;
@@ -528,9 +526,9 @@ export const api = {
   me: () => req<MeResponse>('/api/v1/me'),
   logout: () => req('/auth/logout', { method: 'POST' }),
   listProjects: () => req<Project[]>('/api/v1/projects'),
-  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive' | 'resident'; event_rules?: string[] }) =>
+  createProject: (body: { slug: string; key_prefix: string; name: string; description: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive'; event_rules?: string[] }) =>
     req<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
-  updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive' | 'resident'; event_rules?: string[]; repo_url?: string; base_branch?: string }) =>
+  updateProject: (slug: string, body: { name?: string; description?: string; orchestrator_backend?: string; orchestrator_prompt?: string; orchestration_mode?: 'scheduled' | 'reactive'; event_rules?: string[]; repo_url?: string; base_branch?: string }) =>
     req<Project>(`/api/v1/projects/${slug}`, { method: 'PATCH', body: JSON.stringify(body) }),
   archiveProject: (slug: string) => req<Project>(`/api/v1/projects/${slug}/archive`, { method: 'POST' }),
   createProjectChannel: (slug: string) => req(`/api/v1/projects/${slug}/channel`, { method: 'POST' }),

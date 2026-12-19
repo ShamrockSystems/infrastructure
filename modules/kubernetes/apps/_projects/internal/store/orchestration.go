@@ -1,7 +1,6 @@
 package store
 
-// Reactive orchestration state (INFRA-37-G, migration 024_orchestration_mode)
-// and the pending agenda resident fallback passes use (INFRA-37-H).
+// Reactive orchestration state (INFRA-37-G, migration 024_orchestration_mode).
 //
 // orchestration_pending is one coalescing window per reactive project: the
 // trigger action appends normalized event entries in the same transaction as
@@ -37,12 +36,8 @@ var (
 	// ErrOrchestrationNotDue: a newer event pushed the coalescing window's
 	// due time past now after the reactor listed it.
 	ErrOrchestrationNotDue = errors.New("orchestration agenda is not due yet")
-	// ErrOrchestrationScheduled: the project is not in reactive or resident
-	// mode.
-	ErrOrchestrationScheduled = errors.New("project is not in reactive or resident orchestration mode")
-	// ErrOrchestrationPending: a coalescing agenda exists, so a resident run
-	// must not start ahead of the fallback reactive pass.
-	ErrOrchestrationPending = errors.New("an orchestration agenda is pending")
+	// ErrOrchestrationScheduled: the project is not in reactive mode.
+	ErrOrchestrationScheduled = errors.New("project is not in reactive orchestration mode")
 )
 
 // AgendaEntry is one trigger event in a pending orchestration agenda: a
@@ -241,7 +236,7 @@ func (s *Store) ListDueOrchestrationPending(ctx context.Context, now time.Time) 
 		       op.event_count, op.deferred_capacity
 		FROM orchestration_pending op
 		JOIN projects p ON p.id = op.project_id
-		WHERE p.orchestration_mode IN ('reactive', 'resident')
+		WHERE p.orchestration_mode = 'reactive'
 		  AND p.archived_at IS NULL
 		  AND op.due_at <= $1
 		ORDER BY op.due_at ASC, op.project_id ASC
@@ -304,7 +299,7 @@ func (s *Store) QueueOrchestrationPass(ctx context.Context, projectID string, no
 	if err != nil {
 		return model.AgentRun{}, err
 	}
-	if proj.OrchestrationMode != model.OrchestrationModeReactive && proj.OrchestrationMode != model.OrchestrationModeResident {
+	if proj.OrchestrationMode != model.OrchestrationModeReactive {
 		return model.AgentRun{}, ErrOrchestrationScheduled
 	}
 

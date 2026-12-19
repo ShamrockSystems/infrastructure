@@ -21,14 +21,11 @@ type PassResolver interface {
 }
 
 // Reactor turns coalesced pending agendas into orchestrator passes
-// (INFRA-37-G) and keeps resident orchestrator sessions alive (INFRA-37-H).
+// (INFRA-37-G).
 // It runs beside the scheduler: the existing schedules keep queuing passes as
 // before (the reactive safety sweep), while this loop starts extra passes
 // from trigger events, one at a time per project, at most 6 per hour, and
-// only when a model tier has budget. For a resident project it rotates the
-// long-lived run after 12h or 20 wakes and starts one when none is active;
-// if the resident run died, the pending trigger agenda is served by a
-// reactive fallback pass first.
+// only when a model tier has budget.
 type Reactor struct {
 	Store    *store.Store
 	Dispatch PassResolver
@@ -99,10 +96,8 @@ func (r *Reactor) Run(ctx context.Context) {
 	}
 }
 
-// ProcessOnce queues every due reactive agenda that can run now, rotates
-// resident runs past their 12h/20-wake limit, and starts a resident run for
-// resident projects that have none, returning how many orchestrator runs it
-// queued.
+// ProcessOnce queues every due reactive agenda that can run now, returning
+// how many orchestrator runs it queued.
 func (r *Reactor) ProcessOnce(ctx context.Context) (int, error) {
 	if r.Store == nil {
 		return 0, errors.New("orchestration: nil store")
@@ -113,19 +108,12 @@ func (r *Reactor) ProcessOnce(ctx context.Context) (int, error) {
 		maxPasses = MaxPassesPerHour
 	}
 	queued := 0
-	rotated, err := r.rotateDueResidentRuns(ctx, now)
-	if err != nil {
-		return queued, err
-	}
-	queued += rotated
-
 	pendings, err := r.Store.ListDueOrchestrationPending(ctx, now)
 	if err != nil {
 		return queued, err
 	}
 	for _, pending := range pendings {
-		if pending.Project.OrchestrationMode != model.OrchestrationModeReactive &&
-			pending.Project.OrchestrationMode != model.OrchestrationModeResident {
+		if pending.Project.OrchestrationMode != model.OrchestrationModeReactive {
 			continue
 		}
 		ok, err := r.capacityAvailable(ctx)
@@ -191,89 +179,6 @@ func (r *Reactor) ProcessOnce(ctx context.Context) (int, error) {
 			"events", pending.EventCount, "agenda_len", len(run.Agenda))
 	}
 
-	started, err := r.ensureResidentRuns(ctx, now, maxPasses)
-	if err != nil {
-		return queued, err
-	}
-	queued += started
-	return queued, nil
-}
-
-// rotateDueResidentRuns finishes resident runs past 12h or 20 wakes and
-// queues their replacements with the events since their last wake.
-func (r *Reactor) rotateDueResidentRuns(ctx context.Context, now time.Time) (int, error) {
-	due, err := r.Store.ListResidentRunsDueForRotation(ctx, now, ResidentMaxLifetime, ResidentMaxWakes)
-	if err != nil {
-		return 0, err
-	}
-	queued := 0
-	for _, old := range due {
-		reason := "after 12h"
-		if ok, why := ResidentRotationReason(old, now); ok {
-			reason = why
-		}
-		entries, lastSeq, err := r.Store.GatherResidentAgenda(ctx, old.ProjectID, OrchestrationFilter(old.ProjectSlug), OrchestrationWhere, old.ResidentSeq)
-		if err != nil {
-			slog.Warn("orchestration: gathering resident rotation agenda failed", "project", old.ProjectSlug, "run_id", old.ID, "err", err)
-			continue
-		}
-		newRun, err := RotateResidentNow(ctx, r.Store, old, entries, lastSeq, reason, r.MaxDispatchesPerPass, r.MaxConflictFixesPerPass)
-		switch {
-		case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrNotFound):
-			continue
-		case err != nil:
-			return queued, err
-		}
-		queued++
-		slog.Info("orchestration: rotated resident run",
-			"project", old.ProjectSlug, "old_run_id", old.ID, "run_id", newRun.ID, "reason", reason, "events", len(entries))
-	}
-	return queued, nil
-}
-
-// ensureResidentRuns starts the single resident orchestrator run of every
-// resident project that has no active orchestrator and no pending fallback
-// agenda. A project whose resident run died has a pending agenda (from the
-// triggers) and is served by reactive passes first.
-func (r *Reactor) ensureResidentRuns(ctx context.Context, now time.Time, maxPasses int) (int, error) {
-	projects, err := r.Store.ListResidentProjectsWithoutRun(ctx)
-	if err != nil {
-		return 0, err
-	}
-	queued := 0
-	for _, proj := range projects {
-		ok, err := r.capacityAvailable(ctx)
-		if err != nil {
-			slog.Warn("orchestration: reading capacity failed", "project", proj.Slug, "err", err)
-			continue
-		}
-		if !ok {
-			continue
-		}
-		choice, err := r.resolve(ctx, proj)
-		if err != nil {
-			if !errors.Is(err, catalog.ErrNoCapacity) {
-				slog.Warn("orchestration: resolving resident orchestrator model failed", "project", proj.Slug, "err", err)
-			}
-			continue
-		}
-		run, err := r.Store.CreateResidentRun(ctx, proj.ID, now.Add(-time.Hour), maxPasses, func(p model.Project, entries []store.AgendaEntry, lastSeq int64) (model.AgentRun, error) {
-			return BuildResidentRun(p, nil, entries, lastSeq, choice.Backend, choice.Note, r.MaxDispatchesPerPass, r.MaxConflictFixesPerPass), nil
-		})
-		switch {
-		case errors.Is(err, store.ErrOrchestrationActive),
-			errors.Is(err, store.ErrOrchestrationPending),
-			errors.Is(err, store.ErrOrchestrationRateLimited),
-			errors.Is(err, store.ErrOrchestrationScheduled),
-			errors.Is(err, store.ErrNotFound):
-			continue
-		case err != nil:
-			return queued, err
-		}
-		queued++
-		slog.Info("orchestration: queued resident run",
-			"project", proj.Slug, "run_id", run.ID, "model", choice.ModelID)
-	}
 	return queued, nil
 }
 
