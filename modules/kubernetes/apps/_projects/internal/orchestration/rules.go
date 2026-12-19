@@ -45,6 +45,10 @@ const (
 	// RuleReviewOnInReview queues a reviewer run when a ticket with a PR
 	// enters in_review.
 	RuleReviewOnInReview = model.EventRuleReviewOnInReview
+
+	// RuleConflictFixOnConflict queues a conflict-fix run when the PR probe
+	// finds a ticket's PR newly CONFLICTING.
+	RuleConflictFixOnConflict = model.EventRuleConflictFixOnConflict
 )
 
 // RuleSpec is one server-side rule's recurring subscription.
@@ -82,6 +86,20 @@ func ruleSpecFor(projectSlug, rule string) (RuleSpec, bool) {
 			// move, so a no-PR ticket never reaches the action. The Go guard
 			// repeats the check in case the stored filter is old.
 			Where: "event.data.from != 'in_review' && event.data.to == 'in_review' && has(event.data.pr_url) && event.data.pr_url != ''",
+		}, true
+	case RuleConflictFixOnConflict:
+		return RuleSpec{
+			Rule: rule,
+			Note: RuleNote(rule),
+			Filter: subscriptions.Filter{
+				Types:   []string{events.TypeGithubPullRequestMergeability},
+				Project: projectSlug,
+				Source:  events.SourceGitHub,
+			},
+			// The probe emits on a change of mergeability or of the
+			// conflicting files, so a PR still conflicting in the same
+			// files after a failed attempt does not re-fire.
+			Where: "event.data.mergeable == 'CONFLICTING'",
 		}, true
 	default:
 		return RuleSpec{}, false
@@ -231,6 +249,8 @@ func (a *RuleAction) Deliver(ctx context.Context, tx pgx.Tx, sub subscriptions.S
 	switch rule {
 	case RuleReviewOnInReview:
 		return a.deliverReviewOnInReview(ctx, tx, sub, ev)
+	case RuleConflictFixOnConflict:
+		return a.deliverConflictFix(ctx, tx, sub, ev)
 	default:
 		slog.Warn("rules: unknown rule ignored", "rule", rule, "subscription_id", sub.ID)
 		return nil
@@ -310,5 +330,76 @@ func (a *RuleAction) deliverReviewOnInReview(ctx context.Context, tx pgx.Tx, sub
 	slog.Info("rules: queued review run",
 		"rule", RuleReviewOnInReview, "subscription_id", sub.ID, "event_seq", ev.Seq,
 		"ticket", t.Key, "run_id", run.ID, "model", choice.ModelID)
+	return nil
+}
+
+// deliverConflictFix queues the conflict fix dispatch_conflict_fix would, as
+// soon as the probe sees the PR conflict. The orchestrator path waits out a
+// settle period and then needs another pass to notice; the reactive trigger
+// on this same event fired while the conflict was still hidden, so fixes
+// took 27 minutes to 2.5 hours (survey, 2026-12-18). Waves of merges cost at most the attempt
+// budget: a PR that becomes MERGEABLE again starts over, and a third
+// conflict in a row goes to a human as before.
+func (a *RuleAction) deliverConflictFix(ctx context.Context, tx pgx.Tx, sub subscriptions.Subscription, ev events.Event) error {
+	var d events.PullRequestMergeabilityData
+	if !decodeEventData(ev, &d) || d.Mergeable != string(model.MergeableConflicting) || ev.TicketID == "" {
+		return nil
+	}
+	skip := func(why string) error {
+		slog.Info("rules: conflict fix skipped",
+			"rule", RuleConflictFixOnConflict, "subscription_id", sub.ID, "event_seq", ev.Seq,
+			"ticket_id", ev.TicketID, "reason", why)
+		return nil
+	}
+	cand, ok, reason, err := a.Store.RuleConflictCandidateTx(ctx, tx, sub.ProjectID, ev.TicketID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return skip(reason)
+	}
+	t := cand.Ticket
+	plan, err := CheckConflictFix(t, cand.BaseBranch, cand.PR)
+	if err != nil {
+		// Manual refusals are already in the brief's conflicts_manual for
+		// the operator; the rest wait for the orchestrator's next look.
+		return skip(err.Error())
+	}
+	if len(t.BlockedBy) > 0 {
+		return skip("blocked by unfinished dependencies")
+	}
+	if a.Dispatch == nil {
+		return skip("no dispatcher")
+	}
+	choice, err := a.Dispatch.Resolve(ctx, catalog.Request{Role: "worker", TierMin: plan.TierMin, TierPref: plan.TierPref})
+	if err != nil {
+		if !errors.Is(err, catalog.ErrNoCapacity) {
+			slog.Warn("rules: resolving conflict-fix model failed", "ticket", t.Key, "err", err)
+		}
+		return skip("no worker model at tier " + fmt.Sprint(plan.TierMin) + " has budget")
+	}
+	note := plan.Why
+	if choice.Note != "" {
+		note += "; " + choice.Note
+	}
+	pr := *cand.PR
+	run, recorded, err := a.Store.CreateConflictFixRunTx(ctx, tx, model.AgentRun{
+		ProjectID:   t.ProjectID,
+		TicketID:    &t.ID,
+		AssumedRole: "worker",
+		Backend:     choice.Backend,
+		Prompt:      ConflictPrompt(t, pr),
+		Status:      model.RunQueued,
+		ModelNote:   note,
+	}, store.ConflictFixExpect{PRURL: pr.PRURL, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA, Attempts: pr.Attempts})
+	if errors.Is(err, store.ErrConflict) {
+		return skip(err.Error())
+	}
+	if err != nil {
+		return err
+	}
+	slog.Info("rules: queued conflict fix",
+		"rule", RuleConflictFixOnConflict, "subscription_id", sub.ID, "event_seq", ev.Seq,
+		"ticket", t.Key, "run_id", run.ID, "attempt", recorded.Attempts, "model", choice.ModelID)
 	return nil
 }
