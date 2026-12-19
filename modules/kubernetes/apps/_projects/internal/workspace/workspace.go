@@ -447,6 +447,11 @@ func touched(dir string) time.Time {
 	return t
 }
 
+// notAgentState is a pathspec for the worktree minus the agent harness's
+// own state: pi writes .pi/ (with a .gitignore) into every worktree it runs
+// in, which made every removed worktree look like unpushed work.
+var notAgentState = []string{"--", ".", ":(exclude).pi"}
+
 // Remove deletes a worktree. Work that exists nowhere else (uncommitted
 // changes, commits on no remote branch) is first committed to the local
 // branch and written to salvage/ as a patch; the local branch is then kept,
@@ -465,10 +470,10 @@ func (m *Manager) Remove(ctx context.Context, wt Worktree, merged bool) (string,
 	salvage := ""
 	branch, _ := m.Git(ctx, wt.Dir, "rev-parse", "--abbrev-ref", "HEAD")
 	branch = strings.TrimSpace(branch)
-	if status, err := m.Git(ctx, wt.Dir, "status", "--porcelain"); err == nil {
+	if status, err := m.Git(ctx, wt.Dir, append([]string{"status", "--porcelain"}, notAgentState...)...); err == nil {
 		dirty := strings.TrimSpace(status) != ""
 		if dirty {
-			_, _ = m.Git(ctx, wt.Dir, "add", "-A")
+			_, _ = m.Git(ctx, wt.Dir, append([]string{"add", "-A"}, notAgentState...)...)
 			_, _ = m.Git(ctx, wt.Dir, "-c", "user.name=herdr-runner", "-c", "user.email=herdr-runner@localhost",
 				"commit", "--no-verify", "-q", "-m", "salvage: uncommitted work when the worktree was removed")
 		}
