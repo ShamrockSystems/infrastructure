@@ -114,7 +114,7 @@ summary carries a `CI main:` line (state, uncovered/covered counts, unknown
 reason). A project that sets its own `orchestrator_prompt` gets none of this
 until the operator updates that override.
 
-### PR builds and base refresh
+### PR builds
 
 nixbot builds a same-repository PR when GitHub sends `opened`,
 `synchronize`, `reopened`, or `edited` with a base-ref change (a retarget).
@@ -122,80 +122,9 @@ It does **not** build open PRs when `main` advances: GitHub emits no event
 for a base advance, so green check runs on the PR head SHA stay valid
 against the old base; a push to `main` builds only `main` (and reuses the
 just-merged PR's build by tree hash). GitHub **Re-run** and `nbo build
-restart` re-run the build's recorded commit/eval and are **not** a base
-refresh.
-
-The opt-in `[base_refresh]` settings in the default branch's `nixbot.toml`
-(default off; `modules/hosts/nixbot/nixbot-base-refresh.patch`) add
-coalesced refreshes through nixbot's normal PR merge/eval/build/cancel
-pipeline, with `prApproval` still off, `effects_on_pull_requests = false`
-and no new secret:
-
-- **Automatic near-merge refresh:** when `enabled = true` in `mode = "near"`
-  or `"all"`, only a green non-PR `main` build (never a failed main, PR,
-  tag or `gh-readonly-queue/*` build) schedules one scan per repo/base. The
-  scan is debounced `quiet_seconds = 90` after the latest green main build
-  and capped at `max_delay_seconds = 600` from the first pending request
-  while main keeps moving. It skips closed/merged/draft/fork PRs,
-  non-default targets, merge conflicts, PRs whose current merge tree
-  already has a reusable build, and PRs whose failed head+base+tree
-  fingerprint matches; the latest base is fetched when a refresh starts.
-  `mode = "near"` (default when enabled) refreshes only near-merge PRs:
-  open non-draft PRs carrying the GitHub label `ci:ready` (`label` is
-  configurable; empty disables that signal) and/or an approving trusted
-  review from an owner/member/collaborator (`approving_review = true`).
-  `mode = "all"` also trickles the other eligible open PRs after
-  near-merge ones; `mode = "off"` is on-demand only.
-- **Debounce, cap, priority and one-active policy:** one pending intent per
-  PR (keyed project+PR, no base SHA, persisted in Postgres across
-  restarts), ordered near-merge first and then oldest pending request
-  first; at most one refresh build active per project, pausing while a
-  non-refresh main build or a deploy/render (kind `push`) effect is pending
-  or running. A PR push/retarget/close supersedes its pending intent and
-  active refresh; a main move cancels an active refresh for the old base
-  and leaves one follow-up for the newest base. A failed refresh records
-  its fingerprint and is not auto-retried for the same head+base+tree
-  until the tree changes or someone requests it.
-- **On-demand `/refresh`:** with `[base_refresh] enabled = true` in any
-  mode (including `off`), an authorized actor (repo
-  writer/owner/member/collaborator, the PR author, or a nixbot
-  admin/operator) can request a refresh with a signed GitHub `/refresh` PR
-  comment (the existing `issue_comment` webhook; not delivered to event
-  effects) or `POST
-  /api/repos/github/ShamrockSystems/infrastructure/pulls/<n>/refresh`
-  (shape `POST /api/repos/<forge>/<owner>/<name>/pulls/<n>/refresh`). It
-  coalesces into the same one-per-PR queue, bypasses automatic mode filters
-  and the failed-fingerprint cache, rejects unauthorized and fork PRs, and
-  records a skip reason when disabled, closed, draft, conflicting or
-  already current. `GET /api/repos/<forge>/<owner>/<name>/refreshes` and the
-  repo and build pages show pending/active/skipped/failed state and
-  reasons.
-
-**Projects integration:** reactive Projects passes wake on `github.push` for
-`refs/heads/main` (queue, tag and other-branch pushes are filtered out) and
-on `ticket.updated` adding `review-approved` or `changes-requested`; review
-verdict wakes require internal/operator trust. On `review-approved` (or an
-approving trusted review) the orchestrator adds `ci:ready` to the ticket's
-open non-draft PR with `gh pr edit` as `shamrock-agents`, and removes it on
-`changes-requested`. On a main move the orchestrator relies on nixbot's
-automatic near-merge refresh instead of fanning out; it posts a targeted
-`/refresh` PR comment only for a specific ticket PR that is not marked,
-whose last refresh failed, or when a refresh was explicitly requested. The
-REST endpoint is for the operator, UI and automation, not an orchestrator
-HTTP call. The orchestrator never approves, merges, enqueues, arms,
-force-pushes or touches another ticket's PR.
-
-**Rollout:** after the patch is deployed on nixbot, enable
-`[base_refresh] enabled = true` on `main`'s `nixbot.toml` (nixbot reads
-only the default branch's copy, so a PR cannot enable it for itself). Start
-in `mode = "off"` and request `/refresh` on one PR, watching the repo build
-page or refresh API until its fresh check runs against the latest `main`
-are green; then switch to `mode = "near"` so approved PRs marked `ci:ready`
-refresh automatically after green main builds; only optionally switch to
-`mode = "all"` to trickle all eligible open PRs. The patch header
-(`modules/hosts/nixbot/nixbot-base-refresh.patch`) records the upstream
-follow-up (https://github.com/Mic92/nixbot/issues/328) and when to drop the
-patch; re-check it when the nixbot input is next bumped.
+restart` re-run the build's recorded commit/eval. The merge queue builds
+the merged tree before it lands, so that build is the gate; to check a PR
+against the latest `main` early, rebase it.
 
 ### Stacked PRs
 
