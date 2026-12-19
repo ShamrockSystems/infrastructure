@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -317,8 +318,13 @@ type Runner struct {
 	// statusRetryEvery overrides the status retry interval in tests.
 	statusRetryEvery time.Duration
 
-	mu            sync.Mutex
-	active        map[string]*activeRun
+	mu     sync.Mutex
+	active map[string]*activeRun
+	// unacked holds steering rows that were delivered but whose ack did
+	// not reach the server (id -> the delivery error, "" for none). The
+	// next poll returns them still pending; they are acked again instead
+	// of being sent a second time, which cost a full model turn each.
+	unacked       map[string]string
 	reconciled    bool
 	lastHeartbeat time.Time
 	lastSweep     time.Time
@@ -1451,6 +1457,14 @@ func (r *Runner) processSteering(ctx context.Context) {
 	if err != nil || code != http.StatusOK {
 		return
 	}
+	// Forget unacked rows the server no longer returns as pending.
+	r.mu.Lock()
+	for id := range r.unacked {
+		if !slices.ContainsFunc(msgs, func(m model.SteeringMessage) bool { return m.ID == id }) {
+			delete(r.unacked, id)
+		}
+	}
+	r.mu.Unlock()
 	for _, m := range msgs {
 		ar := byID[m.RunID]
 		if ar == nil {
@@ -1458,7 +1472,16 @@ func (r *Runner) processSteering(ctx context.Context) {
 		}
 		r.mu.Lock()
 		resuming := ar.coldResuming
+		prevErr, sent := r.unacked[m.ID]
 		r.mu.Unlock()
+		if sent {
+			var err error
+			if prevErr != "" {
+				err = errors.New(prevErr)
+			}
+			r.ackSteering(ctx, m.ID, err)
+			continue
+		}
 		if resuming && m.Message != "__kill__" {
 			// Leave everything pending until the relaunched session exists;
 			// the resume goroutine calls processSteering once it is ready.
@@ -1536,10 +1559,20 @@ func (r *Runner) ackSteering(ctx context.Context, id string, err error) {
 		status = "failed"
 		errMsg = err.Error()
 	}
-	_, _ = r.apiPost(ctx, "/v1/runner/steering/"+id+"/ack", map[string]any{
+	code, ackErr := r.apiPost(ctx, "/v1/runner/steering/"+id+"/ack", map[string]any{
 		"status": status,
 		"error":  errMsg,
 	}, nil)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ackErr == nil && code >= 200 && code < 300 {
+		delete(r.unacked, id)
+		return
+	}
+	if r.unacked == nil {
+		r.unacked = map[string]string{}
+	}
+	r.unacked[id] = errMsg
 }
 
 // sweepWorkspaces removes worktrees nobody needs any more: their ticket is
