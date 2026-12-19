@@ -307,12 +307,16 @@ func ValidOrchestrationMode(s string) bool {
 // Server-side event rules (projects.event_rules, migration 036): recurring
 // event subscriptions whose Action queues work without an orchestrator model.
 // EventRuleReviewOnInReview queues a reviewer run when a ticket carrying a PR
-// enters in_review. Rules only dispatch review runs; they never approve,
-// merge, enqueue or arm anything.
+// enters in_review. Rules only queue runs (reviews, conflict fixes); they
+// never approve, merge, enqueue or arm anything.
 const EventRuleReviewOnInReview = "review_on_in_review"
 
+// EventRuleConflictFixOnConflict queues a conflict-fix run when the PR probe
+// finds an agent PR newly CONFLICTING, under dispatch_conflict_fix's rules.
+const EventRuleConflictFixOnConflict = "conflict_fix_on_conflict"
+
 // KnownEventRules lists the rule ids a project may enable.
-var KnownEventRules = []string{EventRuleReviewOnInReview}
+var KnownEventRules = []string{EventRuleReviewOnInReview, EventRuleConflictFixOnConflict}
 
 func ValidEventRule(s string) bool {
 	for _, id := range KnownEventRules {
