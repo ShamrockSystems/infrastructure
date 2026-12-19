@@ -266,6 +266,11 @@ func TestCIReducerCleanBuildAndEffectsGreen(t *testing.T) {
 	if c.HeadSHA != sha || c.LastGreenSHA != sha || c.Trigger != "check_run" || c.Reconciled || len(c.Fingerprints) != 0 {
 		t.Fatalf("green event: %+v", c)
 	}
+	// Green with no red episode before it is not a recovery: it must not
+	// wake a reactive pass on every merge.
+	if c.RedEnded {
+		t.Fatalf("running -> green on a healthy branch has red_ended: %+v", c)
+	}
 }
 
 func TestCIReducerMergeQueueHeadAndFilters(t *testing.T) {
@@ -376,6 +381,17 @@ func TestCIReducerBuildFailureAttributesConfirmAndCulprit(t *testing.T) {
 	last = h.changes()[len(h.changes())-1]
 	if last.From != StateRunning || last.To != StateFailing || len(last.Removed) != 2 || len(last.Added) != 1 {
 		t.Fatalf("eval failure event: %+v", last)
+	}
+
+	// A fixing head goes running -> green: that green ends the red episode.
+	const fixed = "cccc000000000000000000000000000000000004"
+	h.push(fixed)
+	h.buildGreen(fixed, "main")
+	h.effectsGreen(fixed)
+	h.wantState(StateGreen)
+	last = h.changes()[len(h.changes())-1]
+	if last.From != StateRunning || last.To != StateGreen || !last.RedEnded {
+		t.Fatalf("recovery event: %+v", last)
 	}
 }
 

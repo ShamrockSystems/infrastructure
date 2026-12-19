@@ -256,7 +256,10 @@ type PushData struct {
 // and that PR's ticket when the merge_commit_sha is known (best effort, else
 // empty). Trigger is what caused the change: push, check_run, check_suite or
 // tick (the 60s reconciler). Reconciled is true when the triggering event
-// was marked reconciled.
+// was marked reconciled. RedEnded is true only on the move into green that
+// ends a red episode (the branch was failing, effects_failing or stuck since
+// RedSince). From cannot tell that: every push passes through running, so a
+// healthy merge is also running -> green.
 type CIMainChangedData struct {
 	Repo            string     `json:"repo"`
 	Branch          string     `json:"branch"`
@@ -280,6 +283,7 @@ type CIMainChangedData struct {
 	Removed         []string   `json:"removed,omitempty"`
 	Trigger         string     `json:"trigger,omitempty"`
 	Reconciled      bool       `json:"reconciled"`
+	RedEnded        bool       `json:"red_ended,omitempty"`
 }
 
 // TimerFiredData is the payload of timer.fired. Exactly one of TimerID (a
