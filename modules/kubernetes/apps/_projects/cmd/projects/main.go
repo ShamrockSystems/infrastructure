@@ -221,17 +221,13 @@ func runServe(ctx context.Context) {
 	uiSrv.MaxConflictFixesPerPass = cfg.OrchestratorMaxConflictFixes
 	// The GitHub webhook secret is read from its mounted file; nothing about
 	// it (only the path on error) is logged, and an absent/empty file leaves
-	// POST /webhooks/github answering 404. The runner recovery targets use
-	// the same configured flag so they return no targets while the webhook
-	// is unconfigured.
-	webhookConfigured := false
+	// POST /webhooks/github answering 404.
 	if secret, err := api.LoadWebhookSecret(cfg.GitHubWebhookSecretFile); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("github webhook disabled: secret file unreadable", "path", cfg.GitHubWebhookSecretFile, "err", err)
 		}
 	} else if len(secret) > 0 {
 		uiSrv.ConfigureGitHubWebhook(secret, cfg.GitHubOperatorLogin)
-		webhookConfigured = true
 		slog.Info("github webhook enabled")
 	}
 	// Main-branch CI state from push/check webhooks (INFRA-134). The
@@ -255,7 +251,6 @@ func runServe(ctx context.Context) {
 	} else {
 		slog.Warn("main CI state disabled: PROJECTS_CI_APP_ID not set")
 	}
-	internalSrv.ConfigureWebhookRecovery(webhookConfigured, cfg.PublicURL, cfg.WebhookRecoveryMaxAttempts)
 	internalSrv.ConfigureAutoMergeArming(cfg.ArmAutoMerge)
 	if cfg.ArmAutoMerge {
 		slog.Info("merge-queue auto-merge arming enabled")

@@ -544,9 +544,6 @@ func (r *Runner) Run(ctx context.Context) error {
 	if r.cfg.PRProbes {
 		go r.prProbeLoop(ctx)
 	}
-	if r.cfg.WebhookRecovery {
-		go r.webhookRecoveryLoop(ctx)
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1572,10 +1569,8 @@ func (r *Runner) ackSteering(ctx context.Context, id string, err error) {
 // too. Worktrees with a run on them, or queued for one, stay.
 //
 // It no longer closes merged tickets or reconciles merged PRs: a merged PR's
-// ticket is closed only by the signed (or INFRA-93-recovered-and-redelivered)
-// github.pull_request.closed webhook, whose original payload keeps merge_sha
-// and actor with data.reconciled=true, while webhook_deliveries.go handles
-// failed-delivery recovery. The worktree goes on a later sweep once the
+// ticket is closed by the signed github.pull_request.closed webhook or the
+// PR probe's reconciled close. The worktree goes on a later sweep once the
 // ticket is done. The sweep only reads ticket and PR state and removes
 // worktrees; the one API write it makes is the salvage note.
 func (r *Runner) sweepWorkspaces(ctx context.Context) {

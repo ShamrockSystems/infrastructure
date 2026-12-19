@@ -291,37 +291,6 @@ func Normalize(eventName string, raw []byte, operatorLogin string) (Normalized, 
 	}
 }
 
-// MarkReconciled sets Reconciled=true on the normalized event data for the
-// accepted GitHub event types. The webhook handler calls it when the server's
-// recovery marker exists for the delivery GUID (a reconciler-requested
-// redelivery, INFRA-93-B). It reports whether n.Data was a recorded GitHub
-// event payload.
-func MarkReconciled(n *Normalized) bool {
-	if n == nil {
-		return false
-	}
-	switch d := n.Data.(type) {
-	case events.PullRequestData:
-		d.Reconciled = true
-		n.Data = d
-	case events.PullRequestReviewData:
-		d.Reconciled = true
-		n.Data = d
-	case events.CheckData:
-		d.Reconciled = true
-		n.Data = d
-	case events.IssueCommentData:
-		d.Reconciled = true
-		n.Data = d
-	case events.PushData:
-		d.Reconciled = true
-		n.Data = d
-	default:
-		return false
-	}
-	return true
-}
-
 // ClassifyTrust returns the event's trust tier from the actor login, GitHub's
 // author_association (may be empty for check and push events), and the
 // operator's GitHub login.

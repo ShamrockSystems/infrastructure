@@ -30,7 +30,6 @@ const MaxGitHubWebhookBody = 10 << 20
 type githubEventStore interface {
 	FindGitHubProject(ctx context.Context, repo string) (model.Project, bool, error)
 	FindGitHubTicket(ctx context.Context, projectID, prURL, branch string) (model.Ticket, bool, error)
-	WebhookDeliveryRedeliveryRequested(ctx context.Context, projectID, guid string) (bool, error)
 	EmitEventOnce(ctx context.Context, ev events.Event) (events.Event, bool, error)
 	QueueCheckFailures(ctx context.Context, ticketID string, limit int) ([]string, error)
 }
@@ -216,23 +215,9 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A reconciler-requested redelivery shares the original X-GitHub-Delivery
-	// GUID; the server writes the recovery marker before the runner asks GitHub
-	// to redeliver, so a marked delivery is the recovered event. A marker
-	// lookup failure must not reject the webhook: record it unreconciled. If the
-	// original delivery was already stored, EmitEventOnce dedupes on the same
-	// GUID and the earlier row keeps reconciled=false (first-write-wins).
+	// GitHub keeps X-GitHub-Delivery across manual redeliveries, so it
+	// dedupes the event.
 	deliveryGUID := strings.TrimSpace(r.Header.Get("X-GitHub-Delivery"))
-	reconciled := false
-	if deliveryGUID != "" {
-		requested, markerErr := st.WebhookDeliveryRedeliveryRequested(r.Context(), proj.ID, deliveryGUID)
-		if markerErr != nil {
-			slog.Warn("github webhook: recovery marker lookup failed",
-				"type", normalized.Type, "project", proj.Slug, "err", markerErr)
-		} else if requested {
-			reconciled = github.MarkReconciled(&normalized)
-		}
-	}
 
 	ticket, hasTicket, err := st.FindGitHubTicket(r.Context(), proj.ID, normalized.PRURL, normalized.Branch)
 	if err != nil {
@@ -267,8 +252,7 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		// One transaction: the github.* event, the CI rows and any
 		// ci.main.changed event. A duplicate GUID never reapplies (then is
 		// not called); a reducer error rolls the event back and answers 500
-		// so the delivery is retried (INFRA-93 recovery marks it
-		// reconciled).
+		// so GitHub records the delivery as failed.
 		_, inserted, err = txStore.EmitEventOnceWith(r.Context(), ev, func(ctx context.Context, tx pgx.Tx, recorded events.Event) error {
 			res, err := s.ciReducer.ApplyEvent(ctx, tx, ci.EventInput{
 				Project: proj, Repo: normalized.Repo, Event: recorded, Data: normalized.Data,
@@ -293,7 +277,7 @@ func (s *UIServer) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("github webhook: event recorded",
 		"type", normalized.Type, "project", proj.Slug, "ticket", ticketKey,
-		"trust", string(normalized.TrustTier), "reconciled", reconciled, "inserted", inserted)
+		"trust", string(normalized.TrustTier), "inserted", inserted)
 
 	// Server-generated CI state notes are tied to the emitted canonical
 	// ci.main.changed event (once per delivery, after the transaction

@@ -81,13 +81,7 @@ state-change event so duplicate deliveries and ticks do not repeat them; the
 notes are internal system messages and do not wake another pass.
 
 The events pipeline's own health is surfaced alongside the state (INFRA-137):
-on every webhook recovery scan the herdr runner re-reads the repository
-webhook's active flag and event names (never its secret, payloads or
-headers) and reports them. If the hook lacks any of `push`, `check_run` or
-`check_suite`, the server logs the transition, records the missing names in
-`ci_status.unknown_reason` (the reducer preserves them across push/check
-events and ticks), and posts one project note per unhealthy episode (the
-marker resets when the hook is healthy again). `brief.ci` also shows
+`brief.ci` shows
 `last_event_at` and `last_event_age_min`, and sets `stale` plus a
 `stale_warning` when no GitHub CI webhook event (push, check_run or
 check_suite) has been recorded for the project within

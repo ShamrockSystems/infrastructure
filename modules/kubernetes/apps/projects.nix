@@ -85,28 +85,10 @@
 # /run/projects-github/webhook-secret and only its path is in
 # PROJECTS_GITHUB_WEBHOOK_SECRET_FILE. While it is absent the endpoint is 404.
 #
-# Failed GitHub webhook delivery recovery (INFRA-93): the Projects server
-# keeps recovery state in Postgres (`github_webhook_scans` and
-# `github_webhook_deliveries`: scan watermark, cached hook id, attempt counts,
-# backoff, redelivery marker and 30-day pruning of terminal rows) and serves
-# authenticated runner endpoints that return scan targets and
-# server-scheduled redeliveries. The herdr runner
-# (../../aspects/services/herdr/_guest.nix) is the only side with a GitHub
-# credential: it discovers this repository's webhook by exact payload URL,
-# lists deliveries and redelivers failed ones through `gh` as the Shamrock
-# Agents app. That app needs repository Webhooks read/write, granted by the
-# operator on 2026-12-17 (and deliberately still no checks, statuses,
-# workflows or administration). Redeliveries are re-signed by GitHub and
-# recorded with `data.reconciled=true` when the server scheduled them (an
-# event already recorded before a timeout stays `reconciled=false` and is not
-# duplicated). Merged `pull_request.closed` is closed only through this
-# signed/recovered flow with the original payload (`merge_sha`, `actor`,
-# `data.reconciled=true`); the worktree sweep no longer closes merged tickets,
-# the legacy `/v1/runner/tickets/{key}/merged` route is retired, and
-# `runner-reconciled:<prURL>` synthetic events are historical only. The
-# reconciler never reads the webhook secret: the server only mounts its path
-# for signature verification, and the runner decodes only hook id, active
-# flag, events and config URL, never `config.secret`.
+# There is no automatic redelivery of failed webhook deliveries: listing a
+# repository hook's deliveries needs administration access the agents app
+# does not have. A delivery lost while the pod restarts can be redelivered
+# from the repository's webhook settings; the GUID dedupes it.
 #
 # Merge-queue auto-merge arming (INFRA-126, part C of INFRA-122): once the
 # agent reviewer approves a PR, the herdr runner enables auto-merge (merge
@@ -169,14 +151,7 @@
 # eval/build fixes dispatched PR-only at tier_min 3); docs/workflows.md has
 # the details.
 #
-# Webhook health and CI freshness (INFRA-137): on every webhook recovery scan
-# the herdr runner re-reads the repository hook's active flag and event names
-# (never config.secret, payloads or headers) and reports them with the
-# delivery report. The server flags a hook missing any required event (push,
-# check_run, check_suite) in github_webhook_scans and ci_status.unknown_reason
-# (preserved by the reducer across events/ticks), logs the transition once,
-# and posts one project note per unhealthy episode (the notified marker
-# resets on recovery). brief.ci also carries last_event_at,
+# CI freshness (INFRA-137): brief.ci carries last_event_at,
 # last_event_age_min, stale and stale_warning when no GitHub CI webhook event
 # (push/check_run/check_suite) has been recorded for the project within
 # PROJECTS_CI_EVENT_STALE_AFTER (default 24h); no ci_status state is backfilled
@@ -465,10 +440,6 @@ in
                         PROJECTS_DISCORD_OPERATOR_IDS = keys.operatorDiscordId or "";
                         PROJECTS_GITHUB_WEBHOOK_SECRET_FILE = "${githubDir}/webhook-secret";
                         PROJECTS_GITHUB_OPERATOR_LOGIN = keys.operatorGithubLogin or "";
-                        # Failed GitHub webhook delivery recovery (INFRA-93):
-                        # cap scheduled redeliveries before abandoning a delivery
-                        # (code default 5).
-                        PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS = "5";
                         # Merge-queue auto-merge arming (INFRA-126): dormant
                         # by default; see the file header for why.
                         PROJECTS_ARM_AUTO_MERGE = if config.shamrock.kubernetes.projects.armAutoMerge then "on" else "off";

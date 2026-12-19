@@ -32,9 +32,6 @@ type Config struct {
 	// login from keys/default.nix for operator trust.
 	GitHubWebhookSecretFile string
 	GitHubOperatorLogin     string
-	// WebhookRecoveryMaxAttempts caps scheduled redeliveries of a failed
-	// GitHub webhook delivery before it is abandoned (INFRA-93-A); default 5.
-	WebhookRecoveryMaxAttempts int
 	// ArmAutoMerge lets the runner enable merge-queue auto-merge on
 	// reviewed agent PRs (INFRA-126), from PROJECTS_ARM_AUTO_MERGE, default
 	// false. Dormant until the operator turns it on after INFRA-121's merge
@@ -133,14 +130,6 @@ type Config struct {
 	// Off where the runner has no gh login.
 	PRProbeInterval time.Duration
 	PRProbes        bool
-
-	// Failed GitHub webhook delivery recovery (INFRA-93-C): how often the
-	// runner scans the repository hook's deliveries and executes the
-	// server-scheduled redeliveries. It never reads the webhook secret; the
-	// Projects server owns retry state and policy and only tells the runner
-	// what to scan and redeliver.
-	WebhookRecoveryInterval time.Duration
-	WebhookRecovery         bool
 }
 
 func envOr(k, def string) string {
@@ -213,27 +202,26 @@ func envList(k string) []string {
 
 func LoadServer() Config {
 	return Config{
-		UIListen:                   envOr("PROJECTS_UI_LISTEN", ":8080"),
-		APIListen:                  envOr("PROJECTS_API_LISTEN", ":8081"),
-		PublicURL:                  strings.TrimRight(envOr("PROJECTS_PUBLIC_URL", "https://project.shamrock.systems"), "/"),
-		DatabaseURL:                os.Getenv("DATABASE_URL"),
-		Issuer:                     strings.TrimRight(envOr("PROJECTS_ISSUER", "https://id.shamrock.systems/realms/shamrock"), "/"),
-		KeycloakInternal:           strings.TrimRight(envOr("PROJECTS_KEYCLOAK_INTERNAL", "http://keycloak-service.keycloak.svc.cluster.local:8080"), "/"),
-		ClientID:                   envOr("PROJECTS_CLIENT_ID", "projects"),
-		ClientSecretFile:           envOr("PROJECTS_CLIENT_SECRET_FILE", "/run/oidc/clientSecret"),
-		OperatorSub:                os.Getenv("PROJECTS_OPERATOR_SUB"),
-		DiscordBotTokenFile:        os.Getenv("PROJECTS_DISCORD_BOT_TOKEN_FILE"),
-		DiscordAppID:               envOr("PROJECTS_DISCORD_APP_ID", "1582674648691114139"),
-		DiscordGuildID:             envOr("PROJECTS_DISCORD_GUILD_ID", "1090406981153591307"),
-		DiscordActiveCategory:      envOr("PROJECTS_DISCORD_ACTIVE_CATEGORY_ID", "1582630696546082856"),
-		DiscordOperatorRoleID:      envOr("PROJECTS_DISCORD_OPERATOR_ROLE_ID", "1582681391366152343"),
-		DiscordOperatorIDs:         envList("PROJECTS_DISCORD_OPERATOR_IDS"),
-		GitHubWebhookSecretFile:    os.Getenv("PROJECTS_GITHUB_WEBHOOK_SECRET_FILE"),
-		GitHubOperatorLogin:        envOr("PROJECTS_GITHUB_OPERATOR_LOGIN", ""),
-		WebhookRecoveryMaxAttempts: envIntOr("PROJECTS_WEBHOOK_RECOVERY_MAX_ATTEMPTS", 5),
-		ArmAutoMerge:               envBoolOr("PROJECTS_ARM_AUTO_MERGE", false),
-		StackedDispatch:            envBoolOr("PROJECTS_STACKED_DISPATCH", false),
-		ModelCatalog:               os.Getenv("PROJECTS_MODEL_CATALOG"),
+		UIListen:                envOr("PROJECTS_UI_LISTEN", ":8080"),
+		APIListen:               envOr("PROJECTS_API_LISTEN", ":8081"),
+		PublicURL:               strings.TrimRight(envOr("PROJECTS_PUBLIC_URL", "https://project.shamrock.systems"), "/"),
+		DatabaseURL:             os.Getenv("DATABASE_URL"),
+		Issuer:                  strings.TrimRight(envOr("PROJECTS_ISSUER", "https://id.shamrock.systems/realms/shamrock"), "/"),
+		KeycloakInternal:        strings.TrimRight(envOr("PROJECTS_KEYCLOAK_INTERNAL", "http://keycloak-service.keycloak.svc.cluster.local:8080"), "/"),
+		ClientID:                envOr("PROJECTS_CLIENT_ID", "projects"),
+		ClientSecretFile:        envOr("PROJECTS_CLIENT_SECRET_FILE", "/run/oidc/clientSecret"),
+		OperatorSub:             os.Getenv("PROJECTS_OPERATOR_SUB"),
+		DiscordBotTokenFile:     os.Getenv("PROJECTS_DISCORD_BOT_TOKEN_FILE"),
+		DiscordAppID:            envOr("PROJECTS_DISCORD_APP_ID", "1582674648691114139"),
+		DiscordGuildID:          envOr("PROJECTS_DISCORD_GUILD_ID", "1090406981153591307"),
+		DiscordActiveCategory:   envOr("PROJECTS_DISCORD_ACTIVE_CATEGORY_ID", "1582630696546082856"),
+		DiscordOperatorRoleID:   envOr("PROJECTS_DISCORD_OPERATOR_ROLE_ID", "1582681391366152343"),
+		DiscordOperatorIDs:      envList("PROJECTS_DISCORD_OPERATOR_IDS"),
+		GitHubWebhookSecretFile: os.Getenv("PROJECTS_GITHUB_WEBHOOK_SECRET_FILE"),
+		GitHubOperatorLogin:     envOr("PROJECTS_GITHUB_OPERATOR_LOGIN", ""),
+		ArmAutoMerge:            envBoolOr("PROJECTS_ARM_AUTO_MERGE", false),
+		StackedDispatch:         envBoolOr("PROJECTS_STACKED_DISPATCH", false),
+		ModelCatalog:            os.Getenv("PROJECTS_MODEL_CATALOG"),
 
 		CIAppID:             envInt64Or("PROJECTS_CI_APP_ID", 0),
 		CIFailureConfirm:    envDurationOr("PROJECTS_CI_FAILURE_CONFIRM", 10*time.Minute),
@@ -311,8 +299,5 @@ func LoadRunner() Config {
 
 		PRProbeInterval: envDurationOr("PROJECTS_PR_PROBE_INTERVAL", 10*time.Minute),
 		PRProbes:        envOr("PROJECTS_PR_PROBES", "on") != "off",
-
-		WebhookRecoveryInterval: envDurationOr("PROJECTS_WEBHOOK_RECOVERY_INTERVAL", 5*time.Minute),
-		WebhookRecovery:         envOr("PROJECTS_WEBHOOK_RECOVERY", "on") != "off",
 	}
 }

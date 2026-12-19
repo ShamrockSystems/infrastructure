@@ -38,13 +38,6 @@ type InternalServer struct {
 	steerAcker SteeringAcker
 	metrics    *metrics.Metrics
 
-	// GitHub webhook delivery recovery (INFRA-93-A). configured is false
-	// until main confirms the webhook secret was loaded, in which case
-	// targets answers with no projects.
-	webhookRecoveryConfigured  bool
-	webhookRecoveryPublicURL   string
-	webhookRecoveryMaxAttempts int
-
 	// armAutoMerge gates returning arm targets for merge-queue auto-merge
 	// (INFRA-126). Off (PROJECTS_ARM_AUTO_MERGE unset/false) until the
 	// operator enables it after INFRA-121's merge queue and ruleset are live;
@@ -114,9 +107,6 @@ func (s *InternalServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/runner/prs", s.withRunnerAuth(s.handleRunnerPRs))
 	mux.HandleFunc("POST /v1/runner/stacks/link-targets", s.withRunnerAuth(s.handleRunnerStackLinkTargets))
 	mux.HandleFunc("POST /v1/runner/stacks/linked", s.withRunnerAuth(s.handleRunnerStackLinked))
-	mux.HandleFunc("POST /v1/runner/webhook-deliveries/targets", s.withRunnerAuth(s.handleRunnerWebhookDeliveryTargets))
-	mux.HandleFunc("POST /v1/runner/webhook-deliveries/report", s.withRunnerAuth(s.handleRunnerWebhookDeliveryReport))
-	mux.HandleFunc("POST /v1/runner/webhook-deliveries/attempts", s.withRunnerAuth(s.handleRunnerWebhookDeliveryAttempt))
 	mux.HandleFunc("POST /v1/runner/steering/poll", s.withRunnerAuth(s.handleRunnerSteerPoll))
 	mux.HandleFunc("POST /v1/runner/steering/{id}/ack", s.withRunnerAuth(s.handleRunnerSteerAck))
 	return s.metrics.InstrumentMux("api", mux, []string{"GET /metrics"}, nil)

@@ -828,8 +828,7 @@ func (r *Runner) ghAt(ctx context.Context, dir string, args ...string) ([]byte, 
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			// Keep stdout: `gh api --include` prints the HTTP status line
-			// even when the request fails, which the webhook recovery loop
-			// needs to classify 404/422/429 responses.
+			// even when the request fails.
 			return out, fmt.Errorf("gh %s: %w: %s", strings.Join(firstArgs(args), " "), err, strings.TrimSpace(string(ee.Stderr)))
 		}
 		return out, fmt.Errorf("gh %s: %w", strings.Join(firstArgs(args), " "), err)
