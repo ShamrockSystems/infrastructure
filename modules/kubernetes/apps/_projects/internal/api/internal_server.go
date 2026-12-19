@@ -305,7 +305,49 @@ func (s *InternalServer) handleRunnerClaim(w http.ResponseWriter, r *http.Reques
 	}
 	s.metrics.RecordRunClaimed()
 	s.withCacheTTL(&run)
+	s.withOperatorMessages(r.Context(), &run)
 	writeJSON(w, http.StatusOK, run)
+}
+
+// Operator messages a launching run's prompt carries.
+const (
+	operatorMessagesInPrompt = 3
+	operatorMessageMaxChars  = 1500
+)
+
+// withOperatorMessages appends the operator's latest messages on the run's
+// ticket to the prompt the runner launches with. A run otherwise saw only
+// its dispatch brief, and an instruction the operator left in the thread
+// after the brief was written was lost (survey, 2026-12-18). Only the
+// response changes; the stored prompt stays the brief.
+func (s *InternalServer) withOperatorMessages(ctx context.Context, run *model.AgentRun) {
+	if run.TicketID == nil || *run.TicketID == "" {
+		return
+	}
+	msgs, err := s.store.ListMessages(ctx, model.OwnerTicket, *run.TicketID, 100)
+	if err != nil {
+		slog.Warn("runner claim: reading operator messages failed", "run_id", run.ID, "err", err)
+		return
+	}
+	var ops []model.ChannelMessage
+	for i := len(msgs) - 1; i >= 0 && len(ops) < operatorMessagesInPrompt; i-- {
+		if msgs[i].TrustTier == model.TrustOperator && strings.TrimSpace(msgs[i].Content) != "" {
+			ops = append(ops, msgs[i])
+		}
+	}
+	if len(ops) == 0 {
+		return
+	}
+	var b strings.Builder
+	b.WriteString("\n\n## The operator's latest messages on this ticket (oldest first)\nThey may postdate this brief; where they disagree with it, the operator's newer word wins.\n")
+	for i := len(ops) - 1; i >= 0; i-- {
+		text := strings.TrimSpace(ops[i].Content)
+		if r := []rune(text); len(r) > operatorMessageMaxChars {
+			text = string(r[:operatorMessageMaxChars]) + " [...] (full text: get_ticket)"
+		}
+		fmt.Fprintf(&b, "\n%s:\n> %s\n", ops[i].CreatedAt.UTC().Format("2006-01-02 15:04 UTC"), strings.ReplaceAll(text, "\n", "\n> "))
+	}
+	run.Prompt = strings.TrimRight(run.Prompt, "\n") + b.String()
 }
 
 // withCacheTTL sets the run's model's cache_ttl from the Nix catalog
