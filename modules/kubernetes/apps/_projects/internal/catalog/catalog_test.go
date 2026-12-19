@@ -80,7 +80,7 @@ func TestBudgetFallsThroughTiers(t *testing.T) {
 	c := mustParse(t)
 	st := healthy()
 	st.Usage["claude"].Windows[0].UsedPct = 85 // 5h past the reserve
-	ch, err := c.Resolve(Request{Role: "worker", TierMin: 3}, st)
+	ch, err := c.Resolve(Request{Role: "worker", TierMin: 3, TierPref: 4}, st)
 	if err != nil || ch.ModelID != "helium" || !strings.Contains(ch.Note, "opus: 5h window 85% used") {
 		t.Fatalf("claude reserve: %+v %v", ch, err)
 	}
@@ -95,7 +95,7 @@ func TestBudgetFallsThroughTiers(t *testing.T) {
 	if _, err := c.Resolve(Request{Role: "worker", TierMin: 3}, st); !errors.Is(err, ErrNoCapacity) {
 		t.Fatalf("all tier-3 out: %v", err)
 	}
-	ch, err = c.Resolve(Request{Role: "worker", TierMin: 1}, st)
+	ch, err = c.Resolve(Request{Role: "worker", TierMin: 2}, st)
 	if err != nil || ch.ModelID != "deepseek" {
 		t.Fatalf("falls to mid: %+v %v", ch, err)
 	}
@@ -346,5 +346,55 @@ func TestCommandCodeMonthlyWindowUsesOpenCodeGoSemantics(t *testing.T) {
 	st.Usage["commandcode"].Windows[2] = Window{Name: "monthly", UsedPct: 50, Limited: true, ResetsAt: at(9 * 24 * time.Hour)}
 	if ok, known, why := c.Budget(st.Usage["commandcode"], now); ok || !known || !strings.Contains(why, "monthly window spent") {
 		t.Fatalf("commandcode monthly limited: ok=%v known=%v why=%q", ok, known, why)
+	}
+}
+
+func TestWorkerPrefDefaultsToMin(t *testing.T) {
+	c := mustParse(t)
+	// tier_min 2 alone means tier 2, not Opus.
+	if ch, err := c.Resolve(Request{Role: "worker", TierMin: 2}, healthy()); err != nil || ch.Tier != 2 {
+		t.Fatalf("worker tier_min 2: %+v %v", ch, err)
+	}
+	// A preference below the floor is the floor.
+	if ch, err := c.Resolve(Request{Role: "worker", TierMin: 3, TierPref: 1}, healthy()); err != nil || ch.Tier != 3 {
+		t.Fatalf("pref below min: %+v %v", ch, err)
+	}
+	// Tier 2 full: look up before giving up.
+	st := healthy()
+	st.Active["go:deepseek-v4.1-flash:high"] = 99
+	st.Active["pi:commandcode/deepseek/deepseek-v4.1-flash:high"] = 99
+	if ch, err := c.Resolve(Request{Role: "worker", TierMin: 2}, st); err != nil || ch.Tier != 3 {
+		t.Fatalf("tier 2 full goes up: %+v %v", ch, err)
+	}
+	// No tier_min, reviews and passes keep strongest-first.
+	if ch, _ := c.Resolve(Request{Role: "worker"}, healthy()); ch.Tier != 4 {
+		t.Fatalf("no tier_min: %+v", ch)
+	}
+	if ch, _ := c.Resolve(Request{Role: "reviewer", TierMin: 3}, healthy()); ch.Tier != 4 {
+		t.Fatalf("reviewer: %+v", ch)
+	}
+}
+
+func TestBudgetGraces(t *testing.T) {
+	c := mustParse(t)
+	c.Policy.Reserve5hPct, c.Policy.PaceSlackPct = 80, 10
+	u := func(ws ...Window) *ProviderUsage { return &ProviderUsage{Provider: "p", FetchedAt: now, Windows: ws} }
+	for _, tc := range []struct {
+		name string
+		w    Window
+		ok   bool
+	}{
+		{"reserve, 2h to reset", Window{Name: "5h", UsedPct: 90, ResetsAt: at(2 * time.Hour)}, false},
+		{"reserve, 20m to reset", Window{Name: "5h", UsedPct: 90, ResetsAt: at(20 * time.Minute)}, true},
+		{"spent, 20m to reset", Window{Name: "5h", UsedPct: 100, ResetsAt: at(20 * time.Minute)}, false},
+		{"spent, reset 3m ago", Window{Name: "5h", UsedPct: 100, Limited: true, ResetsAt: at(-3 * time.Minute)}, true},
+		{"ahead of pace, 3 days left", Window{Name: "weekly", UsedPct: 80, ResetsAt: at(3 * 24 * time.Hour)}, false},
+		{"ahead of pace, 20h left", Window{Name: "weekly", UsedPct: 95, ResetsAt: at(20 * time.Hour)}, true},
+		{"monthly reset passed", Window{Name: "monthly", UsedPct: 99, ResetsAt: at(-time.Hour)}, true},
+	} {
+		ok, known, why := c.Budget(u(tc.w), now)
+		if ok != tc.ok || !known {
+			t.Errorf("%s: ok=%v known=%v why=%q, want ok=%v", tc.name, ok, known, why, tc.ok)
+		}
 	}
 }

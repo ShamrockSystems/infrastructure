@@ -306,9 +306,10 @@ let
       trivial_max_tier = 2;
       # Stop handing a provider work at this much of its 5-hour window, and
       # keep its weekly and monthly use within this much of the window's
-      # elapsed share.
+      # elapsed share. 10 points held a weekly window 45% used at 17%
+      # elapsed for 2.4 days (survey, 2026-12-18).
       reserve_5h_pct = 95;
-      pace_slack_pct = 10;
+      pace_slack_pct = 25;
     };
   };
 
