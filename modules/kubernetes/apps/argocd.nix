@@ -59,7 +59,12 @@
 # image and probes for a cache whose client-side request metrics already come
 # from the Argo components.
 #
-# Version: chart 10.20.2, Argo CD v3.6.3 (newest on 2026-12-02).
+# Version: chart 10.20.12 (appVersion v3.6.6), running Argo CD v3.6.7 through
+# global.image.tag (2026-12-20): 3.6.7 fixes two critical repo-server
+# command-execution advisories (GHSA-32j2-vqvw-hj3m, GHSA-43vj-mr2c-f2gw)
+# and no chart ships it yet. Drop the tag override once a chart's appVersion
+# reaches it. 3.6.6's Helm 4.3.3 refuses external JSON-schema $refs; Argo
+# renders no Helm here (directory sources on `manifests`), so it is moot.
 {
   cloudflare,
   lib,
@@ -68,7 +73,8 @@
 }:
 let
   monitoring = import ./_monitoring.nix;
-  version = "10.20.2";
+  version = "10.20.12";
+  argocdVersion = "v3.6.7";
   namespace = "argocd";
   publicName = "argocd.shamrock.systems";
   webhookPath = "/api/webhook";
@@ -93,9 +99,10 @@ in
           helm.releases.argocd = {
             chart = pkgs.fetchurl {
               url = "https://github.com/argoproj/argo-helm/releases/download/argo-cd-${version}/argo-cd-${version}.tgz";
-              hash = "sha256-Z8FynGGQgEDBsXgH4hwjnlh7WydLYQ60bInsBHX1Es4=";
+              hash = "sha256-+X2zrOdw9eE3oh/g+qpLW4SSdpkcQGLB6IrOi2wUfSI=";
             };
             values = {
+              global.image.tag = argocdVersion;
               # No SSO until there is an IdP for the cluster to trust.
               dex.enabled = false;
               notifications.enabled = false;

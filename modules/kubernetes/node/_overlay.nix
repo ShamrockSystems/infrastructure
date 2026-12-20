@@ -23,8 +23,11 @@
 # nixpkgs had 1.29.2, end of life on 2026-10-15 and tested only to
 # Kubernetes 1.35. The package derives ldflags (buildVersion, buildTag) and
 # its install check from finalAttrs.version, so overriding the version is
-# enough to keep the reported version and the image tag in step. 1.32.1 was
-# released 2026-12-02.
+# enough to keep the reported version and the image tag in step. 1.32.2
+# (2026-12-17) fixes ISTIO-SECURITY-2026-011: an unauthenticated istiod
+# memory-exhaustion DoS on 15010 and ambient enforcement gaps. Its fix for
+# ambient policies with an empty `selector: {}` (now enforced) changes
+# nothing here: none of ours has one (checked 2026-12-20).
 final: prev: {
   kubernetes = prev.kubernetes.overrideAttrs (_: rec {
     version = "1.36.6";
@@ -40,14 +43,14 @@ final: prev: {
   istioctl =
     (prev.istioctl.override { buildGoModule = final.buildGo127Module; }).overrideAttrs
       (_: rec {
-        version = "1.32.1";
+        version = "1.32.2";
         src = final.fetchFromGitHub {
           owner = "istio";
           repo = "istio";
           tag = version;
-          hash = "sha256-vpc8fh2OCuahmpxuHDnxoj0WrSkkTXCXsi9cfMaB5Po=";
+          hash = "sha256-o10mZLb89wOcwrL4oQE+uUbIZgaU8uw8JAuOzJeZHAc=";
         };
-        vendorHash = "sha256-NADRtLoaPYAJ3GZP4LNdEIqfXJyZn8oYjmoE/twRivw=";
+        vendorHash = "sha256-1LnSNap8oa2QqMWJsyfvR5xn2sruvjzpKKWOeC7cVpw=";
         # Upstream's unit tests compile most of the tree a second time, which
         # overflows herdr's 5.9 GB build tmpfs (2026-12-02). The install check,
         # which runs the binary and checks the version, still runs.
