@@ -15,8 +15,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: rook-ceph
     app.kubernetes.io/part-of: rook-ceph-operator
-    app.kubernetes.io/version: v1.21.3
-    helm.sh/chart: rook-ceph-v1.21.3
+    app.kubernetes.io/version: v1.21.5
+    helm.sh/chart: rook-ceph-v1.21.5
     operator: rook
     storage-backend: ceph
   name: rook-csi-operator-image-set-configmap

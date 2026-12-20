@@ -34,7 +34,7 @@ spec:
                     name: openbao-backup
                 - configMapRef:
                     name: openbao-backup
-              image: nix:0/nix/store/y8wxrn8b31pzrv5y8c1960v8m6av92zz-nix-image-openbao-backup.tar
+              image: nix:0/nix/store/r63ihsz28yrl4q3j8kgxv6c7ys8l8kis-nix-image-openbao-backup.tar
               name: backup
               resources:
                 limits:
