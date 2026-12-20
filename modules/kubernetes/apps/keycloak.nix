@@ -153,8 +153,13 @@
 # passkeys and re-issuing the Access client secret. Follow-up: CNPG backups
 # to an RGW bucket.
 #
-# Versions (2026-12-03): Keycloak and its operator 26.8.2 (nixpkgs has the
-# same), edp-keycloak-operator 1.36.0 (supports Keycloak 26.4-26.8; bump them
+# Versions (2026-12-20): Keycloak and its operator 26.8.3, the security
+# release that fixes CVE-2026-114461 (0-click account takeover through the
+# WebAuthn passwordless authenticator, our login) and CVE-2026-127227 (broker
+# login account takeover), among 23 Keycloak CVEs; nixpkgs is still on
+# 26.8.2. Its migration notes touch nothing configured here (no PAR, CIBA,
+# SCIM, SAML, organizations, SMTP or session-note mappers; edp is a full
+# admin; redirect URIs are exact https or loopback). edp-keycloak-operator 1.36.0 (supports Keycloak 26.4-26.8; bump them
 # together). Helm never upgrades CRDs, and neither does Argo for a chart's
 # crds/ directory beyond what server-side apply does; check edp's upgrade
 # notes on a bump. PostgreSQL 18.7, attic-db's image.
@@ -169,9 +174,9 @@ let
   cnpgBackup = import ./_cnpg-backup.nix;
   inherit (wi) namespace realm publicName;
 
-  keycloakVersion = "26.8.2";
-  keycloakImage = "quay.io/keycloak/keycloak:${keycloakVersion}@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3";
-  operatorImage = "quay.io/keycloak/keycloak-operator:${keycloakVersion}@sha256:f9b9a2be5db09d988c3706a6685763de1a3ac2b2f61315b21539cb99d0594efb";
+  keycloakVersion = "26.8.3";
+  keycloakImage = "quay.io/keycloak/keycloak:${keycloakVersion}@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222";
+  operatorImage = "quay.io/keycloak/keycloak-operator:${keycloakVersion}@sha256:911d7a9f5616f9a5556fe61eb43e99f7de67159eafae849830827b73882f7906";
   edpVersion = "1.36.0";
   edpImageTag = "${edpVersion}@sha256:5af96092e7155ca73cc0d8ae66ec622312bacc1578ccc06af8e6f8ce330fc20a";
   postgresImage = "ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f";
@@ -328,7 +333,7 @@ in
       operatorObjects = lib.importJSON (
         pkgs.runCommand "keycloak-operator.json" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
           yq eval-all --output-format=json '[select(. != null)]' \
-            ${fetchManifest "kubernetes.yml" "sha256-yzjG6iFQOVSLLQUnSnzNOI7w6Scz47TGK8USfOhVDpk="} > $out
+            ${fetchManifest "kubernetes.yml" "sha256-/Bq22oILEptTDBEgtG++Jg8OQcytss8CXXMSKD/Qq0k="} > $out
         ''
       );
       pinImage =
