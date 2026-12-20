@@ -112,7 +112,7 @@
 # CDI). The operator creates no PrometheusRules: since Rook v1.9 the rules
 # live in the `rook-ceph-cluster` Helm chart (`monitoring.createPrometheusRules`),
 # which this repo does not use because it writes the CephCluster CR directly.
-# The pinned Rook v1.21.3 `localrules.yaml` is rendered here as the VMRule
+# The pinned Rook v1.21.5 `localrules.yaml` is rendered here as the VMRule
 # `rook-ceph` in `monitoring` (see `rookRules` below), beside the other
 # monitoring rules. Rook's three example dashboards from the same release
 # (`Ceph Cluster`, `Ceph OSD Single`, `Ceph Pools` in
@@ -142,8 +142,13 @@
 # 1.1.0 creates plugin pods and the controller-manager, no `csi-metrics`
 # Service), so enabling it would create a ServiceMonitor with no targets.
 #
-# Versions: Rook v1.21.3 (newest on 2026-12-02; Kubernetes 1.32-1.37), Ceph
-# v20.2.4 Tentacle (the image Rook v1.21.3's examples pin).
+# Versions: Rook v1.21.5 (2026-12-18; Kubernetes 1.32-1.37), Ceph v20.2.4
+# Tentacle (the image Rook v1.21.5's examples pin), ceph-csi-drivers 1.1.1
+# (the ceph-csi-operator version Rook v1.21.5's chart bundles). 1.21.4 and
+# 1.21.5 fix seven advisories, mostly OSD cephx keys left readable on the
+# nodes (keyrings, ceph-volume logs, OSD prepare logs). Their alert rules
+# and dashboards are byte-identical to v1.21.3's. The chart dropped
+# csi.serviceMonitor, which is unused; the value set below is now inert.
 {
   config,
   ipam,
@@ -154,7 +159,7 @@
 let
   denHosts = config.den.hosts.x86_64-linux;
 
-  rookVersion = "v1.21.3";
+  rookVersion = "v1.21.5";
   cephImage = "quay.io/ceph/ceph:v20.2.4";
   namespace = "rook-ceph";
 
@@ -681,7 +686,7 @@ in
         };
       };
 
-      # The Rook v1.21.3 local alert rules (prometheus/localrules.yaml from the
+      # The Rook v1.21.5 local alert rules (prometheus/localrules.yaml from the
       # rook-ceph-cluster chart), where Rook moved them in v1.9. The operator
       # creates no rules on v1.21.3, so there is nothing to dedupe. They live
       # in monitoring beside the cluster's other VMRules; VMAlert
@@ -888,7 +893,7 @@ in
         helm.releases.rook-ceph = {
           chart = pkgs.fetchurl {
             url = "https://charts.rook.io/release/rook-ceph-${rookVersion}.tgz";
-            hash = "sha256-XVhkUfhIhwv6tdzYgE7VnAzrYcWyz/0UJoEn3Usz6qs=";
+            hash = "sha256-VcfHWrOSFg1pQa+WLIHn8KzdhhgwQiOzVjOnQXSwT7A=";
           };
           values = {
             # Only on first install may this be anything but true; turning it
@@ -926,11 +931,11 @@ in
         # v1.21.3), reproduced below. Without it the operator is up and every
         # PVC stays Pending (found on the first render, 2026-12-02). The
         # Driver names are the provisioner names the StorageClasses use.
-        # Chart 1.1.0 matches the ceph-csi-operator 1.1.0 Rook bundles.
+        # Chart 1.1.1 matches the ceph-csi-operator 1.1.1 Rook bundles.
         helm.releases.ceph-csi-drivers = {
           chart = pkgs.fetchurl {
-            url = "https://github.com/ceph/ceph-csi-operator/releases/download/v1.1.0/ceph-csi-drivers-1.1.0.tgz";
-            hash = "sha256-X9fqv9R6RRObrSEseutWHh+TSXOiMyVAFUtlA1xLe9Y=";
+            url = "https://github.com/ceph/ceph-csi-operator/releases/download/v1.1.1/ceph-csi-drivers-1.1.1.tgz";
+            hash = "sha256-cXemjP9XSB8E+2K/yhKO9Uk0crcaK5qYR8H9JfuxS04=";
           };
           values = {
             operatorConfig = {
