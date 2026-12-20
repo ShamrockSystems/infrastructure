@@ -31,7 +31,8 @@
 #
 # containerd metrics are enabled on 127.0.0.1:1338 (top-level [metrics] in
 # containerd.toml); this changes containerd's config, so containerd restarts
-# on deploy. smartctl watches only the boot NVMe (`host.hellebore.nvme`, from
+# on deploy. containerd serves them at /v1/metrics, not /metrics (which
+# answers 404; the scrape was down until 2026-12-20). smartctl watches only the boot NVMe (`host.hellebore.nvme`, from
 # modules/hosts.nix); the SAS OSD disks are already sampled by Ceph's
 # devicehealth.
 #
@@ -98,7 +99,10 @@
                   keyFile = "/run/credentials/vmagent.service/metrics-client.key";
                 };
               };
-              containerd.port = 1338;
+              containerd = {
+                port = 1338;
+                path = "/v1/metrics";
+              };
               smartctl.port = 9633;
             };
           };

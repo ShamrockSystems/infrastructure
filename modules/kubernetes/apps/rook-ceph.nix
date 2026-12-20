@@ -166,6 +166,10 @@ let
     daemonsTo = 7568;
     rgw = 80;
     rgwSecure = 443;
+    # Prometheus endpoints, both on the host network: the mgr prometheus
+    # module and ceph-exporter (see Monitoring in the header).
+    mgrMetrics = 9283;
+    exporterMetrics = 9926;
   };
 
   s3NameOf = cluster: cluster.loadBalancers.addresses.s3.name;
@@ -437,6 +441,13 @@ in
         interfaces.${ifs.node}.allowedTCPPorts = [
           ports.rgw
           ports.rgwSecure
+          # VMAgent scrapes these by node IP. From another node the scrape
+          # arrives on the node interface, not lxc*, so without them the host
+          # firewall drops it: until 2026-12-20 only the node VMAgent ran on
+          # was ever up (TargetDown for ceph-mgr and rook-ceph-exporter). The
+          # same fix as Cilium's 9962/9963 in ../node/kubernetes.nix.
+          ports.mgrMetrics
+          ports.exporterMetrics
         ];
         interfaces.${ifs.service}.allowedTCPPorts = [ ports.rgwSecure ];
       };
