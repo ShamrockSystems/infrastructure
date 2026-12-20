@@ -69,6 +69,17 @@
 
       nixpkgs.config.allowUnfree = true;
 
+      # Keys and certificates only, as on every other host. Until 2026-12-20
+      # greennet left these at the NixOS default (on), so sshd offered
+      # password and keyboard-interactive logins to everything that reaches
+      # port 22: the WAN input policy drops it, but the home network is
+      # accepted whole. In the 31 days of logs before the change every
+      # accepted login was publickey. The console still takes a password.
+      services.openssh.settings = {
+        PasswordAuthentication = false;
+        KbdInteractiveAuthentication = false;
+      };
+
       # The disk layout, and the instruction that creates it -- disko owns the
       # fileSystems and swapDevices for this host, so hardware-configuration.nix
       # carries none. Partitions land as /dev/disk/by-partlabel/disk-disk1-*.
