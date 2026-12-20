@@ -206,7 +206,66 @@ in
 
       # Without PKCS#11 (nixpkgs builds it in by default on Linux): we use
       # no HSM, and that build logs that its distribution is discontinued.
-      openbao = pkgs.openbao.override { withHsm = false; };
+      #
+      # Moved to 2.7.4 ahead of nixpkgs (2.6.6, 2026-12-20). The 2.6 line
+      # got no fix for 2.7.4's advisories: policy path and parameter
+      # canonicalization bypasses (GHSA-6746-jjxj-w8mv), a pprof leak, an
+      # OIDC provider cache DoS. 2.7 moved the Go module to
+      # github.com/openbao/openbao/v2 (version ldflags under
+      # v2/internal/version, CommitDate replacing buildDate) and needs Go
+      # 1.27; the web UI is built from the same tag, and its output moved to
+      # internal/http/web_ui. 2.7's breaking changes
+      # miss us: raft storage (not the removed `file`), no HSM or cloud
+      # seals, no LDAP/Kerberos/RADIUS auth, the GitHub plugin already
+      # registered by sha256 with a command relative to plugin_directory
+      # (./_openbao-github-plugin.nix). 2.7.4 matches policies'
+      # allowed/denied_parameters canonically (none of ours sets them) and
+      # refuses a non-LIST request path ending in `/`: a client doing that
+      # breaks on deploy. Drop this once nixpkgs has >= 2.7.4.
+      openbaoVersion = "2.7.4";
+      openbaoSrc = pkgs.fetchFromGitHub {
+        owner = "openbao";
+        repo = "openbao";
+        tag = "v${openbaoVersion}";
+        hash = "sha256-otfzEE66lfIT6C0GQJ6KxiEb6fIXr02iDN4wo1un07c=";
+      };
+      openbaoUi = pkgs.openbao.ui.overrideAttrs (
+        _: prev: {
+          version = openbaoVersion;
+          src = openbaoSrc;
+          pnpmDeps = prev.pnpmDeps.overrideAttrs {
+            outputHash = "sha256-1xGtrzvB1mVh5kKxmANNcj9NJ7mIIEtKyvfunMuiiAM=";
+          };
+          # 2.7 moved the UI's output under internal/.
+          postConfigure = ''
+            substituteInPlace .ember-cli \
+              --replace-fail "../internal/http/web_ui" "$out"
+          '';
+        }
+      );
+      openbao =
+        ((pkgs.openbao.override { withHsm = false; }).override { buildGoModule = pkgs.buildGo127Module; })
+        .overrideAttrs
+          (
+            _: prev: {
+              version = openbaoVersion;
+              src = openbaoSrc;
+              vendorHash = "sha256-aMBLBMmQDJvMqSzlufRm0CfXyt3DcExeV1XDuvHEvPM=";
+              ldflags = [
+                "-s"
+                "-X github.com/openbao/openbao/v2/internal/version.GitCommit=${openbaoSrc.rev}"
+                "-X github.com/openbao/openbao/v2/internal/version.fullVersion=${openbaoVersion}"
+                "-X github.com/openbao/openbao/v2/internal/version.CommitDate=1970-01-01T00:00:00Z"
+              ];
+              # go:embed reads the UI from internal/http/web_ui since 2.7.
+              postConfigure = ''
+                cp -r --no-preserve=mode ${openbaoUi} internal/http/web_ui
+              '';
+              passthru = prev.passthru // {
+                ui = openbaoUi;
+              };
+            }
+          );
       # The GitHub secrets engine (./openbao-github.nix), from the image's
       # plugin_directory.
       githubPlugin = import ./_openbao-github-plugin.nix { inherit pkgs; };
