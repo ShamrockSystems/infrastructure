@@ -486,7 +486,7 @@
         (mkDashboard {
           name = "argocd";
           folder = "Apps";
-          url = "https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.3/examples/dashboard.json";
+          url = "https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.7/examples/dashboard.json";
           hash = "sha256-0lzFqffRx0Ce1VtdYVpbOXdbxuBziaALaanLeMHou9Y=";
         })
       ];
