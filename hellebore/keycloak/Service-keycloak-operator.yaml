@@ -2,13 +2,13 @@ apiVersion: v1
 kind: Service
 metadata:
   annotations:
-    app.quarkus.io/commit-id: e514445f9dcdabc5bdcf67cab56c1e49655de067
-    app.quarkus.io/quarkus-version: 3.40.1.1
+    app.quarkus.io/commit-id: 877a59c2b810b774b743818e805d132983803b0c
+    app.quarkus.io/quarkus-version: 3.40.2
     app.quarkus.io/vcs-uri: https://github.com/keycloak/keycloak.git
   labels:
     app.kubernetes.io/managed-by: quarkus
     app.kubernetes.io/name: keycloak-operator
-    app.kubernetes.io/version: 26.8.2
+    app.kubernetes.io/version: 26.8.3
   name: keycloak-operator
   namespace: keycloak
 spec:

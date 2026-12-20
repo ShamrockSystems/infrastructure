@@ -2,13 +2,13 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    app.quarkus.io/commit-id: e514445f9dcdabc5bdcf67cab56c1e49655de067
-    app.quarkus.io/quarkus-version: 3.40.1.1
+    app.quarkus.io/commit-id: 877a59c2b810b774b743818e805d132983803b0c
+    app.quarkus.io/quarkus-version: 3.40.2
     app.quarkus.io/vcs-uri: https://github.com/keycloak/keycloak.git
   labels:
     app.kubernetes.io/managed-by: quarkus
     app.kubernetes.io/name: keycloak-operator
-    app.kubernetes.io/version: 26.8.2
+    app.kubernetes.io/version: 26.8.3
   name: keycloak-operator
   namespace: keycloak
 spec:
@@ -19,13 +19,13 @@ spec:
   template:
     metadata:
       annotations:
-        app.quarkus.io/commit-id: e514445f9dcdabc5bdcf67cab56c1e49655de067
-        app.quarkus.io/quarkus-version: 3.40.1.1
+        app.quarkus.io/commit-id: 877a59c2b810b774b743818e805d132983803b0c
+        app.quarkus.io/quarkus-version: 3.40.2
         app.quarkus.io/vcs-uri: https://github.com/keycloak/keycloak.git
       labels:
         app.kubernetes.io/managed-by: quarkus
         app.kubernetes.io/name: keycloak-operator
-        app.kubernetes.io/version: 26.8.2
+        app.kubernetes.io/version: 26.8.3
     spec:
       containers:
         - env:
@@ -34,9 +34,9 @@ spec:
                 fieldRef:
                   fieldPath: metadata.namespace
             - name: kc.operator.keycloak.image
-              value: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+              value: quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
             - name: RELATED_IMAGE_KEYCLOAK
-              value: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+              value: quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
             - name: QUARKUS_OPERATOR_SDK_CONTROLLERS_KEYCLOAKREALMIMPORTCONTROLLER_NAMESPACES
               value: JOSDK_WATCH_CURRENT
             - name: QUARKUS_OPERATOR_SDK_CONTROLLERS_KEYCLOAKSAMLCLIENTCONTROLLER_NAMESPACES
@@ -45,7 +45,7 @@ spec:
               value: JOSDK_WATCH_CURRENT
             - name: QUARKUS_OPERATOR_SDK_CONTROLLERS_KEYCLOAKOIDCCLIENTCONTROLLER_NAMESPACES
               value: JOSDK_WATCH_CURRENT
-          image: quay.io/keycloak/keycloak-operator:26.8.2@sha256:f9b9a2be5db09d988c3706a6685763de1a3ac2b2f61315b21539cb99d0594efb
+          image: quay.io/keycloak/keycloak-operator:26.8.3@sha256:911d7a9f5616f9a5556fe61eb43e99f7de67159eafae849830827b73882f7906
           imagePullPolicy: IfNotPresent
           livenessProbe:
             failureThreshold: 3
