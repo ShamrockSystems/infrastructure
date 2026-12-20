@@ -76,6 +76,12 @@
 # node-exporter alert rules are a cluster (k8s) aspect in this file,
 # monitoring-agent-dashboards, included by kubernetes/hellebore.nix. The
 # rules' job="node-exporter" selector is rewritten to this agent's job `node`.
+# NodeMemoryHighUtilization (above 90% for 15 minutes) leaves out the hosts in
+# `memoryUtilizationExempt`: dandelion0 holds its inference models in RAM and
+# runs at 92-93% by design (Strata ~90 GB plus Qwen4 ~22 GB of 125 GB,
+# 2026-12-20), so the rule always fired there. Its replacement, alerting on
+# real pressure (low available memory, sustained swapping, OOM kills), is in
+# ./monitoring-dandelion0.nix.
 #
 # Beside them, `HostStoppedReporting`: one rule per host that includes this
 # aspect (`hasAspect`, so no NixOS evaluation), firing when none of its
@@ -357,6 +363,11 @@ in
 
       # kube-prometheus v0.19.0's node-exporter rules, rewritten from its
       # job="node-exporter" to this agent's job `node`.
+      #
+      # Hosts whose memory is meant to be nearly full (see the header);
+      # each has its own memory-pressure rules instead.
+      memoryUtilizationExempt = [ "dandelion0" ];
+      exemptSelector = ''host!~"${lib.concatStringsSep "|" memoryUtilizationExempt}"'';
       nodeExporterRuleSource = pkgs.fetchurl {
         url = "https://raw.githubusercontent.com/prometheus-operator/kube-prometheus/v0.19.0/manifests/nodeExporter-prometheusRule.yaml";
         hash = "sha256-rhYFdb0zpNFygRgMrwzN1ROVembLeQ8lYn/x3REKmio=";
@@ -371,7 +382,17 @@ in
           }
           ''
             yq --output-format=json '.spec.groups' ${nodeExporterRuleSource} \
-              | jq 'walk(if type == "string" then gsub("job=\"node-exporter\""; "job=\"node\"") else . end)' > $out
+              | jq 'walk(if type == "string" then gsub("job=\"node-exporter\""; "job=\"node\"") else . end)' \
+              | jq --arg sel ${lib.escapeShellArg exemptSelector} '
+                  map(.rules |= map(
+                    if .alert == "NodeMemoryHighUtilization"
+                    then .expr |= gsub("job=\"node\""; "job=\"node\",\($sel)")
+                    else . end))' > $out
+            # The exemption must land: an upstream rename fails the build.
+            jq -e --arg sel ${lib.escapeShellArg exemptSelector} '
+              [.[].rules[] | select(.alert == "NodeMemoryHighUtilization")
+                | .expr | contains($sel)] | length > 0 and all
+            ' $out > /dev/null
           ''
       );
       nodeExporterVmRule = {
