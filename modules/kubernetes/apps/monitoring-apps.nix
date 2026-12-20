@@ -113,10 +113,16 @@
 # `insecureSkipVerify: true`, the safe internal-only fallback: the target is
 # a ClusterIP Service reachable only inside kube-system (unmeshed, no
 # NetworkPolicy or AuthorizationPolicy, not published beyond the cluster),
-# the scrape is a plain GET /metrics with no credentials, and the API
+# the scrape is a plain GET /metrics, and the API
 # server's APIService still verifies metrics-server against that CA
 # (./metrics-server.nix). Revisit if the operator learns cross-namespace
 # secret refs or the CA is copied into `monitoring`.
+#
+# metrics-server authorizes /metrics through the API server (delegated
+# authorization), so an anonymous scrape gets 403. VMAgent sends its
+# ServiceAccount token, whose ClusterRole already grants the /metrics
+# nonResourceURL (./victoria-metrics.nix). Until 2026-12-20 the scrape had
+# no token and was always down.
 #
 # cloudflared already runs `--metrics 0.0.0.0:2000` (./cloudflared.nix). An
 # explicit VMPodScrape is used instead of adding prometheus.io/scrape and
@@ -287,6 +293,7 @@
                 interval = "30s";
                 scrapeTimeout = "10s";
                 tlsConfig.insecureSkipVerify = true;
+                bearerTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token";
               }
             ];
           };

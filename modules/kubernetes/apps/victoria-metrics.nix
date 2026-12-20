@@ -127,7 +127,13 @@
 #     `https` port, verified against the ServiceAccount CA and bearer token;
 #     the same ClusterRole grants the /metrics nonResourceURL.
 #   - kube-state-metrics: its own pinned chart (chart 9.2.0, v2.21.0) with
-#     an explicit VMServiceScrape.
+#     an explicit VMServiceScrape. honorLabels keeps the namespace, pod and
+#     container labels its metrics describe; without it the target's own
+#     labels overwrote them, so every pod looked like kube-state-metrics'
+#     own (KubePodNotReady fired on it, per-pod alerts never could; fixed
+#     2026-12-20). Node label kubevirt.io/schedulable is exported for
+#     KubeVirt's KubeVirtNoAvailableNodesToRunVMs rule, which reads it from
+#     kube_node_labels and fires while it is missing.
 #   - the VictoriaMetrics components themselves: the operator chart's
 #     ServiceMonitor (VMServiceScrape) and the auto-created self-scrapes of
 #     VMSingle, VLSingle and VMAgent.
@@ -138,7 +144,9 @@
 #     /metrics otherwise), drops init containers and labels the node. It
 #     drops Cilium agent/operator pods (kube-system), whose chart-provided
 #     annotations would otherwise duplicate the explicit VMPodScrapes in
-#     ./monitoring-apps.nix.
+#     ./monitoring-apps.nix, and Rook's ceph-exporter pods, which Rook
+#     annotates although its own ServiceMonitor scrapes them
+#     (./rook-ceph.nix).
 #   - VMAuth itself: our own VMServiceScrape (`vmauth-ingest`, port http,
 #     /metrics), because the CR turns the operator's self-scrape off.
 #
@@ -374,6 +382,16 @@ in
             "__meta_kubernetes_pod_label_app_kubernetes_io_name"
           ];
           regex = "kube-system;cilium-(agent|operator)";
+        }
+        {
+          # Rook annotates ceph-exporter for prometheus.io scraping, and its
+          # ServiceMonitor (rook-ceph-exporter) scrapes it too.
+          action = "drop";
+          sourceLabels = [
+            "__meta_kubernetes_namespace"
+            "__meta_kubernetes_pod_label_app"
+          ];
+          regex = "rook-ceph;rook-ceph-exporter";
         }
         {
           # Never scrape a pod's init containers.
@@ -673,6 +691,8 @@ in
                 path = "/metrics";
                 interval = "30s";
                 scrapeTimeout = "15s";
+                # Its metrics carry the namespace/pod/container they describe.
+                honorLabels = true;
               }
             ];
           };
@@ -1062,6 +1082,8 @@ in
             replicas = 1;
             # We create the VMServiceScrape explicitly below.
             prometheus.monitor.enabled = false;
+            # kube_node_labels for KubeVirtNoAvailableNodesToRunVMs.
+            metricLabelsAllowlist = [ "nodes=[kubevirt.io/schedulable]" ];
             prometheusScrape = false;
             resources = {
               requests = {
