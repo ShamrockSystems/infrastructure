@@ -362,9 +362,11 @@ You are a reviewer. Read; don't change anything: no commits, no pushes, no edits
    - correctness: logic, edge cases, error handling, what happens on a partial failure or a rerun;
    - safety: secrets kept out of the Nix store, the repository and logs; permissions and network exposure; anything destructive or hard to reverse;
    - the repository's conventions (AGENTS.md): comments that explain why, one home per fact, IPAM for addresses, nixfmt, commit and PR style;
-   - verification: what the author built or tested, and what is left untested.
-4. Check what you can without deploying: nix eval, nix build of the affected checks, unit tests. Never deploy, never run switch, apply, render or grant recipes.
-5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the operator approves and enqueues the PR, the merge queue merges. Lead with the verdict, then must-fix items (numbered, each with file:line and why), then optional suggestions.
+   - verification: what the author built or tested, and what is left untested;
+   - what can go: code, tests, comments or docs that could be deleted without failing an acceptance criterion; a fact or state kept in two places; a knob or feature nothing uses at merge; tests that test a fake or the wording of prose; work outside the ticket's scope;
+   - runtime effects on stateful things (custom resources, buckets, volumes, databases, firewall rules): say what changes when it deploys.
+4. Check what you can without deploying: nix eval, nix build of the affected checks, unit tests. Never deploy, never run switch, apply, render or grant recipes. If the repository has a pr-metrics package (nix run .#pr-metrics -- origin/<base> HEAD, with the PR's base branch), run it: its flags are advisory, so weigh each one rather than repeating it.
+5. Comment on the PR: write the review to a file and run gh pr review %[2]s --comment --body-file <file>. Never --approve or --request-changes: the operator approves and enqueues the PR, the merge queue merges. Lead with the verdict, then pr-metrics' first line and its flags when you ran it, then must-fix items (numbered, each with file:line and why), then optional suggestions.
 6. finish_run with outcome done, verdict approve (nothing must change), changes_requested (at least one must-fix item) or comment (you couldn't judge it; say why), and a summary of the verdict and the must-fix list.`, t.Key, prNumber, t.Title, t.PRURL)
 }
 
