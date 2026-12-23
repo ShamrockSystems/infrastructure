@@ -5,6 +5,31 @@ metadata:
   namespace: monitoring
 spec:
   groups:
+    - name: dandelion0-memory
+      rules:
+        - alert: DandelionMemoryLow
+          annotations:
+            description: 'MemAvailable is {{ $value | humanize1024 }}B (normally 8-10 GiB with Strata and Qwen4 loaded): the next allocation may swap or OOM-kill an inference server. Check first: `ssh dandelion0 ''ps -eo rss,comm --sort=-rss | head''` for a by-hand llama unit loaded on top of the defaults (docs/estate/dandelion0.md, Hazards).'
+            summary: dandelion0 has under 4 GiB of memory available
+          expr: node_memory_MemAvailable_bytes{job="node",host="dandelion0"} < 4 * 2^30
+          for: 10m
+          labels:
+            severity: warning
+        - alert: DandelionSwapping
+          annotations:
+            description: '{{ $value | humanize }} pages/s have gone to swap for 10 minutes (normally about 0): model weights or KV cache are being paged and inference will crawl. Check first: `ssh dandelion0 ''free -g; ps -eo rss,comm --sort=-rss | head''`.'
+            summary: dandelion0 is swapping out
+          expr: rate(node_vmstat_pswpout{job="node",host="dandelion0"}[5m]) > 256
+          for: 10m
+          labels:
+            severity: warning
+        - alert: DandelionOomKill
+          annotations:
+            description: '{{ $value }} OOM kill(s) in the last 10 minutes; on this host the victim is usually an inference server. Check first: `ssh dandelion0 ''journalctl -k -g "Out of memory" --since -1h''`, then `systemctl --failed`.'
+            summary: The kernel OOM-killed a process on dandelion0
+          expr: increase(node_vmstat_oom_kill{job="node",host="dandelion0"}[10m]) > 0
+          labels:
+            severity: warning
     - name: gpu
       rules:
         - alert: GPUPowerBrake

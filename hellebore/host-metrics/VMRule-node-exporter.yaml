@@ -323,7 +323,7 @@ spec:
             runbook_url: https://runbooks.prometheus-operator.dev/runbooks/node/nodememoryhighutilization
             summary: Host is running out of memory.
           expr: |
-            100 - (node_memory_MemAvailable_bytes{job="node"} / node_memory_MemTotal_bytes{job="node"} * 100) > 90
+            100 - (node_memory_MemAvailable_bytes{job="node",host!~"dandelion0"} / node_memory_MemTotal_bytes{job="node",host!~"dandelion0"} * 100) > 90
           for: 15m
           labels:
             severity: warning
