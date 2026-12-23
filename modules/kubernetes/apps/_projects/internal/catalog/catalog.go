@@ -10,16 +10,26 @@
 // database (policy knobs, each model's tier, max_concurrent and disabled)
 // are laid over it on every call (overrides.go).
 //
-// The rule, as the operator set it (2026-12-16): prefer the strongest model
-// that has budget, but keep trivial work on the cheap, plentiful tiers.
+// The rule, as the operator set it (2026-12-16, revised 2026-12-19 with the
+// survey): pick a model that has budget at the tier the work needs, and keep
+// trivial work on the cheap, plentiful tiers.
 // "Has budget" is read from the herdr runner's quota probes (internal/usage):
 //
 //   - a provider rate-limited in any window has none;
-//   - its 5-hour window must be under Reserve5hPct used;
+//   - its 5-hour window must be under Reserve5hPct used, unless it resets
+//     within ReserveGrace (the reserve is about to refill anyway);
 //   - its longer windows (weekly, monthly) must be on pace: used % no more
 //     than the share of the window already elapsed, plus PaceSlackPct, so a
-//     week's quota lasts the week;
+//     week's quota lasts the week. A window resetting within PaceGrace is
+//     exempt: what is left of it would go unused otherwise;
+//   - a window whose reset time has passed since the probe counts as reset;
 //   - a model must be under its MaxConcurrent (queued runs count).
+//
+// Worker requests without a tier_pref start at tier_min and look up from
+// there, so "tier 2 will do" gets tier 2. Strongest-first sent routine work
+// to Opus whenever Claude had budget, which then spent the 5-hour window
+// and killed a run mid-work (survey, 2026-12-18). Reviews and orchestrator
+// passes keep strongest-first.
 //
 // A model whose quota is unknown (no probe yet, or a stale one) counts as
 // available, flagged: a broken probe shouldn't stop all dispatching. A model
@@ -208,6 +218,16 @@ type ProviderUsage struct {
 // UsageStaleAfter: a probe older than this is treated as unknown.
 const UsageStaleAfter = 20 * time.Minute
 
+const (
+	// ReserveGrace: a 5-hour window this close to its reset may use its
+	// reserve.
+	ReserveGrace = 30 * time.Minute
+	// PaceGrace: a weekly or monthly window this close to its reset is not
+	// held to pace. With a 10-point slack a weekly window 45% used at 17%
+	// elapsed stayed blocked for 2.4 days.
+	PaceGrace = 24 * time.Hour
+)
+
 var windowLength = map[string]time.Duration{
 	"5h":      5 * time.Hour,
 	"weekly":  7 * 24 * time.Hour,
@@ -243,14 +263,22 @@ func (c *Catalog) Budget(u *ProviderUsage, now time.Time) (ok bool, known bool, 
 	}
 	var reasons []string
 	for _, w := range u.Windows {
+		if w.ResetsAt != nil && !w.ResetsAt.After(now) {
+			// Reset since the probe ("resets in -3m" kept Opus locked
+			// until the next probe).
+			continue
+		}
 		if w.Limited || w.UsedPct >= 100 {
 			reasons = append(reasons, fmt.Sprintf("%s window spent%s", w.Name, resets(w, now)))
 			continue
 		}
 		if w.Name == "5h" {
-			if w.UsedPct >= c.Policy.Reserve5hPct {
+			if w.UsedPct >= c.Policy.Reserve5hPct && !resetsWithin(w, now, ReserveGrace) {
 				reasons = append(reasons, fmt.Sprintf("5h window %.0f%% used (reserve %.0f%%)%s", w.UsedPct, c.Policy.Reserve5hPct, resets(w, now)))
 			}
+			continue
+		}
+		if resetsWithin(w, now, PaceGrace) {
 			continue
 		}
 		if el, ok := w.ElapsedPct(now); ok && w.UsedPct > el+c.Policy.PaceSlackPct {
@@ -261,6 +289,11 @@ func (c *Catalog) Budget(u *ProviderUsage, now time.Time) (ok bool, known bool, 
 		return false, true, strings.Join(reasons, "; ")
 	}
 	return true, true, ""
+}
+
+// resetsWithin reports whether w resets no later than d from now.
+func resetsWithin(w Window, now time.Time, d time.Duration) bool {
+	return w.ResetsAt != nil && w.ResetsAt.Sub(now) <= d
 }
 
 func resets(w Window, now time.Time) string {
@@ -388,6 +421,15 @@ func (c *Catalog) Resolve(req Request, st State) (Choice, error) {
 	}
 	if lo < 1 {
 		lo = 1
+	}
+	switch {
+	case pref > 0 && pref < lo:
+		// A preference below the floor is the floor (it used to sort
+		// as "nearest above the preference", i.e. weakest first, by
+		// accident).
+		pref = lo
+	case pref <= 0 && (req.Role == "" || req.Role == "worker") && req.TierMin > 0:
+		pref = lo
 	}
 	if req.Trivial {
 		hi = c.Policy.TrivialMaxTier

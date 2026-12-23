@@ -64,7 +64,7 @@ func TestCapacityChangedAgainstPostgres(t *testing.T) {
 	report := func(claude5h, goWeekly float64) {
 		t.Helper()
 		now := time.Now().UTC()
-		weekReset := now.Add(24 * time.Hour) // 6/7 of the week elapsed
+		weekReset := now.Add(30 * time.Hour) // 82% of the week elapsed, outside the 24h pace grace
 		body, _ := json.Marshal(map[string]any{"reports": []catalog.ProviderUsage{
 			{Provider: "claude", FetchedAt: now, Windows: []catalog.Window{{Name: "5h", UsedPct: claude5h}}},
 			{Provider: "opencode-go", FetchedAt: now, Windows: []catalog.Window{{Name: "weekly", UsedPct: goWeekly, ResetsAt: &weekReset}}},
