@@ -34,6 +34,7 @@ CLOUDFLARE_DNS_TOKEN=abcdef0123456789abcdef0123456789abcdef01
 sk-abcdefghijklmnopqrstuvwx
 github_pat_11ABCDEFG0abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
 high entropy: Zx9Qm2Lp7Rt4Vw8Yb3Nc6Kd1Hf5Jg0Ss+AbCdEfGhIjK=
+with slashes: Qm8Zt2Lw/Rk7Yp4Vn9Hb3Jc6Xd1Fs5Gg0/Ab3Cd
 urlsafe: dGhpcy1pcy1hLXNlY3JldC10b2tlbi0xMjM0NTY3ODkw
 ordinary output: git push origin agent/INFRA-23`
 
@@ -59,6 +60,7 @@ func TestRedactFixture(t *testing.T) {
 		"sk-abcdefghijklmnopqrstuvwx",
 		"github_pat_11ABCDEFG0abcdef",
 		"Zx9Qm2Lp7Rt4Vw8Yb3Nc6Kd1Hf5Jg0Ss",
+		"Rk7Yp4Vn9Hb3Jc6Xd1Fs5Gg0",
 		"dGhpcy1pcy1hLXNlY3JldC10b2tlbi0xMjM0NTY3ODkw",
 	}
 	for _, leak := range leaks {
@@ -83,6 +85,8 @@ func TestRedactNegativeCases(t *testing.T) {
 		"sha256 E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
 		"export FOO=bar",
 		"nix build .#checks.x86_64-linux.k8s-hellebore",
+		// The agent worktree path, in most activity summaries.
+		"cd /home/shamrock/work/projects/infrastructure/wt/INFRA-87 && nix build",
 	}
 	in := strings.Join(keep, "\n")
 	out := Redact(in)
