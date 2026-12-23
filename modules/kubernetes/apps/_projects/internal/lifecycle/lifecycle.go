@@ -589,6 +589,7 @@ func (s *Service) post(ctx context.Context, run model.AgentRun, actor Actor, con
 	var (
 		ownerType = model.OwnerProject
 		ownerID   = run.ProjectID
+		ticket    model.Ticket
 	)
 	if run.TicketKey != "" {
 		t, err := s.store.GetTicketByKey(ctx, run.TicketKey)
@@ -596,12 +597,18 @@ func (s *Service) post(ctx context.Context, run model.AgentRun, actor Actor, con
 			slog.Warn("lifecycle: ticket lookup for post failed", "run", run.ID, "ticket", run.TicketKey, "err", err)
 			return
 		}
-		ownerType, ownerID = model.OwnerTicket, t.ID
+		ownerType, ownerID, ticket = model.OwnerTicket, t.ID, t
 	}
 	if s.discord != nil {
+		// A ticket post pages from the board channel (PageBoard), not
+		// inside the thread.
+		threadPing := ping && ticket.ID == ""
 		target := discord.PostTarget{OwnerType: ownerType, OwnerID: ownerID}
-		if _, err := s.discord.Post(ctx, target, actor.PrincipalID, actor.Role, run.ID, actor.Display, actor.Trust, content, ping, nil); err != nil {
+		if _, err := s.discord.Post(ctx, target, actor.PrincipalID, actor.Role, run.ID, actor.Display, actor.Trust, content, threadPing, nil); err != nil {
 			slog.Warn("lifecycle: post failed", "run", run.ID, "err", err)
+		}
+		if ping && ticket.ID != "" {
+			s.PageBoard(ctx, ticket, "📣", firstLine(content))
 		}
 		return
 	}
@@ -622,6 +629,40 @@ func (s *Service) post(ctx context.Context, run model.AgentRun, actor Actor, con
 	}); err != nil {
 		slog.Warn("lifecycle: append message failed", "run", run.ID, "err", err)
 	}
+}
+
+// PageBoard pings the operator from the project's board channel with a
+// one-line pointer to a ticket's thread. The operator follows the board
+// channel, not the threads, and a role mention inside a thread reached them
+// only sometimes; so an ask goes to the thread unpinged and this line,
+// "<icon> KEY what → link", carries the ping. Best effort.
+func (s *Service) PageBoard(ctx context.Context, t model.Ticket, icon, what string) {
+	if s.discord == nil {
+		return
+	}
+	what = clipRunes(strings.Join(strings.Fields(what), " "), 200)
+	line := fmt.Sprintf("%s %s %s → thread", icon, t.Key, what)
+	if th, err := s.store.GetTicketThread(ctx, t.ID); err == nil && th.DiscordGuildID != "" && th.DiscordChannelID != "" {
+		line = fmt.Sprintf("%s %s %s → https://discord.com/channels/%s/%s", icon, t.Key, what, th.DiscordGuildID, th.DiscordChannelID)
+	}
+	target := discord.PostTarget{OwnerType: model.OwnerProject, OwnerID: t.ProjectID}
+	if _, err := s.discord.Post(ctx, target, nil, ciActor.Role, "", ciActor.Display, ciActor.Trust, line, true, nil); err != nil {
+		slog.Warn("lifecycle: board page failed", "ticket", t.Key, "err", err)
+	}
+}
+
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
+	return strings.Trim(line, "* ")
+}
+
+// clipRunes cuts s to at most n runes, with an ellipsis when cut.
+func clipRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
 }
 
 // StaleAfter is how long a launched run may go without the runner
