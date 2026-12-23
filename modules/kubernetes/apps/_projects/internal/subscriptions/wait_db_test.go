@@ -196,6 +196,14 @@ func TestWaitingRunsAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A second wait of the same run that the same event also matches.
+	isErr, text, parked2 := callTool(caller1, "wait_for_event", map[string]any{
+		"types": []string{"github.check_suite.*"}, "timeout": "2h", "after_seq": 1,
+	})
+	if isErr || parked2["parked"] != true {
+		t.Fatalf("second wait: err=%v %s", isErr, text)
+	}
+	subID2, _ := parked2["subscription_id"].(string)
 	// Backdate the wait so waited_seconds can be checked after the wake.
 	if _, err := pool.Exec(ctx, `UPDATE agent_runs SET wait_started_at = now() - interval '15 seconds' WHERE id = $1`, r1.ID); err != nil {
 		t.Fatal(err)
@@ -217,9 +225,17 @@ func TestWaitingRunsAgainstPostgres(t *testing.T) {
 	if got.Status != model.RunWaking || got.WaitStartedAt != nil || got.WaitedSeconds < 15 {
 		t.Fatalf("run after match: status=%s wait_started=%v waited=%d", got.Status, got.WaitStartedAt, got.WaitedSeconds)
 	}
+	// Both waits fired, but the run is woken once for the one event.
+	if sub2, _ := st.GetSubscription(ctx, subID2); sub2.Status != subscriptions.StatusFired {
+		t.Fatalf("second wait after match: %+v", sub2)
+	}
 	steering, err := st.ListRunSteering(ctx, r1.ID)
 	if err != nil || len(steering) != 1 {
-		t.Fatalf("wake steering rows: %+v %v", steering, err)
+		t.Fatalf("wake steering rows (one per event): %+v %v", steering, err)
+	}
+	var woken int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = $1 AND run_id = $2`, events.TypeRunWoken, r1.ID).Scan(&woken); err != nil || woken != 1 {
+		t.Fatalf("run.woken events: %d %v", woken, err)
 	}
 	wake := steering[0]
 	if wake.Kind != model.SteeringKindWake || wake.Status != "pending" || !strings.Contains(wake.Message, "github.check_suite.completed") ||

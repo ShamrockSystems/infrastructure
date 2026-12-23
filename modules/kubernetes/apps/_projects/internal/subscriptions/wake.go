@@ -66,11 +66,24 @@ func (WakeAction) Deliver(ctx context.Context, tx pgx.Tx, sub Subscription, ev e
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO steering_queue (run_id, sender_discord_id, mode, kind, compact, message)
-		VALUES ($1, '', 'immediate', 'wake', false, $2)
-	`, sub.RunID, text); err != nil {
+	// One wake per run and event: a second wait of this run matching the
+	// same event (migration 040) adds nothing the first did not deliver.
+	var seq *int64
+	if ev.Seq > 0 {
+		seq = &ev.Seq
+	}
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO steering_queue (run_id, sender_discord_id, mode, kind, compact, message, event_seq)
+		VALUES ($1, '', 'immediate', 'wake', false, $2, $3)
+		ON CONFLICT (run_id, event_seq) WHERE kind = 'wake' AND event_seq IS NOT NULL DO NOTHING
+	`, sub.RunID, text, seq)
+	if err != nil {
 		return fmt.Errorf("wake: queue steering for %s: %w", sub.RunID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		slog.Info("subscriptions: run already woken for this event",
+			"run_id", sub.RunID, "subscription_id", sub.ID, "event_seq", ev.Seq)
+		return nil
 	}
 
 	now := time.Now().UTC()
