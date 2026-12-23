@@ -186,12 +186,14 @@ func runServe(ctx context.Context) {
 	startWorker(sched.Start)
 	startWorker(lc.Sweep)
 	startWorker(reactor.Run)
-	startWorker(subscriptions.NewMatcher(pool, matcherAction).Run)
+	matcher := subscriptions.NewMatcher(pool, matcherAction)
+	startWorker(matcher.Run)
 	// The web UI's live event tail (INFRA-37-I); not durable, see events.Hub.
 	eventHub := events.NewHub(pool)
 	startWorker(eventHub.Run)
 
 	m := metrics.New(pool, eventHub)
+	m.RegisterMatcherDeadLetters(matcher.DeadLetters)
 	sched.SetMetrics(m)
 	lc.SetMetrics(m)
 
