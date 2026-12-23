@@ -857,6 +857,20 @@ func TestCloseAtomicAndRetryIdempotentAgainstPostgres(t *testing.T) {
 	if retry["status"] != "ended" || retry["run_status"] != string(model.RunFinished) || retry["outcome"] != string(model.OutcomeDone) {
 		t.Fatalf("abandon after finish response: %v", retry)
 	}
+	// done without a PR went back to triage for the orchestrator, labelled,
+	// not into review where nothing would ever look at it.
+	if got, _ := st.GetTicketByKey(ctx, t5.Key); got.Status != model.StatusTriage || !containsKey(got.Labels, lifecycle.LabelAgentDone) {
+		t.Fatalf("done without a PR: %s %v", got.Status, got.Labels)
+	}
+	// With a PR, done still goes to review.
+	t6 := newTicket("done with a PR")
+	r6 := claimRun(t6, "worker")
+	if _, _, err := lc.Finish(ctx, r6, actor, model.OutcomeDone, "opened it", "https://github.com/o/r/pull/66", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetTicketByKey(ctx, t6.Key); got.Status != model.StatusInReview || containsKey(got.Labels, lifecycle.LabelAgentDone) {
+		t.Fatalf("done with a PR: %s %v", got.Status, got.Labels)
+	}
 }
 
 // TestConflictFixLifecycleAndDeltaReviewAgainstPostgres covers INFRA-70-D:
