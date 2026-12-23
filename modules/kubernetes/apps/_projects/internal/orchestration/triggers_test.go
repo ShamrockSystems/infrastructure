@@ -54,29 +54,35 @@ func TestTriggerSpecFilters(t *testing.T) {
 
 	ciChanged := triggerSpecByNote(t, TriggerCIChanged)
 	for _, tc := range []struct {
-		name string
-		from string
-		to   string
-		want bool
+		name     string
+		from     string
+		to       string
+		redEnded bool
+		want     bool
 	}{
-		{"into failing", "running", "failing", true},
-		{"into effects_failing", "running", "effects_failing", true},
-		{"into stuck", "running", "stuck", true},
-		{"failing set grows", "failing", "failing", true},
-		{"green after failing", "failing", "green", true},
-		{"green after running", "running", "green", true},
-		{"green after unknown", "unknown", "green", true},
-		{"green after green is ignored", "green", "green", false},
-		{"into running is ignored", "green", "running", false},
-		{"into unknown is ignored", "running", "unknown", false},
+		{"into failing", "running", "failing", false, true},
+		{"into effects_failing", "running", "effects_failing", false, true},
+		{"into stuck", "running", "stuck", false, true},
+		{"failing set grows", "failing", "failing", false, true},
+		{"green ending a red episode", "running", "green", true, true},
+		{"green straight from failing", "failing", "green", true, true},
+		// Every healthy push goes green -> running -> green: no wake.
+		{"healthy push settling is ignored", "running", "green", false, false},
+		{"green after unknown is ignored", "unknown", "green", false, false},
+		{"green after green is ignored", "green", "green", false, false},
+		{"into running is ignored", "green", "running", false, false},
+		{"into unknown is ignored", "running", "unknown", false, false},
 	} {
 		t.Run("ci.main.changed/"+tc.name, func(t *testing.T) {
 			ev := events.Event{
 				Type: events.TypeCIMainChanged, Source: events.SourceProjects, TrustTier: model.TrustInternal,
-				Data: events.CIMainChangedData{From: tc.from, To: tc.to, State: tc.to, Branch: "main"},
+				Data: events.CIMainChangedData{From: tc.from, To: tc.to, State: tc.to, Branch: "main", RedEnded: tc.redEnded},
 			}
 			if got := eval(t, ciChanged, ev); got != tc.want {
-				t.Fatalf("ci.main.changed %s -> %s matched = %v, want %v", tc.from, tc.to, got, tc.want)
+				t.Fatalf("ci.main.changed %s -> %s (red_ended %v) matched = %v, want %v", tc.from, tc.to, tc.redEnded, got, tc.want)
+			}
+			if got := ciTransitionActionable(ev.Data.(events.CIMainChangedData)); got != tc.want {
+				t.Fatalf("ciTransitionActionable %s -> %s (red_ended %v) = %v, want %v", tc.from, tc.to, tc.redEnded, got, tc.want)
 			}
 		})
 	}
