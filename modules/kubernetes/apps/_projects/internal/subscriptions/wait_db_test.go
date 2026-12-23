@@ -320,8 +320,20 @@ func TestWaitingRunsAgainstPostgres(t *testing.T) {
 		ProjectID: proj.ID, TicketID: t4.ID, Subject: t4.Key,
 		TrustTier: model.TrustInternal, Data: events.PullRequestData{Number: 7, Branch: "agent/wait-7"},
 	})
+	// Without a cursor only events from now on match: the one already in
+	// the log is history, so the wait parks instead of returning it.
+	isErr, text, fresh := callTool(caller4, "wait_for_event", map[string]any{
+		"types": []string{"github.pull_request.*"}, "ticket": t4.Key, "timeout": "1h",
+	})
+	if isErr || fresh["parked"] != true {
+		t.Fatalf("no-cursor wait returned an old event: err=%v %s", isErr, text)
+	}
+	if isErr, text, _ := callTool(caller4, "cancel_wait", map[string]any{"id": fresh["subscription_id"]}); isErr {
+		t.Fatalf("cancel no-cursor wait: %s", text)
+	}
 	isErr, text, matched := callTool(caller4, "wait_for_event", map[string]any{
 		"types": []string{"github.pull_request.*"}, "ticket": t4.Key, "timeout": "1h",
+		"after_seq": evMatch.Seq - 1,
 	})
 	if isErr || matched["parked"] != false || matched["matched"] != true {
 		t.Fatalf("existing match wait: err=%v %s", isErr, text)
