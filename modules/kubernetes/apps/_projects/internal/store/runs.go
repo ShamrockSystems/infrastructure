@@ -312,28 +312,50 @@ func (s *Store) ClaimNextQueuedRun(ctx context.Context, allow func(backend strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// pick returns the oldest run in status whose backend allow accepts,
+	// locked. Every candidate is considered: a LIMIT before the backend
+	// filter let 20 runs of a full lane starve every other lane behind
+	// them. The rows are read unlocked, then the chosen one is locked and
+	// rechecked, so a run another claimer took is skipped.
 	pick := func(status string) (string, error) {
 		rows, err := tx.Query(ctx, `
 			SELECT id, backend FROM agent_runs
 			WHERE status = $1
 			ORDER BY created_at ASC
-			FOR UPDATE SKIP LOCKED
-			LIMIT 20
 		`, status)
 		if err != nil {
 			return "", err
 		}
-		defer rows.Close()
+		var candidates []string
 		for rows.Next() {
 			var id, backend string
 			if err := rows.Scan(&id, &backend); err != nil {
+				rows.Close()
 				return "", err
 			}
 			if allow(backend) {
-				return id, nil
+				candidates = append(candidates, id)
 			}
 		}
-		return "", rows.Err()
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return "", err
+		}
+		for _, id := range candidates {
+			var locked string
+			err := tx.QueryRow(ctx, `
+				SELECT id FROM agent_runs WHERE id = $1 AND status = $2
+				FOR UPDATE SKIP LOCKED
+			`, id, status).Scan(&locked)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			return locked, nil
+		}
+		return "", nil
 	}
 
 	wakingID, err := pick(string(model.RunWaking))
