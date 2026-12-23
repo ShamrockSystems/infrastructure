@@ -218,7 +218,7 @@ function SettingsForm(props: { project: Project }) {
           <h2>Event rules</h2>
           <p class="muted">
             Server-side rules act directly on board events without an orchestrator pass. Each enabled rule appears as its own subscription in Events →
-            Subscriptions, where you can see its matches or cancel it. Rules only queue review runs: they never approve, merge, enqueue or arm a PR.
+            Subscriptions, where you can see its matches or cancel it. Rules only queue runs: they never approve, merge, enqueue or arm a PR.
           </p>
           <label class="check">
             <input
@@ -234,6 +234,22 @@ function SettingsForm(props: { project: Project }) {
           <p class="muted small">
             When a ticket carrying a pull request moves into in_review, queue a reviewer run immediately (same model choice and delta review prompt as
             dispatch_review). Skipped when the ticket already has an active run, is dependency-blocked, or no reviewer model has budget.
+          </p>
+          <label class="check">
+            <input
+              type="checkbox"
+              checked={eventRules().includes('conflict_fix_on_conflict')}
+              onChange={(e) => {
+                const on = e.currentTarget.checked;
+                setEventRules((prev) => (on ? [...new Set([...prev, 'conflict_fix_on_conflict'])] : prev.filter((r) => r !== 'conflict_fix_on_conflict')));
+              }}
+            />
+            Queue a conflict fix when an agent PR starts conflicting
+          </label>
+          <p class="muted small">
+            When the PR probe finds a ticket's PR newly CONFLICTING, queue a conflict-fix run immediately under dispatch_conflict_fix's rules (agent
+            branch, at most 8 files, no sops files, two attempts). Skipped when one of those refuses, the ticket has an active run or lease, or no
+            worker model has budget; the orchestrator brief still lists it.
           </p>
         </section>
       </fieldset>

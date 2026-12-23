@@ -37,10 +37,13 @@ func (r *ruleTestResolver) Resolve(ctx context.Context, req catalog.Request) (ca
 	if !r.available {
 		return catalog.Choice{}, catalog.ErrNoCapacity
 	}
-	if req.Role != "reviewer" {
-		return catalog.Choice{}, fmt.Errorf("unexpected role %q", req.Role)
+	switch req.Role {
+	case "reviewer":
+		return catalog.Choice{Backend: "test:reviewer", ModelID: "test-reviewer", Tier: 4, Note: "rule test resolver"}, nil
+	case "worker":
+		return catalog.Choice{Backend: "test:worker", ModelID: "test-worker", Tier: req.TierMin, Note: "rule test resolver"}, nil
 	}
-	return catalog.Choice{Backend: "test:reviewer", ModelID: "test-reviewer", Tier: 4, Note: "rule test resolver"}, nil
+	return catalog.Choice{}, fmt.Errorf("unexpected role %q", req.Role)
 }
 
 func TestEventRulesAgainstPostgres(t *testing.T) {
@@ -272,5 +275,121 @@ func TestEventRulesAgainstPostgres(t *testing.T) {
 	process()
 	if got := len(reviewRuns(proj, afterCapacity.ID)); got != 1 {
 		t.Fatalf("review runs after capacity returned = %d, want 1", got)
+	}
+}
+
+func TestConflictFixRuleAgainstPostgres(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.New(t)
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SeedDefaults(ctx, pool, db.SeedConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(pool)
+	resolver := &ruleTestResolver{available: true}
+	matcher := subscriptions.NewMatcher(pool, &TriggerAction{
+		Store: st, Wake: subscriptions.WakeAction{}, Rules: NewRuleAction(st, resolver),
+	})
+	process := func() {
+		t.Helper()
+		if _, err := matcher.ProcessPending(ctx); err != nil {
+			t.Fatalf("ProcessPending: %v", err)
+		}
+	}
+	proj, err := st.CreateProject(ctx, "cfrule", "CFR", "Conflict rule", "", nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := "https://github.com/Example/Repo.git"
+	enabled := []string{model.EventRuleConflictFixOnConflict}
+	if proj, err = st.UpdateProject(ctx, proj.Slug, store.UpdateProjectParams{RepoURL: &repo, EventRules: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncProjectRules(ctx, st, proj, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	process()
+
+	// mkPR makes an in-review ticket with a PR; probe records a probe of it.
+	mkPR := func(title string, n int) (model.Ticket, model.PRObservation) {
+		t.Helper()
+		tk, err := st.CreateTicket(ctx, store.CreateTicketParams{ProjectID: proj.ID, Title: title, Status: model.StatusInReview, SourceTrust: model.TrustInternal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prURL := fmt.Sprintf("https://github.com/Example/Repo/pull/%d", n)
+		if tk, err = st.UpdateTicket(ctx, tk.ID, store.UpdateTicketParams{PRURL: &prURL}, nil, "test"); err != nil {
+			t.Fatal(err)
+		}
+		return tk, model.PRObservation{
+			TicketKey: tk.Key, URL: prURL, Number: n,
+			HeadRef: "agent/" + strings.ToLower(tk.Key), HeadSHA: "head1",
+			BaseRef: "main", BaseSHA: "base1", Author: "app/shamrock-agents",
+			Mergeable: model.MergeableMergeable,
+		}
+	}
+	probe := func(o model.PRObservation) {
+		t.Helper()
+		if res, err := st.RecordPullRequests(ctx, model.PRReport{Project: proj.Slug, PRs: []model.PRObservation{o}}); err != nil || res.Recorded != 1 {
+			t.Fatalf("probe %s: %+v %v", o.TicketKey, res, err)
+		}
+		process()
+	}
+	fixRuns := func(tk model.Ticket) []model.AgentRun {
+		t.Helper()
+		runs, err := st.ListRuns(ctx, proj.Slug, false, 200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []model.AgentRun
+		for _, r := range runs {
+			if r.Purpose == model.PurposeConflictFix && r.TicketID != nil && *r.TicketID == tk.ID {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+
+	// A mergeable PR turning CONFLICTING gets a fix at once, at tier 2.
+	fix, o := mkPR("conflicts", 1)
+	probe(o)
+	if n := len(fixRuns(fix)); n != 0 {
+		t.Fatalf("mergeable PR queued %d fixes", n)
+	}
+	o.Mergeable, o.ConflictFiles = model.MergeableConflicting, []string{"AGENTS.md"}
+	probe(o)
+	runs := fixRuns(fix)
+	if len(runs) != 1 || runs[0].Backend != "test:worker" || runs[0].Status != model.RunQueued || !strings.Contains(runs[0].ModelNote, "conflict fix 1 of") {
+		t.Fatalf("conflict fix runs: %+v", runs)
+	}
+	if pr, err := st.GetPullRequestForTicket(ctx, fix.ID); err != nil || pr.Attempts != 1 || pr.LastAttemptRunID != runs[0].ID {
+		t.Fatalf("attempt not recorded: %+v %v", pr, err)
+	}
+	// The conflicting files change while the fix is queued: the event fires
+	// again, but the active run refuses a second fix.
+	o.ConflictFiles = []string{"AGENTS.md", "flake.nix"}
+	probe(o)
+	if n := len(fixRuns(fix)); n != 1 {
+		t.Fatalf("second fix queued beside an active one: %d", n)
+	}
+
+	// Off-limits files are left to a human.
+	secret, o2 := mkPR("secrets", 2)
+	o2.Mergeable, o2.ConflictFiles = model.MergeableConflicting, []string{"secrets/common.yaml"}
+	probe(o2)
+	if n := len(fixRuns(secret)); n != 0 {
+		t.Fatalf("sops conflict queued %d fixes", n)
+	}
+
+	// No worker capacity: skipped, and the cursor moves on.
+	resolver.available = false
+	busy, o3 := mkPR("no capacity", 3)
+	o3.Mergeable, o3.ConflictFiles = model.MergeableConflicting, []string{"README.md"}
+	probe(o3)
+	process()
+	if n := len(fixRuns(busy)); n != 0 {
+		t.Fatalf("no-capacity conflict queued %d fixes", n)
 	}
 }
