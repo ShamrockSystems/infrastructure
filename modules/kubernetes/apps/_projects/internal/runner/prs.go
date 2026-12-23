@@ -15,7 +15,10 @@ package runner
 //  3. For each target PR that is CONFLICTING, `git merge-tree --write-tree
 //     --name-only origin/<base> origin/<head>` in the bare clone (fetched
 //     first) for the exact files, without touching any worktree.
-//  4. POST /v1/runner/prs with the results; the server records them, keeps
+//  4. For each target missing from the open list, `gh pr view` for its
+//     state: a merged one is reported, and the server closes its ticket if
+//     the merge webhook was lost.
+//  5. POST /v1/runner/prs with the results; the server records them, keeps
 //     the merge-conflict label in step and emits the mergeability event.
 //
 // UNKNOWN (GitHub still computing) is sent as is: the server keeps the
@@ -393,7 +396,37 @@ func (r *Runner) probeProjectPRs(ctx context.Context, p model.PRProbeProject) (m
 		}
 		return r.ws.ConflictFiles(ctx, p.Slug, base, pr.HeadRefName, number)
 	}
-	return buildPRReport(ctx, p.Slug, p.Targets, prs, len(prs) < prListLimit, conflicts), nil
+	rep := buildPRReport(ctx, p.Slug, p.Targets, prs, len(prs) < prListLimit, conflicts)
+	rep.Merged = mergedTargets(p.Targets, rep.Closed, func(prURL string) string { return r.prState(ctx, prURL) })
+	return rep, nil
+}
+
+// mergedTargets asks GitHub about each target PR that left the open list
+// and returns the merged ones. The pull_request.closed webhook normally
+// closes their tickets; one lost (a pod restart, a delivery failure) left
+// the ticket in review for good, as the probe only lists open PRs. A
+// target stays one only while its ticket is in review, so each closed PR is
+// looked up about once.
+func mergedTargets(targets []model.PRProbeTarget, closed []string, prState func(prURL string) string) []model.PRMerged {
+	if len(closed) == 0 {
+		return nil
+	}
+	gone := map[string]bool{}
+	for _, u := range closed {
+		gone[u] = true
+	}
+	var merged []model.PRMerged
+	for _, tg := range targets {
+		u := model.CanonicalPRURL(tg.PRURL)
+		if !gone[u] {
+			continue
+		}
+		delete(gone, u) // one lookup per PR, even if two targets share it
+		if prState(u) == "MERGED" {
+			merged = append(merged, model.PRMerged{TicketKey: tg.Key, PRURL: tg.PRURL})
+		}
+	}
+	return merged
 }
 
 // gh runs the gh CLI (as shamrock-agents on herdr) and returns its stdout.
