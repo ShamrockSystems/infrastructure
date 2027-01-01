@@ -127,19 +127,19 @@
             })
             (rules.alert {
               name = "WanBackupDown";
-              expr = ''greennet_wan_up{host="greennet",role="backup"} == 0'';
+              expr = ''greennet_wan_up{host="greennet",role="backup"} == 0 and on(host) rate(node_network_receive_bytes_total{job="node",host="greennet",device="${backupIf}"}[1m]) < 100000'';
               for = "5m";
               severity = "warning";
               summary = "Andrena backup WAN (${backupIf}) is failing reachability probes";
-              description = "No probe target (1.1.1.1, 8.8.8.8, 9.9.9.9) replied on ${backupIf} for 5 minutes; automatic failover is unavailable if Fios drops. Check first: `ssh greennet 'journalctl -u wan-failover -n 50; networkctl status ${backupIf}'` and the UniFi AP / PoE injector cabling.";
+              description = "No probe target (1.1.1.1, 8.8.8.8, 9.9.9.9) replied on ${backupIf} for 5 minutes while RX traffic stayed under 100 KiB/s; automatic failover is unavailable if Fios drops. Check first: `ssh greennet 'journalctl -u wan-failover -n 50; networkctl status ${backupIf}'` and the UniFi AP / PoE injector cabling.";
             })
             (rules.alert {
               name = "WanBothDown";
-              expr = ''greennet_wan_up{host="greennet",role="primary"} == 0 and on(host) greennet_wan_up{host="greennet",role="backup"} == 0'';
-              for = "1m";
+              expr = ''greennet_wan_up{host="greennet",role="primary"} == 0 and on(host) greennet_wan_up{host="greennet",role="backup"} == 0 and on(host) rate(node_network_receive_bytes_total{job="node",host="greennet",device="${backupIf}"}[1m]) < 100000'';
+              for = "3m";
               severity = "critical";
               summary = "Both WAN links (${primaryIf} and ${backupIf}) are down on greennet";
-              description = "Neither Fios nor Andrena answered any probe target for 1 minute. Check first: `ssh greennet 'journalctl -u wan-failover -n 50; ip route; networkctl list'`.";
+              description = "Neither Fios nor Andrena answered any probe target for 3 minutes while backup RX traffic stayed under 100 KiB/s. Check first: `ssh greennet 'journalctl -u wan-failover -n 50; ip route; networkctl list'`.";
             })
             (rules.alert {
               name = "WanFailoverFlapping";
@@ -462,6 +462,10 @@
                     legend = "Andrena up (${backupIf})";
                   }
                   {
+                    expr = ''greennet_wan_probe_ok{host="greennet",role="backup"}'';
+                    legend = "Andrena probe tick ok (${backupIf})";
+                  }
+                  {
                     expr = ''greennet_wan_failover_active{host="greennet"}'';
                     legend = "Failover active (on Andrena)";
                   }
@@ -544,7 +548,7 @@
                 targets = [
                   {
                     expr = ''greennet_wan_consecutive_failures{host="greennet"}'';
-                    legend = "Primary fail streak";
+                    legend = "Fail streak ({{role}})";
                   }
                   {
                     expr = ''greennet_wan_consecutive_recoveries{host="greennet"}'';

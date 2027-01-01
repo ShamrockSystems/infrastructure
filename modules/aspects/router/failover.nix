@@ -24,8 +24,14 @@
 #     overrides to return cleanly to Fios (hysteresis avoids flapping on brief
 #     flickers like the 9-second blip at 00:34:38).
 #   - Probe targets are three independent anycast resolvers (healthy if any
-#     answers), with a 2s ping timeout to tolerate Andrena's observed
-#     200-300 ms wireless-mesh jitter spikes.
+#     answers), 2 pings per target with a 3s timeout and DSCP CS6 (-Q 0xc0) so
+#     probes enter CAKE's Voice tin on egress. Both primary and backup require
+#     3 consecutive failed ticks before reporting `greennet_wan_up == 0`
+#     (raw single-tick results are exported as `greennet_wan_probe_ok`).
+#   - `wan-backup-qos` shapes the 1 Gbps backup port with CAKE (egress + IFB
+#     ingress at ipam.wan.backupBandwidth) so downloads queue on greennet
+#     instead of filling the MikroTik/UniFi wireless-mesh buffers and stalling
+#     probes, DNS, SSH, and cloudflared.
 { ipam, ... }:
 {
   den.aspects.router-failover.nixos =
@@ -33,6 +39,49 @@
     let
       primaryIf = ipam.wan.interface;
       backupIf = ipam.wan.backupInterface;
+      backupDown = ipam.wan.backupBandwidth.download;
+      backupUp = ipam.wan.backupBandwidth.upload;
+      ifbDev = "ifb-wan-backup";
+
+      qosScript = pkgs.writeShellApplication {
+        name = "wan-backup-qos";
+        runtimeInputs = with pkgs; [
+          iproute2
+        ];
+        text = ''
+          IF=${backupIf}
+          IFB=${ifbDev}
+          DOWN=${backupDown}
+          UP=${backupUp}
+
+          if [ "''${1:-start}" = "stop" ]; then
+            tc qdisc del dev "$IF" root 2>/dev/null || true
+            tc qdisc del dev "$IF" ingress 2>/dev/null || true
+            ip link del dev "$IFB" 2>/dev/null || true
+            exit 0
+          fi
+
+          # Create IFB device for ingress (download) shaping. `mirred egress
+          # redirect` keeps nftables and routing seeing iifname=$IF unchanged.
+          if ! ip link show dev "$IFB" >/dev/null 2>&1; then
+            ip link add name "$IFB" type ifb
+          fi
+          ip link set dev "$IFB" up
+
+          # Egress (upload): nat looks through conntrack for per-host fairness;
+          # wash clears DSCP on the wire after diffserv4 classifies our CS6 probes.
+          tc qdisc replace dev "$IF" root cake \
+            bandwidth "$UP" diffserv4 dual-srchost nat wash
+
+          # Ingress (download): redirect into IFB and shape with `ingress` mode
+          # so TCP senders back off before the MikroTik/AP downstream queue fills.
+          tc qdisc replace dev "$IF" handle ffff: ingress
+          tc filter replace dev "$IF" parent ffff: protocol all prio 1 \
+            matchall action mirred egress redirect dev "$IFB"
+          tc qdisc replace dev "$IFB" root cake \
+            bandwidth "$DOWN" diffserv4 dual-dsthost nat wash ingress
+        '';
+      };
 
       failoverScript = pkgs.writeShellApplication {
         name = "wan-failover";
@@ -51,10 +100,13 @@
           RULE_PREF_PRIMARY=1001
           RULE_PREF_BACKUP=1002
           OVERRIDE_METRIC=512
-          INTERVAL=10
+          INTERVAL=15
           FAIL_THRESHOLD=3
-          RECOVER_THRESHOLD=6
-          PING_TIMEOUT=2
+          BACKUP_FAIL_THRESHOLD=3
+          RECOVER_THRESHOLD=4
+          PING_COUNT=2
+          PING_TIMEOUT=3
+          PROBE_TOS=0xc0
           TARGETS=(1.1.1.1 8.8.8.8 9.9.9.9)
           METRICS_DIR=/run/wan-failover
           METRICS_FILE="$METRICS_DIR/wan_failover.prom"
@@ -108,9 +160,12 @@
               return 1
             fi
             for target in "''${TARGETS[@]}"; do
-              if out="$(ping -n -c 1 -W "$PING_TIMEOUT" -I "$iface" "$target" 2>/dev/null)"; then
+              if out="$(ping -n -c "$PING_COUNT" -i 0.2 -W "$PING_TIMEOUT" -Q "$PROBE_TOS" -I "$iface" "$target" 2>/dev/null)"; then
                 ok=0
-                rtt="$(awk -F'time=' 'NF>1 { split($2, a, " "); printf "%.6f", a[1]/1000; exit }' <<<"$out")"
+                rtt="$(awk -F' = ' '/^rtt /{ split($2, a, "/"); printf "%.6f", a[2]/1000; exit }' <<<"$out")"
+                if [ -z "$rtt" ]; then
+                  rtt="$(awk -F'time=' 'NF>1 { split($2, a, " "); printf "%.6f", a[1]/1000; exit }' <<<"$out")"
+                fi
                 probe_lines+="greennet_wan_probe_success{interface=\"$iface\",role=\"$role\",target=\"$target\"} 1"$'\n'
                 if [ -n "$rtt" ]; then
                   rtt_lines+="greennet_wan_probe_rtt_seconds{interface=\"$iface\",role=\"$role\",target=\"$target\"} $rtt"$'\n'
@@ -123,11 +178,13 @@
           }
 
           write_metrics() {
-            local active=0 ipv6_unreach=0 p_dhcp=0 b_dhcp=0 tmp
+            local active=0 ipv6_unreach=0 p_dhcp=0 b_dhcp=0 p_up=1 b_up=1 tmp
             [ "$state" = "backup" ] && active=1
             [ "$state" = "backup" ] && ipv6_unreach=1
             [ -n "$p_gw" ] && [ -n "$p_ip" ] && p_dhcp=1
             [ -n "$b_gw" ] && [ -n "$b_ip" ] && b_dhcp=1
+            [ "$fail_count" -ge "$FAIL_THRESHOLD" ] && p_up=0
+            [ "$backup_fail_count" -ge "$BACKUP_FAIL_THRESHOLD" ] && b_up=0
 
             tmp="$METRICS_FILE.tmp"
             {
@@ -138,17 +195,22 @@
           # HELP greennet_wan_ipv6_unreachable_override 1 when IPv6 default route is overridden to unreachable.
           # TYPE greennet_wan_ipv6_unreachable_override gauge
           greennet_wan_ipv6_unreachable_override $ipv6_unreach
-          # HELP greennet_wan_up 1 when at least one probe target responded on the WAN.
+          # HELP greennet_wan_up 1 unless the WAN has failed its consecutive probe threshold.
           # TYPE greennet_wan_up gauge
           greennet_wan_up{interface="$PRIMARY_IF",role="primary"} $p_up
           greennet_wan_up{interface="$BACKUP_IF",role="backup"} $b_up
+          # HELP greennet_wan_probe_ok 1 when at least one probe target responded on this tick.
+          # TYPE greennet_wan_probe_ok gauge
+          greennet_wan_probe_ok{interface="$PRIMARY_IF",role="primary"} $p_ok
+          greennet_wan_probe_ok{interface="$BACKUP_IF",role="backup"} $b_ok
           # HELP greennet_wan_dhcp_present 1 when both DHCPv4 gateway and address are present on the WAN.
           # TYPE greennet_wan_dhcp_present gauge
           greennet_wan_dhcp_present{interface="$PRIMARY_IF",role="primary"} $p_dhcp
           greennet_wan_dhcp_present{interface="$BACKUP_IF",role="backup"} $b_dhcp
-          # HELP greennet_wan_consecutive_failures Consecutive failed probe ticks on primary WAN.
+          # HELP greennet_wan_consecutive_failures Consecutive failed probe ticks on each WAN.
           # TYPE greennet_wan_consecutive_failures gauge
           greennet_wan_consecutive_failures{interface="$PRIMARY_IF",role="primary"} $fail_count
+          greennet_wan_consecutive_failures{interface="$BACKUP_IF",role="backup"} $backup_fail_count
           # HELP greennet_wan_consecutive_recoveries Consecutive healthy probe ticks on primary WAN while in backup.
           # TYPE greennet_wan_consecutive_recoveries gauge
           greennet_wan_consecutive_recoveries{interface="$PRIMARY_IF",role="primary"} $recover_count
@@ -203,6 +265,7 @@
           state="primary"
           active_backup=""
           fail_count=0
+          backup_fail_count=0
           recover_count=0
           switches_to_backup=0
           switches_to_primary=0
@@ -210,14 +273,14 @@
           both_down_logged=0
           backup_down_logged=0
 
-          log "started (primary=$PRIMARY_IF backup=$BACKUP_IF targets=''${TARGETS[*]})"
+          log "started (primary=$PRIMARY_IF backup=$BACKUP_IF targets=''${TARGETS[*]} interval=''${INTERVAL}s)"
 
           while true; do
             loop_start="$(date +%s)"
             probe_lines=""
             rtt_lines=""
-            p_up=0
-            b_up=0
+            p_ok=0
+            b_ok=0
 
             p_gw="$(dhcp_gw "$PRIMARY_IF")"
             p_ip="$(iface_ip "$PRIMARY_IF")"
@@ -230,13 +293,16 @@
             sync_probe_table "$BACKUP_IF" "$BACKUP_TABLE" "$b_gw" "$b_ip" "$b_sub"
 
             if probe_if "$PRIMARY_IF" primary "$p_gw" "$p_ip"; then
-              p_up=1
+              p_ok=1
             fi
             if probe_if "$BACKUP_IF" backup "$b_gw" "$b_ip"; then
-              b_up=1
+              b_ok=1
+              backup_fail_count=0
+            else
+              backup_fail_count=$((backup_fail_count + 1))
             fi
 
-            if [ "$p_up" -eq 1 ]; then
+            if [ "$p_ok" -eq 1 ]; then
               fail_count=0
               both_down_logged=0
               if [ "$state" = "backup" ]; then
@@ -258,7 +324,7 @@
               fail_count=$((fail_count + 1))
               if [ "$state" = "primary" ]; then
                 if [ "$fail_count" -ge "$FAIL_THRESHOLD" ]; then
-                  if [ "$b_up" -eq 1 ]; then
+                  if [ "$b_ok" -eq 1 ]; then
                     apply_backup "$b_gw" "$b_ip"
                     state="backup"
                     active_backup="$b_gw|$b_ip"
@@ -267,8 +333,8 @@
                     switches_to_backup=$((switches_to_backup + 1))
                     last_switch_ts="$(date +%s)"
                     log "primary failed ($fail_count checks); switched to backup ($BACKUP_IF via $b_gw src $b_ip, IPv6 set unreachable)"
-                  elif [ "$both_down_logged" -eq 0 ]; then
-                    log "primary failed ($fail_count checks), backup also unhealthy; staying on primary"
+                  elif [ "$both_down_logged" -eq 0 ] && [ "$backup_fail_count" -ge "$BACKUP_FAIL_THRESHOLD" ]; then
+                    log "primary failed ($fail_count checks), backup also unhealthy ($backup_fail_count checks); staying on primary"
                     both_down_logged=1
                   fi
                 else
@@ -283,13 +349,13 @@
                     log "updated backup override ($BACKUP_IF via $b_gw src $b_ip)"
                   fi
                 fi
-                if [ "$b_up" -eq 1 ]; then
+                if [ "$b_ok" -eq 1 ]; then
                   if [ "$backup_down_logged" -eq 1 ]; then
                     log "backup ($BACKUP_IF) healthy again"
                     backup_down_logged=0
                   fi
-                elif [ "$backup_down_logged" -eq 0 ]; then
-                  log "warning: backup ($BACKUP_IF) probe also failing while in failover"
+                elif [ "$backup_fail_count" -ge "$BACKUP_FAIL_THRESHOLD" ] && [ "$backup_down_logged" -eq 0 ]; then
+                  log "warning: backup ($BACKUP_IF) probe failed $backup_fail_count consecutive ticks while in failover"
                   backup_down_logged=1
                 fi
               fi
@@ -308,6 +374,27 @@
       };
     in
     {
+      boot.kernelModules = [
+        "ifb"
+        "sch_cake"
+        "sch_ingress"
+        "cls_matchall"
+        "act_mirred"
+      ];
+
+      systemd.services.wan-backup-qos = {
+        description = "CAKE egress and IFB ingress shaping on backup WAN (${backupIf}: ${backupDown}/${backupUp})";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "systemd-networkd.service" ];
+        wants = [ "systemd-networkd.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${qosScript}/bin/wan-backup-qos start";
+          ExecStop = "${qosScript}/bin/wan-backup-qos stop";
+        };
+      };
+
       systemd.services.wan-failover = {
         description = "Active dual-WAN failover (${primaryIf} -> ${backupIf})";
         wantedBy = [ "multi-user.target" ];

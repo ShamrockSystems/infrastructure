@@ -187,7 +187,18 @@ rec {
   # MikroTik (192.168.2.1), 600s DHCPv4 lease with no DNS option, IPv4-only
   # (no IPv6 RA/DHCPv6), full 1500 MTU, ~1-3 ms baseline with ~200-300 ms
   # wireless-mesh spikes.
+  #
+  # Speedtest 2027-01-01 (single-stream while Fios carried other traffic):
+  # Cloudflare 14.6 Mbps down / 17.2 Mbps up, CacheFly ~12.3 Mbps down,
+  # Hetzner 4.6 Mbps down; 4-stream parallel collapsed to 5.4 down / 4.7 up
+  # from wireless-mesh contention and unshaped bufferbloat. Shape slightly
+  # below the single-stream ceiling with CAKE so greennet owns the queue
+  # instead of the MikroTik/AP shaper (router/failover.nix).
   wan.backupInterface = "enp4s0f1"; # 1G igb, backup WAN (Andrena)
+  wan.backupBandwidth = {
+    download = "12mbit";
+    upload = "12mbit";
+  };
 
   # Point-to-point WireGuard overlay between the herdr coding-agent VM and
   # greennet.
