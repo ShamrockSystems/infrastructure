@@ -1,0 +1,63 @@
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: internet
+  namespace: monitoring
+spec:
+  groups:
+    - name: wan-failover
+      rules:
+        - alert: WanFailoverActive
+          annotations:
+            description: 'Primary WAN enp1s0f1 failed health probes and greennet is routing IPv4 egress over enp4s0f1 (IPv4-only; IPv6 default set unreachable). Check first: `ssh greennet journalctl -u wan-failover -n 50` and the Internet Status dashboard in Grafana''s Network folder.'
+            summary: greennet failed over from Fios (enp1s0f1) to Andrena (enp4s0f1)
+          expr: greennet_wan_failover_active{host="greennet"} == 1
+          labels:
+            severity: warning
+        - alert: WanPrimaryDown
+          annotations:
+            description: 'No probe target (1.1.1.1, 8.8.8.8, 9.9.9.9) replied on enp1s0f1 for 2 minutes. Check first: `ssh greennet ''journalctl -u wan-failover -n 50; networkctl status enp1s0f1''` and the Fios ONT.'
+            summary: Fios primary WAN (enp1s0f1) is failing reachability probes
+          expr: greennet_wan_up{host="greennet",role="primary"} == 0
+          for: 2m
+          labels:
+            severity: warning
+        - alert: WanBackupDown
+          annotations:
+            description: 'No probe target (1.1.1.1, 8.8.8.8, 9.9.9.9) replied on enp4s0f1 for 5 minutes; automatic failover is unavailable if Fios drops. Check first: `ssh greennet ''journalctl -u wan-failover -n 50; networkctl status enp4s0f1''` and the UniFi AP / PoE injector cabling.'
+            summary: Andrena backup WAN (enp4s0f1) is failing reachability probes
+          expr: greennet_wan_up{host="greennet",role="backup"} == 0
+          for: 5m
+          labels:
+            severity: warning
+        - alert: WanBothDown
+          annotations:
+            description: 'Neither Fios nor Andrena answered any probe target for 1 minute. Check first: `ssh greennet ''journalctl -u wan-failover -n 50; ip route; networkctl list''`.'
+            summary: Both WAN links (enp1s0f1 and enp4s0f1) are down on greennet
+          expr: greennet_wan_up{host="greennet",role="primary"} == 0 and on(host) greennet_wan_up{host="greennet",role="backup"} == 0
+          for: 1m
+          labels:
+            severity: critical
+        - alert: WanFailoverFlapping
+          annotations:
+            description: 'Repeated failover/failback transitions between enp1s0f1 and enp4s0f1 indicate an unstable primary link. Check first: `ssh greennet journalctl -u wan-failover --since -1h` and the Internet Status dashboard in Grafana''s Network folder.'
+            summary: greennet WAN failover switched {{ $value }} times in 15 minutes
+          expr: increase(greennet_wan_switches_total{host="greennet"}[15m]) >= 4
+          labels:
+            severity: warning
+        - alert: WanFailoverMetricsStale
+          annotations:
+            description: 'node_exporter is not exporting greennet_wan_failover_active from /run/wan-failover/wan_failover.prom. Check first: `ssh greennet ''systemctl status wan-failover; ls -la /run/wan-failover''`.'
+            summary: wan-failover metrics are missing on greennet
+          expr: absent(greennet_wan_failover_active{host="greennet"})
+          for: 5m
+          labels:
+            severity: warning
+        - alert: WanCarrierDown
+          annotations:
+            description: 'Physical link carrier dropped on {{ $labels.device }} for 1 minute. Check first: `ssh greennet ''networkctl status {{ $labels.device }}''` and the cable/ONT/PoE injector.'
+            summary: Ethernet carrier lost on greennet WAN interface {{ $labels.device }}
+          expr: node_network_carrier{job="node",host="greennet",device=~"enp1s0f1|enp4s0f1"} == 0
+          for: 1m
+          labels:
+            severity: warning
