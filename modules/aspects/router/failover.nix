@@ -56,6 +56,8 @@
           RECOVER_THRESHOLD=6
           PING_TIMEOUT=2
           TARGETS=(1.1.1.1 8.8.8.8 9.9.9.9)
+          METRICS_DIR=/run/wan-failover
+          METRICS_FILE="$METRICS_DIR/wan_failover.prom"
 
           log() {
             echo "wan-failover: $*"
@@ -95,15 +97,80 @@
             fi
           }
 
+          # Probe every target on one WAN and populate probe_metrics lines so
+          # Prometheus tracks per-target success and RTT (for jitter graphs).
           probe_if() {
-            local iface="$1" gw="$2" ip="$3" target
-            [ -n "$gw" ] && [ -n "$ip" ] || return 1
+            local iface="$1" role="$2" gw="$3" ip="$4" target out rtt ok=1
+            if [ -z "$gw" ] || [ -z "$ip" ]; then
+              for target in "''${TARGETS[@]}"; do
+                probe_lines+="greennet_wan_probe_success{interface=\"$iface\",role=\"$role\",target=\"$target\"} 0"$'\n'
+              done
+              return 1
+            fi
             for target in "''${TARGETS[@]}"; do
-              if ping -n -c 1 -W "$PING_TIMEOUT" -I "$iface" "$target" >/dev/null 2>&1; then
-                return 0
+              if out="$(ping -n -c 1 -W "$PING_TIMEOUT" -I "$iface" "$target" 2>/dev/null)"; then
+                ok=0
+                rtt="$(awk -F'time=' 'NF>1 { split($2, a, " "); printf "%.6f", a[1]/1000; exit }' <<<"$out")"
+                probe_lines+="greennet_wan_probe_success{interface=\"$iface\",role=\"$role\",target=\"$target\"} 1"$'\n'
+                if [ -n "$rtt" ]; then
+                  rtt_lines+="greennet_wan_probe_rtt_seconds{interface=\"$iface\",role=\"$role\",target=\"$target\"} $rtt"$'\n'
+                fi
+              else
+                probe_lines+="greennet_wan_probe_success{interface=\"$iface\",role=\"$role\",target=\"$target\"} 0"$'\n'
               fi
             done
-            return 1
+            return "$ok"
+          }
+
+          write_metrics() {
+            local active=0 ipv6_unreach=0 p_dhcp=0 b_dhcp=0 tmp
+            [ "$state" = "backup" ] && active=1
+            [ "$state" = "backup" ] && ipv6_unreach=1
+            [ -n "$p_gw" ] && [ -n "$p_ip" ] && p_dhcp=1
+            [ -n "$b_gw" ] && [ -n "$b_ip" ] && b_dhcp=1
+
+            tmp="$METRICS_FILE.tmp"
+            {
+              cat <<EOF
+          # HELP greennet_wan_failover_active 1 when routing over backup WAN, 0 when on primary.
+          # TYPE greennet_wan_failover_active gauge
+          greennet_wan_failover_active $active
+          # HELP greennet_wan_ipv6_unreachable_override 1 when IPv6 default route is overridden to unreachable.
+          # TYPE greennet_wan_ipv6_unreachable_override gauge
+          greennet_wan_ipv6_unreachable_override $ipv6_unreach
+          # HELP greennet_wan_up 1 when at least one probe target responded on the WAN.
+          # TYPE greennet_wan_up gauge
+          greennet_wan_up{interface="$PRIMARY_IF",role="primary"} $p_up
+          greennet_wan_up{interface="$BACKUP_IF",role="backup"} $b_up
+          # HELP greennet_wan_dhcp_present 1 when both DHCPv4 gateway and address are present on the WAN.
+          # TYPE greennet_wan_dhcp_present gauge
+          greennet_wan_dhcp_present{interface="$PRIMARY_IF",role="primary"} $p_dhcp
+          greennet_wan_dhcp_present{interface="$BACKUP_IF",role="backup"} $b_dhcp
+          # HELP greennet_wan_consecutive_failures Consecutive failed probe ticks on primary WAN.
+          # TYPE greennet_wan_consecutive_failures gauge
+          greennet_wan_consecutive_failures{interface="$PRIMARY_IF",role="primary"} $fail_count
+          # HELP greennet_wan_consecutive_recoveries Consecutive healthy probe ticks on primary WAN while in backup.
+          # TYPE greennet_wan_consecutive_recoveries gauge
+          greennet_wan_consecutive_recoveries{interface="$PRIMARY_IF",role="primary"} $recover_count
+          # HELP greennet_wan_switches_total Total failover and failback transitions.
+          # TYPE greennet_wan_switches_total counter
+          greennet_wan_switches_total{to="backup"} $switches_to_backup
+          greennet_wan_switches_total{to="primary"} $switches_to_primary
+          # HELP greennet_wan_last_switch_timestamp_seconds Unix timestamp of last WAN transition (0 if none since start).
+          # TYPE greennet_wan_last_switch_timestamp_seconds gauge
+          greennet_wan_last_switch_timestamp_seconds $last_switch_ts
+          # HELP greennet_wan_probe_success 1 when the individual probe target responded on the WAN.
+          # TYPE greennet_wan_probe_success gauge
+          EOF
+              printf '%s' "$probe_lines"
+              if [ -n "$rtt_lines" ]; then
+                printf '# HELP greennet_wan_probe_rtt_seconds Ping round-trip time to probe target on the WAN.\n'
+                printf '# TYPE greennet_wan_probe_rtt_seconds gauge\n'
+                printf '%s' "$rtt_lines"
+              fi
+            } >"$tmp"
+            chmod 644 "$tmp"
+            mv "$tmp" "$METRICS_FILE"
           }
 
           apply_backup() {
@@ -118,6 +185,7 @@
           }
 
           cleanup() {
+            trap - EXIT TERM INT
             log "stopping, clearing failover overrides and probe rules"
             clear_override
             ip -4 rule del pref "$RULE_PREF_PRIMARY" 2>/dev/null || true
@@ -136,12 +204,21 @@
           active_backup=""
           fail_count=0
           recover_count=0
+          switches_to_backup=0
+          switches_to_primary=0
+          last_switch_ts=0
           both_down_logged=0
           backup_down_logged=0
 
           log "started (primary=$PRIMARY_IF backup=$BACKUP_IF targets=''${TARGETS[*]})"
 
           while true; do
+            loop_start="$(date +%s)"
+            probe_lines=""
+            rtt_lines=""
+            p_up=0
+            b_up=0
+
             p_gw="$(dhcp_gw "$PRIMARY_IF")"
             p_ip="$(iface_ip "$PRIMARY_IF")"
             p_sub="$(iface_subnet "$PRIMARY_IF")"
@@ -152,7 +229,14 @@
             sync_probe_table "$PRIMARY_IF" "$PRIMARY_TABLE" "$p_gw" "$p_ip" "$p_sub"
             sync_probe_table "$BACKUP_IF" "$BACKUP_TABLE" "$b_gw" "$b_ip" "$b_sub"
 
-            if probe_if "$PRIMARY_IF" "$p_gw" "$p_ip"; then
+            if probe_if "$PRIMARY_IF" primary "$p_gw" "$p_ip"; then
+              p_up=1
+            fi
+            if probe_if "$BACKUP_IF" backup "$b_gw" "$b_ip"; then
+              b_up=1
+            fi
+
+            if [ "$p_up" -eq 1 ]; then
               fail_count=0
               both_down_logged=0
               if [ "$state" = "backup" ]; then
@@ -164,6 +248,8 @@
                   active_backup=""
                   recover_count=0
                   backup_down_logged=0
+                  switches_to_primary=$((switches_to_primary + 1))
+                  last_switch_ts="$(date +%s)"
                   log "switched back to primary ($PRIMARY_IF via $p_gw)"
                 fi
               fi
@@ -172,12 +258,14 @@
               fail_count=$((fail_count + 1))
               if [ "$state" = "primary" ]; then
                 if [ "$fail_count" -ge "$FAIL_THRESHOLD" ]; then
-                  if probe_if "$BACKUP_IF" "$b_gw" "$b_ip"; then
+                  if [ "$b_up" -eq 1 ]; then
                     apply_backup "$b_gw" "$b_ip"
                     state="backup"
                     active_backup="$b_gw|$b_ip"
                     both_down_logged=0
                     backup_down_logged=0
+                    switches_to_backup=$((switches_to_backup + 1))
+                    last_switch_ts="$(date +%s)"
                     log "primary failed ($fail_count checks); switched to backup ($BACKUP_IF via $b_gw src $b_ip, IPv6 set unreachable)"
                   elif [ "$both_down_logged" -eq 0 ]; then
                     log "primary failed ($fail_count checks), backup also unhealthy; staying on primary"
@@ -195,7 +283,7 @@
                     log "updated backup override ($BACKUP_IF via $b_gw src $b_ip)"
                   fi
                 fi
-                if probe_if "$BACKUP_IF" "$b_gw" "$b_ip"; then
+                if [ "$b_up" -eq 1 ]; then
                   if [ "$backup_down_logged" -eq 1 ]; then
                     log "backup ($BACKUP_IF) healthy again"
                     backup_down_logged=0
@@ -207,7 +295,14 @@
               fi
             fi
 
-            sleep "$INTERVAL"
+            write_metrics
+
+            elapsed=$(($(date +%s) - loop_start))
+            sleep_for=$((INTERVAL - elapsed))
+            if [ "$sleep_for" -lt 1 ]; then
+              sleep_for=1
+            fi
+            sleep "$sleep_for"
           done
         '';
       };
@@ -223,6 +318,8 @@
           ExecStart = "${failoverScript}/bin/wan-failover";
           Restart = "always";
           RestartSec = "5s";
+          RuntimeDirectory = "wan-failover";
+          RuntimeDirectoryMode = "0755";
 
           NoNewPrivileges = true;
           PrivateTmp = true;
