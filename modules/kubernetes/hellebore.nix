@@ -23,6 +23,7 @@
     den.aspects.monitoring-apps # day-2 scrapes for Cilium, CoreDNS, Istio, Argo CD, metrics-server, cloudflared and OpenBao
     den.aspects.grafana # grafana-operator, Grafana (Keycloak SSO), its datasources and dashboards
     den.aspects.monitoring-agent-dashboards # Node Exporter Full and node-exporter rules
+    den.aspects.monitoring-router-dashboards # WAN failover alerts and Internet Status dashboard
     den.aspects.monitoring-dandelion0-dashboards # GPU and SMART dashboards
     den.aspects.monitoring-hellebore-dashboards # etcd dashboard and etcd mixin rules
     den.aspects.cloudflared # public ingress: the cluster's tunnel connectors
