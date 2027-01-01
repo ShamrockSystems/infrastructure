@@ -62,6 +62,11 @@
       notnft = inputs.notnft.lib.x86_64-linux;
 
       wan = ipam.wan.interface;
+      wanBackup = ipam.wan.backupInterface;
+      wans = [
+        wan
+        wanBackup
+      ];
       home = ipam.networks.home;
       transit = ipam.transit;
       mgmt = ipam.networks.shamrock-mgmt;
@@ -302,40 +307,50 @@
                 #
                 # Nothing is routed to or from the edge switch's management:
                 # the one path to it is greennet itself, over an ssh forward.
-                [ (is.eq meta.iifname swmgmt.interface) drop ] [ (is.eq meta.oifname swmgmt.interface) drop ]
+                [ (is.eq meta.iifname swmgmt.interface) drop ]
+                [ (is.eq meta.oifname swmgmt.interface) drop ]
 
                 # Agent overlay terminates on greennet (SSH bastion + MCP
                 # proxy): nothing is ever forwarded to or from wg-herdr.
-                [ (is.eq meta.iifname wgHerdr.interface) drop ] [ (is.eq meta.oifname wgHerdr.interface) drop ]
+                [ (is.eq meta.iifname wgHerdr.interface) drop ]
+                [ (is.eq meta.oifname wgHerdr.interface) drop ]
                 # The same for CI's overlay: deploy-jump's forwards are sshd's
                 # own connections, not routed packets.
-                [ (is.eq meta.iifname wgDeploy.interface) drop ] [ (is.eq meta.oifname wgDeploy.interface) drop ]
+                [ (is.eq meta.iifname wgDeploy.interface) drop ]
+                [ (is.eq meta.oifname wgDeploy.interface) drop ]
 
-                # IPv4: only internet=true sources may reach the WAN.
+                # IPv4: only internet=true sources may reach either WAN.
                 [
-                  (is.eq meta.oifname wan)
+                  (is.eq meta.oifname (set wans))
                   (is.ne ip.saddr (set internetV4))
                   drop
                 ]
                 # IPv6: ULA is not globally routable and is how every isolated
                 # network is addressed, so it must never egress -- except from
                 # the internet=true networks behind the Arista, which have
-                # nothing but ULA and are NAT66'd below. Otherwise only
-                # networks we hand a GUA to have a source that survives this,
-                # which is what makes the isolated ones isolated.
+                # nothing but ULA and are NAT66'd below (primary WAN only;
+                # Andrena is IPv4-only). Otherwise only networks we hand a GUA
+                # to have a source that survives this, which is what makes the
+                # isolated ones isolated.
                 [
                   (is.eq meta.oifname wan)
                   (is.eq ip6.saddr (set nat66Ula))
                   accept
                 ]
                 [
-                  (is.eq meta.oifname wan)
+                  (is.eq meta.oifname (set wans))
                   (is.eq ip6.saddr (cidr ipam.ulaPrefix))
                   drop
                 ]
 
-                # Egress for the networks that are allowed it.
+                # Egress for the networks that are allowed it. The backup WAN
+                # only accepts IPv4 (it has no IPv6 service).
                 [ (is.eq meta.oifname wan) accept ]
+                [
+                  (is.eq meta.oifname wanBackup)
+                  (is.eq ip.saddr (set internetV4))
+                  accept
+                ]
 
                 # Home Assistant: NUT on the power network and the LLM
                 # API on dandelion0, and nothing else on the shamrock side.
@@ -487,9 +502,10 @@
                 [ (is.eq ip.daddr (cidr "127.0.0.0/8")) accept ]
                 [ (is.eq ip6.daddr (cidr "::1/128")) accept ]
                 # The edge: 7844 for the tunnel itself (QUIC or HTTP/2), 443
-                # for the API calls cloudflared makes when it starts.
+                # for the API calls cloudflared makes when it starts. Allow
+                # both WANs so the tunnel reconnects across failover.
                 [
-                  (is.eq meta.oifname wan)
+                  (is.eq meta.oifname (set wans))
                   (is.eq meta.l4proto (
                     f:
                     with f;
@@ -546,7 +562,7 @@
                   policy = f: f.accept;
                 }
                 [
-                  (is.eq meta.oifname wan)
+                  (is.eq meta.oifname (set wans))
                   (is.eq ip.saddr (set internetV4))
                   masquerade
                 ]

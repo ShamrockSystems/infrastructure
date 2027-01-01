@@ -74,6 +74,7 @@
         dhcpV4Config = {
           UseDNS = true;
           UseRoutes = true;
+          RouteMetric = 1024;
           # Fios binds the lease to this NIC's MAC; keep the client stable.
           ClientIdentifier = "mac";
         };
@@ -272,12 +273,29 @@
         linkConfig.RequiredForOnline = "no";
       };
 
-      # Spare ports: bring them up but leave them unconfigured, so plugging
-      # something in does not silently do anything.
-      systemd.network.networks."90-unmanaged" = {
-        matchConfig.Name = "enp4s0f1";
+      # --- Backup WAN: Andrena (IPv4-only) ---------------------------------
+      # Secondary WAN behind a shared building MikroTik (192.168.2.0/23, no
+      # IPv6 RA/DHCPv6, no DNS option in DHCPv4 offer). RouteMetric 2048 keeps
+      # Fios (1024) primary while still providing kernel fallback if Fios loses
+      # carrier or DHCP. router/failover.nix handles silent Fios blackouts
+      # where carrier and DHCP stay up.
+      systemd.network.networks."11-wan-backup" = {
+        matchConfig.Name = ipam.wan.backupInterface;
+        networkConfig = {
+          DHCP = "ipv4";
+          IPv6AcceptRA = false;
+          LinkLocalAddressing = "no";
+          IPMasquerade = "no";
+          IPv4Forwarding = true;
+          IPv6Forwarding = false;
+        };
+        dhcpV4Config = {
+          UseDNS = false;
+          UseRoutes = true;
+          RouteMetric = 2048;
+          ClientIdentifier = "mac";
+        };
         linkConfig.RequiredForOnline = "no";
-        networkConfig.LinkLocalAddressing = "no";
       };
     };
 }

@@ -83,7 +83,7 @@ in
             }
 
             check "units active" systemctl is-active greennet-firewall systemd-networkd \
-              sshd bind kea-dhcp4-server frr chronyd cloudflared-greennet
+              wan-failover sshd bind kea-dhcp4-server frr chronyd cloudflared-greennet
             check "nft ruleset" nft list table inet filter
             check "WAN default route" nonEmpty ip -4 route show default
             check "internet (1.1.1.1)" ping -c 1 -W 3 1.1.1.1

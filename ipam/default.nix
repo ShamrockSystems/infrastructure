@@ -182,6 +182,13 @@ rec {
 
   wan.interface = "enp1s0f1"; # 10G ixgbe, cabled to the Fios ONT (links at 1G)
 
+  # Backup WAN: Andrena wireless backhaul via the UniFi AP PoE injector on
+  # enp4s0f1. Probed 2027-01-01: untagged 192.168.2.0/23 behind a shared
+  # MikroTik (192.168.2.1), 600s DHCPv4 lease with no DNS option, IPv4-only
+  # (no IPv6 RA/DHCPv6), full 1500 MTU, ~1-3 ms baseline with ~200-300 ms
+  # wireless-mesh spikes.
+  wan.backupInterface = "enp4s0f1"; # 1G igb, backup WAN (Andrena)
+
   # Point-to-point WireGuard overlay between the herdr coding-agent VM and
   # greennet.
   # Deliberately outside 10.0.0.0/8 (following slzb-mr3u's 172.27.66.0/24) and
