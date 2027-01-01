@@ -5,7 +5,8 @@ cables between them.
 
 | Interface | Role |
 |---|---|
-| `enp1s0f1` | 10G (ixgbe), WAN to the Fios ONT (links at 1G) |
+| `enp1s0f1` | 10G (ixgbe), primary WAN to the Fios ONT (links at 1G) |
+| `enp4s0f1` | 1G (igb), backup WAN to Andrena via UniFi AP PoE injector (IPv4-only, `wan-failover`) |
 | `enp1s0f0` | 10G (ixgbe), trunk to Arista Et48: transit (native VLAN 20), plus tagged 60 `mgmt60`, 62 `power62`, 63 `swmgmt63` |
 | `enp6s0` | 1G, the only port of `br-home` (home network, untagged) |
 | `enp4s0f0` | 1G, dedicated out-of-band link to the Arista's Management1 (`shamrock-oob`, ZTP) |

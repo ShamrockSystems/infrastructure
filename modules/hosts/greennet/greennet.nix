@@ -11,6 +11,7 @@
     includes = [
       den.aspects.bare-metal
       den.aspects.router-networkd
+      den.aspects.router-failover
       den.aspects.router-dhcp
       den.aspects.router-firewall
       den.aspects.router-bgp
